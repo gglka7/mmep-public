@@ -2,7 +2,10 @@
 # Copyright (c) 2026 MMEP Contributors
 
 add_library(mmep-io STATIC
-    src/io_smoke.cpp
+    src/hash.cpp
+    src/compression.cpp
+    src/zip_archive.cpp
+    src/jar_classifier.cpp
 )
 add_library(mmep::io ALIAS mmep-io)
 
@@ -17,5 +20,6 @@ target_link_libraries(mmep-io
         $<IF:$<TARGET_EXISTS:libdeflate::libdeflate_shared>,libdeflate::libdeflate_shared,libdeflate::libdeflate_static>
         lz4::lz4
         miniz::miniz
+        nlohmann_json::nlohmann_json
         spdlog::spdlog
 )

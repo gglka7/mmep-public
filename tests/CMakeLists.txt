@@ -5,6 +5,7 @@ find_package(Catch2 3 CONFIG REQUIRED)
 
 add_executable(mmep-tests
     test_smoke.cpp
+    test_io.cpp
 )
 
 target_link_libraries(mmep-tests
