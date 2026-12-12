@@ -8,11 +8,20 @@ add_library(mmep-world STATIC
     src/chunk.cpp
     src/region_file.cpp
     src/session_lock.cpp
+    src/world_session.cpp
 )
 add_library(mmep::world ALIAS mmep-world)
 
-target_include_directories(mmep-world PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_include_directories(mmep-world
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
 target_link_libraries(mmep-world
-    PUBLIC  mmep::io mmep::nbt
-    PRIVATE mmep-warnings spdlog::spdlog
+    PUBLIC
+        mmep::io
+        mmep::nbt
+    PRIVATE
+        mmep-warnings
+        spdlog::spdlog
 )
