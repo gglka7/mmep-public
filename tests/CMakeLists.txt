@@ -8,6 +8,7 @@ add_executable(mmep-tests
     test_io.cpp
     test_nbt.cpp
     test_world.cpp
+    test_world_session.cpp
 )
 
 target_link_libraries(mmep-tests

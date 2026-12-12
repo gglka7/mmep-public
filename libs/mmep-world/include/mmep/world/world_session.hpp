@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#pragma once
+
+#include "mmep/io/result.hpp"
+#include "mmep/world/block_state.hpp"
+#include "mmep/world/chunk.hpp"
+#include "mmep/world/coords.hpp"
+#include "mmep/world/session_lock.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <list>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace mmep::world {
+
+struct DimensionInfo {
+    std::string id; // e.g. "minecraft:overworld", "minecraft:the_nether", "modid:custom_dim"
+    std::filesystem::path root_dir;
+    std::filesystem::path region_dir;
+    std::filesystem::path poi_dir;
+    std::filesystem::path entities_dir;
+};
+
+struct WorldSessionOptions {
+    bool read_only = false;
+    bool create_region_backup_on_save = true;
+    std::size_t max_cache_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB LRU cap
+    std::size_t max_undo_steps = 128;
+};
+
+struct EditStats {
+    std::size_t blocks_changed = 0;
+    std::size_t block_entities_removed = 0;
+    std::size_t chunks_touched = 0;
+};
+
+struct SaveStats {
+    std::size_t regions_written = 0;
+    std::size_t chunks_written = 0;
+    std::size_t poi_regions_invalidated = 0;
+    std::size_t backups_created = 0;
+};
+
+// Discovers all dimensions in a Minecraft save directory (supports both classic 1.18-1.21 and 26.1+ layouts
+// as well as modded dimensions under dimensions/<namespace>/<name>/).
+[[nodiscard]] std::vector<DimensionInfo> discover_dimensions(const std::filesystem::path& world_dir);
+
+class WorldSession {
+public:
+    ~WorldSession();
+    WorldSession(const WorldSession&) = delete;
+    WorldSession& operator=(const WorldSession&) = delete;
+
+    [[nodiscard]] static io::Result<std::unique_ptr<WorldSession>> open(
+        const std::filesystem::path& world_dir,
+        std::string_view dimension_id = "minecraft:overworld",
+        const WorldSessionOptions& options = {});
+
+    [[nodiscard]] const std::filesystem::path& world_dir() const noexcept { return world_dir_; }
+    [[nodiscard]] const DimensionInfo& dimension() const noexcept { return dimension_; }
+    [[nodiscard]] bool is_read_only() const noexcept { return options_.read_only; }
+    [[nodiscard]] std::int32_t world_data_version() const noexcept { return world_data_version_; }
+
+    [[nodiscard]] BlockStateInterner& block_interner() noexcept { return block_interner_; }
+    [[nodiscard]] const BlockStateInterner& block_interner() const noexcept { return block_interner_; }
+    [[nodiscard]] BiomeInterner& biome_interner() noexcept { return biome_interner_; }
+    [[nodiscard]] const BiomeInterner& biome_interner() const noexcept { return biome_interner_; }
+
+    // Chunk access & cache stats
+    [[nodiscard]] io::Result<ChunkData*> get_chunk(ChunkPos pos);
+    [[nodiscard]] std::shared_ptr<const ChunkSection> get_section_snapshot(
+        ChunkPos pos,
+        std::int8_t section_y);
+    [[nodiscard]] std::size_t loaded_chunk_count() const noexcept { return chunks_.size(); }
+    [[nodiscard]] std::size_t dirty_chunk_count() const noexcept;
+    [[nodiscard]] std::size_t cached_memory_bytes() const noexcept { return cached_bytes_; }
+
+    // Block / biome queries
+    [[nodiscard]] io::Result<RuntimeStateId> get_block(BlockPos pos);
+    [[nodiscard]] io::Result<BiomeId> get_biome(BlockPos pos);
+
+    // Transactional editing (all edits record COW section + BlockEntity snapshots for instant Undo/Redo)
+    void begin_transaction(std::string label);
+    void commit_transaction();
+    void rollback_transaction();
+
+    [[nodiscard]] io::Result<bool> set_block(BlockPos pos, RuntimeStateId state);
+    [[nodiscard]] io::Result<bool> set_biome(BlockPos pos, BiomeId biome);
+    [[nodiscard]] io::Result<EditStats> fill_box(BlockPos min_pos, BlockPos max_pos, RuntimeStateId state);
+    [[nodiscard]] io::Result<EditStats> replace_box(
+        BlockPos min_pos,
+        BlockPos max_pos,
+        RuntimeStateId from_state,
+        RuntimeStateId to_state);
+
+    // Undo / Redo
+    [[nodiscard]] bool can_undo() const noexcept { return !undo_stack_.empty(); }
+    [[nodiscard]] bool can_redo() const noexcept { return !redo_stack_.empty(); }
+    [[nodiscard]] std::size_t undo_count() const noexcept { return undo_stack_.size(); }
+    [[nodiscard]] std::size_t redo_count() const noexcept { return redo_stack_.size(); }
+    [[nodiscard]] io::Result<bool> undo();
+    [[nodiscard]] io::Result<bool> redo();
+
+    // Persists only dirty chunks atomically (creates one-time .mmep.bak per modified region if enabled)
+    [[nodiscard]] io::Result<SaveStats> save_dirty_chunks();
+
+private:
+    struct ChunkSnapshot {
+        std::map<std::int8_t, std::shared_ptr<const ChunkSection>> sections;
+        std::vector<RawBlockEntity> block_entities;
+        bool was_dirty = false;
+    };
+
+    struct TransactionRecord {
+        std::string label;
+        std::map<ChunkPos, ChunkSnapshot> before;
+        std::map<ChunkPos, ChunkSnapshot> after;
+    };
+
+    struct CacheEntry {
+        std::unique_ptr<ChunkData> chunk;
+        std::list<ChunkPos>::iterator lru_it;
+        std::size_t tracked_bytes = 0;
+    };
+
+    WorldSession() = default;
+
+    void touch_lru(ChunkPos pos);
+    void update_cached_bytes(CacheEntry& entry);
+    void evict_lru_if_needed(std::optional<ChunkPos> pinned_pos = std::nullopt);
+    void record_chunk_before_mutation(ChunkPos pos, const ChunkData& chunk);
+    [[nodiscard]] static ChunkSnapshot capture_snapshot(const ChunkData& chunk);
+    void apply_snapshot(ChunkData& chunk, const ChunkSnapshot& snap);
+
+    std::filesystem::path world_dir_;
+    DimensionInfo dimension_;
+    WorldSessionOptions options_;
+    std::int32_t world_data_version_ = 0;
+    std::optional<SessionLock> session_lock_;
+
+    BlockStateInterner block_interner_;
+    BiomeInterner biome_interner_;
+
+    std::map<ChunkPos, CacheEntry> chunks_;
+    std::list<ChunkPos> lru_order_; // front = most recently used, back = eviction candidate
+    std::size_t cached_bytes_ = 0;
+    std::set<RegionPos> backed_up_regions_;
+
+    std::optional<TransactionRecord> active_tx_;
+    std::deque<TransactionRecord> undo_stack_;
+    std::deque<TransactionRecord> redo_stack_;
+};
+
+} // namespace mmep::world
