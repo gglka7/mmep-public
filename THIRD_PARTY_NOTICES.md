@@ -1,0 +1,12 @@
+# Third-Party Software Notices
+
+MMEP uses the following open-source libraries:
+
+- **libdeflate** — MIT License (https://github.com/ebiggers/libdeflate)
+- **lz4** (`lib/` library only) — BSD-2-Clause License (https://github.com/lz4/lz4)
+- **miniz** — MIT License (https://github.com/richgel999/miniz)
+- **nlohmann/json** — MIT License (https://github.com/nlohmann/json)
+- **spdlog** — MIT License (https://github.com/gabime/spdlog)
+- **Catch2** (tests only) — Boost Software License 1.0 (https://github.com/catchorg/Catch2)
+
+Full copyright notices and license texts are preserved with the respective dependencies.

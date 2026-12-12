@@ -1,0 +1,52 @@
+# Build outputs
+build/
+builds/
+out/
+cmake-build-*/
+
+# Local user presets & paths (NEVER commit)
+CMakeUserPresets.json
+
+# vcpkg artifacts
+vcpkg_installed/
+vcpkg-cache/
+
+# Runtime data, Minecraft & Mod assets (EULA / copyright protection)
+mc-data/
+runtime-data/
+customMaps/
+*.jar
+*.mca
+*.mcr
+*.mcc
+*.dat
+*.dat_old
+*.mine
+*.mclevel
+*.schem
+*.schematic
+*.litematic
+*.mrpack
+*.glb
+*.gltf
+*.usd
+*.usda
+*.usdc
+*.usdz
+*.obj
+*.mtl
+
+# Logs, configs & secrets
+*.log
+*.ini
+.env
+.env.*
+
+# IDEs & OS
+.vscode/
+.idea/
+.vs/
+.cache/
+compile_commands.json
+.DS_Store
+Thumbs.db

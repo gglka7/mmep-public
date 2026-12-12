@@ -1,0 +1,14 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "mmep",
+  "version-semver": "0.0.1",
+  "dependencies": [
+    "libdeflate",
+    "lz4",
+    "miniz",
+    "nlohmann-json",
+    "spdlog",
+    "catch2"
+  ],
+  "builtin-baseline": "d07e37a8b507a250a09696253b41e1a82df0240e"
+}
