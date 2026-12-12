@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#pragma once
+#include "mmep/io/result.hpp"
+#include "mmep/nbt/tag.hpp"
+#include "mmep/world/block_state.hpp"
+#include "mmep/world/chunk_section.hpp"
+#include "mmep/world/coords.hpp"
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace mmep::world {
+
+inline constexpr std::int32_t kMinTier1DataVersion = 2825;
+inline constexpr std::int32_t kMaxVerifiedDataVersion = 5200;
+
+enum class PaletteSchema : std::uint8_t {
+    LegacyNameProperties = 0, // 1.18 - 26.2: { Name, Properties }
+    ModernIdProperties   = 1, // 26.3-s7+:    { id, properties } or compact string
+};
+
+struct RawBlockEntity {
+    BlockPos pos;
+    std::string id;
+    std::vector<std::uint8_t> raw_nbt;
+};
+
+struct ChunkData {
+    ChunkPos pos;
+    std::int32_t data_version = 0;
+    std::int32_t y_pos = -4;
+    std::uint8_t source_compression_id = 2;
+    PaletteSchema palette_schema = PaletteSchema::LegacyNameProperties;
+    BiomeResolution default_biome_resolution = BiomeResolution::Grid4x4x4;
+
+    bool dirty = false;
+    bool read_only_warning = false;
+
+    std::map<std::int8_t, std::shared_ptr<const ChunkSection>> sections;
+    std::vector<RawBlockEntity> block_entities;
+    nbt::NbtCompound passthrough_root;
+
+    [[nodiscard]] RuntimeStateId get_block(int lx, int world_y, int lz) const noexcept;
+    void set_block(int lx, int world_y, int lz, RuntimeStateId state);
+    [[nodiscard]] BiomeId get_biome(int lx, int world_y, int lz) const noexcept;
+    void set_biome(int lx, int world_y, int lz, BiomeId biome);
+    bool remove_block_entity_at(BlockPos pos);
+    [[nodiscard]] std::size_t approximate_memory_bytes() const noexcept;
+};
+
+[[nodiscard]] io::Result<ChunkData> decode_chunk_nbt(
+    const nbt::NamedTag& root,
+    BlockStateInterner& block_interner,
+    BiomeInterner& biome_interner,
+    std::uint8_t source_compression_id = 2);
+
+[[nodiscard]] io::Result<nbt::NamedTag> encode_chunk_nbt(
+    const ChunkData& chunk,
+    const BlockStateInterner& block_interner,
+    const BiomeInterner& biome_interner);
+
+} // namespace mmep::world

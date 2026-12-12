@@ -7,6 +7,8 @@ add_executable(mmep-tests
     test_smoke.cpp
     test_io.cpp
     test_nbt.cpp
+    test_world.cpp
+    test_world_session.cpp
 )
 
 target_link_libraries(mmep-tests
@@ -14,6 +16,7 @@ target_link_libraries(mmep-tests
         mmep-warnings
         mmep::io
         mmep::nbt
+        mmep::world
         Catch2::Catch2WithMain
 )
 
