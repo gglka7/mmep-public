@@ -2,7 +2,8 @@
 # Copyright (c) 2026 MMEP Contributors
 
 add_library(mmep-nbt STATIC
-    src/nbt_smoke.cpp
+    src/tag.cpp
+    src/nbt_io.cpp
 )
 add_library(mmep::nbt ALIAS mmep-nbt)
 
@@ -16,4 +17,5 @@ target_link_libraries(mmep-nbt
         mmep::io
     PRIVATE
         mmep-warnings
+        nlohmann_json::nlohmann_json
 )
