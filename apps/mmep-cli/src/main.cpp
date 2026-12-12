@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 MMEP Contributors
 
-#include "mmep/io/compression.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/jar_classifier.hpp"
 #include "mmep/nbt/nbt_io.hpp"
+#include "mmep/world/chunk.hpp"
+#include "mmep/world/region_file.hpp"
+#include "mmep/world/session_lock.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -24,14 +26,8 @@ void print_usage() {
         << "  mmep-cli version\n"
         << "  mmep-cli inspect-jar <path-to-jar-or-zip>\n"
         << "  mmep-cli inspect-nbt <path-to-dat-schem-litematic> [max_depth]\n"
-        << "  mmep-cli inspect-mca <path-to-region.mca> [local_cx local_cz]\n";
-}
-
-std::uint32_t read_be32(const std::uint8_t* p) noexcept {
-    return (static_cast<std::uint32_t>(p[0]) << 24U) |
-           (static_cast<std::uint32_t>(p[1]) << 16U) |
-           (static_cast<std::uint32_t>(p[2]) << 8U) |
-           static_cast<std::uint32_t>(p[3]);
+        << "  mmep-cli inspect-mca <path-to-region.mca> [local_cx local_cz]\n"
+        << "  mmep-cli inspect-world <path-to-world-dir>\n";
 }
 
 int cmd_inspect_jar(const std::filesystem::path& path) {
@@ -86,118 +82,123 @@ int cmd_inspect_nbt(const std::filesystem::path& path, std::uint32_t max_depth) 
 }
 
 int cmd_inspect_mca(const std::filesystem::path& path, int target_cx, int target_cz) {
-    auto bytes_res = mmep::io::read_file_bytes(path);
-    if (!bytes_res) {
-        spdlog::error("inspect-mca failed: {}", bytes_res.error().message);
-        return 1;
-    }
-    const auto& buf = bytes_res.value();
-    if (buf.size() < 8192) {
-        spdlog::error("Region file smaller than 8 KiB header");
+    const auto rpos = mmep::world::parse_region_filename(path).value_or(mmep::world::RegionPos{0, 0});
+    auto keys = mmep::world::list_region_chunks(path);
+    if (!keys) {
+        spdlog::error("inspect-mca failed: {}", keys.error().message);
         return 1;
     }
 
-    int present_chunks = 0;
-    int gzip_count = 0, zlib_count = 0, raw_count = 0, lz4_count = 0, ext_count = 0, other_count = 0;
-    int first_cx = -1, first_cz = -1;
+    nlohmann::json out = {
+        {"file", path.filename().string()},
+        {"region_x", rpos.x},
+        {"region_z", rpos.z},
+        {"present_chunks", keys.value().size()}
+    };
 
-    for (int cz = 0; cz < 32; ++cz) {
-        for (int cx = 0; cx < 32; ++cx) {
-            const std::size_t idx = static_cast<std::size_t>(cx + cz * 32) * 4;
-            const std::uint32_t loc = read_be32(buf.data() + idx);
-            const std::uint32_t sector_offset = loc >> 8U;
-            const std::uint32_t sector_count = loc & 0xFFU;
-            if (sector_offset < 2 || sector_count == 0) {
-                continue;
-            }
-            const std::size_t byte_off = static_cast<std::size_t>(sector_offset) * 4096ULL;
-            if (byte_off + 5 > buf.size()) {
-                continue;
-            }
-            ++present_chunks;
-            if (first_cx < 0) {
-                first_cx = cx;
-                first_cz = cz;
-            }
-            const std::uint8_t ctype = buf[byte_off + 4];
-            if ((ctype & 0x80U) != 0U) {
-                ++ext_count;
-            } else if (ctype == 1) {
-                ++gzip_count;
-            } else if (ctype == 2) {
-                ++zlib_count;
-            } else if (ctype == 3) {
-                ++raw_count;
-            } else if (ctype == 4) {
-                ++lz4_count;
+    int cx = target_cx;
+    int cz = target_cz;
+    if ((cx < 0 || cz < 0) && !keys.value().empty()) {
+        cx = keys.value().front().local_x;
+        cz = keys.value().front().local_z;
+    }
+
+    if (cx >= 0 && cz >= 0) {
+        auto raw = mmep::world::read_region_chunk(path, rpos, cx, cz);
+        if (!raw) {
+            out["sample_error"] = raw.error().message;
+        } else if (raw.value().has_value()) {
+            const auto& payload = *raw.value();
+            auto parsed = mmep::nbt::parse_nbt_raw(payload.uncompressed_nbt);
+            if (!parsed) {
+                out["sample_error"] = parsed.error().message;
             } else {
-                ++other_count;
+                mmep::world::BlockStateInterner b_int;
+                mmep::world::BiomeInterner bm_int;
+                auto chunk = mmep::world::decode_chunk_nbt(
+                    parsed.value(), b_int, bm_int, payload.compression_id);
+                if (!chunk) {
+                    out["sample_error"] = chunk.error().message;
+                } else {
+                    const auto& c = chunk.value();
+                    out["sample_chunk"] = {
+                        {"local_x", cx},
+                        {"local_z", cz},
+                        {"world_x", c.pos.x},
+                        {"world_z", c.pos.z},
+                        {"DataVersion", c.data_version},
+                        {"compression_id", c.source_compression_id},
+                        {"sections", c.sections.size()},
+                        {"block_entities", c.block_entities.size()},
+                        {"unique_block_states", b_int.size()},
+                        {"unique_biomes", bm_int.size()},
+                        {"palette_schema", c.palette_schema == mmep::world::PaletteSchema::ModernIdProperties ? "26.3+_id" : "legacy_Name"},
+                        {"biome_resolution", c.default_biome_resolution == mmep::world::BiomeResolution::PerBlock16x16x16 ? "1x1x1" : "4x4x4"},
+                        {"read_only_warning", c.read_only_warning},
+                        {"approx_ram_bytes", c.approximate_memory_bytes()}
+                    };
+                }
+            }
+        }
+    }
+
+    std::cout << out.dump(2) << '\n';
+    return 0;
+}
+
+int cmd_inspect_world(const std::filesystem::path& world_dir) {
+    if (!std::filesystem::is_directory(world_dir)) {
+        spdlog::error("World directory not found: {}", world_dir.string());
+        return 1;
+    }
+
+    const bool locked = mmep::world::SessionLock::is_locked(world_dir);
+    const auto modern_26_region = world_dir / "dimensions" / "minecraft" / "overworld" / "region";
+    const auto classic_region = world_dir / "region";
+    const bool is_26_layout = std::filesystem::is_directory(modern_26_region);
+    const auto active_region_dir = is_26_layout ? modern_26_region : classic_region;
+
+    std::size_t region_count = 0;
+    if (std::filesystem::is_directory(active_region_dir)) {
+        for (const auto& entry : std::filesystem::directory_iterator(active_region_dir)) {
+            if (entry.is_regular_file() &&
+                mmep::world::parse_region_filename(entry.path()).has_value()) {
+                ++region_count;
             }
         }
     }
 
     nlohmann::json out = {
-        {"file", path.filename().string()},
-        {"file_bytes", buf.size()},
-        {"present_chunks", present_chunks},
-        {"compression_stats", {
-            {"gzip", gzip_count},
-            {"zlib", zlib_count},
-            {"uncompressed", raw_count},
-            {"lz4", lz4_count},
-            {"external_mcc", ext_count},
-            {"other", other_count}
-        }}
+        {"world_dir", world_dir.filename().string()},
+        {"session_locked", locked},
+        {"layout", is_26_layout ? "java_26.1+_dimensions" : "classic_anvil"},
+        {"overworld_region_files", region_count}
     };
 
-    const int cx = (target_cx >= 0 && target_cx < 32) ? target_cx : first_cx;
-    const int cz = (target_cz >= 0 && target_cz < 32) ? target_cz : first_cz;
-
-    if (cx >= 0 && cz >= 0) {
-        const std::size_t idx = static_cast<std::size_t>(cx + cz * 32) * 4;
-        const std::uint32_t loc = read_be32(buf.data() + idx);
-        const std::uint32_t sector_offset = loc >> 8U;
-        const std::uint32_t sector_count = loc & 0xFFU;
-        if (sector_offset >= 2 && sector_count > 0) {
-            const std::size_t byte_off = static_cast<std::size_t>(sector_offset) * 4096ULL;
-            if (byte_off + 5 <= buf.size()) {
-                const std::uint32_t payload_len = read_be32(buf.data() + byte_off);
-                const std::uint8_t ctype = buf[byte_off + 4];
-                if (payload_len >= 1 && byte_off + 4 + payload_len <= buf.size()) {
-                    const auto compressed = std::span<const std::uint8_t>(
-                        buf.data() + byte_off + 5, payload_len - 1);
-                    mmep::io::Result<std::vector<std::uint8_t>> raw = mmep::io::make_error("Unsupported chunk compression");
-                    if (ctype == 1)      raw = mmep::io::gzip_decompress(compressed);
-                    else if (ctype == 2) raw = mmep::io::zlib_decompress(compressed);
-                    else if (ctype == 3) raw = std::vector<std::uint8_t>(compressed.begin(), compressed.end());
-                    else if (ctype == 4) raw = mmep::io::lz4_java_decompress(compressed);
-
-                    if (raw) {
-                        auto parsed = mmep::nbt::parse_nbt_raw(raw.value());
-                        if (parsed) {
-                            nlohmann::json sample = {
-                                {"local_x", cx},
-                                {"local_z", cz},
-                                {"compression_id", ctype},
-                                {"decompressed_bytes", raw.value().size()}
-                            };
-                            if (const auto* root = parsed.value().tag.as_compound()) {
-                                if (auto dv = root->get_int("DataVersion")) sample["DataVersion"] = *dv;
-                                if (auto* st = root->get_string("Status"))  sample["Status"] = *st;
-                                if (auto* secs = root->get_list("sections")) {
-                                    sample["sections_count"] = secs->size();
-                                } else if (auto* lvl = root->get_compound("Level")) {
-                                    if (auto* lsecs = lvl->get_list("Sections")) {
-                                        sample["legacy_sections_count"] = lsecs->size();
-                                    }
-                                }
-                            }
-                            out["sample_chunk"] = std::move(sample);
-                        } else {
-                            out["sample_chunk_error"] = parsed.error().message;
+    const auto level_dat = world_dir / "level.dat";
+    if (std::filesystem::is_regular_file(level_dat)) {
+        if (auto nbt = mmep::nbt::read_nbt_file(level_dat)) {
+            if (const auto* root = nbt.value().tag.as_compound()) {
+                if (const auto* data = root->get_compound("Data")) {
+                    if (const auto* name = data->get_string("LevelName")) {
+                        out["level_name"] = *name;
+                    }
+                    if (auto dv = data->get_int("DataVersion")) {
+                        out["DataVersion"] = *dv;
+                    }
+                    if (const auto* ver = data->get_compound("Version")) {
+                        if (const auto* vn = ver->get_string("Name")) {
+                            out["version_name"] = *vn;
                         }
-                    } else {
-                        out["sample_chunk_error"] = raw.error().message;
+                    }
+                    if (const auto* brands = data->get_list("ServerBrands")) {
+                        nlohmann::json arr = nlohmann::json::array();
+                        for (const auto& b : brands->items) {
+                            if (const auto* s = b.as_string()) {
+                                arr.push_back(*s);
+                            }
+                        }
+                        out["server_brands"] = std::move(arr);
                     }
                 }
             }
@@ -216,7 +217,8 @@ int main(int argc, char** argv) {
             {"name", "MMEP"},
             {"version", "0.0.1"},
             {"io_backends", "libdeflate + lz4 + miniz"},
-            {"nbt_ready", true}
+            {"nbt_ready", true},
+            {"world_tier1_ready", true}
         };
         std::cout << info.dump(2) << '\n';
         return 0;
@@ -224,7 +226,10 @@ int main(int argc, char** argv) {
 
     const std::string_view cmd = argv[1];
     if (cmd == "inspect-jar" && argc >= 3) {
-        return cmd_inspect_jar(std::filesystem::path(argv[2]));
+        return cmd_inspect_jar(argv[2]);
+    }
+    if (cmd == "inspect-world" && argc >= 3) {
+        return cmd_inspect_world(argv[2]);
     }
     if (cmd == "inspect-nbt" && argc >= 3) {
         std::uint32_t depth = 6;
@@ -232,16 +237,18 @@ int main(int argc, char** argv) {
             std::string_view sv(argv[3]);
             std::from_chars(sv.data(), sv.data() + sv.size(), depth);
         }
-        return cmd_inspect_nbt(std::filesystem::path(argv[2]), depth);
+        return cmd_inspect_nbt(argv[2], depth);
     }
     if (cmd == "inspect-mca" && argc >= 3) {
-        int cx = -1, cz = -1;
+        int cx = -1;
+        int cz = -1;
         if (argc >= 5) {
-            std::string_view sx(argv[3]), sz(argv[4]);
+            std::string_view sx(argv[3]);
+            std::string_view sz(argv[4]);
             std::from_chars(sx.data(), sx.data() + sx.size(), cx);
             std::from_chars(sz.data(), sz.data() + sz.size(), cz);
         }
-        return cmd_inspect_mca(std::filesystem::path(argv[2]), cx, cz);
+        return cmd_inspect_mca(argv[2], cx, cz);
     }
 
     print_usage();

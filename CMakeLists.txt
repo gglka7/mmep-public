@@ -39,6 +39,7 @@ find_package(spdlog CONFIG REQUIRED)
 
 add_subdirectory(libs/mmep-io)
 add_subdirectory(libs/mmep-nbt)
+add_subdirectory(libs/mmep-world)
 add_subdirectory(apps/mmep-cli)
 
 if(MMEP_BUILD_TESTS)

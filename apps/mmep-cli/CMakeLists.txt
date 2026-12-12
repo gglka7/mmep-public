@@ -10,6 +10,7 @@ target_link_libraries(mmep-cli
         mmep-warnings
         mmep::io
         mmep::nbt
+        mmep::world
         nlohmann_json::nlohmann_json
         spdlog::spdlog
 )
