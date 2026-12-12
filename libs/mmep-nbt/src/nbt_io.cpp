@@ -12,6 +12,99 @@
 #include <limits>
 
 namespace mmep::nbt {
+
+std::string mutf8_to_utf8(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    const std::size_t n = in.size();
+    std::size_t i = 0;
+
+    while (i < n) {
+        const auto b0 = static_cast<std::uint8_t>(in[i]);
+        if (b0 < 0x80U) {
+            out.push_back(static_cast<char>(b0));
+            ++i;
+            continue;
+        }
+        // Encoded NUL: 0xC0 0x80 -> 0x00
+        if (b0 == 0xC0U && i + 1 < n && static_cast<std::uint8_t>(in[i + 1]) == 0x80U) {
+            out.push_back('\0');
+            i += 2;
+            continue;
+        }
+        // Surrogate pair (6 bytes: ED A0..AF 80..BF ED B0..BF 80..BF) -> 4-byte UTF-8
+        if (b0 == 0xEDU && i + 5 < n) {
+            const auto b1 = static_cast<std::uint8_t>(in[i + 1]);
+            const auto b2 = static_cast<std::uint8_t>(in[i + 2]);
+            const auto b3 = static_cast<std::uint8_t>(in[i + 3]);
+            const auto b4 = static_cast<std::uint8_t>(in[i + 4]);
+            const auto b5 = static_cast<std::uint8_t>(in[i + 5]);
+            if ((b1 & 0xF0U) == 0xA0U && (b2 & 0xC0U) == 0x80U &&
+                b3 == 0xEDU && (b4 & 0xF0U) == 0xB0U && (b5 & 0xC0U) == 0x80U) {
+                const std::uint32_t hi = 0xD800U | (static_cast<std::uint32_t>(b1 & 0x0FU) << 6U) |
+                                         static_cast<std::uint32_t>(b2 & 0x3FU);
+                const std::uint32_t lo = 0xDC00U | (static_cast<std::uint32_t>(b4 & 0x0FU) << 6U) |
+                                         static_cast<std::uint32_t>(b5 & 0x3FU);
+                const std::uint32_t cp = 0x10000U + (((hi - 0xD800U) << 10U) | (lo - 0xDC00U));
+                out.push_back(static_cast<char>(0xF0U | ((cp >> 18U) & 0x07U)));
+                out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+                out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+                out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+                i += 6;
+                continue;
+            }
+        }
+        out.push_back(static_cast<char>(b0));
+        ++i;
+    }
+    return out;
+}
+
+std::string utf8_to_mutf8(std::string_view in) {
+    std::string out;
+    out.reserve(in.size());
+    const std::size_t n = in.size();
+    std::size_t i = 0;
+
+    while (i < n) {
+        const auto b0 = static_cast<std::uint8_t>(in[i]);
+        if (b0 == 0x00U) {
+            out.push_back(static_cast<char>(0xC0U));
+            out.push_back(static_cast<char>(0x80U));
+            ++i;
+            continue;
+        }
+        if ((b0 & 0xF8U) == 0xF0U && i + 3 < n) {
+            const auto b1 = static_cast<std::uint8_t>(in[i + 1]);
+            const auto b2 = static_cast<std::uint8_t>(in[i + 2]);
+            const auto b3 = static_cast<std::uint8_t>(in[i + 3]);
+            if ((b1 & 0xC0U) == 0x80U && (b2 & 0xC0U) == 0x80U && (b3 & 0xC0U) == 0x80U) {
+                const std::uint32_t cp =
+                    (static_cast<std::uint32_t>(b0 & 0x07U) << 18U) |
+                    (static_cast<std::uint32_t>(b1 & 0x3FU) << 12U) |
+                    (static_cast<std::uint32_t>(b2 & 0x3FU) << 6U) |
+                    static_cast<std::uint32_t>(b3 & 0x3FU);
+                if (cp >= 0x10000U && cp <= 0x10FFFFU) {
+                    const std::uint32_t u = cp - 0x10000U;
+                    const std::uint32_t hi = 0xD800U | (u >> 10U);
+                    const std::uint32_t lo = 0xDC00U | (u & 0x3FFU);
+                    out.push_back(static_cast<char>(0xEDU));
+                    out.push_back(static_cast<char>(0x80U | ((hi >> 6U) & 0x3FU)));
+                    out.push_back(static_cast<char>(0x80U | (hi & 0x3FU)));
+                    out.push_back(static_cast<char>(0xEDU));
+                    out.push_back(static_cast<char>(0x80U | ((lo >> 6U) & 0x3FU)));
+                    out.push_back(static_cast<char>(0x80U | (lo & 0x3FU)));
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push_back(static_cast<char>(b0));
+        ++i;
+    }
+    return out;
+}
+
 namespace {
 
 class Reader {
@@ -70,9 +163,9 @@ public:
         if (remaining() < len) {
             return io::make_error("Unexpected EOF reading NBT string");
         }
-        std::string s(reinterpret_cast<const char*>(buf_.data() + pos_), len);
+        const std::string_view raw_mutf8(reinterpret_cast<const char*>(buf_.data() + pos_), len);
         pos_ += len;
-        return s;
+        return mutf8_to_utf8(raw_mutf8);
     }
 
     [[nodiscard]] io::Result<NbtTag> read_payload(TagType type, std::uint32_t depth) {
@@ -118,14 +211,12 @@ public:
                 auto len_u = read_be32();
                 if (!len_u) return len_u.error();
                 const auto len = static_cast<std::int32_t>(len_u.value());
-                if (len < 0) return io::make_error("Negative ByteArray length");
+                if (len <= 0) return NbtTag(ByteArray{});
                 const auto count = static_cast<std::size_t>(len);
                 if (remaining() < count) return io::make_error("Truncated ByteArray payload");
                 ByteArray arr(count);
-                if (count > 0) {
-                    std::memcpy(arr.data(), buf_.data() + pos_, count);
-                    pos_ += count;
-                }
+                std::memcpy(arr.data(), buf_.data() + pos_, count);
+                pos_ += count;
                 return NbtTag(std::move(arr));
             }
             case TagType::String: {
@@ -148,14 +239,12 @@ public:
                 NbtList list;
                 list.element_type = elem_type;
                 if (len <= 0) {
-                    // Legacy files occasionally encode empty lists with length <= 0
                     return NbtTag(std::move(list));
                 }
                 if (elem_type == TagType::End) {
                     return io::make_error("Non-empty NBT List cannot have element_type TAG_End");
                 }
                 const auto count = static_cast<std::size_t>(len);
-                // Every non-End element takes at least 1 byte in NBT
                 if (count > remaining()) {
                     return io::make_error("Truncated NBT List payload");
                 }
@@ -191,7 +280,7 @@ public:
                 auto len_u = read_be32();
                 if (!len_u) return len_u.error();
                 const auto len = static_cast<std::int32_t>(len_u.value());
-                if (len < 0) return io::make_error("Negative IntArray length");
+                if (len <= 0) return NbtTag(IntArray{});
                 const auto count = static_cast<std::size_t>(len);
                 if (count > remaining() / 4) return io::make_error("Truncated IntArray payload");
                 IntArray arr(count);
@@ -206,7 +295,7 @@ public:
                 auto len_u = read_be32();
                 if (!len_u) return len_u.error();
                 const auto len = static_cast<std::int32_t>(len_u.value());
-                if (len < 0) return io::make_error("Negative LongArray length");
+                if (len <= 0) return NbtTag(LongArray{});
                 const auto count = static_cast<std::size_t>(len);
                 if (count > remaining() / 8) return io::make_error("Truncated LongArray payload");
                 LongArray arr(count);
@@ -257,12 +346,13 @@ public:
     }
 
     io::Result<bool> write_string(std::string_view s) {
-        if (s.size() > std::numeric_limits<std::uint16_t>::max()) {
-            return io::make_error("NBT string exceeds 65535 bytes");
+        const std::string encoded = utf8_to_mutf8(s);
+        if (encoded.size() > std::numeric_limits<std::uint16_t>::max()) {
+            return io::make_error("NBT MUTF-8 string exceeds 65535 bytes");
         }
-        write_be16(static_cast<std::uint16_t>(s.size()));
-        const auto* bytes = reinterpret_cast<const std::uint8_t*>(s.data());
-        out.insert(out.end(), bytes, bytes + s.size());
+        write_be16(static_cast<std::uint16_t>(encoded.size()));
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(encoded.data());
+        out.insert(out.end(), bytes, bytes + encoded.size());
         return true;
     }
 
@@ -547,7 +637,7 @@ io::Result<std::string> summarize_to_json(
         {"root_type", tag_type_name(root.tag.type())},
         {"data", tag_to_summary_json(root.tag, 0, max_depth, max_list_preview)}
     };
-    return j.dump(2);
+    return j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 } // namespace mmep::nbt
