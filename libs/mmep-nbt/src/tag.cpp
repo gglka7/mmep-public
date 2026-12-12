@@ -3,6 +3,7 @@
 
 #include "mmep/nbt/tag.hpp"
 
+#include <bit>
 #include <utility>
 
 namespace mmep::nbt {
@@ -46,7 +47,6 @@ T* Box<T>::operator->() noexcept { return ptr_.get(); }
 template <typename T>
 const T* Box<T>::operator->() const noexcept { return ptr_.get(); }
 
-// Explicit instantiations for recursive NBT container types
 template class Box<NbtList>;
 template class Box<NbtCompound>;
 
@@ -147,6 +147,17 @@ const LongArray* NbtTag::as_long_array() const noexcept {
 }
 
 bool operator==(const NbtTag& a, const NbtTag& b) {
+    if (a.data.index() != b.data.index()) {
+        return false;
+    }
+    if (const auto* fa = std::get_if<float>(&a.data)) {
+        const auto* fb = std::get_if<float>(&b.data);
+        return std::bit_cast<std::uint32_t>(*fa) == std::bit_cast<std::uint32_t>(*fb);
+    }
+    if (const auto* da = std::get_if<double>(&a.data)) {
+        const auto* db = std::get_if<double>(&b.data);
+        return std::bit_cast<std::uint64_t>(*da) == std::bit_cast<std::uint64_t>(*db);
+    }
     return a.data == b.data;
 }
 

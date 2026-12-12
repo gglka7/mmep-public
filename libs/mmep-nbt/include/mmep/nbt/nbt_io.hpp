@@ -26,6 +26,10 @@ enum class CompressionKind {
 [[nodiscard]] std::string_view compression_kind_name(CompressionKind kind) noexcept;
 [[nodiscard]] CompressionKind detect_compression(std::span<const std::uint8_t> data) noexcept;
 
+// Java Modified UTF-8 (JVM §4.4.7) <-> standard UTF-8
+[[nodiscard]] std::string mutf8_to_utf8(std::string_view mutf8);
+[[nodiscard]] std::string utf8_to_mutf8(std::string_view utf8);
+
 struct ParseOptions {
     bool nameless_root = false; // true for 1.20.2+ network NBT
     std::uint32_t max_depth = 512;
