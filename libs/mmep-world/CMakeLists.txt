@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 MMEP Contributors
+
+add_library(mmep-world STATIC
+    src/palette_codec.cpp
+    src/block_state.cpp
+    src/chunk_section.cpp
+    src/chunk.cpp
+    src/region_file.cpp
+    src/session_lock.cpp
+)
+add_library(mmep::world ALIAS mmep-world)
+
+target_include_directories(mmep-world PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(mmep-world
+    PUBLIC  mmep::io mmep::nbt
+    PRIVATE mmep-warnings spdlog::spdlog
+)
