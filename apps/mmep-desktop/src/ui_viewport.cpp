@@ -115,7 +115,7 @@ void handle_viewport_camera_input(
         state.viewport_dragging_rmb = true;
         ImGui::SetWindowFocus();
     }
-    if (canvas_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+    if (canvas_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Middle) && !io.KeyShift) {
         state.viewport_dragging_mmb = true;
         ImGui::SetWindowFocus();
     }
@@ -228,6 +228,196 @@ void handle_viewport_camera_input(
             speed *= 0.35;
         }
         state.camera.move_local(move_fwd * speed * dt, move_right * speed * dt, move_up * speed * dt);
+    }
+}
+
+void handle_viewport_3d_editing(
+    AppState& state,
+    const UiColors& colors,
+    const ImVec2& canvas_pos,
+    const ImVec2& canvas_size,
+    bool canvas_hovered,
+    bool viewport_focused) {
+    const ImGuiIO& io = ImGui::GetIO();
+    state.ghost_preview = mmep::render::GhostPreviewParams{};
+
+    // Завершаем мазок кисти при отпускании ЛКМ (даже если курсор вышел за пределы полотна)
+    if (state.viewport_brush_dragging && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        state.end_brush_stroke();
+    }
+
+    // Горячие клавиши радиуса кисти [ / ]
+    if (!io.WantTextInput && !io.KeyCtrl && (viewport_focused || canvas_hovered)) {
+        if (ImGui::IsKeyPressed(ImGuiKey_LeftBracket, true)) {
+            state.brush_radius = std::clamp(state.brush_radius - 1, 1, 32);
+            state.camera_interaction_active = true;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_RightBracket, true)) {
+            state.brush_radius = std::clamp(state.brush_radius + 1, 1, 32);
+            state.camera_interaction_active = true;
+        }
+    }
+
+    if (!canvas_hovered ||
+        state.viewport_dragging_rmb ||
+        state.viewport_dragging_mmb ||
+        state.session == nullptr ||
+        !state.has_loaded_3d_scene ||
+        state.is_job_running()) {
+        if (!canvas_hovered) {
+            state.hover_hit_3d.reset();
+            state.hover_block_label.clear();
+            state.hover_biome_label.clear();
+        }
+        return;
+    }
+
+    // 1. 64-битный Amanatides & Woo DDA рейкаст через Camera::screen_ray()
+    const float ndc_x = ((io.MousePos.x - canvas_pos.x) / std::max(1.0f, canvas_size.x)) * 2.0f - 1.0f;
+    const float ndc_y = 1.0f - ((io.MousePos.y - canvas_pos.y) / std::max(1.0f, canvas_size.y)) * 2.0f;
+    const float aspect = std::max(0.05f, canvas_size.x / std::max(1.0f, canvas_size.y));
+
+    const mmep::render::Ray64 ray = state.camera.screen_ray(ndc_x, ndc_y, aspect);
+    mmep::render::RaycastOptions ray_opts{};
+    ray_opts.max_distance = 5000.0;
+    ray_opts.include_fluids = state.mesh_options.include_fluids;
+
+    const auto hit = mmep::render::raycast_world_box(
+        *state.session, ray, state.loaded_3d_min, state.loaded_3d_max, ray_opts);
+    state.hover_hit_3d = hit;
+
+    if (!hit.has_value()) {
+        state.hover_block_label.clear();
+        state.hover_biome_label.clear();
+        return;
+    }
+
+    state.hover_block_label = state.session->block_interner().get(hit->state_id).canonical_key();
+    if (auto bio = state.session->get_biome(hit->block)) {
+        state.hover_biome_label = state.session->biome_interner().get(bio.value());
+    } else {
+        state.hover_biome_label.clear();
+    }
+
+    // 2. Построение Ghost-превью активного инструмента
+    auto& ghost = state.ghost_preview;
+    ghost.has_hit_face = true;
+    ghost.hit_block = hit->block;
+    ghost.hit_normal = hit->face_normal;
+
+    const bool is_brush_tool =
+        (state.editor_tool == EditorTool::BrushCube ||
+         state.editor_tool == EditorTool::BrushSphere ||
+         state.editor_tool == EditorTool::BrushSmooth ||
+         state.editor_tool == EditorTool::BrushBiome);
+
+    mmep::world::BlockPos action_center = hit->block;
+    if (state.editor_tool == EditorTool::SelectBox) {
+        if (io.KeyAlt && io.KeyShift) {
+            ghost.kind = mmep::render::GhostPreviewKind::BlockBox;
+            ghost.center = hit->block;
+            ghost.color = {0.92f, 0.34f, 0.34f, 0.95f}; // Удаление блока
+        } else if (io.KeyAlt) {
+            ghost.kind = mmep::render::GhostPreviewKind::BlockBox;
+            ghost.center = hit->adjacent;
+            ghost.color = {0.32f, 0.86f, 0.56f, 0.95f}; // Установка блока
+        } else {
+            ghost.kind = mmep::render::GhostPreviewKind::BlockBox;
+            ghost.center = hit->block;
+            ghost.color = {colors.accent.x, colors.accent.y, colors.accent.z, 0.90f};
+        }
+    } else if (state.editor_tool == EditorTool::Eyedropper) {
+        ghost.kind = mmep::render::GhostPreviewKind::BlockBox;
+        ghost.center = hit->block;
+        ghost.color = {0.35f, 0.80f, 0.96f, 0.95f};
+    } else if (state.editor_tool == EditorTool::BrushCube) {
+        action_center = (state.mask_only_air && !io.KeyShift) ? hit->adjacent : hit->block;
+        ghost.kind = mmep::render::GhostPreviewKind::CubeBrush;
+        ghost.center = action_center;
+        ghost.radius = state.brush_radius;
+        ghost.color = io.KeyShift
+            ? std::array<float, 4>{0.92f, 0.34f, 0.34f, 0.95f}
+            : std::array<float, 4>{0.34f, 0.86f, 0.62f, 0.95f};
+    } else if (state.editor_tool == EditorTool::BrushSphere) {
+        action_center = (state.mask_only_air && !io.KeyShift) ? hit->adjacent : hit->block;
+        ghost.kind = mmep::render::GhostPreviewKind::SphereBrush;
+        ghost.center = action_center;
+        ghost.radius = state.brush_radius;
+        ghost.color = io.KeyShift
+            ? std::array<float, 4>{0.92f, 0.34f, 0.34f, 0.95f}
+            : std::array<float, 4>{0.34f, 0.86f, 0.62f, 0.95f};
+    } else if (state.editor_tool == EditorTool::BrushSmooth) {
+        action_center = hit->block;
+        ghost.kind = mmep::render::GhostPreviewKind::SphereBrush;
+        ghost.center = action_center;
+        ghost.radius = state.brush_radius;
+        ghost.color = {0.42f, 0.72f, 0.96f, 0.95f};
+    } else if (state.editor_tool == EditorTool::BrushBiome) {
+        action_center = hit->block;
+        ghost.kind = mmep::render::GhostPreviewKind::SphereBrush;
+        ghost.center = action_center;
+        ghost.radius = state.brush_radius;
+        ghost.color = {0.32f, 0.88f, 0.76f, 0.95f};
+    }
+
+    // 3. Быстрая пипетка (Shift+СКМ или клавиша I) и удаление блока (Delete / X)
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle) && io.KeyShift) {
+        state.pick_eyedropper_at(hit->block);
+        state.camera_interaction_active = true;
+        return;
+    }
+    if (!io.WantTextInput && !io.KeyCtrl) {
+        if (ImGui::IsKeyPressed(ImGuiKey_I, false)) {
+            state.pick_eyedropper_at(hit->block);
+            state.camera_interaction_active = true;
+            return;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ImGui::IsKeyPressed(ImGuiKey_X, false)) {
+            state.break_single_block_at(hit->block);
+            state.camera_interaction_active = true;
+            return;
+        }
+    }
+
+    // 4. Действие по ЛКМ (выбор/углы/блок, пипетка или мазок 3D-кисти)
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        state.camera_interaction_active = true;
+        if (state.editor_tool == EditorTool::SelectBox) {
+            if (io.KeyAlt && io.KeyShift) {
+                state.break_single_block_at(hit->block);
+            } else if (io.KeyAlt) {
+                state.place_single_block_at(hit->adjacent);
+            } else if (io.KeyShift) {
+                state.selection_min = hit->block;
+                state.cursor_block = hit->block;
+            } else if (io.KeyCtrl) {
+                state.selection_max = hit->block;
+                state.cursor_block = hit->block;
+            } else {
+                state.cursor_block = hit->block;
+            }
+        } else if (state.editor_tool == EditorTool::Eyedropper) {
+            state.pick_eyedropper_at(hit->block);
+        } else if (is_brush_tool) {
+            state.viewport_brush_dragging = true;
+            state.begin_brush_stroke();
+            state.apply_active_brush_at(action_center, io.KeyShift);
+            state.last_brush_stamp_pos = action_center;
+        }
+    } else if (state.viewport_brush_dragging && is_brush_tool && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        const int min_step = std::max(1, state.brush_radius / 2);
+        bool far_enough = !state.last_brush_stamp_pos.has_value();
+        if (state.last_brush_stamp_pos.has_value()) {
+            const int dx = action_center.x - state.last_brush_stamp_pos->x;
+            const int dy = action_center.y - state.last_brush_stamp_pos->y;
+            const int dz = action_center.z - state.last_brush_stamp_pos->z;
+            far_enough = (dx * dx + dy * dy + dz * dz) >= (min_step * min_step);
+        }
+        if (far_enough) {
+            state.apply_active_brush_at(action_center, io.KeyShift);
+            state.last_brush_stamp_pos = action_center;
+            state.camera_interaction_active = true;
+        }
     }
 }
 
@@ -911,6 +1101,14 @@ void draw_center_viewport(
                     canvas_size.y,
                     dt_seconds);
 
+                handle_viewport_3d_editing(
+                    state,
+                    colors,
+                    canvas_pos,
+                    canvas_size,
+                    canvas_hovered,
+                    viewport_focused);
+
                 // Вращающийся 3D-триэдр мировых осей X / Y / Z
                 if (canvas_size.x > 120.0f && canvas_size.y > 120.0f) {
                     draw_orientation_triad(
@@ -978,13 +1176,29 @@ void draw_center_viewport(
                             scene_stats.opaque_triangles +
                             scene_stats.cutout_triangles +
                             scene_stats.translucent_triangles;
-                        ImGui::Text("3D-СЦЕНА  : %zu треуг. | Атлас %dx%d (%zu текс.)",
+                        ImGui::Text("3D-СЦЕНА  : %zu треуг. (%zu ч.) | Атлас %dx%d (%zu текс.)",
                                     total_tris,
+                                    scene_stats.chunk_count,
                                     scene_stats.atlas_width,
                                     scene_stats.atlas_height,
                                     scene_stats.texture_count);
                     } else {
                         ImGui::TextDisabled("3D-СЦЕНА  : пусто (нажмите «Загрузить в 3D»)");
+                    }
+                    ImGui::Text("ИНСТРУМЕНТ: %s (R=%d)",
+                                editor_tool_label(state.editor_tool).data(),
+                                state.brush_radius);
+                    if (state.hover_hit_3d.has_value() && !state.hover_block_label.empty()) {
+                        const auto& hb = state.hover_hit_3d->block;
+                        ImGui::TextColored(
+                            colors.accent,
+                            "НАВЕДЕНО  : %s (%d,%d,%d)%s%s",
+                            state.hover_block_label.c_str(),
+                            hb.x,
+                            hb.y,
+                            hb.z,
+                            state.hover_biome_label.empty() ? "" : " | ",
+                            state.hover_biome_label.c_str());
                     }
                     ImGui::Text("ВЫДЕЛЕНИЕ : %lld x %lld x %lld (%lld бл.)",
                                 static_cast<long long>(sel_w),
@@ -1055,21 +1269,31 @@ void draw_center_viewport(
                         ImGui::TextDisabled(
                             "ЛКМ: выделить область (+Shift: по чанкам) | ПКМ/СКМ: панорама | Колесо: зум к курсору | F: фокус | Tab: режим | %s",
                             state.active_gpu_driver.c_str());
+                    } else if (state.editor_tool == EditorTool::BrushCube ||
+                               state.editor_tool == EditorTool::BrushSphere ||
+                               state.editor_tool == EditorTool::BrushSmooth ||
+                               state.editor_tool == EditorTool::BrushBiome) {
+                        ImGui::TextDisabled(
+                            "ЛКМ: кисть (+Shift: стереть) | [ / ]: радиус (%d) | I / Shift+СКМ: пипетка | ПКМ: камера | Tab: режим | %s (%ux%u)",
+                            state.brush_radius,
+                            state.active_gpu_driver.c_str(),
+                            renderer.target_width(),
+                            renderer.target_height());
                     } else if (state.viewport_mode == ViewportMode::TopDownOrtho3D) {
                         ImGui::TextDisabled(
-                            "ПКМ/СКМ: панорама | Колесо: зум | Q/E: 90° | Alt+ПКМ: поворот | WASD: смещение | Tab: режим | F: фокус | %s (%ux%u)",
+                            "ЛКМ: курсор | Alt+ЛКМ: блок | Del/X: сломать | I: пипетка | ПКМ/СКМ: панорама | Q/E: 90° | Tab: режим | %s (%ux%u)",
                             state.active_gpu_driver.c_str(),
                             renderer.target_width(),
                             renderer.target_height());
                     } else if (state.viewport_mode == ViewportMode::IsometricIndev) {
                         ImGui::TextDisabled(
-                            "ПКМ/СКМ: панорама | Колесо: зум | Q/E: 90° | Alt+ПКМ: орбита | Tab: режим | F: фокус | %s (%ux%u)",
+                            "ЛКМ: курсор | Alt+ЛКМ: блок | Del/X: сломать | I: пипетка | ПКМ/СКМ: панорама | Q/E: 90° | Tab: режим | %s (%ux%u)",
                             state.active_gpu_driver.c_str(),
                             renderer.target_width(),
                             renderer.target_height());
                     } else {
                         ImGui::TextDisabled(
-                            "ПКМ: обзор | WASD+Space/Shift: полет | Колесо (+ПКМ): зум/скорость | Tab: режим | F: фокус | %s (%ux%u)",
+                            "ЛКМ: курсор (Shift/Ctrl: углы, Alt: поставить, Del: сломать) | I: пипетка | ПКМ+WASD: полет | Tab: режим | %s (%ux%u)",
                             state.active_gpu_driver.c_str(),
                             renderer.target_width(),
                             renderer.target_height());

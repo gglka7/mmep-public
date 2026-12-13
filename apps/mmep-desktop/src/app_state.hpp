@@ -6,7 +6,10 @@
 #include "ui_theme.hpp"
 
 #include "mmep/assets/asset_vfs.hpp"
+#include "mmep/assets/biome_colors.hpp"
+#include "mmep/assets/block_model.hpp"
 #include "mmep/assets/instance_scanner.hpp"
+#include "mmep/assets/texture_registry.hpp"
 #include "mmep/export/glb_exporter.hpp"
 #include "mmep/export/obj_exporter.hpp"
 #include "mmep/export/schem_exporter.hpp"
@@ -14,9 +17,11 @@
 #include "mmep/mesher/world_mesher.hpp"
 #include "mmep/render/camera.hpp"
 #include "mmep/render/texture_atlas.hpp"
+#include "mmep/render/voxel_raycast.hpp"
 #include "mmep/render/voxel_renderer.hpp"
 #include "mmep/render/world_map_2d.hpp"
 #include "mmep/world/block_state.hpp"
+#include "mmep/world/brush_ops.hpp"
 #include "mmep/world/coords.hpp"
 #include "mmep/world/world_session.hpp"
 
@@ -31,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -145,7 +151,7 @@ struct BackgroundJobState {
     StatusSeverity completion_severity = StatusSeverity::Info;
     std::string completion_message;
 
-    std::optional<mmep::render::PackedVoxelScene> ready_gpu_scene;
+    std::optional<mmep::render::PackedChunkedScene> ready_chunked_scene;
 };
 
 struct Map2DJobState {
@@ -259,6 +265,21 @@ public:
     bool camera_interaction_active = false;
     bool viewport_dragging_rmb = false;
     bool viewport_dragging_mmb = false;
+    bool viewport_brush_dragging = false;
+    std::optional<mmep::world::BlockPos> last_brush_stamp_pos;
+
+    // Загруженные границы 3D-сцены и инкрементальные обновления чанков
+    bool has_loaded_3d_scene = false;
+    mmep::world::BlockPos loaded_3d_min{0, 0, 0};
+    mmep::world::BlockPos loaded_3d_max{0, 0, 0};
+    std::unordered_map<std::string, mmep::render::AtlasUvRect> active_atlas_uvs;
+    std::vector<mmep::render::PackedChunkMesh> pending_chunk_updates;
+
+    // 3D-рейкаст под курсором и Ghost-превью
+    std::optional<mmep::render::VoxelHit> hover_hit_3d;
+    std::string hover_block_label;
+    std::string hover_biome_label;
+    mmep::render::GhostPreviewParams ghost_preview{};
 
     // 3D-Редактор и выделение
     EditorTool editor_tool = EditorTool::SelectBox;
@@ -267,10 +288,16 @@ public:
     mmep::world::BlockPos selection_max{16, 96, 16};
     float camera_speed = 16.0f;
     int brush_radius = 4;
+    int smooth_iterations = 1;
     bool mask_only_air = false;
+    bool mask_only_non_air = false;
+    bool mask_clip_to_selection = false;
+    bool mask_use_target_block = false;
+    bool biome_full_column = true;
 
     std::string active_block_id = "minecraft:stone";
     std::string replace_target_block_id = "minecraft:grass_block";
+    std::string active_biome_id = "minecraft:plains";
     std::vector<BlockPropertyDraft> active_block_props;
     std::string block_filter_query;
 
@@ -325,11 +352,19 @@ public:
     // Редактирование, вьюпорт и выделение
     [[nodiscard]] std::pair<mmep::world::BlockPos, mmep::world::BlockPos> normalized_selection() const noexcept;
     [[nodiscard]] mmep::world::BlockState build_active_block_state() const;
+    [[nodiscard]] mmep::world::BrushMask build_active_brush_mask() const;
     void set_viewport_mode(ViewportMode new_mode) noexcept;
     void cycle_viewport_mode() noexcept;
     void focus_camera_on_selection();
     void focus_map_2d_on_selection(float canvas_w = 800.0f, float canvas_h = 600.0f) noexcept;
     void fit_map_2d_to_world(float canvas_w = 800.0f, float canvas_h = 600.0f) noexcept;
+    void pick_eyedropper_at(mmep::world::BlockPos pos);
+    void place_single_block_at(mmep::world::BlockPos pos);
+    void break_single_block_at(mmep::world::BlockPos pos);
+    void begin_brush_stroke();
+    void apply_active_brush_at(mmep::world::BlockPos center, bool erase_mode);
+    void end_brush_stroke();
+    void remesh_dirty_bounds(mmep::world::BlockPos dirty_lo, mmep::world::BlockPos dirty_hi);
     void execute_fill_selection();
     void execute_replace_selection();
     void perform_undo();
@@ -342,8 +377,11 @@ public:
     [[nodiscard]] bool is_map_job_running() const;
     void start_mesh_preview_job();
     void start_viewport_mesh_job();
+    void start_viewport_mesh_job_for_bounds(mmep::world::BlockPos lo, mmep::world::BlockPos hi);
     void start_map_2d_job();
-    [[nodiscard]] std::optional<mmep::render::PackedVoxelScene> take_ready_gpu_scene();
+    [[nodiscard]] std::optional<mmep::render::PackedChunkedScene> take_ready_chunked_scene();
+    [[nodiscard]] std::vector<mmep::render::PackedChunkMesh> take_pending_chunk_updates();
+    void set_active_3d_scene_metadata(const mmep::render::PackedChunkedScene& scene);
     [[nodiscard]] std::optional<mmep::render::Map2DImage> take_ready_map_2d();
     void set_active_map_2d_metadata(const mmep::render::Map2DImage& img);
     void start_export_job(const std::filesystem::path& output_path);
@@ -351,9 +389,15 @@ public:
 
 private:
     void rebuild_vfs_block_index();
+    void reset_editor_asset_caches();
+    void ensure_editor_asset_caches();
     void join_worker_if_needed();
     void join_map_worker_if_needed();
     void cancel_and_join_map_worker();
+
+    std::unique_ptr<mmep::assets::ModelResolver> editor_models_;
+    std::unique_ptr<mmep::assets::TextureRegistry> editor_textures_;
+    std::unique_ptr<mmep::assets::BiomeColorRegistry> editor_biomes_;
 
     std::thread worker_thread_;
     std::thread map_worker_thread_;

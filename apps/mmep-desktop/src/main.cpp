@@ -183,6 +183,7 @@ int main(int argc, char** argv) {
             state.camera_interaction_active ||
             state.viewport_dragging_rmb ||
             state.viewport_dragging_mmb ||
+            state.viewport_brush_dragging ||
             state.map_2d_view.dragging_pan ||
             state.map_2d_view.dragging_select;
 
@@ -225,11 +226,13 @@ int main(int argc, char** argv) {
             state.request_clear_gpu_scene = false;
             active_frames_remaining = std::max(active_frames_remaining, 2);
         }
-        if (auto ready_scene = state.take_ready_gpu_scene(); ready_scene.has_value()) {
-            if (auto upload_res = voxel_renderer.upload_scene(*ready_scene); !upload_res) {
+        if (auto ready_scene = state.take_ready_chunked_scene(); ready_scene.has_value()) {
+            if (auto upload_res = voxel_renderer.upload_chunked_scene(*ready_scene); !upload_res) {
                 state.log_status(
                     mmep::desktop::StatusSeverity::Error,
                     "Ошибка загрузки 3D-сцены на GPU: " + upload_res.error().message);
+            } else {
+                state.set_active_3d_scene_metadata(*ready_scene);
             }
             active_frames_remaining = std::max(active_frames_remaining, 2);
         }
@@ -282,6 +285,16 @@ int main(int argc, char** argv) {
         SDL_GPUTexture* swapchain_tex = nullptr;
         if (SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &swapchain_tex, nullptr, nullptr) &&
             swapchain_tex != nullptr && !is_minimized) {
+            // 0. Инкрементальная заливка измененных 3D-чанков на GPU в том же кадре (0-frame lag)
+            if (auto chunk_updates = state.take_pending_chunk_updates(); !chunk_updates.empty()) {
+                if (auto upd_res = voxel_renderer.update_chunks(chunk_updates); !upd_res) {
+                    state.log_status(
+                        mmep::desktop::StatusSeverity::Error,
+                        "Ошибка обновления 3D-чанков на GPU: " + upd_res.error().message);
+                }
+                active_frames_remaining = std::max(active_frames_remaining, 2);
+            }
+
             // 1. Оффскрин 3D-рендер мира и оверлеев в color_texture() ДО swapchain-пасса ImGui
             if (state.viewport_mode != mmep::desktop::ViewportMode::Map2D) {
                 const auto [sel_lo, sel_hi] = state.normalized_selection();
@@ -295,6 +308,7 @@ int main(int argc, char** argv) {
                 frame_params.show_selection_box = state.viewport_show_selection_box;
                 frame_params.show_cursor_box = state.viewport_show_cursor_box;
                 frame_params.enable_fog = state.viewport_enable_fog;
+                frame_params.ghost_preview = state.ghost_preview;
                 frame_params.clear_color = {
                     ui_colors.bg_canvas.x,
                     ui_colors.bg_canvas.y,
