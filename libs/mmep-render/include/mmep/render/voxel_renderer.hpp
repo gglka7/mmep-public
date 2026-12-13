@@ -108,6 +108,13 @@ public:
     // Выполняет CopyPass (линии оверлеев) + оффскрин RenderPass на переданном command buffer.
     void render(SDL_GPUCommandBuffer* cmd, const RenderFrameParams& params);
 
+    // Оффскрин HD-рендер сцены в произвольное разрешение (до 8192x8192) с выгрузкой RGBA8 в RAM.
+    // Подходит для HD-скриншотов 2.5D Indev (в том числе с прозрачным фоном clear_color.a == 0).
+    [[nodiscard]] io::Result<std::vector<std::uint8_t>> render_offscreen_rgba(
+        std::uint32_t width,
+        std::uint32_t height,
+        const RenderFrameParams& params);
+
 private:
     struct GpuBucketBuffers {
         SDL_GPUBuffer* vertex_buffer = nullptr;
@@ -156,6 +163,13 @@ private:
         std::vector<SDL_GPUTransferBuffer*>& temp_transfers);
 
     void ensure_line_buffers(std::size_t required_vertices);
+    void render_into_targets(
+        SDL_GPUCommandBuffer* cmd,
+        SDL_GPUTexture* color_tex,
+        SDL_GPUTexture* depth_tex,
+        std::uint32_t width,
+        std::uint32_t height,
+        const RenderFrameParams& params);
     static void append_box_edges(
         std::vector<LineVertex>& out,
         const glm::vec3& lo,

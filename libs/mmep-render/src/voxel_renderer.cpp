@@ -994,15 +994,141 @@ void VoxelRenderer::append_sphere_circles(
 }
 
 void VoxelRenderer::render(SDL_GPUCommandBuffer* cmd, const RenderFrameParams& params) {
+    render_into_targets(cmd, color_target_, depth_target_, target_w_, target_h_, params);
+}
+
+io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
+    std::uint32_t width,
+    std::uint32_t height,
+    const RenderFrameParams& params) {
+    if (!initialized_ || device_ == nullptr) {
+        return io::make_error("VoxelRenderer is not initialized");
+    }
+    if (params.camera == nullptr) {
+        return io::make_error("RenderFrameParams::camera is null");
+    }
+    if (width < 16U || height < 16U || width > 8192U || height > 8192U) {
+        return io::make_error("Offscreen render dimensions must be within [16..8192]");
+    }
+
+    const std::size_t byte_size =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4ULL;
+
+    SDL_GPUTextureCreateInfo color_info{};
+    color_info.type = SDL_GPU_TEXTURETYPE_2D;
+    color_info.format = kColorTargetFormat;
+    color_info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+    color_info.width = width;
+    color_info.height = height;
+    color_info.layer_count_or_depth = 1;
+    color_info.num_levels = 1;
+    color_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    SDL_GPUTexture* off_color = SDL_CreateGPUTexture(device_, &color_info);
+
+    SDL_GPUTextureCreateInfo depth_info{};
+    depth_info.type = SDL_GPU_TEXTURETYPE_2D;
+    depth_info.format = depth_format_;
+    depth_info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+    depth_info.width = width;
+    depth_info.height = height;
+    depth_info.layer_count_or_depth = 1;
+    depth_info.num_levels = 1;
+    depth_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    SDL_GPUTexture* off_depth = SDL_CreateGPUTexture(device_, &depth_info);
+
+    SDL_GPUTransferBufferCreateInfo tb_info{};
+    tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    tb_info.size = static_cast<std::uint32_t>(byte_size);
+    SDL_GPUTransferBuffer* dl_tb = SDL_CreateGPUTransferBuffer(device_, &tb_info);
+
+    auto cleanup = [&]() {
+        if (dl_tb != nullptr) {
+            SDL_ReleaseGPUTransferBuffer(device_, dl_tb);
+        }
+        if (off_color != nullptr) {
+            SDL_ReleaseGPUTexture(device_, off_color);
+        }
+        if (off_depth != nullptr) {
+            SDL_ReleaseGPUTexture(device_, off_depth);
+        }
+    };
+
+    if (off_color == nullptr || off_depth == nullptr || dl_tb == nullptr) {
+        cleanup();
+        return io::make_error(
+            std::string("Failed to allocate offscreen HD render targets: ") + SDL_GetError());
+    }
+
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (cmd == nullptr) {
+        cleanup();
+        return io::make_error(
+            std::string("Failed to acquire SDL_GPUCommandBuffer for HD render: ") + SDL_GetError());
+    }
+
+    render_into_targets(cmd, off_color, off_depth, width, height, params);
+
+    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUTextureRegion src_reg{};
+    src_reg.texture = off_color;
+    src_reg.w = width;
+    src_reg.h = height;
+    src_reg.d = 1;
+
+    SDL_GPUTextureTransferInfo dst_info{};
+    dst_info.transfer_buffer = dl_tb;
+    dst_info.offset = 0;
+    dst_info.pixels_per_row = width;
+    dst_info.rows_per_layer = height;
+    SDL_DownloadFromGPUTexture(copy_pass, &src_reg, &dst_info);
+    SDL_EndGPUCopyPass(copy_pass);
+
+    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
+    if (fence == nullptr) {
+        cleanup();
+        return io::make_error(
+            std::string("Failed to submit HD render command buffer: ") + SDL_GetError());
+    }
+
+    const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+    SDL_ReleaseGPUFence(device_, fence);
+    if (!waited) {
+        cleanup();
+        return io::make_error(
+            std::string("Failed waiting for HD render GPU fence: ") + SDL_GetError());
+    }
+
+    void* mapped = SDL_MapGPUTransferBuffer(device_, dl_tb, false);
+    if (mapped == nullptr) {
+        cleanup();
+        return io::make_error(
+            std::string("Failed to map HD render download buffer: ") + SDL_GetError());
+    }
+
+    std::vector<std::uint8_t> rgba(byte_size);
+    std::memcpy(rgba.data(), mapped, byte_size);
+    SDL_UnmapGPUTransferBuffer(device_, dl_tb);
+
+    cleanup();
+    return rgba;
+}
+
+void VoxelRenderer::render_into_targets(
+    SDL_GPUCommandBuffer* cmd,
+    SDL_GPUTexture* color_tex,
+    SDL_GPUTexture* depth_tex,
+    std::uint32_t width,
+    std::uint32_t height,
+    const RenderFrameParams& params) {
     if (!initialized_ || cmd == nullptr || params.camera == nullptr ||
-        color_target_ == nullptr || depth_target_ == nullptr ||
-        target_w_ == 0 || target_h_ == 0) {
+        color_tex == nullptr || depth_tex == nullptr ||
+        width == 0 || height == 0) {
         return;
     }
 
     const Camera& cam = *params.camera;
     const glm::dvec3 ref_origin = cam.reference_origin();
-    const float aspect = static_cast<float>(target_w_) / static_cast<float>(target_h_);
+    const float aspect = static_cast<float>(width) / static_cast<float>(height);
     const glm::mat4 vp = cam.view_projection_relative(aspect);
 
     // 1. Строим вершины 3D-сетки, рамки выделения и курсора в camera-relative пространстве
@@ -1159,7 +1285,7 @@ void VoxelRenderer::render(SDL_GPUCommandBuffer* cmd, const RenderFrameParams& p
 
     // 2. Оффскрин RenderPass с Reverse-Z (очистка глубины в 0.0)
     SDL_GPUColorTargetInfo color_target{};
-    color_target.texture = color_target_;
+    color_target.texture = color_tex;
     color_target.clear_color = SDL_FColor{
         params.clear_color[0],
         params.clear_color[1],
@@ -1170,7 +1296,7 @@ void VoxelRenderer::render(SDL_GPUCommandBuffer* cmd, const RenderFrameParams& p
     color_target.store_op = SDL_GPU_STOREOP_STORE;
 
     SDL_GPUDepthStencilTargetInfo depth_target{};
-    depth_target.texture = depth_target_;
+    depth_target.texture = depth_tex;
     depth_target.clear_depth = 0.0f; // Reverse-Z: дальняя плоскость = 0.0
     depth_target.load_op = SDL_GPU_LOADOP_CLEAR;
     depth_target.store_op = SDL_GPU_STOREOP_DONT_CARE;
@@ -1182,13 +1308,13 @@ void VoxelRenderer::render(SDL_GPUCommandBuffer* cmd, const RenderFrameParams& p
     SDL_GPUViewport vp_rect{};
     vp_rect.x = 0.0f;
     vp_rect.y = 0.0f;
-    vp_rect.w = static_cast<float>(target_w_);
-    vp_rect.h = static_cast<float>(target_h_);
+    vp_rect.w = static_cast<float>(width);
+    vp_rect.h = static_cast<float>(height);
     vp_rect.min_depth = 0.0f;
     vp_rect.max_depth = 1.0f;
     SDL_SetGPUViewport(pass, &vp_rect);
 
-    SDL_Rect scissor{0, 0, static_cast<int>(target_w_), static_cast<int>(target_h_)};
+    SDL_Rect scissor{0, 0, static_cast<int>(width), static_cast<int>(height)};
     SDL_SetGPUScissor(pass, &scissor);
 
     // 3. Отрисовка 3D воксельных бакетов по чанкам (Opaque -> Cutout -> Translucent)
