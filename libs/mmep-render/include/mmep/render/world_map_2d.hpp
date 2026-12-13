@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#pragma once
+
+#include "mmep/assets/biome_colors.hpp"
+#include "mmep/assets/block_model.hpp"
+#include "mmep/assets/texture_registry.hpp"
+#include "mmep/io/result.hpp"
+#include "mmep/world/coords.hpp"
+#include "mmep/world/world_session.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <limits>
+#include <optional>
+#include <vector>
+
+namespace mmep::render {
+
+struct Map2DBuildOptions {
+    // Ограничение стороны карты в чанках (128 чанков = 2048 px при 16 px/чанк; до 512)
+    int max_chunks_per_axis = 128;
+    // Для Незера (minecraft:the_nether) пропускаем потолок бедрока выше этого Y
+    bool nether_mode = false;
+    int nether_ceiling_y = 126;
+    // Центр окна при обрезке очень больших миров
+    std::optional<world::ChunkPos> focus_chunk;
+};
+
+struct Map2DImage {
+    static constexpr std::int16_t kEmptyHeight = std::numeric_limits<std::int16_t>::min();
+
+    // Границы карты в координатах чанков (включительно)
+    std::int32_t min_chunk_x = 0;
+    std::int32_t min_chunk_z = 0;
+    std::int32_t max_chunk_x = -1;
+    std::int32_t max_chunk_z = -1;
+
+    // Размеры RGBA8-изображения (16x16 пикселей на чанк)
+    int width = 0;
+    int height = 0;
+
+    std::size_t chunks_rendered = 0;
+    std::size_t chunks_total = 0;
+    std::int32_t min_surface_y = 0;
+    std::int32_t max_surface_y = 0;
+
+    // RGBA8_UNORM (width * height * 4); отсутствующие чанки имеют alpha = 0.
+    // Пиксель (px, pz) соответствует блоку (min_chunk_x * 16 + px, min_chunk_z * 16 + pz).
+    std::vector<std::uint8_t> rgba;
+
+    // Высота поверхности Y для каждого блока (width * height), kEmptyHeight для пустых столбцов.
+    std::vector<std::int16_t> heights;
+
+    [[nodiscard]] bool empty() const noexcept {
+        return width <= 0 || height <= 0 || rgba.empty();
+    }
+
+    [[nodiscard]] std::int32_t origin_block_x() const noexcept {
+        return min_chunk_x * 16;
+    }
+
+    [[nodiscard]] std::int32_t origin_block_z() const noexcept {
+        return min_chunk_z * 16;
+    }
+
+    [[nodiscard]] std::optional<std::int32_t> surface_y_at(
+        std::int32_t world_x,
+        std::int32_t world_z) const noexcept {
+        if (empty() || heights.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height)) {
+            return std::nullopt;
+        }
+        const std::int64_t lx = static_cast<std::int64_t>(world_x) - static_cast<std::int64_t>(origin_block_x());
+        const std::int64_t lz = static_cast<std::int64_t>(world_z) - static_cast<std::int64_t>(origin_block_z());
+        if (lx < 0 || lz < 0 || lx >= width || lz >= height) {
+            return std::nullopt;
+        }
+        const std::int16_t h = heights[static_cast<std::size_t>(lz) * static_cast<std::size_t>(width) +
+                                       static_cast<std::size_t>(lx)];
+        if (h == kEmptyHeight) {
+            return std::nullopt;
+        }
+        return static_cast<std::int32_t>(h);
+    }
+};
+
+using Map2DProgressCallback = std::function<void(std::size_t done_chunks, std::size_t total_chunks)>;
+
+// Строит 2D-карту напрямую по .mca файлам в region_dir без изменения LRU-кэша WorldSession.
+// Полностью потокобезопасна для фонового потока при неизменном AssetVfs.
+[[nodiscard]] io::Result<Map2DImage> build_world_map_2d_from_regions(
+    const std::filesystem::path& region_dir,
+    const std::vector<world::ChunkPos>& existing_chunks,
+    assets::ModelResolver& models,
+    assets::TextureRegistry& textures,
+    assets::BiomeColorRegistry& biomes,
+    const Map2DBuildOptions& options = {},
+    const std::atomic<bool>* cancel_flag = nullptr,
+    const Map2DProgressCallback& progress_cb = {});
+
+// Строит 2D-карту поверх открытой WorldSession (отражает также несохраненные правки в памяти).
+[[nodiscard]] io::Result<Map2DImage> build_world_map_2d(
+    world::WorldSession& session,
+    const std::vector<world::ChunkPos>& existing_chunks,
+    assets::ModelResolver& models,
+    assets::TextureRegistry& textures,
+    assets::BiomeColorRegistry& biomes,
+    const Map2DBuildOptions& options = {},
+    const std::atomic<bool>* cancel_flag = nullptr,
+    const Map2DProgressCallback& progress_cb = {});
+
+} // namespace mmep::render

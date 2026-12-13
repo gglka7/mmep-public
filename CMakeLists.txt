@@ -48,6 +48,12 @@ add_subdirectory(libs/mmep-net)
 add_subdirectory(apps/mmep-cli)
 
 if(MMEP_BUILD_DESKTOP)
+    include(cmake/FetchSdl3.cmake)
+endif()
+
+add_subdirectory(libs/mmep-render)
+
+if(MMEP_BUILD_DESKTOP)
     add_subdirectory(apps/mmep-desktop)
 endif()
 

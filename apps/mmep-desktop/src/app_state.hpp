@@ -12,15 +12,22 @@
 #include "mmep/export/schem_exporter.hpp"
 #include "mmep/mesher/mesh_data.hpp"
 #include "mmep/mesher/world_mesher.hpp"
+#include "mmep/render/camera.hpp"
+#include "mmep/render/texture_atlas.hpp"
+#include "mmep/render/voxel_renderer.hpp"
+#include "mmep/render/world_map_2d.hpp"
 #include "mmep/world/block_state.hpp"
 #include "mmep/world/coords.hpp"
 #include "mmep/world/world_session.hpp"
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -34,6 +41,15 @@ enum class WorkspaceMode {
     Editor3D     = 1, // 2. 3D-Редактор
     Export       = 2, // 3. Экспорт
 };
+
+enum class ViewportMode {
+    Map2D          = 0, // 2D Карта (вид сверху, выделение области ЛКМ)
+    Perspective3D  = 1, // 3D (свободная перспектива Reverse-Z)
+    TopDownOrtho3D = 2, // Орто Сверху (3D-ортография строго сверху)
+    IsometricIndev = 3, // 2.5D Indev (классическая орто-изометрия)
+};
+
+[[nodiscard]] std::string_view viewport_mode_label(ViewportMode mode) noexcept;
 
 enum class GpuBackendPreference {
     Auto       = 0,
@@ -128,6 +144,58 @@ struct BackgroundJobState {
     bool has_completion_notice = false;
     StatusSeverity completion_severity = StatusSeverity::Info;
     std::string completion_message;
+
+    std::optional<mmep::render::PackedVoxelScene> ready_gpu_scene;
+};
+
+struct Map2DJobState {
+    mutable std::mutex mutex;
+    bool running = false;
+    bool worker_finished = false;
+    std::string stage;
+    std::atomic<bool> cancel_requested{false};
+
+    bool has_completion_notice = false;
+    StatusSeverity completion_severity = StatusSeverity::Info;
+    std::string completion_message;
+
+    std::optional<mmep::render::Map2DImage> ready_map;
+};
+
+struct Map2DViewState {
+    double center_x = 0.0;
+    double center_z = 0.0;
+    double pixels_per_block = 3.0;
+
+    bool show_chunk_grid = true;
+    bool show_region_grid = true;
+    bool show_camera_marker = true;
+
+    bool dragging_pan = false;
+    bool dragging_select = false;
+    std::int32_t select_anchor_x = 0;
+    std::int32_t select_anchor_z = 0;
+};
+
+struct ActiveMap2DMetadata {
+    bool valid = false;
+    std::int32_t min_chunk_x = 0;
+    std::int32_t min_chunk_z = 0;
+    std::int32_t max_chunk_x = -1;
+    std::int32_t max_chunk_z = -1;
+    int width = 0;
+    int height = 0;
+    std::size_t chunks_rendered = 0;
+    std::size_t chunks_total = 0;
+    std::int32_t min_surface_y = 0;
+    std::int32_t max_surface_y = 0;
+    std::vector<std::int16_t> heights;
+
+    [[nodiscard]] std::int32_t origin_block_x() const noexcept { return min_chunk_x * 16; }
+    [[nodiscard]] std::int32_t origin_block_z() const noexcept { return min_chunk_z * 16; }
+    [[nodiscard]] std::optional<std::int32_t> surface_y_at(
+        std::int32_t world_x,
+        std::int32_t world_z) const noexcept;
 };
 
 class AppState {
@@ -162,12 +230,35 @@ public:
     int selected_dimension_idx = 0;
     bool open_read_only = false;
     std::unique_ptr<mmep::world::WorldSession> session;
+    std::optional<mmep::world::BlockPos> world_spawn;
+    std::vector<mmep::world::ChunkPos> world_existing_chunks;
 
-    // Стек Asset VFS
+    // Стек Asset VFS (shared_ptr для безопасного фонового чтения 2D-картой)
     mmep::assets::AssetProfile asset_profile;
-    std::unique_ptr<mmep::assets::AssetVfs> vfs;
+    std::shared_ptr<mmep::assets::AssetVfs> vfs;
     std::size_t vfs_indexed_files = 0;
     std::vector<std::string> vfs_block_ids;
+
+    // Режим вьюпорта, 3D-камера и 2D-карта
+    ViewportMode viewport_mode = ViewportMode::Map2D;
+    mmep::render::Camera camera;
+    Map2DViewState map_2d_view;
+    ActiveMap2DMetadata map_2d_meta;
+    bool viewport_show_grid = true;
+    bool viewport_show_selection_box = true;
+    bool viewport_show_cursor_box = true;
+    bool viewport_enable_fog = true;
+
+    // Желаемый размер оффскрин-буфера 3D-вьюпорта в физических пикселях
+    std::uint32_t viewport_px_w = 1280;
+    std::uint32_t viewport_px_h = 720;
+
+    // Синхронизация состояния вьюпорта с главным циклом SDL_GPU
+    bool request_clear_gpu_scene = false;
+    bool request_clear_map_2d = false;
+    bool camera_interaction_active = false;
+    bool viewport_dragging_rmb = false;
+    bool viewport_dragging_mmb = false;
 
     // 3D-Редактор и выделение
     EditorTool editor_tool = EditorTool::SelectBox;
@@ -197,8 +288,9 @@ public:
     std::deque<StatusEntry> status_log;
     static constexpr std::size_t kMaxLogEntries = 128;
 
-    // Фоновый экспорт / мешинг
+    // Фоновый экспорт / мешинг и фоновая генерация 2D-карты
     BackgroundJobState job;
+    Map2DJobState map_job;
 
     // Управление логом
     void log_status(StatusSeverity severity, std::string message);
@@ -230,9 +322,14 @@ public:
     void save_asset_profile(const std::filesystem::path& json_path);
     void load_asset_profile(const std::filesystem::path& json_path);
 
-    // Редактирование и выделение
+    // Редактирование, вьюпорт и выделение
     [[nodiscard]] std::pair<mmep::world::BlockPos, mmep::world::BlockPos> normalized_selection() const noexcept;
     [[nodiscard]] mmep::world::BlockState build_active_block_state() const;
+    void set_viewport_mode(ViewportMode new_mode) noexcept;
+    void cycle_viewport_mode() noexcept;
+    void focus_camera_on_selection();
+    void focus_map_2d_on_selection(float canvas_w = 800.0f, float canvas_h = 600.0f) noexcept;
+    void fit_map_2d_to_world(float canvas_w = 800.0f, float canvas_h = 600.0f) noexcept;
     void execute_fill_selection();
     void execute_replace_selection();
     void perform_undo();
@@ -242,15 +339,24 @@ public:
     // Экспорт и фоновые задачи
     void apply_export_preset(ExportPreset preset);
     [[nodiscard]] bool is_job_running() const;
+    [[nodiscard]] bool is_map_job_running() const;
     void start_mesh_preview_job();
+    void start_viewport_mesh_job();
+    void start_map_2d_job();
+    [[nodiscard]] std::optional<mmep::render::PackedVoxelScene> take_ready_gpu_scene();
+    [[nodiscard]] std::optional<mmep::render::Map2DImage> take_ready_map_2d();
+    void set_active_map_2d_metadata(const mmep::render::Map2DImage& img);
     void start_export_job(const std::filesystem::path& output_path);
     void poll_background_job();
 
 private:
     void rebuild_vfs_block_index();
     void join_worker_if_needed();
+    void join_map_worker_if_needed();
+    void cancel_and_join_map_worker();
 
     std::thread worker_thread_;
+    std::thread map_worker_thread_;
 };
 
 } // namespace mmep::desktop

@@ -7,14 +7,18 @@
 #include "mmep/assets/block_model.hpp"
 #include "mmep/assets/texture_registry.hpp"
 #include "mmep/io/path_utf8.hpp"
+#include "mmep/nbt/nbt_io.hpp"
+#include "mmep/world/region_file.hpp"
 
 #include <SDL3/SDL.h>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <sstream>
 
@@ -125,7 +129,313 @@ std::vector<std::string> default_fallback_block_ids() {
     };
 }
 
+struct SpawnProbeResult {
+    std::optional<mmep::world::BlockPos> pos;
+    bool applies_to_dimension = false;
+};
+
+SpawnProbeResult read_level_dat_spawn(
+    const std::filesystem::path& world_dir,
+    std::string_view dimension_id) {
+    SpawnProbeResult result{};
+    const auto level_dat = world_dir / "level.dat";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(level_dat, ec) || ec) {
+        return result;
+    }
+
+    auto parsed = mmep::nbt::read_nbt_file(level_dat);
+    if (!parsed) {
+        return result;
+    }
+    const auto* root = parsed.value().tag.as_compound();
+    if (root == nullptr) {
+        return result;
+    }
+    const auto* data = root->get_compound("Data");
+    if (data == nullptr) {
+        return result;
+    }
+
+    // 1. Современный формат 1.21.9+ / 26.1+ / 26.3+: Data/spawn/pos ([I; x,y,z] или List)
+    if (const auto* spawn_comp = data->get_compound("spawn")) {
+        std::optional<mmep::world::BlockPos> modern_pos;
+        if (const auto* pos_tag = spawn_comp->get("pos")) {
+            if (const auto* arr = pos_tag->as_int_array(); arr != nullptr && arr->size() >= 3) {
+                modern_pos = mmep::world::BlockPos{(*arr)[0], (*arr)[1], (*arr)[2]};
+            } else if (const auto* list = pos_tag->as_list(); list != nullptr && list->size() >= 3) {
+                const auto x = list->items[0].as_int();
+                const auto y = list->items[1].as_int();
+                const auto z = list->items[2].as_int();
+                if (x && y && z) {
+                    modern_pos = mmep::world::BlockPos{*x, *y, *z};
+                }
+            }
+        }
+        if (modern_pos.has_value()) {
+            const auto* spawn_dim = spawn_comp->get_string("dimension");
+            const bool dim_match =
+                (spawn_dim == nullptr)
+                    ? (dimension_id == "minecraft:overworld")
+                    : (*spawn_dim == dimension_id);
+            result.pos = modern_pos;
+            result.applies_to_dimension = dim_match;
+            if (dim_match) {
+                return result;
+            }
+        }
+    }
+
+    // 2. Классический формат 1.18 - 1.21.8: Data/SpawnX, SpawnY, SpawnZ
+    const auto sx = data->get_int("SpawnX");
+    const auto sy = data->get_int("SpawnY");
+    const auto sz = data->get_int("SpawnZ");
+    if (sx && sy && sz) {
+        result.pos = mmep::world::BlockPos{*sx, *sy, *sz};
+        result.applies_to_dimension = (dimension_id == "minecraft:overworld");
+        if (result.applies_to_dimension) {
+            return result;
+        }
+    }
+
+    // 3. Запасной вариант для Незера/Энда: позиция одиночного игрока Data/Player/Pos
+    if (const auto* player = data->get_compound("Player")) {
+        const auto* p_dim = player->get_string("Dimension");
+        if (p_dim != nullptr && *p_dim == dimension_id) {
+            if (const auto* p_pos = player->get_list("Pos"); p_pos != nullptr && p_pos->size() >= 3) {
+                const auto px = p_pos->items[0].as_double();
+                const auto py = p_pos->items[1].as_double();
+                const auto pz = p_pos->items[2].as_double();
+                if (px && py && pz) {
+                    result.pos = mmep::world::BlockPos{
+                        static_cast<std::int32_t>(std::floor(*px)),
+                        static_cast<std::int32_t>(std::floor(*py)),
+                        static_cast<std::int32_t>(std::floor(*pz)),
+                    };
+                    result.applies_to_dimension = true;
+                    return result;
+                }
+            }
+        }
+    }
+
+    return result;
+}
+
+std::vector<mmep::world::ChunkPos> scan_existing_chunks_in_region_dir(
+    const std::filesystem::path& region_dir) {
+    std::vector<mmep::world::ChunkPos> chunks;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(region_dir, ec) || ec) {
+        return chunks;
+    }
+
+    for (const auto& entry : std::filesystem::directory_iterator(region_dir, ec)) {
+        if (ec) {
+            break;
+        }
+        if (!entry.is_regular_file(ec) || ec) {
+            continue;
+        }
+        const auto rpos = mmep::world::parse_region_filename(entry.path());
+        if (!rpos.has_value()) {
+            continue;
+        }
+        auto keys = mmep::world::list_region_chunks(entry.path());
+        if (!keys) {
+            continue;
+        }
+        chunks.reserve(chunks.size() + keys.value().size());
+        for (const auto& k : keys.value()) {
+            chunks.push_back(mmep::world::ChunkPos{
+                rpos->x * 32 + k.local_x,
+                rpos->z * 32 + k.local_z,
+            });
+        }
+    }
+
+    std::sort(chunks.begin(), chunks.end());
+    chunks.erase(std::unique(chunks.begin(), chunks.end()), chunks.end());
+    return chunks;
+}
+
+bool probe_chunk_non_air_y(
+    mmep::world::WorldSession& session,
+    mmep::world::ChunkPos cpos,
+    bool nether_mode,
+    std::int32_t& io_min_y,
+    std::int32_t& io_max_y) {
+    auto chunk_res = session.get_chunk(cpos);
+    if (!chunk_res || chunk_res.value() == nullptr) {
+        return false;
+    }
+
+    const auto& interner = session.block_interner();
+    bool found_any = false;
+
+    for (const auto& [sec_y, sec] : chunk_res.value()->sections) {
+        if (!sec || !sec->has_block_states()) {
+            continue;
+        }
+        const std::int32_t base_y = static_cast<std::int32_t>(sec_y) * 16;
+        if (nether_mode && base_y > 126) {
+            continue;
+        }
+        const int max_ly = (nether_mode && base_y + 15 > 126) ? (126 - base_y) : 15;
+
+        if (sec->is_uniform_blocks()) {
+            const auto only_sid = sec->block_palette().empty()
+                ? mmep::world::kAirStateId
+                : sec->block_palette()[0];
+            if (only_sid == mmep::world::kAirStateId || interner.get(only_sid).is_air()) {
+                continue;
+            }
+            io_min_y = std::min(io_min_y, base_y);
+            io_max_y = std::max(io_max_y, base_y + max_ly);
+            found_any = true;
+            continue;
+        }
+
+        // Ищем нижний невоздушный слой секции
+        int low_ly = -1;
+        for (int ly = 0; ly <= max_ly && low_ly < 0; ++ly) {
+            for (int lz = 0; lz < 16 && low_ly < 0; ++lz) {
+                for (int lx = 0; lx < 16; ++lx) {
+                    const auto sid = sec->get_block(lx, ly, lz);
+                    if (sid != mmep::world::kAirStateId && !interner.get(sid).is_air()) {
+                        low_ly = ly;
+                        break;
+                    }
+                }
+            }
+        }
+        if (low_ly < 0) {
+            continue;
+        }
+
+        // Ищем верхний невоздушный слой секции
+        int high_ly = low_ly;
+        for (int ly = max_ly; ly > low_ly; --ly) {
+            bool hit = false;
+            for (int lz = 0; lz < 16 && !hit; ++lz) {
+                for (int lx = 0; lx < 16; ++lx) {
+                    const auto sid = sec->get_block(lx, ly, lz);
+                    if (sid != mmep::world::kAirStateId && !interner.get(sid).is_air()) {
+                        high_ly = ly;
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (hit) {
+                break;
+            }
+        }
+
+        io_min_y = std::min(io_min_y, base_y + low_ly);
+        io_max_y = std::max(io_max_y, base_y + high_ly);
+        found_any = true;
+    }
+
+    return found_any;
+}
+
+std::optional<std::int32_t> probe_column_surface_y(
+    mmep::world::WorldSession& session,
+    std::int32_t world_x,
+    std::int32_t world_z,
+    bool nether_mode) {
+    const mmep::world::ChunkPos cpos{
+        mmep::world::block_to_chunk(world_x),
+        mmep::world::block_to_chunk(world_z),
+    };
+    auto chunk_res = session.get_chunk(cpos);
+    if (!chunk_res || chunk_res.value() == nullptr) {
+        return std::nullopt;
+    }
+
+    const int lx = mmep::world::block_local_in_section(world_x);
+    const int lz = mmep::world::block_local_in_section(world_z);
+    const auto& interner = session.block_interner();
+    bool passed_ceiling = !nether_mode;
+
+    for (auto it = chunk_res.value()->sections.rbegin();
+         it != chunk_res.value()->sections.rend();
+         ++it) {
+        const std::int32_t base_y = static_cast<std::int32_t>(it->first) * 16;
+        const auto& sec = it->second;
+        if (!sec || !sec->has_block_states()) {
+            continue;
+        }
+        if (nether_mode && base_y > 126) {
+            continue;
+        }
+        const int max_ly = (nether_mode && base_y + 15 > 126) ? (126 - base_y) : 15;
+
+        if (sec->is_uniform_blocks()) {
+            const auto only_sid = sec->block_palette().empty()
+                ? mmep::world::kAirStateId
+                : sec->block_palette()[0];
+            const bool is_air = (only_sid == mmep::world::kAirStateId || interner.get(only_sid).is_air());
+            if (is_air) {
+                passed_ceiling = true;
+                continue;
+            }
+            if (passed_ceiling) {
+                return base_y + max_ly;
+            }
+            continue;
+        }
+
+        for (int ly = max_ly; ly >= 0; --ly) {
+            const auto sid = sec->get_block(lx, ly, lz);
+            const bool is_air = (sid == mmep::world::kAirStateId || interner.get(sid).is_air());
+            if (!passed_ceiling) {
+                if (is_air) {
+                    passed_ceiling = true;
+                }
+                continue;
+            }
+            if (!is_air) {
+                return base_y + ly;
+            }
+        }
+    }
+
+    return std::nullopt;
+}
+
 } // namespace
+
+std::string_view viewport_mode_label(ViewportMode mode) noexcept {
+    switch (mode) {
+        case ViewportMode::Map2D:          return "2D Карта";
+        case ViewportMode::Perspective3D:  return "3D";
+        case ViewportMode::TopDownOrtho3D: return "Орто Сверху";
+        case ViewportMode::IsometricIndev: return "2.5D Indev";
+    }
+    return "2D Карта";
+}
+
+std::optional<std::int32_t> ActiveMap2DMetadata::surface_y_at(
+    std::int32_t world_x,
+    std::int32_t world_z) const noexcept {
+    if (!valid || width <= 0 || height <= 0 ||
+        heights.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height)) {
+        return std::nullopt;
+    }
+    const std::int64_t lx = static_cast<std::int64_t>(world_x) - static_cast<std::int64_t>(origin_block_x());
+    const std::int64_t lz = static_cast<std::int64_t>(world_z) - static_cast<std::int64_t>(origin_block_z());
+    if (lx < 0 || lz < 0 || lx >= width || lz >= height) {
+        return std::nullopt;
+    }
+    const std::int16_t h = heights[static_cast<std::size_t>(lz) * static_cast<std::size_t>(width) +
+                                   static_cast<std::size_t>(lx)];
+    if (h == mmep::render::Map2DImage::kEmptyHeight) {
+        return std::nullopt;
+    }
+    return static_cast<std::int32_t>(h);
+}
 
 std::string_view gpu_backend_pref_label(GpuBackendPreference pref) noexcept {
     switch (pref) {
@@ -187,14 +497,17 @@ std::vector<DialogEvent> DialogQueue::drain() {
 }
 
 AppState::AppState()
-    : vfs(std::make_unique<mmep::assets::AssetVfs>()) {
+    : vfs(std::make_shared<mmep::assets::AssetVfs>()) {
     apply_export_preset(ExportPreset::BlenderGlb);
     vfs_block_ids = default_fallback_block_ids();
     refresh_local_instances();
+    focus_camera_on_selection();
+    focus_map_2d_on_selection();
     log_status(StatusSeverity::Info, "MMEP готов к работе. Выберите мир или инстанс лаунчера.");
 }
 
 AppState::~AppState() {
+    cancel_and_join_map_worker();
     if (worker_thread_.joinable()) {
         worker_thread_.join();
     }
@@ -311,8 +624,12 @@ bool AppState::open_world(
         }
     }
 
-    // Закрываем предыдущую сессию перед захватом session.lock на новом мире
+    // Останавливаем фоновую 2D-карту и закрываем предыдущую сессию перед захватом session.lock
+    cancel_and_join_map_worker();
     session.reset();
+    world_spawn.reset();
+    world_existing_chunks.clear();
+    map_2d_meta = ActiveMap2DMetadata{};
 
     mmep::world::WorldSessionOptions opts{};
     opts.read_only = open_read_only;
@@ -345,14 +662,120 @@ bool AppState::open_world(
         std::lock_guard lock(job.mutex);
         job.has_mesh_stats = false;
         job.last_export_summary.clear();
+        job.ready_gpu_scene.reset();
     }
+    request_clear_gpu_scene = true;
+    request_clear_map_2d = true;
+
+    // 1. Читаем точку спавна из level.dat (поддержка классического SpawnX/Y/Z и 1.21.9+/26.3+ spawn/pos)
+    const std::string& dim_id = session->dimension().id;
+    const bool is_nether = (dim_id == "minecraft:the_nether");
+    const SpawnProbeResult spawn_info = read_level_dat_spawn(world_dir, dim_id);
+    if (spawn_info.applies_to_dimension && spawn_info.pos.has_value()) {
+        world_spawn = spawn_info.pos;
+    }
+
+    // 2. Быстро сканируем заголовки .mca файлов в region_dir
+    world_existing_chunks = scan_existing_chunks_in_region_dir(session->dimension().region_dir);
+
+    // 3. Зондируем непустые секции вокруг спавна (или ближайшего существующего чанка) для реальных [min_y..max_y]
+    bool auto_bounds_found = false;
+    std::int32_t found_min_y = std::numeric_limits<std::int32_t>::max();
+    std::int32_t found_max_y = std::numeric_limits<std::int32_t>::min();
+    std::int32_t anchor_x = world_spawn.has_value() ? world_spawn->x : 0;
+    std::int32_t anchor_z = world_spawn.has_value() ? world_spawn->z : 0;
+    std::int32_t cursor_y = world_spawn.has_value() ? world_spawn->y : 64;
+
+    if (!world_existing_chunks.empty()) {
+        const mmep::world::ChunkPos target_chunk{
+            mmep::world::block_to_chunk(anchor_x),
+            mmep::world::block_to_chunk(anchor_z),
+        };
+
+        std::vector<mmep::world::ChunkPos> nearest = world_existing_chunks;
+        std::sort(nearest.begin(), nearest.end(), [&](const auto& a, const auto& b) {
+            const std::int64_t dax = static_cast<std::int64_t>(a.x) - target_chunk.x;
+            const std::int64_t daz = static_cast<std::int64_t>(a.z) - target_chunk.z;
+            const std::int64_t dbx = static_cast<std::int64_t>(b.x) - target_chunk.x;
+            const std::int64_t dbz = static_cast<std::int64_t>(b.z) - target_chunk.z;
+            return (dax * dax + daz * daz) < (dbx * dbx + dbz * dbz);
+        });
+
+        std::optional<mmep::world::ChunkPos> anchor_chunk;
+        const std::size_t max_probe = std::min<std::size_t>(nearest.size(), 64);
+        for (std::size_t i = 0; i < max_probe; ++i) {
+            std::int32_t c_min_y = std::numeric_limits<std::int32_t>::max();
+            std::int32_t c_max_y = std::numeric_limits<std::int32_t>::min();
+            if (probe_chunk_non_air_y(*session, nearest[i], is_nether, c_min_y, c_max_y)) {
+                anchor_chunk = nearest[i];
+                found_min_y = c_min_y;
+                found_max_y = c_max_y;
+                auto_bounds_found = true;
+                break;
+            }
+        }
+
+        if (anchor_chunk.has_value()) {
+            // Дозондируем соседние чанки 3x3 вокруг опорного для точного вертикального диапазона
+            for (const auto& c : world_existing_chunks) {
+                if (c == *anchor_chunk) {
+                    continue;
+                }
+                if (std::abs(c.x - anchor_chunk->x) <= 1 && std::abs(c.z - anchor_chunk->z) <= 1) {
+                    (void)probe_chunk_non_air_y(*session, c, is_nether, found_min_y, found_max_y);
+                }
+            }
+
+            if (!world_spawn.has_value() || *anchor_chunk != target_chunk) {
+                anchor_x = anchor_chunk->x * 16 + 8;
+                anchor_z = anchor_chunk->z * 16 + 8;
+            }
+
+            if (auto surf_y = probe_column_surface_y(*session, anchor_x, anchor_z, is_nether)) {
+                cursor_y = *surf_y;
+            } else {
+                cursor_y = found_max_y;
+            }
+
+            const std::int32_t y_lo = found_min_y;
+            const std::int32_t y_hi = std::max(found_max_y, found_min_y + 1);
+            const std::int32_t y_span = y_hi - y_lo + 1;
+            const std::int32_t half_xz = (y_span > 160) ? 16 : 24;
+
+            selection_min = mmep::world::BlockPos{anchor_x - half_xz, y_lo, anchor_z - half_xz};
+            selection_max = mmep::world::BlockPos{anchor_x + half_xz, y_hi, anchor_z + half_xz};
+            cursor_block = mmep::world::BlockPos{anchor_x, cursor_y, anchor_z};
+        } else {
+            const auto first_c = nearest.front();
+            anchor_x = first_c.x * 16 + 8;
+            anchor_z = first_c.z * 16 + 8;
+            selection_min = mmep::world::BlockPos{anchor_x - 16, -64, anchor_z - 16};
+            selection_max = mmep::world::BlockPos{anchor_x + 16, 64, anchor_z + 16};
+            cursor_block = mmep::world::BlockPos{anchor_x, 0, anchor_z};
+        }
+    }
+
+    focus_camera_on_selection();
+    focus_map_2d_on_selection();
 
     std::ostringstream oss;
     oss << "Мир открыт: " << mmep::io::path_to_utf8(world_dir.filename())
-        << " | Измерение: " << session->dimension().id
+        << " | Измерение: " << dim_id
         << " | DataVersion: " << session->world_data_version()
-        << (session->is_read_only() ? " [Read-Only]" : " [Edit]");
+        << " | Чанков: " << world_existing_chunks.size();
+    if (auto_bounds_found) {
+        oss << " | Y:[" << found_min_y << ".." << found_max_y << "]";
+    }
+    if (world_spawn.has_value()) {
+        oss << " | Спавн:(" << world_spawn->x << "," << world_spawn->y << "," << world_spawn->z << ")";
+    }
+    oss << (session->is_read_only() ? " [Read-Only]" : " [Edit]");
     log_status(StatusSeverity::Success, oss.str());
+
+    // 4. Запускаем фоновую генерацию 2D-карты всего измерения
+    if (!world_existing_chunks.empty()) {
+        start_map_2d_job();
+    }
     return true;
 }
 
@@ -378,10 +801,22 @@ void AppState::close_world() {
         log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед закрытием мира.");
         return;
     }
+    cancel_and_join_map_worker();
     session.reset();
     current_world_dir.clear();
     dimensions.clear();
     selected_dimension_idx = 0;
+    world_spawn.reset();
+    world_existing_chunks.clear();
+    map_2d_meta = ActiveMap2DMetadata{};
+    {
+        std::lock_guard lock(job.mutex);
+        job.has_mesh_stats = false;
+        job.last_export_summary.clear();
+        job.ready_gpu_scene.reset();
+    }
+    request_clear_gpu_scene = true;
+    request_clear_map_2d = true;
     log_status(StatusSeverity::Info, "Мир закрыт.");
 }
 
@@ -496,10 +931,14 @@ void AppState::set_mod_enabled(std::size_t idx, bool enabled) {
     if (is_job_running() || idx >= asset_profile.mods.size()) {
         return;
     }
+    cancel_and_join_map_worker();
     asset_profile.mods[idx].enabled = enabled;
     if (vfs != nullptr && vfs->set_source_enabled(asset_profile.mods[idx].id, enabled)) {
         vfs_indexed_files = vfs->indexed_file_count();
         rebuild_vfs_block_index();
+        if (session != nullptr && !world_existing_chunks.empty()) {
+            start_map_2d_job();
+        }
     } else {
         rebuild_vfs();
     }
@@ -509,10 +948,14 @@ void AppState::set_resource_pack_enabled(std::size_t idx, bool enabled) {
     if (is_job_running() || idx >= asset_profile.resource_packs.size()) {
         return;
     }
+    cancel_and_join_map_worker();
     asset_profile.resource_packs[idx].enabled = enabled;
     if (vfs != nullptr && vfs->set_source_enabled(asset_profile.resource_packs[idx].id, enabled)) {
         vfs_indexed_files = vfs->indexed_file_count();
         rebuild_vfs_block_index();
+        if (session != nullptr && !world_existing_chunks.empty()) {
+            start_map_2d_job();
+        }
     } else {
         rebuild_vfs();
     }
@@ -567,7 +1010,7 @@ void AppState::rebuild_vfs() {
         asset_profile.mods[i].order_in_layer = static_cast<int>(i);
     }
 
-    auto fresh_vfs = std::make_unique<mmep::assets::AssetVfs>();
+    auto fresh_vfs = std::make_shared<mmep::assets::AssetVfs>();
     fresh_vfs->set_target_pack_format(asset_profile.target_pack_format);
 
     auto res = mmep::assets::apply_profile_to_vfs(asset_profile, *fresh_vfs);
@@ -580,6 +1023,10 @@ void AppState::rebuild_vfs() {
     vfs = std::move(fresh_vfs);
     vfs_indexed_files = vfs->indexed_file_count();
     rebuild_vfs_block_index();
+
+    if (session != nullptr && !world_existing_chunks.empty()) {
+        start_map_2d_job();
+    }
 }
 
 void AppState::rebuild_vfs_block_index() {
@@ -707,6 +1154,82 @@ mmep::world::BlockState AppState::build_active_block_state() const {
         }
     }
     return state;
+}
+
+void AppState::set_viewport_mode(ViewportMode new_mode) noexcept {
+    viewport_mode = new_mode;
+    viewport_dragging_rmb = false;
+    viewport_dragging_mmb = false;
+    map_2d_view.dragging_pan = false;
+    map_2d_view.dragging_select = false;
+    switch (new_mode) {
+        case ViewportMode::Map2D:
+            break;
+        case ViewportMode::Perspective3D:
+            camera.set_mode(mmep::render::CameraMode::Perspective);
+            break;
+        case ViewportMode::TopDownOrtho3D:
+            camera.set_mode(mmep::render::CameraMode::TopDownOrtho);
+            break;
+        case ViewportMode::IsometricIndev:
+            camera.set_mode(mmep::render::CameraMode::IsometricOrtho);
+            break;
+    }
+}
+
+void AppState::cycle_viewport_mode() noexcept {
+    switch (viewport_mode) {
+        case ViewportMode::Map2D:
+            set_viewport_mode(ViewportMode::Perspective3D);
+            break;
+        case ViewportMode::Perspective3D:
+            set_viewport_mode(ViewportMode::TopDownOrtho3D);
+            break;
+        case ViewportMode::TopDownOrtho3D:
+            set_viewport_mode(ViewportMode::IsometricIndev);
+            break;
+        case ViewportMode::IsometricIndev:
+            set_viewport_mode(ViewportMode::Map2D);
+            break;
+    }
+}
+
+void AppState::focus_camera_on_selection() {
+    const auto [lo, hi] = normalized_selection();
+    camera.focus_box(lo, hi);
+}
+
+void AppState::focus_map_2d_on_selection(float canvas_w, float canvas_h) noexcept {
+    const auto [lo, hi] = normalized_selection();
+    const double span_x = std::max(8.0, static_cast<double>(hi.x - lo.x + 1));
+    const double span_z = std::max(8.0, static_cast<double>(hi.z - lo.z + 1));
+    map_2d_view.center_x = (static_cast<double>(lo.x) + static_cast<double>(hi.x + 1)) * 0.5;
+    map_2d_view.center_z = (static_cast<double>(lo.z) + static_cast<double>(hi.z + 1)) * 0.5;
+
+    const double safe_w = std::max(120.0, static_cast<double>(canvas_w));
+    const double safe_h = std::max(120.0, static_cast<double>(canvas_h));
+    const double fit_x = (safe_w * 0.62) / span_x;
+    const double fit_z = (safe_h * 0.62) / span_z;
+    map_2d_view.pixels_per_block = std::clamp(std::min(fit_x, fit_z), 0.15, 16.0);
+}
+
+void AppState::fit_map_2d_to_world(float canvas_w, float canvas_h) noexcept {
+    if (!map_2d_meta.valid || map_2d_meta.width <= 0 || map_2d_meta.height <= 0) {
+        focus_map_2d_on_selection(canvas_w, canvas_h);
+        return;
+    }
+    const double x0 = static_cast<double>(map_2d_meta.origin_block_x());
+    const double z0 = static_cast<double>(map_2d_meta.origin_block_z());
+    const double w = static_cast<double>(map_2d_meta.width);
+    const double h = static_cast<double>(map_2d_meta.height);
+    map_2d_view.center_x = x0 + w * 0.5;
+    map_2d_view.center_z = z0 + h * 0.5;
+
+    const double safe_w = std::max(120.0, static_cast<double>(canvas_w));
+    const double safe_h = std::max(120.0, static_cast<double>(canvas_h));
+    const double fit_x = (safe_w * 0.88) / std::max(16.0, w);
+    const double fit_z = (safe_h * 0.88) / std::max(16.0, h);
+    map_2d_view.pixels_per_block = std::clamp(std::min(fit_x, fit_z), 0.06, 16.0);
 }
 
 void AppState::execute_fill_selection() {
@@ -901,6 +1424,11 @@ bool AppState::is_job_running() const {
     return job.running;
 }
 
+bool AppState::is_map_job_running() const {
+    std::lock_guard lock(map_job.mutex);
+    return map_job.running;
+}
+
 void AppState::join_worker_if_needed() {
     bool finished = false;
     {
@@ -914,8 +1442,36 @@ void AppState::join_worker_if_needed() {
     }
 }
 
+void AppState::join_map_worker_if_needed() {
+    bool finished = false;
+    {
+        std::lock_guard lock(map_job.mutex);
+        finished = map_job.worker_finished;
+    }
+    if (finished && map_worker_thread_.joinable()) {
+        map_worker_thread_.join();
+        std::lock_guard lock(map_job.mutex);
+        map_job.worker_finished = false;
+    }
+}
+
+void AppState::cancel_and_join_map_worker() {
+    map_job.cancel_requested.store(true, std::memory_order_relaxed);
+    if (map_worker_thread_.joinable()) {
+        map_worker_thread_.join();
+    }
+    std::lock_guard lock(map_job.mutex);
+    map_job.running = false;
+    map_job.worker_finished = false;
+    map_job.stage.clear();
+    map_job.ready_map.reset();
+    map_job.has_completion_notice = false;
+    map_job.cancel_requested.store(false, std::memory_order_relaxed);
+}
+
 void AppState::poll_background_job() {
     join_worker_if_needed();
+    join_map_worker_if_needed();
 
     bool has_notice = false;
     StatusSeverity severity = StatusSeverity::Info;
@@ -932,9 +1488,29 @@ void AppState::poll_background_job() {
     if (has_notice) {
         log_status(severity, std::move(msg));
     }
+
+    bool has_map_notice = false;
+    StatusSeverity map_sev = StatusSeverity::Info;
+    std::string map_msg;
+    {
+        std::lock_guard lock(map_job.mutex);
+        if (map_job.has_completion_notice) {
+            has_map_notice = true;
+            map_sev = map_job.completion_severity;
+            map_msg = std::move(map_job.completion_message);
+            map_job.has_completion_notice = false;
+        }
+    }
+    if (has_map_notice) {
+        log_status(map_sev, std::move(map_msg));
+    }
 }
 
 void AppState::start_mesh_preview_job() {
+    start_viewport_mesh_job();
+}
+
+void AppState::start_viewport_mesh_job() {
     join_worker_if_needed();
     if (is_job_running()) {
         return;
@@ -957,7 +1533,8 @@ void AppState::start_mesh_preview_job() {
         std::lock_guard lock(job.mutex);
         job.running = true;
         job.worker_finished = false;
-        job.stage = "Построение меша и подсчет статистики...";
+        job.ready_gpu_scene.reset();
+        job.stage = "Мешинг области выделения для 3D-вьюпорта...";
     }
 
     worker_thread_ = std::thread([this, session_ptr, vfs_ptr, lo, hi, m_opts]() {
@@ -967,25 +1544,52 @@ void AppState::start_mesh_preview_job() {
         mmep::assets::BiomeColorRegistry biomes(*vfs_ptr);
 
         auto mesh_res = mmep::mesher::mesh_world_box(*session_ptr, models, textures, biomes, lo, hi, m_opts);
+        if (!mesh_res) {
+            std::lock_guard lock(job.mutex);
+            job.completion_severity = StatusSeverity::Error;
+            job.completion_message = "Ошибка мешинга: " + mesh_res.error().message;
+            job.running = false;
+            job.worker_finished = true;
+            job.stage.clear();
+            job.has_completion_notice = true;
+            wake_ui_loop();
+            return;
+        }
+
+        {
+            std::lock_guard lock(job.mutex);
+            job.stage = "Упаковка текстурного атласа и GPU-буферов...";
+        }
+
+        auto packed_res = mmep::render::pack_mesh_for_gpu(mesh_res.value(), textures, 1);
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
 
         {
             std::lock_guard lock(job.mutex);
-            if (!mesh_res) {
+            if (!packed_res) {
                 job.completion_severity = StatusSeverity::Error;
-                job.completion_message = "Ошибка мешинга: " + mesh_res.error().message;
+                job.completion_message = "Ошибка упаковки GPU-сцены: " + packed_res.error().message;
             } else {
+                const int atlas_w = packed_res.value().atlas.width;
+                const int atlas_h = packed_res.value().atlas.height;
+                const std::size_t tex_count = mesh_res.value().texture_ids.size();
+
                 job.has_mesh_stats = true;
                 job.last_mesh_stats = mesh_res.value().stats;
-                job.last_texture_count = mesh_res.value().texture_ids.size();
+                job.last_texture_count = tex_count;
+                job.ready_gpu_scene = std::move(packed_res.value());
                 job.completion_severity = StatusSeverity::Success;
                 job.completion_message =
-                    "Меш рассчитан за " + std::to_string(ms) + " мс: треугольников " +
+                    "3D-сцена готова за " + std::to_string(ms) + " мс: " +
                     std::to_string(job.last_mesh_stats.total_triangles) +
-                    ", текстур " + std::to_string(job.last_texture_count) +
-                    ", отсутствующих моделей " + std::to_string(job.last_mesh_stats.missing_model_blocks);
+                    " треуг., атлас " + std::to_string(atlas_w) + "x" + std::to_string(atlas_h) +
+                    " (" + std::to_string(tex_count) + " текс.)" +
+                    (job.last_mesh_stats.missing_model_blocks > 0
+                         ? (", без модели: " +
+                            std::to_string(job.last_mesh_stats.missing_model_blocks))
+                         : "");
             }
             job.running = false;
             job.worker_finished = true;
@@ -994,6 +1598,196 @@ void AppState::start_mesh_preview_job() {
         }
         wake_ui_loop();
     });
+}
+
+std::optional<mmep::render::PackedVoxelScene> AppState::take_ready_gpu_scene() {
+    std::lock_guard lock(job.mutex);
+    if (!job.ready_gpu_scene.has_value()) {
+        return std::nullopt;
+    }
+    auto scene = std::move(job.ready_gpu_scene);
+    job.ready_gpu_scene.reset();
+    return scene;
+}
+
+void AppState::start_map_2d_job() {
+    if (session == nullptr || vfs == nullptr) {
+        return;
+    }
+    if (world_existing_chunks.empty()) {
+        world_existing_chunks = scan_existing_chunks_in_region_dir(session->dimension().region_dir);
+    }
+    if (world_existing_chunks.empty()) {
+        return;
+    }
+
+    cancel_and_join_map_worker();
+
+    mmep::render::Map2DBuildOptions opts{};
+    opts.max_chunks_per_axis = 128;
+    opts.nether_mode = (session->dimension().id == "minecraft:the_nether");
+    opts.focus_chunk = mmep::world::ChunkPos{
+        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(map_2d_view.center_x))),
+        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(map_2d_view.center_z))),
+    };
+
+    const std::vector<mmep::world::ChunkPos> chunks_copy = world_existing_chunks;
+    const std::shared_ptr<const mmep::assets::AssetVfs> vfs_snap = vfs;
+
+    // Если есть несохраненные правки в памяти WorldSession — строим карту через сессию (на worker_thread_),
+    // иначе читаем напрямую из .mca на отдельном map_worker_thread_ без блокировки 3D-мешинга.
+    if (session->dirty_chunk_count() > 0) {
+        join_worker_if_needed();
+        if (is_job_running()) {
+            log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи для обновления 2D-карты.");
+            return;
+        }
+
+        mmep::world::WorldSession* session_ptr = session.get();
+        {
+            std::lock_guard lock(job.mutex);
+            job.running = true;
+            job.worker_finished = false;
+            job.stage = "Обновление 2D-карты (с учетом несохраненных правок)...";
+        }
+
+        worker_thread_ = std::thread([this, session_ptr, vfs_snap, chunks_copy, opts]() {
+            const auto t0 = std::chrono::steady_clock::now();
+            mmep::assets::ModelResolver models(*vfs_snap);
+            mmep::assets::TextureRegistry textures(*vfs_snap);
+            mmep::assets::BiomeColorRegistry biomes(*vfs_snap);
+
+            auto res = mmep::render::build_world_map_2d(
+                *session_ptr,
+                chunks_copy,
+                models,
+                textures,
+                biomes,
+                opts,
+                nullptr,
+                [this](std::size_t done, std::size_t total) {
+                    std::lock_guard lock(job.mutex);
+                    job.stage = "Построение 2D-карты: " + std::to_string(done) + " / " + std::to_string(total) + " чанков...";
+                });
+
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - t0)
+                                .count();
+
+            if (res) {
+                const auto& img = res.value();
+                const std::string notice =
+                    "2D-карта обновлена за " + std::to_string(ms) + " мс: " +
+                    std::to_string(img.chunks_rendered) + " чанков (" +
+                    std::to_string(img.width) + "x" + std::to_string(img.height) + " px)";
+                {
+                    std::lock_guard mlock(map_job.mutex);
+                    map_job.ready_map = std::move(res.value());
+                }
+                std::lock_guard lock(job.mutex);
+                job.completion_severity = StatusSeverity::Success;
+                job.completion_message = notice;
+                job.running = false;
+                job.worker_finished = true;
+                job.stage.clear();
+                job.has_completion_notice = true;
+            } else {
+                std::lock_guard lock(job.mutex);
+                job.completion_severity = StatusSeverity::Error;
+                job.completion_message = "Ошибка построения 2D-карты: " + res.error().message;
+                job.running = false;
+                job.worker_finished = true;
+                job.stage.clear();
+                job.has_completion_notice = true;
+            }
+            wake_ui_loop();
+        });
+        return;
+    }
+
+    const std::filesystem::path region_dir = session->dimension().region_dir;
+    {
+        std::lock_guard lock(map_job.mutex);
+        map_job.running = true;
+        map_job.worker_finished = false;
+        map_job.ready_map.reset();
+        map_job.cancel_requested.store(false, std::memory_order_relaxed);
+        map_job.stage = "Построение 2D-карты мира...";
+    }
+
+    map_worker_thread_ = std::thread([this, region_dir, chunks_copy, vfs_snap, opts]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        mmep::assets::ModelResolver models(*vfs_snap);
+        mmep::assets::TextureRegistry textures(*vfs_snap);
+        mmep::assets::BiomeColorRegistry biomes(*vfs_snap);
+
+        auto res = mmep::render::build_world_map_2d_from_regions(
+            region_dir,
+            chunks_copy,
+            models,
+            textures,
+            biomes,
+            opts,
+            &map_job.cancel_requested,
+            [this](std::size_t done, std::size_t total) {
+                std::lock_guard lock(map_job.mutex);
+                map_job.stage = "2D-карта: " + std::to_string(done) + " / " + std::to_string(total) + " чанков...";
+            });
+
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+
+        const bool cancelled = map_job.cancel_requested.load(std::memory_order_relaxed);
+        {
+            std::lock_guard lock(map_job.mutex);
+            if (!cancelled) {
+                if (res) {
+                    const auto& img = res.value();
+                    map_job.completion_severity = StatusSeverity::Success;
+                    map_job.completion_message =
+                        "2D-карта готова за " + std::to_string(ms) + " мс: " +
+                        std::to_string(img.chunks_rendered) + " чанков (" +
+                        std::to_string(img.width) + "x" + std::to_string(img.height) + " px)";
+                    map_job.ready_map = std::move(res.value());
+                    map_job.has_completion_notice = true;
+                } else {
+                    map_job.completion_severity = StatusSeverity::Error;
+                    map_job.completion_message = "Ошибка 2D-карты: " + res.error().message;
+                    map_job.has_completion_notice = true;
+                }
+            }
+            map_job.running = false;
+            map_job.worker_finished = true;
+            map_job.stage.clear();
+        }
+        wake_ui_loop();
+    });
+}
+
+std::optional<mmep::render::Map2DImage> AppState::take_ready_map_2d() {
+    std::lock_guard lock(map_job.mutex);
+    if (!map_job.ready_map.has_value()) {
+        return std::nullopt;
+    }
+    auto map = std::move(map_job.ready_map);
+    map_job.ready_map.reset();
+    return map;
+}
+
+void AppState::set_active_map_2d_metadata(const mmep::render::Map2DImage& img) {
+    map_2d_meta.valid = !img.empty();
+    map_2d_meta.min_chunk_x = img.min_chunk_x;
+    map_2d_meta.min_chunk_z = img.min_chunk_z;
+    map_2d_meta.max_chunk_x = img.max_chunk_x;
+    map_2d_meta.max_chunk_z = img.max_chunk_z;
+    map_2d_meta.width = img.width;
+    map_2d_meta.height = img.height;
+    map_2d_meta.chunks_rendered = img.chunks_rendered;
+    map_2d_meta.chunks_total = img.chunks_total;
+    map_2d_meta.min_surface_y = img.min_surface_y;
+    map_2d_meta.max_surface_y = img.max_surface_y;
+    map_2d_meta.heights = img.heights;
 }
 
 void AppState::start_export_job(const std::filesystem::path& output_path) {
