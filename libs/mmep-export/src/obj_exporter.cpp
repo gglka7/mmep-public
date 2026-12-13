@@ -126,14 +126,16 @@ io::Result<ObjExportStats> export_mesh_to_obj(
         const std::string tex_id = (batch.texture_index < mesh.texture_ids.size())
             ? mesh.texture_ids[batch.texture_index]
             : std::string{};
+        const auto kd = average_batch_tint(batch);
+        const bool is_tinted = (kd[0] < 0.995f || kd[1] < 0.995f || kd[2] < 0.995f);
         const std::string mat_name = sanitize_material_name(tex_id, batch.bucket);
-        const std::string tex_file = sanitize_texture_filename(tex_id);
+        const std::string tex_file = is_tinted
+            ? (mat_name + "_tinted.png")
+            : sanitize_texture_filename(tex_id);
 
         if (!written_materials.contains(mat_name)) {
             written_materials.insert(mat_name);
             ++stats.materials_written;
-
-            const auto kd = average_batch_tint(batch);
             mtl_out << "newmtl " << mat_name << "\n";
             mtl_out << "Ka 0.0000 0.0000 0.0000\n";
             mtl_out << "Kd " << kd[0] << " " << kd[1] << " " << kd[2] << "\n";
@@ -153,7 +155,15 @@ io::Result<ObjExportStats> export_mesh_to_obj(
                     if (!tex_id.empty() && tex_id != "mmep:missing") {
                         if (auto loaded = textures.load_texture(tex_id)) {
                             const auto& t = *loaded.value();
-                            if (write_rgba_png_file(dst_png, t.frame_width, t.frame_height, t.rgba_first_frame).ok()) {
+                            std::vector<std::uint8_t> rgba = t.rgba_first_frame;
+                            if (is_tinted) {
+                                for (std::size_t pi = 0; pi + 3 < rgba.size(); pi += 4) {
+                                    rgba[pi + 0] = static_cast<std::uint8_t>(static_cast<float>(rgba[pi + 0]) * kd[0]);
+                                    rgba[pi + 1] = static_cast<std::uint8_t>(static_cast<float>(rgba[pi + 1]) * kd[1]);
+                                    rgba[pi + 2] = static_cast<std::uint8_t>(static_cast<float>(rgba[pi + 2]) * kd[2]);
+                                }
+                            }
+                            if (write_rgba_png_file(dst_png, t.frame_width, t.frame_height, rgba).ok()) {
                                 wrote_tex = true;
                                 ++stats.textures_exported;
                             }
