@@ -68,6 +68,13 @@ struct PackedChunkMesh {
     GpuBucketMesh cutout;
     GpuBucketMesh translucent;
     std::size_t total_triangles = 0;
+
+    [[nodiscard]] std::size_t estimated_gpu_bytes() const noexcept {
+        return (opaque.vertices.size() + cutout.vertices.size() + translucent.vertices.size()) *
+                   sizeof(GpuVoxelVertex) +
+               (opaque.indices.size() + cutout.indices.size() + translucent.indices.size()) *
+                   sizeof(std::uint32_t);
+    }
 };
 
 // Почанковая CPU-сцена с общим текстурным атласом для быстрого инкрементального редактирования.
@@ -100,5 +107,64 @@ struct PackedChunkedScene {
     world::ChunkPos chunk_pos,
     const mesher::MeshResult& mesh,
     const std::unordered_map<std::string, AtlasUvRect>& uv_by_id);
+
+// Инкрементальный текстурный атлас фиксированного размера (по умолчанию 2048x2048 RGBA8 = 16 МиБ).
+// Ранее выданные UV-координаты НИКОГДА не меняются при добавлении новых текстур,
+// что позволяет стримить тысячи чанков на GPU малыми батчами без пересборки всей сцены.
+class DynamicTextureAtlas {
+public:
+    struct DirtyRows {
+        int y_start = 0;
+        int y_height = 0;
+        [[nodiscard]] bool valid() const noexcept { return y_height > 0; }
+    };
+
+    explicit DynamicTextureAtlas(int width = 2048, int height = 2048, int gutter_px = 1);
+
+    void reset();
+
+    [[nodiscard]] AtlasUvRect ensure_texture(
+        const std::string& texture_id,
+        assets::TextureRegistry& textures);
+
+    [[nodiscard]] PackedChunkMesh pack_chunk_mesh(
+        world::ChunkPos chunk_pos,
+        const mesher::MeshResult& mesh,
+        assets::TextureRegistry& textures);
+
+    // Возвращает и сбрасывает диапазон строк атласа, изменённых с последнего вызова.
+    [[nodiscard]] DirtyRows take_dirty_rows() noexcept;
+
+    [[nodiscard]] int width() const noexcept { return width_; }
+    [[nodiscard]] int height() const noexcept { return height_; }
+    [[nodiscard]] std::size_t texture_count() const noexcept { return uv_by_id_.size(); }
+    [[nodiscard]] const std::vector<std::uint8_t>& rgba() const noexcept { return rgba_; }
+    [[nodiscard]] const std::unordered_map<std::string, AtlasUvRect>& uv_by_id() const noexcept {
+        return uv_by_id_;
+    }
+
+private:
+    struct Shelf {
+        int y = 0;
+        int height = 0;
+        int cursor_x = 0;
+    };
+
+    AtlasUvRect allocate_and_blit(int tile_w, int tile_h, const std::uint8_t* tile_rgba);
+    void mark_dirty_rows(int y0, int y1) noexcept;
+
+    int width_ = 2048;
+    int height_ = 2048;
+    int gutter_px_ = 1;
+    int next_shelf_y_ = 0;
+    std::vector<Shelf> shelves_;
+    std::vector<std::uint8_t> rgba_;
+    std::vector<std::uint8_t> fallback_checker_;
+    AtlasUvRect fallback_uv_{};
+    std::unordered_map<std::string, AtlasUvRect> uv_by_id_;
+
+    int dirty_y_min_ = 0;
+    int dirty_y_max_ = 0;
+};
 
 } // namespace mmep::render

@@ -419,4 +419,152 @@ std::optional<PackedChunkMesh> remap_chunk_mesh_with_atlas(
     return chunk_out;
 }
 
+DynamicTextureAtlas::DynamicTextureAtlas(int width, int height, int gutter_px)
+    : width_(std::clamp(width, 256, 8192)),
+      height_(std::clamp(height, 256, 8192)),
+      gutter_px_(std::clamp(gutter_px, 0, 4)),
+      fallback_checker_(make_fallback_checkerboard_16x16()) {
+    reset();
+}
+
+void DynamicTextureAtlas::reset() {
+    shelves_.clear();
+    uv_by_id_.clear();
+    next_shelf_y_ = 0;
+    dirty_y_min_ = height_;
+    dirty_y_max_ = 0;
+    rgba_.assign(static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) * 4ULL, 0);
+
+    // Слот 0 всегда занят fallback checkerboard 16x16
+    fallback_uv_ = allocate_and_blit(16, 16, fallback_checker_.data());
+}
+
+void DynamicTextureAtlas::mark_dirty_rows(int y0, int y1) noexcept {
+    const int c0 = std::clamp(y0, 0, height_);
+    const int c1 = std::clamp(y1, 0, height_);
+    if (c1 <= c0) {
+        return;
+    }
+    if (dirty_y_max_ <= dirty_y_min_) {
+        dirty_y_min_ = c0;
+        dirty_y_max_ = c1;
+    } else {
+        dirty_y_min_ = std::min(dirty_y_min_, c0);
+        dirty_y_max_ = std::max(dirty_y_max_, c1);
+    }
+}
+
+AtlasUvRect DynamicTextureAtlas::allocate_and_blit(
+    int tile_w,
+    int tile_h,
+    const std::uint8_t* tile_rgba) {
+    const int cell_w = tile_w + gutter_px_ * 2;
+    const int cell_h = tile_h + gutter_px_ * 2;
+    if (cell_w > width_ || cell_h > height_) {
+        return fallback_uv_;
+    }
+
+    Shelf* chosen = nullptr;
+    // Сначала ищем полку с точным совпадением высоты (максимальная плотность для 16x16 / 32x32)
+    for (auto& s : shelves_) {
+        if (s.height == cell_h && s.cursor_x + cell_w <= width_) {
+            chosen = &s;
+            break;
+        }
+    }
+    // Если нет точной — открываем новую полку
+    if (chosen == nullptr && next_shelf_y_ + cell_h <= height_) {
+        shelves_.push_back(Shelf{next_shelf_y_, cell_h, 0});
+        next_shelf_y_ += cell_h;
+        chosen = &shelves_.back();
+    }
+    // Если вертикальное место закончилось — пробуем вписать в любую более высокую полку
+    if (chosen == nullptr) {
+        for (auto& s : shelves_) {
+            if (s.height >= cell_h && s.cursor_x + cell_w <= width_) {
+                chosen = &s;
+                break;
+            }
+        }
+    }
+    if (chosen == nullptr) {
+        return fallback_uv_;
+    }
+
+    const TileSource src{0, tile_w, tile_h, tile_rgba};
+    const TilePlacement dst{
+        chosen->cursor_x + gutter_px_,
+        chosen->y + gutter_px_,
+        tile_w,
+        tile_h,
+    };
+    blit_tile_with_gutter(rgba_, width_, height_, src, dst, gutter_px_);
+    mark_dirty_rows(chosen->y, chosen->y + cell_h);
+    chosen->cursor_x += cell_w;
+
+    const float inv_w = 1.0f / static_cast<float>(width_);
+    const float inv_h = 1.0f / static_cast<float>(height_);
+    return AtlasUvRect{
+        static_cast<float>(dst.x) * inv_w,
+        static_cast<float>(dst.y) * inv_h,
+        static_cast<float>(dst.width) * inv_w,
+        static_cast<float>(dst.height) * inv_h,
+    };
+}
+
+AtlasUvRect DynamicTextureAtlas::ensure_texture(
+    const std::string& texture_id,
+    assets::TextureRegistry& textures) {
+    if (auto it = uv_by_id_.find(texture_id); it != uv_by_id_.end()) {
+        return it->second;
+    }
+
+    AtlasUvRect rect = fallback_uv_;
+    auto tex_res = textures.load_texture(texture_id);
+    if (tex_res && tex_res.value() != nullptr &&
+        tex_res.value()->frame_width > 0 &&
+        tex_res.value()->frame_height > 0 &&
+        tex_res.value()->rgba_first_frame.size() >=
+            static_cast<std::size_t>(tex_res.value()->frame_width) *
+                static_cast<std::size_t>(tex_res.value()->frame_height) * 4ULL) {
+        const auto& ptr = tex_res.value();
+        rect = allocate_and_blit(ptr->frame_width, ptr->frame_height, ptr->rgba_first_frame.data());
+    }
+    uv_by_id_.emplace(texture_id, rect);
+    return rect;
+}
+
+PackedChunkMesh DynamicTextureAtlas::pack_chunk_mesh(
+    world::ChunkPos chunk_pos,
+    const mesher::MeshResult& mesh,
+    assets::TextureRegistry& textures) {
+    std::vector<AtlasUvRect> local_rects;
+    local_rects.reserve(mesh.texture_ids.size());
+    for (const auto& tid : mesh.texture_ids) {
+        local_rects.push_back(ensure_texture(tid, textures));
+    }
+
+    PackedChunkMesh out{};
+    out.chunk_pos = chunk_pos;
+    out.origin = mesh.origin;
+    remap_batches_into_buckets(
+        mesh,
+        local_rects,
+        out.opaque,
+        out.cutout,
+        out.translucent,
+        out.total_triangles);
+    return out;
+}
+
+DynamicTextureAtlas::DirtyRows DynamicTextureAtlas::take_dirty_rows() noexcept {
+    if (dirty_y_max_ <= dirty_y_min_) {
+        return DirtyRows{0, 0};
+    }
+    DirtyRows res{dirty_y_min_, dirty_y_max_ - dirty_y_min_};
+    dirty_y_min_ = height_;
+    dirty_y_max_ = 0;
+    return res;
+}
+
 } // namespace mmep::render
