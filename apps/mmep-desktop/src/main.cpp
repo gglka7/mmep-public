@@ -6,6 +6,7 @@
 #include "ui_theme.hpp"
 
 #include "mmep/io/path_utf8.hpp"
+#include "mmep/render/voxel_renderer.hpp"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
@@ -14,7 +15,10 @@
 #include <imgui_impl_sdlgpu3.h>
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -23,6 +27,7 @@ namespace {
 struct LaunchOptions {
     const char* requested_driver = nullptr;
     mmep::desktop::GpuBackendPreference gpu_pref = mmep::desktop::GpuBackendPreference::Auto;
+    std::optional<mmep::desktop::ViewportMode> initial_view;
     std::filesystem::path world_dir;
     std::filesystem::path vanilla_jar;
     std::filesystem::path mods_dir;
@@ -42,6 +47,14 @@ LaunchOptions parse_launch_options(int argc, char** argv) {
         } else if (arg == "--backend=auto") {
             opts.requested_driver = nullptr;
             opts.gpu_pref = mmep::desktop::GpuBackendPreference::Auto;
+        } else if (arg == "--view=2d") {
+            opts.initial_view = mmep::desktop::ViewportMode::Map2D;
+        } else if (arg == "--view=3d") {
+            opts.initial_view = mmep::desktop::ViewportMode::Perspective3D;
+        } else if (arg == "--view=ortho") {
+            opts.initial_view = mmep::desktop::ViewportMode::TopDownOrtho3D;
+        } else if (arg == "--view=indev") {
+            opts.initial_view = mmep::desktop::ViewportMode::IsometricIndev;
         } else if (arg == "--read-only") {
             opts.read_only = true;
         } else if (arg.starts_with("--world=")) {
@@ -108,6 +121,16 @@ int main(int argc, char** argv) {
     const char* active_driver = SDL_GetGPUDeviceDriver(gpu_device);
     spdlog::info("SDL_GPU initialized using backend: {}", active_driver ? active_driver : "unknown");
 
+    mmep::render::VoxelRenderer voxel_renderer;
+    if (auto init_res = voxel_renderer.init(gpu_device); !init_res) {
+        spdlog::error("VoxelRenderer init failed: {}", init_res.error().message);
+        SDL_ReleaseWindowFromGPUDevice(gpu_device, window);
+        SDL_DestroyGPUDevice(gpu_device);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
+
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -119,6 +142,9 @@ int main(int argc, char** argv) {
     state.active_gpu_driver = (active_driver != nullptr) ? active_driver : "unknown";
     state.gpu_pref = launch.gpu_pref;
     state.open_read_only = launch.read_only;
+    if (launch.initial_view.has_value()) {
+        state.set_viewport_mode(*launch.initial_view);
+    }
 
     mmep::desktop::init_desktop_style(ui_scale, state.accent);
     state.fonts = mmep::desktop::load_desktop_fonts(io, 15.0f);
@@ -129,8 +155,9 @@ int main(int argc, char** argv) {
     if (!launch.mods_dir.empty()) {
         state.add_mods_from_directory(launch.mods_dir);
     }
-    if (!launch.world_dir.empty()) {
-        state.open_world(launch.world_dir);
+    if (!launch.world_dir.empty() && state.open_world(launch.world_dir)) {
+        state.request_clear_gpu_scene = false;
+        state.start_viewport_mesh_job();
     }
 
     ImGui_ImplSDL3_InitForSDLGPU(window);
@@ -144,10 +171,22 @@ int main(int argc, char** argv) {
 
     bool running = true;
     int active_frames_remaining = 6; // Несколько кадров после каждого события, затем idle-сон
+    const std::uint64_t perf_freq = SDL_GetPerformanceFrequency();
+    std::uint64_t last_counter = SDL_GetPerformanceCounter();
 
     while (running) {
         SDL_Event event;
-        if (active_frames_remaining <= 0 && !state.is_job_running()) {
+        const bool keep_awake =
+            active_frames_remaining > 0 ||
+            state.is_job_running() ||
+            state.is_map_job_running() ||
+            state.camera_interaction_active ||
+            state.viewport_dragging_rmb ||
+            state.viewport_dragging_mmb ||
+            state.map_2d_view.dragging_pan ||
+            state.map_2d_view.dragging_select;
+
+        if (!keep_awake) {
             if (SDL_WaitEventTimeout(&event, 100)) {
                 ImGui_ImplSDL3_ProcessEvent(&event);
                 if (event.type == SDL_EVENT_QUIT ||
@@ -171,20 +210,67 @@ int main(int argc, char** argv) {
             break;
         }
 
+        const std::uint64_t now_counter = SDL_GetPerformanceCounter();
+        const float dt_seconds = (perf_freq > 0)
+            ? static_cast<float>(
+                  static_cast<double>(now_counter - last_counter) / static_cast<double>(perf_freq))
+            : (1.0f / 60.0f);
+        last_counter = now_counter;
+
         mmep::desktop::process_pending_dialogs(state);
         state.poll_background_job();
+
+        if (state.request_clear_gpu_scene) {
+            voxel_renderer.clear_scene();
+            state.request_clear_gpu_scene = false;
+            active_frames_remaining = std::max(active_frames_remaining, 2);
+        }
+        if (auto ready_scene = state.take_ready_gpu_scene(); ready_scene.has_value()) {
+            if (auto upload_res = voxel_renderer.upload_scene(*ready_scene); !upload_res) {
+                state.log_status(
+                    mmep::desktop::StatusSeverity::Error,
+                    "Ошибка загрузки 3D-сцены на GPU: " + upload_res.error().message);
+            }
+            active_frames_remaining = std::max(active_frames_remaining, 2);
+        }
+
+        if (state.request_clear_map_2d) {
+            voxel_renderer.clear_map_2d();
+            state.request_clear_map_2d = false;
+            active_frames_remaining = std::max(active_frames_remaining, 2);
+        }
+        if (auto ready_map = state.take_ready_map_2d(); ready_map.has_value()) {
+            if (auto upload_res = voxel_renderer.upload_map_2d(*ready_map); !upload_res) {
+                state.log_status(
+                    mmep::desktop::StatusSeverity::Error,
+                    "Ошибка загрузки 2D-карты на GPU: " + upload_res.error().message);
+            } else {
+                state.set_active_map_2d_metadata(*ready_map);
+            }
+            active_frames_remaining = std::max(active_frames_remaining, 2);
+        }
 
         if ((SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0) {
             SDL_Delay(20);
             continue;
         }
 
+        // Инвариант: ресайз оффскрин-таргета строго ДО ImGui::NewFrame(),
+        // чтобы color_texture() не менялся во время построения DrawData.
+        voxel_renderer.resize_if_needed(state.viewport_px_w, state.viewport_px_h);
+
         ImGui_ImplSDLGPU3_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
 
-        if (!mmep::desktop::draw_desktop_ui(window, state)) {
+        if (!mmep::desktop::draw_desktop_ui(window, state, voxel_renderer, dt_seconds)) {
             running = false;
+        }
+
+        if (state.camera_interaction_active ||
+            voxel_renderer.target_width() != state.viewport_px_w ||
+            voxel_renderer.target_height() != state.viewport_px_h) {
+            active_frames_remaining = std::max(active_frames_remaining, 2);
         }
 
         ImGui::Render();
@@ -196,6 +282,35 @@ int main(int argc, char** argv) {
         SDL_GPUTexture* swapchain_tex = nullptr;
         if (SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &swapchain_tex, nullptr, nullptr) &&
             swapchain_tex != nullptr && !is_minimized) {
+            // 1. Оффскрин 3D-рендер мира и оверлеев в color_texture() ДО swapchain-пасса ImGui
+            if (state.viewport_mode != mmep::desktop::ViewportMode::Map2D) {
+                const auto [sel_lo, sel_hi] = state.normalized_selection();
+                const auto ui_colors = mmep::desktop::make_ui_colors(state.accent);
+                mmep::render::RenderFrameParams frame_params{};
+                frame_params.camera = &state.camera;
+                frame_params.selection_min = sel_lo;
+                frame_params.selection_max = sel_hi;
+                frame_params.cursor_block = state.cursor_block;
+                frame_params.show_grid = state.viewport_show_grid;
+                frame_params.show_selection_box = state.viewport_show_selection_box;
+                frame_params.show_cursor_box = state.viewport_show_cursor_box;
+                frame_params.enable_fog = state.viewport_enable_fog;
+                frame_params.clear_color = {
+                    ui_colors.bg_canvas.x,
+                    ui_colors.bg_canvas.y,
+                    ui_colors.bg_canvas.z,
+                    1.0f,
+                };
+                frame_params.accent_color = {
+                    ui_colors.accent.x,
+                    ui_colors.accent.y,
+                    ui_colors.accent.z,
+                    1.0f,
+                };
+                voxel_renderer.render(cmd, frame_params);
+            }
+
+            // 2. Построение и отрисовка десктопного UI (включая ImDrawList::AddImage вьюпорта)
             ImGui_ImplSDLGPU3_PrepareDrawData(draw_data, cmd);
 
             SDL_GPUColorTargetInfo target_info{};
@@ -216,6 +331,7 @@ int main(int argc, char** argv) {
     }
 
     SDL_WaitForGPUIdle(gpu_device);
+    voxel_renderer.shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui_ImplSDLGPU3_Shutdown();
     ImGui::DestroyContext();

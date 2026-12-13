@@ -5,6 +5,7 @@
 
 #include "ui_panels.hpp"
 #include "ui_theme.hpp"
+#include "ui_viewport.hpp"
 
 #include "mmep/io/path_utf8.hpp"
 
@@ -244,189 +245,6 @@ void draw_top_header_strip(
     ImGui::PopStyleColor();
 }
 
-void draw_center_viewport(AppState& state, const UiColors& colors) {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, colors.bg_canvas);
-
-    if (ImGui::Begin("3D Вьюпорт###CenterViewport", nullptr, ImGuiWindowFlags_NoCollapse)) {
-        const ImVec2 origin = ImGui::GetCursorScreenPos();
-        const ImVec2 size = ImGui::GetContentRegionAvail();
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-
-        // Инженерная координатная сетка (placeholder под SDL_GPU 3D рендер из Шага B)
-        if (size.x > 8.0f && size.y > 8.0f) {
-            const ImU32 bg_col = ImGui::ColorConvertFloat4ToU32(colors.bg_canvas);
-            const ImU32 grid_minor = IM_COL32(34, 38, 46, 255);
-            const ImU32 grid_major = IM_COL32(48, 54, 66, 255);
-            const ImU32 axis_x_col = IM_COL32(186, 74, 74, 190);
-            const ImU32 axis_z_col = IM_COL32(74, 128, 196, 190);
-            const ImU32 accent_col = ImGui::ColorConvertFloat4ToU32(colors.accent);
-            const ImU32 accent_fill = ImGui::ColorConvertFloat4ToU32(
-                ImVec4(colors.accent.x, colors.accent.y, colors.accent.z, 0.10f));
-
-            const ImVec2 end(origin.x + size.x, origin.y + size.y);
-            dl->AddRectFilled(origin, end, bg_col);
-            dl->PushClipRect(origin, end, true);
-
-            const float cx = origin.x + size.x * 0.5f;
-            const float cy = origin.y + size.y * 0.54f;
-            const float step = 32.0f;
-
-            for (float x = std::fmod(cx - origin.x, step); x < size.x; x += step) {
-                const float px = origin.x + x;
-                const bool major = (std::fabs(std::fmod(std::round(px - cx), step * 4.0f)) < 1.0f);
-                dl->AddLine(ImVec2(px, origin.y), ImVec2(px, end.y), major ? grid_major : grid_minor, 1.0f);
-            }
-            for (float y = std::fmod(cy - origin.y, step); y < size.y; y += step) {
-                const float py = origin.y + y;
-                const bool major = (std::fabs(std::fmod(std::round(py - cy), step * 4.0f)) < 1.0f);
-                dl->AddLine(ImVec2(origin.x, py), ImVec2(end.x, py), major ? grid_major : grid_minor, 1.0f);
-            }
-
-            // Пересечение мировых осей X / Z
-            dl->AddLine(ImVec2(origin.x, cy), ImVec2(end.x, cy), axis_x_col, 1.2f);
-            dl->AddLine(ImVec2(cx, origin.y), ImVec2(cx, end.y), axis_z_col, 1.2f);
-
-            // Схематичный изометрический каркас выделения W x H x L
-            const auto [lo, hi] = state.normalized_selection();
-            const float bw = static_cast<float>(std::max(1, hi.x - lo.x + 1));
-            const float bh = static_cast<float>(std::max(1, hi.y - lo.y + 1));
-            const float bl = static_cast<float>(std::max(1, hi.z - lo.z + 1));
-            const float max_dim = std::max({bw, bh, bl, 1.0f});
-            const float scale_px = std::min(size.x, size.y) * 0.24f / max_dim;
-
-            const float sx = std::max(18.0f, bw * scale_px);
-            const float sy = std::max(18.0f, bh * scale_px);
-            const float sz = std::max(18.0f, bl * scale_px);
-
-            auto iso = [&](float x, float y, float z) -> ImVec2 {
-                const float ix = (x - z) * 0.866f;
-                const float iy = (x + z) * 0.42f - y;
-                return ImVec2(cx + ix, cy + iy);
-            };
-
-            const float hx = sx * 0.5f;
-            const float hy = sy * 0.5f;
-            const float hz = sz * 0.5f;
-
-            const ImVec2 p000 = iso(-hx, -hy, -hz);
-            const ImVec2 p100 = iso(+hx, -hy, -hz);
-            const ImVec2 p101 = iso(+hx, -hy, +hz);
-            const ImVec2 p001 = iso(-hx, -hy, +hz);
-            const ImVec2 p010 = iso(-hx, +hy, -hz);
-            const ImVec2 p110 = iso(+hx, +hy, -hz);
-            const ImVec2 p111 = iso(+hx, +hy, +hz);
-            const ImVec2 p011 = iso(-hx, +hy, +hz);
-
-            dl->AddQuadFilled(p010, p110, p111, p011, accent_fill);
-            dl->AddLine(p000, p100, accent_col, 1.5f);
-            dl->AddLine(p100, p101, accent_col, 1.5f);
-            dl->AddLine(p101, p001, accent_col, 1.5f);
-            dl->AddLine(p001, p000, accent_col, 1.5f);
-
-            dl->AddLine(p010, p110, accent_col, 1.5f);
-            dl->AddLine(p110, p111, accent_col, 1.5f);
-            dl->AddLine(p111, p011, accent_col, 1.5f);
-            dl->AddLine(p011, p010, accent_col, 1.5f);
-
-            dl->AddLine(p000, p010, accent_col, 1.5f);
-            dl->AddLine(p100, p110, accent_col, 1.5f);
-            dl->AddLine(p101, p111, accent_col, 1.5f);
-            dl->AddLine(p001, p011, accent_col, 1.5f);
-
-            // Малый триэдр осей в правом нижнем углу
-            const ImVec2 gizmo(end.x - 46.0f, end.y - 42.0f);
-            dl->AddLine(gizmo, ImVec2(gizmo.x + 24.0f, gizmo.y + 8.0f), IM_COL32(215, 84, 84, 255), 2.0f);
-            dl->AddLine(gizmo, ImVec2(gizmo.x, gizmo.y - 24.0f), IM_COL32(94, 188, 108, 255), 2.0f);
-            dl->AddLine(gizmo, ImVec2(gizmo.x - 22.0f, gizmo.y + 8.0f), IM_COL32(84, 146, 224, 255), 2.0f);
-            dl->AddText(ImVec2(gizmo.x + 26.0f, gizmo.y + 2.0f), IM_COL32(215, 84, 84, 255), "X");
-            dl->AddText(ImVec2(gizmo.x - 4.0f, gizmo.y - 38.0f), IM_COL32(94, 188, 108, 255), "Y");
-            dl->AddText(ImVec2(gizmo.x - 32.0f, gizmo.y + 2.0f), IM_COL32(84, 146, 224, 255), "Z");
-
-            dl->PopClipRect();
-
-            // Угловой HUD телеметрии (верхний левый угол вьюпорта)
-            const auto sel_w = static_cast<std::int64_t>(hi.x) - lo.x + 1;
-            const auto sel_h = static_cast<std::int64_t>(hi.y) - lo.y + 1;
-            const auto sel_l = static_cast<std::int64_t>(hi.z) - lo.z + 1;
-            const std::int64_t sel_vol = sel_w * sel_h * sel_l;
-
-            ImGui::SetCursorScreenPos(ImVec2(origin.x + 10.0f, origin.y + 10.0f));
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.09f, 0.10f, 0.12f, 0.86f));
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
-            if (ImGui::BeginChild(
-                    "##ViewportTelemetryHud",
-                    ImVec2(0.0f, 0.0f),
-                    ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY,
-                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-                if (state.fonts.mono != nullptr) {
-                    ImGui::PushFont(state.fonts.mono);
-                }
-                ImGui::Text("КУРСОР    : %d, %d, %d",
-                            state.cursor_block.x,
-                            state.cursor_block.y,
-                            state.cursor_block.z);
-                ImGui::Text("ВЫДЕЛЕНИЕ : %lld x %lld x %lld (%lld бл.)",
-                            static_cast<long long>(sel_w),
-                            static_cast<long long>(sel_h),
-                            static_cast<long long>(sel_l),
-                            static_cast<long long>(sel_vol));
-                ImGui::Text("КАМЕРА    : %.1f бл/с | %s",
-                            static_cast<double>(state.camera_speed),
-                            editor_tool_label(state.editor_tool).data());
-                if (state.session != nullptr) {
-                    ImGui::Text("ИЗМЕРЕНИЕ : %s", state.session->dimension().id.c_str());
-                } else {
-                    ImGui::TextDisabled("ИЗМЕРЕНИЕ : не выбрано");
-                }
-                ImGui::Text("ASSET VFS : %zu файлов | JAR: %s",
-                            state.vfs_indexed_files,
-                            state.asset_profile.vanilla_client_jar.empty() ? "нет" : "OK");
-                if (state.fonts.mono != nullptr) {
-                    ImGui::PopFont();
-                }
-            }
-            ImGui::EndChild();
-            ImGui::PopStyleVar();
-            ImGui::PopStyleColor();
-
-            // Индикатор фоновой задачи в верхней части вьюпорта
-            std::string active_stage;
-            {
-                std::lock_guard lock(state.job.mutex);
-                if (state.job.running) {
-                    active_stage = state.job.stage;
-                }
-            }
-            if (!active_stage.empty()) {
-                ImGui::SetCursorScreenPos(ImVec2(origin.x + 10.0f, end.y - 36.0f));
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.11f, 0.12f, 0.15f, 0.92f));
-                ImGui::PushStyleColor(ImGuiCol_Border, colors.accent);
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 4.0f));
-                if (ImGui::BeginChild(
-                        "##ViewportJobBanner",
-                        ImVec2(0.0f, 0.0f),
-                        ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY,
-                        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-                    ImGui::TextColored(colors.accent, "Выполняется: %s", active_stage.c_str());
-                }
-                ImGui::EndChild();
-                ImGui::PopStyleVar();
-                ImGui::PopStyleColor(2);
-            } else {
-                ImGui::SetCursorScreenPos(ImVec2(origin.x + 10.0f, end.y - 24.0f));
-                ImGui::TextDisabled(
-                    "SDL_GPU (%s) | 3D-рендер вокселей подключается в модуле mmep-render (Шаг B)",
-                    state.active_gpu_driver.c_str());
-            }
-        }
-    }
-    ImGui::End();
-
-    ImGui::PopStyleColor();
-    ImGui::PopStyleVar();
-}
-
 void draw_bottom_status_bar(
     AppState& state,
     const UiColors& colors,
@@ -651,7 +469,11 @@ void process_pending_dialogs(AppState& state) {
     }
 }
 
-bool draw_desktop_ui(SDL_Window* window, AppState& state) {
+bool draw_desktop_ui(
+    SDL_Window* window,
+    AppState& state,
+    const mmep::render::VoxelRenderer& renderer,
+    float dt_seconds) {
     bool keep_running = true;
     const UiColors colors = make_ui_colors(state.accent);
 
@@ -813,7 +635,7 @@ bool draw_desktop_ui(SDL_Window* window, AppState& state) {
         ImGuiID dock_right = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Right, 0.34f, nullptr, &dock_main);
 
         ImGui::DockBuilderDockWindow("Мир и Ассеты###LeftDock", dock_left);
-        ImGui::DockBuilderDockWindow("3D Вьюпорт###CenterViewport", dock_main);
+        ImGui::DockBuilderDockWindow("Вьюпорт###CenterViewport", dock_main);
         ImGui::DockBuilderDockWindow("Инструменты###RightDock", dock_right);
         ImGui::DockBuilderFinish(dockspace_id);
     }
@@ -822,7 +644,7 @@ bool draw_desktop_ui(SDL_Window* window, AppState& state) {
 
     // 4. Содержимое трёх рабочих панелей + опциональный журнал
     draw_left_world_and_assets_panel(window, state);
-    draw_center_viewport(state, colors);
+    draw_center_viewport(state, renderer, colors, dt_seconds);
     draw_right_inspector_panel(window, state);
     draw_log_panel_if_open(state, colors);
 

@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#include "mmep/assets/asset_vfs.hpp"
+#include "mmep/assets/biome_colors.hpp"
+#include "mmep/assets/block_model.hpp"
+#include "mmep/assets/texture_registry.hpp"
+#include "mmep/io/zip_archive.hpp"
+#include "mmep/mesher/mesh_data.hpp"
+#include "mmep/nbt/nbt_io.hpp"
+#include "mmep/render/camera.hpp"
+#include "mmep/render/texture_atlas.hpp"
+#include "mmep/render/world_map_2d.hpp"
+#include "mmep/world/region_file.hpp"
+#include "mmep/world/world_session.hpp"
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <stb_image_write.h>
+
+#include <cmath>
+#include <filesystem>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+using Catch::Approx;
+
+TEST_CASE("Camera Reverse-Z perspective and Indev isometric projection", "[render][camera]") {
+    mmep::render::Camera cam;
+    cam.focus_box({-16, 60, -16}, {16, 96, 16});
+
+    SECTION("Perspective Reverse-Z maps near plane to 1.0 and far points closer to 0.0") {
+        cam.set_mode(mmep::render::CameraMode::Perspective);
+        const glm::mat4 vp = cam.view_projection_relative(16.0f / 9.0f);
+        const glm::vec3 fwd = glm::vec3(cam.forward());
+
+        const glm::vec4 clip_near = vp * glm::vec4(fwd * cam.near_plane(), 1.0f);
+        const glm::vec4 clip_mid  = vp * glm::vec4(fwd * 10.0f, 1.0f);
+        const glm::vec4 clip_far  = vp * glm::vec4(fwd * 1000.0f, 1.0f);
+
+        const float ndc_near = clip_near.z / clip_near.w;
+        const float ndc_mid  = clip_mid.z / clip_mid.w;
+        const float ndc_far  = clip_far.z / clip_far.w;
+
+        REQUIRE(ndc_near == Approx(1.0f).margin(1e-4f));
+        REQUIRE(ndc_mid > ndc_far);
+        REQUIRE(ndc_far > 0.0f);
+        REQUIRE(ndc_far < 0.01f);
+    }
+
+    SECTION("Indev Isometric Ortho keeps Reverse-Z ordering and 90-degree quarter turns") {
+        cam.set_mode(mmep::render::CameraMode::IsometricOrtho);
+        REQUIRE(cam.mode() == mmep::render::CameraMode::IsometricOrtho);
+        REQUIRE(cam.pitch_deg() == Approx(mmep::render::Camera::kTrueIsometricPitchDeg).margin(1e-4));
+
+        const glm::mat4 vp = cam.view_projection_relative(16.0f / 9.0f);
+        const glm::vec3 fwd = glm::vec3(cam.forward());
+
+        const glm::vec4 clip_front  = vp * glm::vec4(-fwd * 50.0f, 1.0f);
+        const glm::vec4 clip_center = vp * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+        const glm::vec4 clip_back   = vp * glm::vec4(fwd * 50.0f, 1.0f);
+
+        REQUIRE(clip_center.z == Approx(0.5f).margin(1e-4f));
+        REQUIRE(clip_front.z > clip_center.z);
+        REQUIRE(clip_center.z > clip_back.z);
+
+        const double yaw0 = cam.yaw_deg();
+        cam.rotate_iso_90(1);
+        const double diff = std::fmod(cam.yaw_deg() - yaw0 + 540.0, 360.0) - 180.0;
+        REQUIRE(diff == Approx(90.0).margin(1e-4));
+    }
+
+    SECTION("TopDownOrtho has orthonormal basis, zero gimbal lock, 90-degree turns, and Reverse-Z") {
+        cam.set_mode(mmep::render::CameraMode::TopDownOrtho);
+        REQUIRE(cam.mode() == mmep::render::CameraMode::TopDownOrtho);
+        REQUIRE(cam.is_ortho());
+
+        // Default a = 0: forward=(0,-1,0), right=(1,0,0) East, up=(0,0,-1) North
+        REQUIRE(cam.forward().x == Approx(0.0).margin(1e-6));
+        REQUIRE(cam.forward().y == Approx(-1.0).margin(1e-6));
+        REQUIRE(cam.forward().z == Approx(0.0).margin(1e-6));
+        REQUIRE(cam.right().x == Approx(1.0).margin(1e-6));
+        REQUIRE(cam.right().y == Approx(0.0).margin(1e-6));
+        REQUIRE(cam.right().z == Approx(0.0).margin(1e-6));
+        REQUIRE(cam.up().x == Approx(0.0).margin(1e-6));
+        REQUIRE(cam.up().y == Approx(0.0).margin(1e-6));
+        REQUIRE(cam.up().z == Approx(-1.0).margin(1e-6));
+
+        auto check_orthonormal_and_finite = [&]() {
+            const glm::dvec3 f = cam.forward();
+            const glm::dvec3 r = cam.right();
+            const glm::dvec3 u = cam.up();
+            REQUIRE(glm::length(f) == Approx(1.0).margin(1e-6));
+            REQUIRE(glm::length(r) == Approx(1.0).margin(1e-6));
+            REQUIRE(glm::length(u) == Approx(1.0).margin(1e-6));
+            REQUIRE(glm::dot(f, r) == Approx(0.0).margin(1e-6));
+            REQUIRE(glm::dot(f, u) == Approx(0.0).margin(1e-6));
+            REQUIRE(glm::dot(r, u) == Approx(0.0).margin(1e-6));
+
+            // Right-handed basis: cross(r, f) == u
+            const glm::dvec3 rf = glm::cross(r, f);
+            REQUIRE(rf.x == Approx(u.x).margin(1e-6));
+            REQUIRE(rf.y == Approx(u.y).margin(1e-6));
+            REQUIRE(rf.z == Approx(u.z).margin(1e-6));
+
+            const glm::mat4 vp = cam.view_projection_relative(16.0f / 9.0f);
+            for (int col = 0; col < 4; ++col) {
+                for (int row = 0; row < 4; ++row) {
+                    REQUIRE(std::isfinite(vp[col][row]));
+                }
+            }
+
+            // Reverse-Z depth ordering: higher Y (closer to top-down camera) > center > lower Y
+            const glm::vec4 clip_high   = vp * glm::vec4(0.0f, 50.0f, 0.0f, 1.0f);
+            const glm::vec4 clip_center = vp * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+            const glm::vec4 clip_low    = vp * glm::vec4(0.0f, -50.0f, 0.0f, 1.0f);
+            REQUIRE(clip_center.z == Approx(0.5f).margin(1e-4f));
+            REQUIRE(clip_high.z > clip_center.z);
+            REQUIRE(clip_center.z > clip_low.z);
+        };
+
+        check_orthonormal_and_finite();
+
+        // At default a=0: East (+X) maps to +NDC X, North (-Z) maps to +NDC Y
+        const glm::mat4 vp0 = cam.view_projection_relative(16.0f / 9.0f);
+        const glm::vec4 clip_east  = vp0 * glm::vec4(10.0f, 0.0f, 0.0f, 1.0f);
+        const glm::vec4 clip_north = vp0 * glm::vec4(0.0f, 0.0f, -10.0f, 1.0f);
+        REQUIRE(clip_east.x > 0.0f);
+        REQUIRE(clip_north.y > 0.0f);
+
+        // Q/E 90-degree turns keep orthonormal basis and finite VP
+        cam.rotate_iso_90(1);
+        REQUIRE(cam.top_down_yaw_deg() == Approx(90.0).margin(1e-4));
+        check_orthonormal_and_finite();
+
+        cam.rotate_iso_90(-1);
+        REQUIRE(cam.top_down_yaw_deg() == Approx(0.0).margin(1e-4));
+        check_orthonormal_and_finite();
+
+        cam.look_delta(33.5, -20.0);
+        check_orthonormal_and_finite();
+    }
+}
+
+TEST_CASE("TextureAtlas packs MeshResult into 3 GPU buckets with fallback checkerboard", "[render][atlas]") {
+    mmep::assets::AssetVfs empty_vfs;
+    mmep::assets::TextureRegistry textures(empty_vfs);
+
+    mmep::mesher::MeshResult mesh{};
+    mesh.origin = {10, 64, -20};
+    mesh.texture_ids = {"minecraft:block/stone", "minecraft:block/water_still"};
+
+    mmep::mesher::MeshBatch opaque_batch{};
+    opaque_batch.texture_index = 0;
+    opaque_batch.bucket = mmep::assets::AlphaClass::Opaque;
+    opaque_batch.vertices = {
+        {{0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f}, {255, 255, 255, 255}},
+        {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f}, {255, 255, 255, 255}},
+        {{1.0f, 0.0f, 1.0f}, {0.0f, 1.0f, 0.0f}, {1.0f, 1.0f}, {255, 255, 255, 255}},
+    };
+    opaque_batch.indices = {0, 1, 2};
+
+    mmep::mesher::MeshBatch water_batch{};
+    water_batch.texture_index = 1;
+    water_batch.bucket = mmep::assets::AlphaClass::Translucent;
+    water_batch.vertices = opaque_batch.vertices;
+    water_batch.indices = {0, 1, 2};
+
+    mesh.batches.push_back(std::move(opaque_batch));
+    mesh.batches.push_back(std::move(water_batch));
+
+    auto packed_res = mmep::render::pack_mesh_for_gpu(mesh, textures, 1);
+    REQUIRE(packed_res.ok());
+
+    const auto& packed = packed_res.value();
+    REQUIRE(packed.origin == mesh.origin);
+    REQUIRE(packed.atlas.width >= 64);
+    REQUIRE(packed.atlas.height >= 16);
+    REQUIRE(packed.atlas.rects.size() == 2);
+    REQUIRE(packed.opaque.indices.size() == 3);
+    REQUIRE(packed.cutout.indices.empty());
+    REQUIRE(packed.translucent.indices.size() == 3);
+    REQUIRE(packed.total_triangles == 2);
+
+    // Проверяем, что перемапленные UV строго внутри атласа [0..1]
+    for (const auto& v : packed.opaque.vertices) {
+        REQUIRE(v.uv[0] >= 0.0f);
+        REQUIRE(v.uv[0] <= 1.0f);
+        REQUIRE(v.uv[1] >= 0.0f);
+        REQUIRE(v.uv[1] <= 1.0f);
+    }
+}
+
+namespace {
+
+std::vector<std::uint8_t> str_to_bytes(std::string_view sv) {
+    return std::vector<std::uint8_t>(sv.begin(), sv.end());
+}
+
+std::vector<std::uint8_t> make_solid_png_2x2(std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
+    const std::vector<std::uint8_t> px = {
+        r, g, b, a,  r, g, b, a,
+        r, g, b, a,  r, g, b, a,
+    };
+    std::vector<std::uint8_t> out;
+    auto cb = [](void* ctx, void* data, int size) {
+        auto* vec = static_cast<std::vector<std::uint8_t>*>(ctx);
+        const auto* bytes = static_cast<const std::uint8_t*>(data);
+        vec->insert(vec->end(), bytes, bytes + size);
+    };
+    const int ok = stbi_write_png_to_func(cb, &out, 2, 2, 4, px.data(), 8);
+    REQUIRE(ok != 0);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("WorldMap2D scans chunks with VFS textures, biome tint, water depth, and hillshade", "[render][map2d]") {
+    using namespace mmep::assets;
+    using namespace mmep::world;
+    using namespace mmep::render;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "mmep_render_map2d_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "region", ec);
+
+    struct CleanupGuard {
+        std::filesystem::path dir;
+        ~CleanupGuard() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } guard{tmp_dir};
+
+    auto pack_zip = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/stone.png", make_solid_png_2x2(160, 160, 160, 255)},
+        {"assets/minecraft/textures/block/grass_top.png", make_solid_png_2x2(200, 200, 200, 255)},
+        {"assets/minecraft/textures/block/water_still.png", make_solid_png_2x2(200, 200, 200, 180)},
+        {"assets/minecraft/textures/colormap/grass.png", make_solid_png_2x2(80, 200, 60, 255)},
+        {"assets/minecraft/models/block/stone.json", str_to_bytes(R"({
+            "elements": [{
+                "from": [0, 0, 0], "to": [16, 16, 16],
+                "faces": { "up": { "texture": "#top" } }
+            }],
+            "textures": { "top": "minecraft:block/stone" }
+        })")},
+        {"assets/minecraft/models/block/grass_block.json", str_to_bytes(R"({
+            "elements": [{
+                "from": [0, 0, 0], "to": [16, 16, 16],
+                "faces": { "up": { "texture": "#top", "tintindex": 0 } }
+            }],
+            "textures": { "top": "minecraft:block/grass_top" }
+        })")},
+        {"assets/minecraft/blockstates/stone.json", str_to_bytes(R"({"variants":{"":{"model":"minecraft:block/stone"}}})")},
+        {"assets/minecraft/blockstates/grass_block.json", str_to_bytes(R"({"variants":{"":{"model":"minecraft:block/grass_block"}}})")},
+    });
+    REQUIRE(pack_zip.ok());
+
+    AssetVfs vfs;
+    SourceDescriptor desc{};
+    desc.id = "test:vanilla";
+    desc.layer = SourceLayer::VanillaBase;
+    desc.enabled = true;
+    REQUIRE(vfs.add_memory_zip_source(desc, pack_zip.value()).ok());
+
+    BlockStateInterner b_int;
+    BiomeInterner bm_int;
+    const RuntimeStateId stone_id = b_int.intern_simple("minecraft:stone");
+    const RuntimeStateId grass_id = b_int.intern_simple("minecraft:grass_block");
+    const RuntimeStateId water_id = b_int.intern_simple("minecraft:water");
+    const BiomeId plains_id = bm_int.intern("minecraft:plains");
+
+    ChunkData chunk{};
+    chunk.pos = {0, 0};
+    chunk.data_version = 3953;
+    chunk.y_pos = -4;
+
+    // Секция выше поверхности целиком из воздуха (проверяем быстрый пропуск is_uniform_blocks)
+    auto air_sec = std::make_shared<ChunkSection>();
+    air_sec->fill_blocks(kAirStateId);
+    chunk.sections[5] = air_sec;
+
+    // Секция Y=0..15: плоское поле травы на Y=4, каменная ступенька на Y=8 и пруд с водой
+    for (int lz = 0; lz < 16; ++lz) {
+        for (int lx = 0; lx < 16; ++lx) {
+            chunk.set_block(lx, 4, lz, grass_id);
+            chunk.set_biome(lx, 4, lz, plains_id);
+        }
+    }
+    // Высокий камень в (8, 8, 8) для проверки hillshade
+    for (int y = 5; y <= 8; ++y) {
+        chunk.set_block(8, y, 8, stone_id);
+    }
+    // Неглубокая вода (1 блок) в (2, 5, 2) и глубокая вода (6 блоков) в (4, 5..10, 4)
+    chunk.set_block(2, 4, 2, stone_id);
+    chunk.set_block(2, 5, 2, water_id);
+    chunk.set_block(4, 3, 4, stone_id);
+    chunk.set_block(4, 4, 4, water_id);
+    for (int y = 5; y <= 10; ++y) {
+        chunk.set_block(4, y, 4, water_id);
+    }
+
+    auto nbt_res = encode_chunk_nbt(chunk, b_int, bm_int);
+    REQUIRE(nbt_res.ok());
+    auto wire_res = mmep::nbt::serialize_nbt(nbt_res.value());
+    REQUIRE(wire_res.ok());
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> updates;
+    updates[{0, 0}] = RawChunkPayload{kChunkCompZlib, 1000, std::move(wire_res.value())};
+    REQUIRE(write_region_chunks_atomic(tmp_dir / "region" / "r.0.0.mca", RegionPos{0, 0}, updates).ok());
+
+    ModelResolver models(vfs);
+    TextureRegistry textures(vfs);
+    BiomeColorRegistry biomes(vfs);
+
+    const std::vector<ChunkPos> existing = {{0, 0}};
+    auto map_res = build_world_map_2d_from_regions(
+        tmp_dir / "region", existing, models, textures, biomes);
+    REQUIRE(map_res.ok());
+
+    const Map2DImage& img = map_res.value();
+    REQUIRE(img.width == 16);
+    REQUIRE(img.height == 16);
+    REQUIRE(img.chunks_rendered == 1);
+    REQUIRE(img.rgba.size() == 16ULL * 16ULL * 4ULL);
+
+    auto px_at = [&](int x, int z) -> std::array<std::uint8_t, 4> {
+        const std::size_t off = (static_cast<std::size_t>(z) * 16ULL + static_cast<std::size_t>(x)) * 4ULL;
+        return {img.rgba[off], img.rgba[off + 1], img.rgba[off + 2], img.rgba[off + 3]};
+    };
+
+    // Трава должна получить зеленый оттенок биома (G > R и G > B)
+    const auto grass_px = px_at(1, 1);
+    REQUIRE(grass_px[3] == 255);
+    REQUIRE(grass_px[1] > grass_px[0]);
+    REQUIRE(grass_px[1] > grass_px[2]);
+    REQUIRE(img.surface_y_at(1, 1) == 4);
+
+    // Каменный пик (8,8) выше соседей -> светлее базового 160 за счет hillshade
+    const auto stone_peak = px_at(8, 8);
+    REQUIRE(stone_peak[0] > 165);
+    REQUIRE(img.surface_y_at(8, 8) == 8);
+
+    // К югу от пика (8,9) рельеф падает -> темнее ровной травы в (1,1)
+    const auto south_shadow = px_at(8, 9);
+    REQUIRE(south_shadow[1] < grass_px[1]);
+
+    // Глубокая вода (4,4) имеет синий преобладающий канал и темнее мелкой (2,2)
+    const auto shallow_w = px_at(2, 2);
+    const auto deep_w = px_at(4, 4);
+    REQUIRE(deep_w[2] > deep_w[0]);
+    REQUIRE(deep_w[2] > deep_w[1]);
+    REQUIRE(img.surface_y_at(4, 4) == 10);
+    REQUIRE((deep_w[0] + deep_w[1] + deep_w[2]) < (shallow_w[0] + shallow_w[1] + shallow_w[2]));
+}
