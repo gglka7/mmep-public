@@ -131,7 +131,7 @@ struct NbtTag {
     [[nodiscard]] const IntArray* as_int_array() const noexcept;
     [[nodiscard]] const LongArray* as_long_array() const noexcept;
 
-    [[nodiscard]] friend bool operator==(const NbtTag& a, const NbtTag& b);
+    friend bool operator==(const NbtTag& a, const NbtTag& b);
 };
 
 struct NbtList {
@@ -141,7 +141,7 @@ struct NbtList {
     [[nodiscard]] std::size_t size() const noexcept { return items.size(); }
     [[nodiscard]] bool empty() const noexcept { return items.empty(); }
 
-    [[nodiscard]] friend bool operator==(const NbtList& a, const NbtList& b);
+    friend bool operator==(const NbtList& a, const NbtList& b);
 };
 
 struct NbtCompound {
@@ -176,7 +176,7 @@ struct NbtCompound {
     [[nodiscard]] const NbtList* get_list(std::string_view key) const noexcept;
     [[nodiscard]] const NbtCompound* get_compound(std::string_view key) const noexcept;
 
-    [[nodiscard]] friend bool operator==(const NbtCompound& a, const NbtCompound& b);
+    friend bool operator==(const NbtCompound& a, const NbtCompound& b);
 };
 
 struct NamedTag {

@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#include "cmd_versions.hpp"
+
+#include "mmep/io/path_utf8.hpp"
+#include "mmep/net/mojang_versions.hpp"
+
+#include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+namespace mmep::cli {
+
+int cmd_versions(int argc, char** argv) {
+    net::VersionFilterOptions opt;
+    std::size_t limit = 20;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--search" && i + 1 < argc) {
+            opt.search_query = argv[++i];
+        } else if (arg == "--snapshots") {
+            opt.show_snapshots = true;
+        } else if (arg == "--all") {
+            opt.show_releases = true;
+            opt.show_snapshots = true;
+            opt.show_betas = true;
+            opt.show_alphas = true;
+            opt.show_others = true;
+        } else if (arg == "--limit" && i + 1 < argc) {
+            try {
+                limit = static_cast<std::size_t>(std::stoul(argv[++i]));
+            } catch (...) {
+                spdlog::error("Invalid --limit value");
+                return 1;
+            }
+        }
+    }
+
+    auto manifest = net::fetch_mojang_manifest();
+    if (!manifest) {
+        spdlog::error("Failed fetching Mojang manifest: {}", manifest.error().message);
+        return 1;
+    }
+
+    const auto filtered = net::filter_and_sort_versions(manifest.value(), opt);
+    const std::size_t count = std::min(filtered.size(), limit);
+
+    nlohmann::json arr = nlohmann::json::array();
+    for (std::size_t i = 0; i < count; ++i) {
+        arr.push_back({
+            {"id", filtered[i].id},
+            {"type", filtered[i].type},
+            {"release_time", filtered[i].release_time}
+        });
+    }
+
+    nlohmann::json out = {
+        {"total_matched", filtered.size()},
+        {"shown", count},
+        {"versions", std::move(arr)}
+    };
+    std::cout << out.dump(2) << '\n';
+    return 0;
+}
+
+int cmd_install_version(int argc, char** argv) {
+    if (argc < 3) {
+        std::cout << "Usage: mmep-cli install-version <version_id> [--data-dir <mc-data-dir>]\n";
+        return 1;
+    }
+
+    const std::string target_id = argv[2];
+    std::filesystem::path data_dir = "mc-data";
+
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--data-dir" && i + 1 < argc) {
+            data_dir = argv[++i];
+        }
+    }
+
+    spdlog::info("Note: Mojang assets are downloaded directly from official Mojang servers for local use under Minecraft EULA.");
+
+    auto manifest = net::fetch_mojang_manifest();
+    if (!manifest) {
+        spdlog::error("Failed fetching Mojang manifest: {}", manifest.error().message);
+        return 1;
+    }
+
+    const net::MojangVersionEntry* found = nullptr;
+    for (const auto& entry : manifest.value()) {
+        if (entry.id == target_id) {
+            found = &entry;
+            break;
+        }
+    }
+    if (found == nullptr) {
+        spdlog::error("Version '{}' not found in Mojang manifest", target_id);
+        return 1;
+    }
+
+    int last_pct = -1;
+    auto on_status = [](std::string_view status) {
+        spdlog::info("{}", status);
+    };
+    auto on_progress = [&](std::uint64_t now, std::uint64_t total) {
+        if (total == 0) {
+            return;
+        }
+        const int pct = static_cast<int>((now * 100ULL) / total);
+        if (pct / 20 != last_pct / 20 && pct > last_pct) {
+            last_pct = pct;
+            spdlog::info("Download progress: {}% ({:.1f} / {:.1f} MiB)",
+                         pct,
+                         static_cast<double>(now) / (1024.0 * 1024.0),
+                         static_cast<double>(total) / (1024.0 * 1024.0));
+        }
+    };
+
+    auto res = net::install_mojang_version(*found, data_dir, on_status, on_progress);
+    if (!res) {
+        spdlog::error("Version installation failed: {}", res.error().message);
+        return 1;
+    }
+
+    const auto& inst = res.value();
+    nlohmann::json out = {
+        {"version_id", inst.version_id},
+        {"client_jar", io::path_to_utf8(inst.client_jar)},
+        {"client_was_cached", inst.client_was_cached},
+        {"ru_lang_installed", inst.ru_lang_installed}
+    };
+    if (inst.ru_lang_installed) {
+        out["ru_lang_json"] = io::path_to_utf8(inst.ru_lang_json);
+    }
+    std::cout << out.dump(2) << '\n';
+    return 0;
+}
+
+} // namespace mmep::cli
