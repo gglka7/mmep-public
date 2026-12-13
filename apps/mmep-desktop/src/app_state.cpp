@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <set>
@@ -30,6 +31,32 @@ void wake_ui_loop() {
     SDL_Event wake{};
     wake.type = SDL_EVENT_USER;
     SDL_PushEvent(&wake);
+}
+
+std::string get_env_str(const char* name) {
+#ifdef _MSC_VER
+    char* buf = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
+        std::string val(buf);
+        std::free(buf);
+        return val;
+    }
+    return {};
+#else
+    const char* v = std::getenv(name);
+    return (v != nullptr) ? std::string(v) : std::string{};
+#endif
+}
+
+std::string_view loader_index_to_slug(int idx) noexcept {
+    switch (idx) {
+        case 1: return "fabric";
+        case 2: return "forge";
+        case 3: return "neoforge";
+        case 4: return "quilt";
+        default: return {};
+    }
 }
 
 int infer_pack_format(std::int32_t data_version) noexcept {
@@ -510,6 +537,9 @@ AppState::~AppState() {
     cancel_and_join_map_worker();
     if (worker_thread_.joinable()) {
         worker_thread_.join();
+    }
+    if (modrinth_worker_thread_.joinable()) {
+        modrinth_worker_thread_.join();
     }
 }
 
@@ -1758,6 +1788,7 @@ void AppState::cancel_and_join_map_worker() {
 void AppState::poll_background_job() {
     join_worker_if_needed();
     join_map_worker_if_needed();
+    join_modrinth_worker_if_needed();
 
     bool has_notice = false;
     StatusSeverity severity = StatusSeverity::Info;
@@ -1789,6 +1820,101 @@ void AppState::poll_background_job() {
     }
     if (has_map_notice) {
         log_status(map_sev, std::move(map_msg));
+    }
+
+    // Дренаж результатов фоновых запросов Modrinth API v2 / .mrpack
+    bool has_mr_notice = false;
+    StatusSeverity mr_sev = StatusSeverity::Info;
+    std::string mr_msg;
+    std::optional<mmep::net::ModrinthSearchResult> ready_search;
+    std::optional<std::pair<std::string, std::vector<mmep::net::ModrinthVersion>>> ready_versions;
+    std::vector<std::filesystem::path> mount_mods;
+    std::vector<std::filesystem::path> mount_rps;
+    {
+        std::lock_guard lock(modrinth.mutex);
+        if (modrinth.has_completion_notice) {
+            has_mr_notice = true;
+            mr_sev = modrinth.completion_severity;
+            mr_msg = std::move(modrinth.completion_message);
+            modrinth.has_completion_notice = false;
+        }
+        if (modrinth.ready_search.has_value()) {
+            ready_search = std::move(modrinth.ready_search);
+            modrinth.ready_search.reset();
+        }
+        if (modrinth.ready_versions.has_value()) {
+            ready_versions = std::move(modrinth.ready_versions);
+            modrinth.ready_versions.reset();
+        }
+        if (!modrinth.ready_mount_mods.empty()) {
+            mount_mods = std::move(modrinth.ready_mount_mods);
+            modrinth.ready_mount_mods.clear();
+        }
+        if (!modrinth.ready_mount_resource_packs.empty()) {
+            mount_rps = std::move(modrinth.ready_mount_resource_packs);
+            modrinth.ready_mount_resource_packs.clear();
+        }
+    }
+
+    if (ready_search.has_value()) {
+        modrinth.hits = std::move(ready_search->hits);
+        modrinth.total_hits = ready_search->total_hits;
+        modrinth.selected_hit_idx = modrinth.hits.empty() ? -1 : 0;
+        modrinth.versions.clear();
+        modrinth.versions_project_id.clear();
+        modrinth.selected_version_idx = 0;
+    }
+    if (ready_versions.has_value()) {
+        modrinth.versions_project_id = std::move(ready_versions->first);
+        modrinth.versions = std::move(ready_versions->second);
+        modrinth.selected_version_idx = 0;
+    }
+
+    bool vfs_changed = false;
+    for (const auto& mod_path : mount_mods) {
+        const bool already_present = std::any_of(
+            asset_profile.mods.begin(),
+            asset_profile.mods.end(),
+            [&](const auto& existing) { return existing.path == mod_path; });
+        if (already_present) {
+            continue;
+        }
+        const std::string filename = mmep::io::path_to_utf8(mod_path.filename());
+        mmep::assets::SourceDescriptor desc{};
+        desc.id = make_unique_source_id(asset_profile.mods, "mod", filename);
+        desc.display_name = filename;
+        desc.layer = mmep::assets::SourceLayer::Mod;
+        desc.path = mod_path;
+        desc.enabled = true;
+        desc.order_in_layer = static_cast<int>(asset_profile.mods.size());
+        asset_profile.mods.push_back(std::move(desc));
+        vfs_changed = true;
+    }
+    for (const auto& rp_path : mount_rps) {
+        const bool already_present = std::any_of(
+            asset_profile.resource_packs.begin(),
+            asset_profile.resource_packs.end(),
+            [&](const auto& existing) { return existing.path == rp_path; });
+        if (already_present) {
+            continue;
+        }
+        const std::string filename = mmep::io::path_to_utf8(rp_path.filename());
+        mmep::assets::SourceDescriptor desc{};
+        desc.id = make_unique_source_id(asset_profile.resource_packs, "rp", filename);
+        desc.display_name = filename;
+        desc.layer = mmep::assets::SourceLayer::ResourcePack;
+        desc.path = rp_path;
+        desc.enabled = true;
+        desc.order_in_layer = static_cast<int>(asset_profile.resource_packs.size());
+        asset_profile.resource_packs.push_back(std::move(desc));
+        vfs_changed = true;
+    }
+    if (vfs_changed && !is_job_running()) {
+        rebuild_vfs();
+    }
+
+    if (has_mr_notice) {
+        log_status(mr_sev, std::move(mr_msg));
     }
 }
 
@@ -2299,6 +2425,319 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
             }
             wake_ui_loop();
         });
+}
+
+bool AppState::is_modrinth_job_running() const {
+    std::lock_guard lock(modrinth.mutex);
+    return modrinth.running;
+}
+
+void AppState::join_modrinth_worker_if_needed() {
+    bool finished = false;
+    {
+        std::lock_guard lock(modrinth.mutex);
+        finished = modrinth.worker_finished;
+    }
+    if (finished && modrinth_worker_thread_.joinable()) {
+        modrinth_worker_thread_.join();
+        std::lock_guard lock(modrinth.mutex);
+        modrinth.worker_finished = false;
+    }
+}
+
+std::filesystem::path AppState::modrinth_cache_dir() const {
+    if (const std::string custom = get_env_str("MMEP_CACHE_DIR"); !custom.empty()) {
+        return mmep::io::path_from_utf8(custom) / "modrinth";
+    }
+#ifdef _WIN32
+    if (const std::string local_app = get_env_str("LOCALAPPDATA"); !local_app.empty()) {
+        return mmep::io::path_from_utf8(local_app) / "mmep" / "modrinth";
+    }
+#else
+    if (const std::string xdg = get_env_str("XDG_CACHE_HOME"); !xdg.empty()) {
+        return mmep::io::path_from_utf8(xdg) / "mmep" / "modrinth";
+    }
+    if (const std::string home = get_env_str("HOME"); !home.empty()) {
+        return mmep::io::path_from_utf8(home) / ".cache" / "mmep" / "modrinth";
+    }
+#endif
+    return std::filesystem::temp_directory_path() / "mmep-modrinth";
+}
+
+void AppState::start_modrinth_search() {
+    join_modrinth_worker_if_needed();
+    if (is_modrinth_job_running()) {
+        return;
+    }
+
+    mmep::net::ModrinthSearchQuery q;
+    q.query = modrinth.query;
+    q.project_type = modrinth.project_type;
+    q.game_version = modrinth.game_version;
+    q.loader = std::string(loader_index_to_slug(modrinth.loader_idx));
+    q.sort = modrinth.sort;
+    q.limit = 25;
+
+    {
+        std::lock_guard lock(modrinth.mutex);
+        modrinth.running = true;
+        modrinth.worker_finished = false;
+        modrinth.stage = "Поиск в Modrinth API v2...";
+        modrinth.progress_now = 0;
+        modrinth.progress_total = 0;
+    }
+
+    modrinth_worker_thread_ = std::thread([this, q]() {
+        auto res = mmep::net::search_modrinth(q);
+        {
+            std::lock_guard lock(modrinth.mutex);
+            if (!res) {
+                modrinth.completion_severity = StatusSeverity::Error;
+                modrinth.completion_message = "Ошибка поиска Modrinth: " + res.error().message;
+            } else {
+                const std::size_t shown = res.value().hits.size();
+                const std::uint32_t total = res.value().total_hits;
+                modrinth.ready_search = std::move(res.value());
+                modrinth.completion_severity = StatusSeverity::Success;
+                modrinth.completion_message =
+                    "Modrinth: найдено " + std::to_string(total) +
+                    " (показано " + std::to_string(shown) + ")";
+            }
+            modrinth.has_completion_notice = true;
+            modrinth.running = false;
+            modrinth.worker_finished = true;
+            modrinth.stage.clear();
+        }
+        wake_ui_loop();
+    });
+}
+
+void AppState::start_modrinth_fetch_versions(int hit_index) {
+    join_modrinth_worker_if_needed();
+    if (is_modrinth_job_running()) {
+        return;
+    }
+    if (hit_index < 0 || hit_index >= static_cast<int>(modrinth.hits.size())) {
+        return;
+    }
+
+    const auto& hit = modrinth.hits[static_cast<std::size_t>(hit_index)];
+    const std::string project_id = hit.project_id.empty() ? hit.slug : hit.project_id;
+    const std::string title = hit.title;
+    const std::string game_ver = modrinth.game_version;
+    const std::string loader =
+        (hit.project_type == "resourcepack")
+            ? std::string{}
+            : std::string(loader_index_to_slug(modrinth.loader_idx));
+
+    {
+        std::lock_guard lock(modrinth.mutex);
+        modrinth.running = true;
+        modrinth.worker_finished = false;
+        modrinth.stage = "Загрузка версий " + title + "...";
+        modrinth.progress_now = 0;
+        modrinth.progress_total = 0;
+    }
+
+    modrinth_worker_thread_ = std::thread([this, project_id, title, game_ver, loader]() {
+        auto res = mmep::net::fetch_modrinth_versions(project_id, game_ver, loader);
+        {
+            std::lock_guard lock(modrinth.mutex);
+            if (!res) {
+                modrinth.completion_severity = StatusSeverity::Error;
+                modrinth.completion_message =
+                    "Ошибка получения версий " + title + ": " + res.error().message;
+            } else {
+                const std::size_t cnt = res.value().size();
+                modrinth.ready_versions = std::make_pair(project_id, std::move(res.value()));
+                modrinth.completion_severity = StatusSeverity::Info;
+                modrinth.completion_message =
+                    "Modrinth (" + title + "): доступно версий — " + std::to_string(cnt);
+            }
+            modrinth.has_completion_notice = true;
+            modrinth.running = false;
+            modrinth.worker_finished = true;
+            modrinth.stage.clear();
+        }
+        wake_ui_loop();
+    });
+}
+
+void AppState::start_modrinth_download_and_mount(int version_index) {
+    join_modrinth_worker_if_needed();
+    if (is_modrinth_job_running()) {
+        return;
+    }
+    if (version_index < 0 || version_index >= static_cast<int>(modrinth.versions.size())) {
+        return;
+    }
+
+    const auto& ver = modrinth.versions[static_cast<std::size_t>(version_index)];
+    const auto* file_ptr = ver.primary_file();
+    if (file_ptr == nullptr) {
+        log_status(StatusSeverity::Warning, "У выбранной версии Modrinth нет файла для загрузки.");
+        return;
+    }
+
+    const mmep::net::ModrinthVersionFile file = *file_ptr;
+    const std::string ver_label = ver.version_number.empty() ? ver.name : ver.version_number;
+    std::string proj_type = "mod";
+    std::string proj_slug = ver.project_id;
+    if (modrinth.selected_hit_idx >= 0 &&
+        modrinth.selected_hit_idx < static_cast<int>(modrinth.hits.size())) {
+        const auto& hit = modrinth.hits[static_cast<std::size_t>(modrinth.selected_hit_idx)];
+        if (!hit.project_type.empty()) {
+            proj_type = hit.project_type;
+        }
+        if (!hit.slug.empty()) {
+            proj_slug = hit.slug;
+        }
+    }
+
+    const std::filesystem::path cache_root = modrinth_cache_dir();
+
+    {
+        std::lock_guard lock(modrinth.mutex);
+        modrinth.running = true;
+        modrinth.worker_finished = false;
+        modrinth.stage = "Скачивание " + file.filename + " (SHA-512)...";
+        modrinth.progress_now = 0;
+        modrinth.progress_total = file.size;
+    }
+
+    modrinth_worker_thread_ = std::thread([this, file, ver_label, proj_type, proj_slug, cache_root]() {
+        auto on_progress = [this](std::uint64_t now, std::uint64_t total) {
+            std::lock_guard lock(modrinth.mutex);
+            modrinth.progress_now = now;
+            modrinth.progress_total = total;
+        };
+
+        const std::string lower_name = to_lower_ascii(file.filename);
+        const bool is_mrpack = (proj_type == "modpack") || lower_name.ends_with(".mrpack");
+        const std::filesystem::path sub_dir =
+            is_mrpack ? (cache_root / "mrpacks")
+                      : (proj_type == "resourcepack" ? (cache_root / "resourcepacks")
+                                                     : (cache_root / "mods"));
+
+        bool was_cached = false;
+        auto dl = mmep::net::download_modrinth_file(file, sub_dir, &was_cached, on_progress);
+        if (!dl) {
+            std::lock_guard lock(modrinth.mutex);
+            modrinth.completion_severity = StatusSeverity::Error;
+            modrinth.completion_message = "Ошибка загрузки Modrinth: " + dl.error().message;
+            modrinth.has_completion_notice = true;
+            modrinth.running = false;
+            modrinth.worker_finished = true;
+            modrinth.stage.clear();
+            wake_ui_loop();
+            return;
+        }
+
+        if (is_mrpack) {
+            const std::filesystem::path pack_dir =
+                cache_root / "packs" / mmep::io::path_from_utf8(proj_slug + "-" + ver_label);
+            auto on_status = [this](std::string_view st) {
+                std::lock_guard lock(modrinth.mutex);
+                modrinth.stage = std::string(st);
+            };
+            auto inst = mmep::net::install_mrpack_archive(dl.value(), pack_dir, on_status, on_progress);
+            std::lock_guard lock(modrinth.mutex);
+            if (!inst) {
+                modrinth.completion_severity = StatusSeverity::Error;
+                modrinth.completion_message = "Ошибка установки .mrpack: " + inst.error().message;
+            } else {
+                const auto& r = inst.value();
+                modrinth.ready_mount_mods = r.mod_jars;
+                modrinth.ready_mount_resource_packs = r.resource_packs;
+                modrinth.completion_severity = StatusSeverity::Success;
+                modrinth.completion_message =
+                    "Модпак " + r.index.name + " установлен (SHA-512 OK): модов " +
+                    std::to_string(r.mod_jars.size()) + ", ресурспаков " +
+                    std::to_string(r.resource_packs.size());
+            }
+            modrinth.has_completion_notice = true;
+            modrinth.running = false;
+            modrinth.worker_finished = true;
+            modrinth.stage.clear();
+            wake_ui_loop();
+            return;
+        }
+
+        {
+            std::lock_guard lock(modrinth.mutex);
+            if (proj_type == "resourcepack") {
+                modrinth.ready_mount_resource_packs.push_back(dl.value());
+            } else {
+                modrinth.ready_mount_mods.push_back(dl.value());
+            }
+            modrinth.completion_severity = StatusSeverity::Success;
+            modrinth.completion_message =
+                std::string(was_cached ? "Из кэша (SHA-512 OK): " : "Скачано (SHA-512 OK): ") +
+                file.filename + " -> подключено в Asset VFS";
+            modrinth.has_completion_notice = true;
+            modrinth.running = false;
+            modrinth.worker_finished = true;
+            modrinth.stage.clear();
+        }
+        wake_ui_loop();
+    });
+}
+
+void AppState::start_mrpack_install_and_mount(const std::filesystem::path& mrpack_path) {
+    join_modrinth_worker_if_needed();
+    if (is_modrinth_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения текущей загрузки Modrinth.");
+        return;
+    }
+
+    const std::filesystem::path install_dir =
+        modrinth_cache_dir() / "packs" / mrpack_path.stem();
+
+    {
+        std::lock_guard lock(modrinth.mutex);
+        modrinth.running = true;
+        modrinth.worker_finished = false;
+        modrinth.stage = "Установка " + mmep::io::path_to_utf8(mrpack_path.filename()) + "...";
+        modrinth.progress_now = 0;
+        modrinth.progress_total = 0;
+    }
+
+    modrinth_worker_thread_ = std::thread([this, mrpack_path, install_dir]() {
+        auto on_status = [this](std::string_view st) {
+            std::lock_guard lock(modrinth.mutex);
+            modrinth.stage = std::string(st);
+        };
+        auto on_progress = [this](std::uint64_t now, std::uint64_t total) {
+            std::lock_guard lock(modrinth.mutex);
+            modrinth.progress_now = now;
+            modrinth.progress_total = total;
+        };
+
+        auto inst = mmep::net::install_mrpack_archive(mrpack_path, install_dir, on_status, on_progress);
+        {
+            std::lock_guard lock(modrinth.mutex);
+            if (!inst) {
+                modrinth.completion_severity = StatusSeverity::Error;
+                modrinth.completion_message = "Ошибка установки .mrpack: " + inst.error().message;
+            } else {
+                const auto& r = inst.value();
+                modrinth.ready_mount_mods = r.mod_jars;
+                modrinth.ready_mount_resource_packs = r.resource_packs;
+                modrinth.completion_severity = StatusSeverity::Success;
+                modrinth.completion_message =
+                    "Модпак " + r.index.name + " установлен: модов " +
+                    std::to_string(r.mod_jars.size()) + ", паков " +
+                    std::to_string(r.resource_packs.size()) + " (скачано " +
+                    std::to_string(r.downloaded_files.size()) + ", кэш " +
+                    std::to_string(r.cached_files.size()) + ")";
+            }
+            modrinth.has_completion_notice = true;
+            modrinth.running = false;
+            modrinth.worker_finished = true;
+            modrinth.stage.clear();
+        }
+        wake_ui_loop();
+    });
 }
 
 } // namespace mmep::desktop

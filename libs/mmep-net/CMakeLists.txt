@@ -6,6 +6,7 @@ find_package(CURL REQUIRED)
 add_library(mmep-net STATIC
     src/http_client.cpp
     src/mojang_versions.cpp
+    src/modrinth_client.cpp
 )
 add_library(mmep::net ALIAS mmep-net)
 
