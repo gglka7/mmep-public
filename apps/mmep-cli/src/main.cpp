@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_export.hpp"
+#include "cmd_versions.hpp"
 #include "mmep/assets/instance_scanner.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/jar_classifier.hpp"
@@ -31,7 +32,9 @@ void print_usage() {
         << "  mmep-cli inspect-mca <path-to-region.mca> [local_cx local_cz]\n"
         << "  mmep-cli inspect-world <path-to-world-dir>\n"
         << "  mmep-cli scan-instances [path-to-instance-dir]\n"
-        << "  mmep-cli export <world_dir> --out <file.obj|glb|schem> --min X Y Z --max X Y Z [options]\n";
+        << "  mmep-cli export <world_dir> --out <file.obj|glb|schem> --min X Y Z --max X Y Z [options]\n"
+        << "  mmep-cli versions [--search <q>] [--snapshots] [--all] [--limit N]\n"
+        << "  mmep-cli install-version <id> [--data-dir <dir>]\n";
 }
 
 int cmd_inspect_jar(const std::filesystem::path& path) {
@@ -265,6 +268,12 @@ int main(int argc, char** argv) {
     const std::string_view cmd = argv[1];
     if (cmd == "inspect-jar" && argc >= 3) {
         return cmd_inspect_jar(argv[2]);
+    }
+    if (cmd == "versions") {
+        return mmep::cli::cmd_versions(argc, argv);
+    }
+    if (cmd == "install-version") {
+        return mmep::cli::cmd_install_version(argc, argv);
     }
     if (cmd == "export") {
         return mmep::cli::cmd_export(argc, argv);
