@@ -34,6 +34,8 @@ target_link_libraries(mmep-imgui
 
 add_executable(mmep-desktop
     src/main.cpp
+    src/app_logging.hpp
+    src/app_logging.cpp
     src/ui_theme.hpp
     src/ui_theme.cpp
     src/app_state.hpp
@@ -62,6 +64,10 @@ target_link_libraries(mmep-desktop
         glm::glm
         spdlog::spdlog
 )
+
+if(WIN32)
+    target_link_libraries(mmep-desktop PRIVATE psapi)
+endif()
 
 if(MSVC)
     # В Release-сборке запускаем mmep-desktop.exe как чистое GUI-приложение без консольного окна,

@@ -335,6 +335,7 @@ void VoxelRenderer::release_bucket(GpuBucketBuffers& bucket) {
         bucket.index_buffer = nullptr;
     }
     bucket.index_count = 0;
+    bucket.gpu_bytes = 0;
 }
 
 void VoxelRenderer::release_chunk_buckets(ChunkGpuBuckets& chunk) {
@@ -348,11 +349,14 @@ void VoxelRenderer::recompute_scene_triangle_stats() noexcept {
     scene_stats_.opaque_triangles = 0;
     scene_stats_.cutout_triangles = 0;
     scene_stats_.translucent_triangles = 0;
+    scene_stats_.gpu_geometry_bytes = 0;
     for (const auto& [cpos, cb] : chunk_buckets_) {
         (void)cpos;
         scene_stats_.opaque_triangles += cb.opaque.index_count / 3;
         scene_stats_.cutout_triangles += cb.cutout.index_count / 3;
         scene_stats_.translucent_triangles += cb.translucent.index_count / 3;
+        scene_stats_.gpu_geometry_bytes +=
+            cb.opaque.gpu_bytes + cb.cutout.gpu_bytes + cb.translucent.gpu_bytes;
     }
 }
 
@@ -473,6 +477,7 @@ bool VoxelRenderer::upload_bucket(
     SDL_UploadToGPUBuffer(copy_pass, &ib_src, &ib_dst, false);
 
     dst.index_count = static_cast<std::uint32_t>(src.indices.size());
+    dst.gpu_bytes = static_cast<std::size_t>(vb_bytes) + static_cast<std::size_t>(ib_bytes);
     return true;
 }
 
@@ -746,6 +751,169 @@ io::Result<bool> VoxelRenderer::update_chunks(const std::vector<PackedChunkMesh>
 
     recompute_scene_triangle_stats();
     return true;
+}
+
+io::Result<bool> VoxelRenderer::init_streaming_scene(
+    int atlas_w,
+    int atlas_h,
+    std::span<const std::uint8_t> initial_rgba,
+    world::BlockPos bounds_origin) {
+    if (!initialized_ || device_ == nullptr) {
+        return io::make_error("VoxelRenderer is not initialized");
+    }
+    if (atlas_w <= 0 || atlas_h <= 0 || atlas_w > 8192 || atlas_h > 8192) {
+        return io::make_error("Invalid streaming atlas dimensions");
+    }
+    const std::size_t expected =
+        static_cast<std::size_t>(atlas_w) * static_cast<std::size_t>(atlas_h) * 4ULL;
+    if (initial_rgba.size() < expected) {
+        return io::make_error("Streaming atlas initial RGBA buffer too small");
+    }
+
+    SDL_GPUTextureCreateInfo tex_info{};
+    tex_info.type = SDL_GPU_TEXTURETYPE_2D;
+    tex_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    tex_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    tex_info.width = static_cast<std::uint32_t>(atlas_w);
+    tex_info.height = static_cast<std::uint32_t>(atlas_h);
+    tex_info.layer_count_or_depth = 1;
+    tex_info.num_levels = 1;
+    tex_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+
+    SDL_GPUTexture* new_atlas = SDL_CreateGPUTexture(device_, &tex_info);
+    if (new_atlas == nullptr) {
+        return io::make_error(
+            std::string("Failed to create streaming GPU atlas: ") + SDL_GetError());
+    }
+
+    SDL_GPUTransferBufferCreateInfo tb_info{};
+    tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    tb_info.size = static_cast<std::uint32_t>(expected);
+    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device_, &tb_info);
+    if (tb == nullptr) {
+        SDL_ReleaseGPUTexture(device_, new_atlas);
+        return io::make_error(
+            std::string("Failed to create streaming atlas transfer buffer: ") + SDL_GetError());
+    }
+
+    void* mapped = SDL_MapGPUTransferBuffer(device_, tb, false);
+    if (mapped == nullptr) {
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        SDL_ReleaseGPUTexture(device_, new_atlas);
+        return io::make_error("Failed to map streaming atlas transfer buffer");
+    }
+    std::memcpy(mapped, initial_rgba.data(), expected);
+    SDL_UnmapGPUTransferBuffer(device_, tb);
+
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUTextureTransferInfo tex_src{};
+    tex_src.transfer_buffer = tb;
+    tex_src.offset = 0;
+    tex_src.pixels_per_row = static_cast<std::uint32_t>(atlas_w);
+    tex_src.rows_per_layer = static_cast<std::uint32_t>(atlas_h);
+
+    SDL_GPUTextureRegion tex_dst{};
+    tex_dst.texture = new_atlas;
+    tex_dst.w = static_cast<std::uint32_t>(atlas_w);
+    tex_dst.h = static_cast<std::uint32_t>(atlas_h);
+    tex_dst.d = 1;
+    SDL_UploadToGPUTexture(copy_pass, &tex_src, &tex_dst, false);
+    SDL_EndGPUCopyPass(copy_pass);
+    SDL_SubmitGPUCommandBuffer(cmd);
+    SDL_ReleaseGPUTransferBuffer(device_, tb);
+
+    clear_scene();
+    atlas_texture_ = new_atlas;
+    scene_stats_.has_scene = true;
+    scene_stats_.origin = bounds_origin;
+    scene_stats_.atlas_width = atlas_w;
+    scene_stats_.atlas_height = atlas_h;
+    scene_stats_.texture_count = 0;
+    recompute_scene_triangle_stats();
+    return true;
+}
+
+io::Result<bool> VoxelRenderer::update_atlas_rows(
+    int y_start,
+    int y_height,
+    std::span<const std::uint8_t> rgba_rows,
+    std::size_t texture_count) {
+    if (!initialized_ || device_ == nullptr || atlas_texture_ == nullptr) {
+        return io::make_error("Streaming atlas texture is not initialized");
+    }
+    if (y_height <= 0 || y_start < 0 || y_start + y_height > scene_stats_.atlas_height) {
+        return io::make_error("Invalid atlas row update range");
+    }
+    const std::size_t expected =
+        static_cast<std::size_t>(scene_stats_.atlas_width) *
+        static_cast<std::size_t>(y_height) * 4ULL;
+    if (rgba_rows.size() < expected) {
+        return io::make_error("Atlas row update buffer too small");
+    }
+
+    SDL_GPUTransferBufferCreateInfo tb_info{};
+    tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    tb_info.size = static_cast<std::uint32_t>(expected);
+    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device_, &tb_info);
+    if (tb == nullptr) {
+        return io::make_error(
+            std::string("Failed to create atlas row transfer buffer: ") + SDL_GetError());
+    }
+
+    void* mapped = SDL_MapGPUTransferBuffer(device_, tb, false);
+    if (mapped == nullptr) {
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        return io::make_error("Failed to map atlas row transfer buffer");
+    }
+    std::memcpy(mapped, rgba_rows.data(), expected);
+    SDL_UnmapGPUTransferBuffer(device_, tb);
+
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+
+    SDL_GPUTextureTransferInfo tex_src{};
+    tex_src.transfer_buffer = tb;
+    tex_src.offset = 0;
+    tex_src.pixels_per_row = static_cast<std::uint32_t>(scene_stats_.atlas_width);
+    tex_src.rows_per_layer = static_cast<std::uint32_t>(y_height);
+
+    SDL_GPUTextureRegion tex_dst{};
+    tex_dst.texture = atlas_texture_;
+    tex_dst.x = 0;
+    tex_dst.y = static_cast<std::uint32_t>(y_start);
+    tex_dst.w = static_cast<std::uint32_t>(scene_stats_.atlas_width);
+    tex_dst.h = static_cast<std::uint32_t>(y_height);
+    tex_dst.d = 1;
+    SDL_UploadToGPUTexture(copy_pass, &tex_src, &tex_dst, false);
+
+    SDL_EndGPUCopyPass(copy_pass);
+    SDL_SubmitGPUCommandBuffer(cmd);
+    SDL_ReleaseGPUTransferBuffer(device_, tb);
+
+    scene_stats_.texture_count = texture_count;
+    return true;
+}
+
+void VoxelRenderer::remove_chunks(const std::vector<world::ChunkPos>& chunks_to_remove) {
+    if (chunks_to_remove.empty()) {
+        return;
+    }
+    bool changed = false;
+    for (const auto& pos : chunks_to_remove) {
+        if (auto it = chunk_buckets_.find(pos); it != chunk_buckets_.end()) {
+            release_chunk_buckets(it->second);
+            chunk_buckets_.erase(it);
+            changed = true;
+        }
+    }
+    if (changed) {
+        recompute_scene_triangle_stats();
+    }
+}
+
+bool VoxelRenderer::has_chunk(world::ChunkPos pos) const noexcept {
+    return chunk_buckets_.find(pos) != chunk_buckets_.end();
 }
 
 void VoxelRenderer::clear_scene() {

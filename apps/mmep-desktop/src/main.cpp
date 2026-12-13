@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 MMEP Contributors
 
+#include "app_logging.hpp"
 #include "app_state.hpp"
 #include "ui_layout.hpp"
 #include "ui_theme.hpp"
@@ -35,6 +36,7 @@ struct LaunchOptions {
     std::filesystem::path vanilla_jar;
     std::filesystem::path mods_dir;
     std::filesystem::path export_indev_png;
+    std::filesystem::path log_file;
     std::uint32_t png_width = 3840;
     std::uint32_t png_height = 2160;
     bool png_opaque = false;
@@ -74,6 +76,8 @@ LaunchOptions parse_launch_options(int argc, char** argv) {
             opts.mods_dir = mmep::io::path_from_utf8(arg.substr(11));
         } else if (arg.starts_with("--export-indev-png=")) {
             opts.export_indev_png = mmep::io::path_from_utf8(arg.substr(19));
+        } else if (arg.starts_with("--log-file=")) {
+            opts.log_file = mmep::io::path_from_utf8(arg.substr(11));
         } else if (arg.starts_with("--png-width=")) {
             try {
                 opts.png_width = static_cast<std::uint32_t>(
@@ -98,6 +102,9 @@ int main(int argc, char** argv) {
         spdlog::error("SDL_Init failed: {}", SDL_GetError());
         return 1;
     }
+
+    const std::filesystem::path active_log_path =
+        mmep::desktop::init_desktop_logging(launch.log_file);
 
     const float display_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
     const float ui_scale = (display_scale > 0.5f) ? display_scale : 1.0f;
@@ -160,6 +167,9 @@ int main(int argc, char** argv) {
     io.IniFilename = nullptr; // Всегда чистая программная раскладка без мусорного imgui.ini в репо
 
     mmep::desktop::AppState state;
+    state.active_log_path = active_log_path;
+    state.safe_rss_budget_bytes = mmep::desktop::compute_safe_rss_budget_bytes();
+    state.cached_rss_bytes = mmep::desktop::get_process_rss_bytes();
     state.active_gpu_driver = (active_driver != nullptr) ? active_driver : "unknown";
     state.gpu_pref = launch.gpu_pref;
     state.open_read_only = launch.read_only;
@@ -202,12 +212,14 @@ int main(int argc, char** argv) {
     int active_frames_remaining = 6; // Несколько кадров после каждого события, затем idle-сон
     const std::uint64_t perf_freq = SDL_GetPerformanceFrequency();
     std::uint64_t last_counter = SDL_GetPerformanceCounter();
+    auto last_rss_poll = std::chrono::steady_clock::now();
 
     while (running) {
         SDL_Event event;
         const bool keep_awake =
             active_frames_remaining > 0 ||
             state.is_job_running() ||
+            state.has_pending_stream_batches() ||
             state.is_map_job_running() ||
             state.is_modrinth_job_running() ||
             !state.hd_screenshot.pending_output_path.empty() ||
@@ -252,11 +264,69 @@ int main(int argc, char** argv) {
         mmep::desktop::process_pending_dialogs(state);
         state.poll_background_job();
 
+        const auto now_tp = std::chrono::steady_clock::now();
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_rss_poll).count() >= 500) {
+            state.cached_rss_bytes = mmep::desktop::get_process_rss_bytes();
+            last_rss_poll = now_tp;
+        }
+
         if (state.request_clear_gpu_scene) {
             voxel_renderer.clear_scene();
             state.request_clear_gpu_scene = false;
+            state.streaming_scene_initialized = false;
+            state.loaded_3d_chunks.clear();
             active_frames_remaining = std::max(active_frames_remaining, 2);
         }
+
+        // Потоковая заливка готовых 3D-батчей (макс. 2 батча за кадр для плавных 60 FPS)
+        const int max_batches_this_frame = state.hd_screenshot.exit_after_export ? 16 : 2;
+        for (int b = 0; b < max_batches_this_frame; ++b) {
+            auto batch_opt = state.take_next_stream_batch();
+            if (!batch_opt.has_value()) {
+                break;
+            }
+            const auto& batch = *batch_opt;
+            if (batch.reset_scene) {
+                auto init_res = voxel_renderer.init_streaming_scene(
+                    batch.atlas_w,
+                    batch.atlas_h,
+                    batch.atlas_rgba_slice,
+                    batch.origin);
+                if (!init_res) {
+                    state.log_status(
+                        mmep::desktop::StatusSeverity::Error,
+                        "Ошибка инициализации 3D-атласа GPU: " + init_res.error().message);
+                    continue;
+                }
+                state.streaming_scene_initialized = true;
+            }
+            if (!batch.evict_chunks.empty()) {
+                voxel_renderer.remove_chunks(batch.evict_chunks);
+            }
+            if (!batch.reset_scene && batch.dirty_y_height > 0 && !batch.atlas_rgba_slice.empty()) {
+                auto patch_res = voxel_renderer.update_atlas_rows(
+                    batch.dirty_y_start,
+                    batch.dirty_y_height,
+                    batch.atlas_rgba_slice,
+                    batch.atlas_texture_count);
+                if (!patch_res) {
+                    state.log_status(
+                        mmep::desktop::StatusSeverity::Error,
+                        "Ошибка обновления 3D-атласа GPU: " + patch_res.error().message);
+                }
+            }
+            if (!batch.chunks.empty()) {
+                auto up_res = voxel_renderer.update_chunks(batch.chunks);
+                if (!up_res) {
+                    state.log_status(
+                        mmep::desktop::StatusSeverity::Error,
+                        "Ошибка загрузки чанков на GPU: " + up_res.error().message);
+                }
+            }
+            state.apply_stream_batch_metadata(batch);
+            active_frames_remaining = std::max(active_frames_remaining, 2);
+        }
+
         if (auto ready_scene = state.take_ready_chunked_scene(); ready_scene.has_value()) {
             if (auto upload_res = voxel_renderer.upload_chunked_scene(*ready_scene); !upload_res) {
                 state.log_status(
@@ -284,8 +354,13 @@ int main(int argc, char** argv) {
             active_frames_remaining = std::max(active_frames_remaining, 2);
         }
 
-        // Оффскрин HD PNG экспорт (выполняется на главном GPU-потоке после готовности 3D-сцены)
-        if (!state.hd_screenshot.pending_output_path.empty() && !state.is_job_running()) {
+        // Авто-стриминг вокруг камеры при полёте (если включён пользователем)
+        state.maybe_trigger_auto_camera_stream();
+
+        // Оффскрин HD PNG экспорт (выполняется на главном GPU-потоке после полной готовности 3D-сцены)
+        if (!state.hd_screenshot.pending_output_path.empty() &&
+            !state.is_job_running() &&
+            !state.has_pending_stream_batches()) {
             if (!state.has_loaded_3d_scene) {
                 state.log_status(
                     mmep::desktop::StatusSeverity::Error,

@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <span>
 #include <vector>
 
 namespace mmep::render {
@@ -64,6 +65,7 @@ struct UploadedSceneStats {
     std::size_t opaque_triangles = 0;
     std::size_t cutout_triangles = 0;
     std::size_t translucent_triangles = 0;
+    std::size_t gpu_geometry_bytes = 0;
 };
 
 // Автономный SDL_GPU воксельный рендерер (Vulkan SPIR-V и Direct3D 12 DXIL).
@@ -92,8 +94,23 @@ public:
     [[nodiscard]] io::Result<bool> upload_scene(const PackedVoxelScene& scene);
     // Загружает почанковую сцену (общий атлас + отдельные GPU-буферы по чанкам).
     [[nodiscard]] io::Result<bool> upload_chunked_scene(const PackedChunkedScene& scene);
-    // Инкрементально обновляет GPU-буферы только указанных измененных чанков без пересборки атласа.
+    // Инициализирует пустую стриминговую сцену с фиксированным динамическим атласом (2048x2048).
+    [[nodiscard]] io::Result<bool> init_streaming_scene(
+        int atlas_w,
+        int atlas_h,
+        std::span<const std::uint8_t> initial_rgba,
+        world::BlockPos bounds_origin);
+    // Обновляет только изменённые строки текстурного атласа на GPU (без пересоздания текстуры).
+    [[nodiscard]] io::Result<bool> update_atlas_rows(
+        int y_start,
+        int y_height,
+        std::span<const std::uint8_t> rgba_rows,
+        std::size_t texture_count);
+    // Инкрементально обновляет или добавляет GPU-буферы указанных чанков без пересборки атласа.
     [[nodiscard]] io::Result<bool> update_chunks(const std::vector<PackedChunkMesh>& updated_chunks);
+    // Выгружает указанные дальние чанки из VRAM (для удержания бюджета памяти).
+    void remove_chunks(const std::vector<world::ChunkPos>& chunks_to_remove);
+    [[nodiscard]] bool has_chunk(world::ChunkPos pos) const noexcept;
     void clear_scene();
 
     // Загружает 2D-карту мира (RGBA8_UNORM) в отдельный GPU-слот для вывода в ImGui (NEAREST).
@@ -120,6 +137,7 @@ private:
         SDL_GPUBuffer* vertex_buffer = nullptr;
         SDL_GPUBuffer* index_buffer = nullptr;
         std::uint32_t index_count = 0;
+        std::size_t gpu_bytes = 0;
     };
 
     struct ChunkGpuBuckets {
