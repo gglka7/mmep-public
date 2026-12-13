@@ -7,6 +7,7 @@ MMEP uses the following open-source libraries:
 - **miniz** — MIT License (https://github.com/richgel999/miniz)
 - **nlohmann/json** — MIT License (https://github.com/nlohmann/json)
 - **spdlog** — MIT License (https://github.com/gabime/spdlog)
+- **stb** (`stb_image`, `stb_image_write`) — MIT / Public Domain (https://github.com/nothings/stb)
 - **Catch2** (tests only) — Boost Software License 1.0 (https://github.com/catchorg/Catch2)
 
 Full copyright notices and license texts are preserved with the respective dependencies.

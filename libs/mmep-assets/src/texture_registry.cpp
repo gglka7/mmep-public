@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#include "mmep/assets/texture_registry.hpp"
+
+#include <nlohmann/json.hpp>
+
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wconversion"
+#endif
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#include <stb_image.h>
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+
+#include <algorithm>
+#include <cstring>
+
+namespace mmep::assets {
+namespace {
+
+std::string normalize_texture_id(std::string_view raw) {
+    if (raw.find(':') != std::string_view::npos) {
+        return std::string(raw);
+    }
+    return "minecraft:" + std::string(raw);
+}
+
+void analyze_pixels(DecodedTexture& tex) noexcept {
+    const std::size_t pixel_count =
+        static_cast<std::size_t>(tex.frame_width) * static_cast<std::size_t>(tex.frame_height);
+    if (pixel_count == 0 || tex.rgba_first_frame.size() < pixel_count * 4) {
+        return;
+    }
+
+    bool has_cutout = false;
+    bool has_translucent = false;
+    std::uint64_t sum_r = 0;
+    std::uint64_t sum_g = 0;
+    std::uint64_t sum_b = 0;
+    std::uint64_t sum_a = 0;
+    std::uint64_t visible_pixels = 0;
+
+    for (std::size_t i = 0; i < pixel_count; ++i) {
+        const std::uint8_t r = tex.rgba_first_frame[i * 4 + 0];
+        const std::uint8_t g = tex.rgba_first_frame[i * 4 + 1];
+        const std::uint8_t b = tex.rgba_first_frame[i * 4 + 2];
+        const std::uint8_t a = tex.rgba_first_frame[i * 4 + 3];
+
+        sum_a += a;
+        if (a < 16) {
+            has_cutout = true;
+        } else if (a <= 239) {
+            has_translucent = true;
+        }
+        if (a >= 16) {
+            sum_r += r;
+            sum_g += g;
+            sum_b += b;
+            ++visible_pixels;
+        }
+    }
+
+    if (has_translucent) {
+        tex.alpha_class = AlphaClass::Translucent;
+    } else if (has_cutout) {
+        tex.alpha_class = AlphaClass::Cutout;
+    } else {
+        tex.alpha_class = AlphaClass::Opaque;
+    }
+
+    if (visible_pixels > 0) {
+        tex.average_rgba = {
+            static_cast<std::uint8_t>(sum_r / visible_pixels),
+            static_cast<std::uint8_t>(sum_g / visible_pixels),
+            static_cast<std::uint8_t>(sum_b / visible_pixels),
+            static_cast<std::uint8_t>(sum_a / pixel_count)
+        };
+    } else {
+        tex.average_rgba = {0, 0, 0, 0};
+    }
+}
+
+} // namespace
+
+std::string_view alpha_class_name(AlphaClass cls) noexcept {
+    switch (cls) {
+        case AlphaClass::Opaque:      return "opaque";
+        case AlphaClass::Cutout:      return "cutout";
+        case AlphaClass::Translucent: return "translucent";
+    }
+    return "opaque";
+}
+
+io::Result<DecodedTexture> decode_png_texture(
+    std::string id,
+    std::span<const std::uint8_t> png_bytes,
+    std::string_view mcmeta_json) {
+    if (png_bytes.empty()) {
+        return io::make_error("Empty PNG buffer for texture: " + id);
+    }
+
+    int w = 0;
+    int h = 0;
+    int channels = 0;
+    unsigned char* raw = stbi_load_from_memory(
+        png_bytes.data(),
+        static_cast<int>(png_bytes.size()),
+        &w,
+        &h,
+        &channels,
+        4);
+    if (raw == nullptr || w <= 0 || h <= 0) {
+        return io::make_error("Failed to decode PNG texture: " + id);
+    }
+
+    DecodedTexture tex;
+    tex.id = std::move(id);
+    tex.full_width = w;
+    tex.full_height = h;
+    tex.frame_width = w;
+    tex.frame_height = h;
+
+    if (!mcmeta_json.empty()) {
+        try {
+            const auto j = nlohmann::json::parse(mcmeta_json);
+            if (j.contains("animation") && j["animation"].is_object()) {
+                const auto& anim = j["animation"];
+                tex.animation.animated = true;
+                tex.animation.frame_time = std::max(1, anim.value("frametime", 1));
+                tex.animation.interpolate = anim.value("interpolate", false);
+
+                const int req_w = anim.value("width", 0);
+                const int req_h = anim.value("height", 0);
+                if (req_w > 0 && req_h > 0 && req_w <= w && req_h <= h) {
+                    tex.frame_width = req_w;
+                    tex.frame_height = req_h;
+                } else if (h > w && (h % w) == 0) {
+                    // Standard Minecraft vertical strip (e.g. 16x512 -> 32 frames of 16x16)
+                    tex.frame_width = w;
+                    tex.frame_height = w;
+                }
+                tex.animation.frame_count = std::max(1, h / tex.frame_height);
+            }
+        } catch (...) {
+            // Ignore malformed .mcmeta; fall back to full image
+        }
+    }
+
+    const std::size_t row_bytes = static_cast<std::size_t>(tex.frame_width) * 4;
+    tex.rgba_first_frame.resize(row_bytes * static_cast<std::size_t>(tex.frame_height));
+    for (int y = 0; y < tex.frame_height; ++y) {
+        const std::size_t src_off = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) * 4;
+        const std::size_t dst_off = static_cast<std::size_t>(y) * row_bytes;
+        std::memcpy(tex.rgba_first_frame.data() + dst_off, raw + src_off, row_bytes);
+    }
+    stbi_image_free(raw);
+
+    analyze_pixels(tex);
+    return tex;
+}
+
+TextureRegistry::TextureRegistry(const AssetVfs& vfs) : vfs_(vfs) {}
+TextureRegistry::~TextureRegistry() = default;
+
+void TextureRegistry::clear_cache() {
+    std::lock_guard lock(mutex_);
+    cache_.clear();
+}
+
+io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_texture(
+    std::string_view raw_texture_id) {
+    const std::string tex_id = normalize_texture_id(raw_texture_id);
+    {
+        std::lock_guard lock(mutex_);
+        if (auto it = cache_.find(tex_id); it != cache_.end()) {
+            return it->second;
+        }
+    }
+
+    const std::string png_path = resource_location_to_vfs_path(tex_id, "assets", "textures", ".png");
+    auto png_bytes = vfs_.read_bytes(png_path);
+    if (!png_bytes) {
+        return png_bytes.error();
+    }
+
+    std::string mcmeta_text;
+    const std::string mcmeta_path = png_path + ".mcmeta";
+    if (vfs_.exists(mcmeta_path)) {
+        if (auto meta_res = vfs_.read_string(mcmeta_path)) {
+            mcmeta_text = std::move(meta_res.value());
+        }
+    }
+
+    auto decoded = decode_png_texture(tex_id, png_bytes.value(), mcmeta_text);
+    if (!decoded) {
+        return decoded.error();
+    }
+
+    auto ptr = std::make_shared<const DecodedTexture>(std::move(decoded.value()));
+    std::lock_guard lock(mutex_);
+    cache_.emplace(tex_id, ptr);
+    return ptr;
+}
+
+std::size_t TextureRegistry::cached_count() const {
+    std::lock_guard lock(mutex_);
+    return cache_.size();
+}
+
+} // namespace mmep::assets
