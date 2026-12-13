@@ -179,9 +179,11 @@ struct WhenCondition {
                 for (const auto& [k, pattern] : props) {
                     auto it = state_props.find(k);
                     if (it == state_props.end()) {
-                        return false;
-                    }
-                    if (!value_matches_pipe_list(it->second, pattern)) {
+                        if (!value_matches_pipe_list("false", pattern) &&
+                            !value_matches_pipe_list("none", pattern)) {
+                            return false;
+                        }
+                    } else if (!value_matches_pipe_list(it->second, pattern)) {
                         return false;
                     }
                 }
@@ -232,6 +234,28 @@ WhenCondition parse_when_condition(const nlohmann::json& j, std::set<std::string
         cond.props.emplace(it.key(), json_scalar_to_string(it.value()));
     }
     return cond;
+}
+
+
+bool is_common_default_value(std::string_view key, std::string_view val) noexcept {
+    if (key == "axis") return val == "y";
+    if (key == "facing") return val == "north";
+    if (key == "half") return val == "bottom" || val == "lower";
+    if (key == "type") return val == "bottom" || val == "single";
+    if (key == "shape") return val == "straight" || val == "north_south";
+    if (key == "face") return val == "wall";
+    if (key == "hinge") return val == "left";
+    if (key == "part") return val == "foot";
+    if (key == "attachment") return val == "floor";
+    if (key == "layers" || key == "eggs" || key == "pickles" || key == "candles") return val == "1";
+    if (key == "distance") return val == "7";
+    if (key == "age" || key == "stage" || key == "level" || key == "power" ||
+        key == "rotation" || key == "bites" || key == "moisture") return val == "0";
+    if (key == "north" || key == "south" || key == "east" || key == "west" ||
+        key == "up" || key == "down") {
+        return val == "false" || val == "none";
+    }
+    return val == "false";
 }
 
 const ModelVariantRef& pick_weighted_variant(
@@ -597,18 +621,31 @@ ResolvedBlockAppearance ModelResolver::resolve(
         }
     } else {
         const ParsedBlockState::VariantRule* matched = nullptr;
+        int best_score = -1000000;
         for (const auto& rule : bs->variants) {
-            bool ok = true;
+            bool exact = true;
+            bool compatible = true;
+            int score = 0;
             for (const auto& [rk, rv] : rule.required_props) {
                 auto it = properties.find(rk);
-                if (it == properties.end() || it->second != rv) {
-                    ok = false;
+                if (it == properties.end()) {
+                    exact = false;
+                    score += is_common_default_value(rk, rv) ? 2 : -1;
+                } else if (it->second != rv) {
+                    exact = false;
+                    compatible = false;
                     break;
+                } else {
+                    score += 10;
                 }
             }
-            if (ok) {
+            if (exact) {
                 matched = &rule;
                 break;
+            }
+            if (compatible && score > best_score) {
+                best_score = score;
+                matched = &rule;
             }
         }
         if (matched != nullptr) {

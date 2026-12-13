@@ -42,6 +42,7 @@ add_subdirectory(libs/mmep-nbt)
 add_subdirectory(libs/mmep-world)
 add_subdirectory(libs/mmep-assets)
 add_subdirectory(libs/mmep-mesher)
+add_subdirectory(libs/mmep-export)
 add_subdirectory(apps/mmep-cli)
 
 if(MMEP_BUILD_TESTS)

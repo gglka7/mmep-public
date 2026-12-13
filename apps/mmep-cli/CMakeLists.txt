@@ -3,6 +3,7 @@
 
 add_executable(mmep-cli
     src/main.cpp
+    src/cmd_export.cpp
 )
 
 target_link_libraries(mmep-cli
@@ -12,6 +13,8 @@ target_link_libraries(mmep-cli
         mmep::nbt
         mmep::world
         mmep::assets
+        mmep::mesher
+        mmep::export
         nlohmann_json::nlohmann_json
         spdlog::spdlog
 )

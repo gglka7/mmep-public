@@ -1,0 +1,506 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#include "mmep/export/glb_exporter.hpp"
+#include "mmep/export/png_encode.hpp"
+#include "mmep/io/path_utf8.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace mmep::exporter {
+namespace {
+
+struct AtlasTile {
+    std::uint32_t texture_index = 0;
+    int width = 16;
+    int height = 16;
+    std::vector<std::uint8_t> rgba;
+    int atlas_x = 0;
+    int atlas_y = 0;
+};
+
+struct PackedAtlas {
+    int width = 0;
+    int height = 0;
+    std::vector<std::uint8_t> rgba;
+    std::vector<AtlasTile> tiles_by_tex_index; // indexed by mesh texture_index
+};
+
+int next_pow2(int v) noexcept {
+    int p = 1;
+    while (p < v && p < 16384) {
+        p <<= 1;
+    }
+    return p;
+}
+
+void write_le32(std::vector<std::uint8_t>& dst, std::uint32_t v) {
+    dst.push_back(static_cast<std::uint8_t>(v & 0xFFU));
+    dst.push_back(static_cast<std::uint8_t>((v >> 8U) & 0xFFU));
+    dst.push_back(static_cast<std::uint8_t>((v >> 16U) & 0xFFU));
+    dst.push_back(static_cast<std::uint8_t>((v >> 24U) & 0xFFU));
+}
+
+void pad_buffer_4(std::vector<std::uint8_t>& buf, std::uint8_t pad_byte) {
+    while ((buf.size() % 4U) != 0U) {
+        buf.push_back(pad_byte);
+    }
+}
+
+void blit_pixel(
+    std::vector<std::uint8_t>& dst,
+    int dst_w,
+    int dst_x,
+    int dst_y,
+    const std::uint8_t* src_px) noexcept {
+    const std::size_t off =
+        (static_cast<std::size_t>(dst_y) * static_cast<std::size_t>(dst_w) +
+         static_cast<std::size_t>(dst_x)) * 4;
+    std::memcpy(dst.data() + off, src_px, 4);
+}
+
+io::Result<PackedAtlas> build_texture_atlas(
+    const mesher::MeshResult& mesh,
+    assets::TextureRegistry& textures,
+    int gutter_px) {
+    gutter_px = std::clamp(gutter_px, 0, 4);
+
+    std::vector<bool> used(mesh.texture_ids.size(), false);
+    for (const auto& batch : mesh.batches) {
+        if (!batch.vertices.empty() && !batch.indices.empty() && batch.texture_index < used.size()) {
+            used[batch.texture_index] = true;
+        }
+    }
+
+    std::vector<AtlasTile> tiles;
+    std::uint64_t total_area = 0;
+    int max_tile_w = 16;
+
+    for (std::uint32_t idx = 0; idx < mesh.texture_ids.size(); ++idx) {
+        if (!used[idx]) {
+            continue;
+        }
+        AtlasTile tile;
+        tile.texture_index = idx;
+
+        const std::string& tex_id = mesh.texture_ids[idx];
+        bool loaded_ok = false;
+        if (!tex_id.empty() && tex_id != "mmep:missing") {
+            if (auto loaded = textures.load_texture(tex_id)) {
+                const auto& t = *loaded.value();
+                if (t.frame_width > 0 && t.frame_height > 0 && !t.rgba_first_frame.empty()) {
+                    tile.width = t.frame_width;
+                    tile.height = t.frame_height;
+                    tile.rgba = t.rgba_first_frame;
+                    loaded_ok = true;
+                }
+            }
+        }
+        if (!loaded_ok) {
+            tile.width = 16;
+            tile.height = 16;
+            tile.rgba = make_missing_checkerboard_rgba();
+        }
+
+        const int pw = tile.width + 2 * gutter_px;
+        const int ph = tile.height + 2 * gutter_px;
+        total_area += static_cast<std::uint64_t>(pw) * static_cast<std::uint64_t>(ph);
+        max_tile_w = std::max(max_tile_w, pw);
+        tiles.push_back(std::move(tile));
+    }
+
+    PackedAtlas atlas;
+    atlas.tiles_by_tex_index.resize(mesh.texture_ids.size());
+
+    if (tiles.empty()) {
+        atlas.width = 16;
+        atlas.height = 16;
+        atlas.rgba = make_missing_checkerboard_rgba();
+        return atlas;
+    }
+
+    // Sort tallest-first for compact shelf packing
+    std::sort(tiles.begin(), tiles.end(), [](const AtlasTile& a, const AtlasTile& b) {
+        if (a.height != b.height) return a.height > b.height;
+        return a.width > b.width;
+    });
+
+    const int est_side = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(total_area) * 1.25)));
+    int atlas_w = std::clamp(next_pow2(std::max(est_side, max_tile_w)), 64, 8192);
+    if (atlas_w < max_tile_w) {
+        atlas_w = next_pow2(max_tile_w);
+    }
+
+    int cur_x = 0;
+    int cur_y = 0;
+    int shelf_h = 0;
+
+    for (auto& tile : tiles) {
+        const int pw = tile.width + 2 * gutter_px;
+        const int ph = tile.height + 2 * gutter_px;
+        if (cur_x + pw > atlas_w) {
+            cur_x = 0;
+            cur_y += shelf_h;
+            shelf_h = 0;
+        }
+        tile.atlas_x = cur_x + gutter_px;
+        tile.atlas_y = cur_y + gutter_px;
+        cur_x += pw;
+        shelf_h = std::max(shelf_h, ph);
+    }
+
+    const int atlas_h = next_pow2(std::max(16, cur_y + shelf_h));
+    if (atlas_w > 16384 || atlas_h > 16384) {
+        return io::make_error("Packed texture atlas exceeds 16384x16384 limit");
+    }
+
+    atlas.width = atlas_w;
+    atlas.height = atlas_h;
+    atlas.rgba.assign(
+        static_cast<std::size_t>(atlas_w) * static_cast<std::size_t>(atlas_h) * 4, 0);
+
+    for (auto& tile : tiles) {
+        // Blit tile pixels + extrude border pixels into the gutter
+        for (int dy = -gutter_px; dy < tile.height + gutter_px; ++dy) {
+            const int sy = std::clamp(dy, 0, tile.height - 1);
+            for (int dx = -gutter_px; dx < tile.width + gutter_px; ++dx) {
+                const int sx = std::clamp(dx, 0, tile.width - 1);
+                const std::size_t src_off =
+                    (static_cast<std::size_t>(sy) * static_cast<std::size_t>(tile.width) +
+                     static_cast<std::size_t>(sx)) * 4;
+                blit_pixel(
+                    atlas.rgba,
+                    atlas.width,
+                    tile.atlas_x + dx,
+                    tile.atlas_y + dy,
+                    tile.rgba.data() + src_off);
+            }
+        }
+        // Keep metadata (coordinates & size) indexed by original texture_index
+        AtlasTile meta;
+        meta.texture_index = tile.texture_index;
+        meta.width = tile.width;
+        meta.height = tile.height;
+        meta.atlas_x = tile.atlas_x;
+        meta.atlas_y = tile.atlas_y;
+        atlas.tiles_by_tex_index[tile.texture_index] = meta;
+    }
+
+    return atlas;
+}
+
+struct MergedPrimitive {
+    assets::AlphaClass bucket = assets::AlphaClass::Opaque;
+    std::vector<float> positions;
+    std::vector<float> normals;
+    std::vector<float> uvs;
+    std::vector<std::uint8_t> colors;
+    std::vector<std::uint32_t> indices;
+    std::array<float, 3> pos_min = {
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::max()
+    };
+    std::array<float, 3> pos_max = {
+        std::numeric_limits<float>::lowest(),
+        std::numeric_limits<float>::lowest(),
+        std::numeric_limits<float>::lowest()
+    };
+};
+
+std::size_t append_bin_view(
+    std::vector<std::uint8_t>& bin,
+    nlohmann::json& buffer_views,
+    const void* src,
+    std::size_t byte_len,
+    int gl_target) {
+    pad_buffer_4(bin, 0);
+    const std::size_t offset = bin.size();
+    bin.resize(offset + byte_len);
+    if (byte_len > 0) {
+        std::memcpy(bin.data() + offset, src, byte_len);
+    }
+
+    const std::size_t view_idx = buffer_views.size();
+    nlohmann::json bv = {
+        {"buffer", 0},
+        {"byteOffset", offset},
+        {"byteLength", byte_len}
+    };
+    if (gl_target != 0) {
+        bv["target"] = gl_target;
+    }
+    buffer_views.push_back(std::move(bv));
+    return view_idx;
+}
+
+} // namespace
+
+io::Result<GlbExportStats> export_mesh_to_glb(
+    const mesher::MeshResult& mesh,
+    assets::TextureRegistry& textures,
+    const std::filesystem::path& glb_path,
+    const GlbExportOptions& options) {
+    auto atlas_res = build_texture_atlas(mesh, textures, options.atlas_gutter_px);
+    if (!atlas_res) {
+        return atlas_res.error();
+    }
+    const PackedAtlas& atlas = atlas_res.value();
+
+    // Merge batches into 3 buckets (Opaque / Cutout / Translucent) with remapped atlas UVs
+    std::array<MergedPrimitive, 3> buckets;
+    buckets[0].bucket = assets::AlphaClass::Opaque;
+    buckets[1].bucket = assets::AlphaClass::Cutout;
+    buckets[2].bucket = assets::AlphaClass::Translucent;
+
+    const float inv_aw = 1.0f / static_cast<float>(atlas.width);
+    const float inv_ah = 1.0f / static_cast<float>(atlas.height);
+    const float sc = options.scale;
+
+    for (const auto& batch : mesh.batches) {
+        if (batch.vertices.empty() || batch.indices.empty()) {
+            continue;
+        }
+        auto& dst = buckets[static_cast<std::size_t>(batch.bucket)];
+        const auto base_v = static_cast<std::uint32_t>(dst.positions.size() / 3);
+
+        const AtlasTile tile = (batch.texture_index < atlas.tiles_by_tex_index.size())
+            ? atlas.tiles_by_tex_index[batch.texture_index]
+            : AtlasTile{};
+
+        for (const auto& v : batch.vertices) {
+            const float px = v.pos[0] * sc;
+            const float py = v.pos[1] * sc;
+            const float pz = v.pos[2] * sc;
+            dst.positions.push_back(px);
+            dst.positions.push_back(py);
+            dst.positions.push_back(pz);
+            dst.pos_min[0] = std::min(dst.pos_min[0], px);
+            dst.pos_min[1] = std::min(dst.pos_min[1], py);
+            dst.pos_min[2] = std::min(dst.pos_min[2], pz);
+            dst.pos_max[0] = std::max(dst.pos_max[0], px);
+            dst.pos_max[1] = std::max(dst.pos_max[1], py);
+            dst.pos_max[2] = std::max(dst.pos_max[2], pz);
+
+            dst.normals.push_back(v.normal[0]);
+            dst.normals.push_back(v.normal[1]);
+            dst.normals.push_back(v.normal[2]);
+
+            const float clamped_u = std::clamp(v.uv[0], 0.0f, 1.0f);
+            const float clamped_v = std::clamp(v.uv[1], 0.0f, 1.0f);
+            const float au = (static_cast<float>(tile.atlas_x) + clamped_u * static_cast<float>(tile.width)) * inv_aw;
+            const float av = (static_cast<float>(tile.atlas_y) + clamped_v * static_cast<float>(tile.height)) * inv_ah;
+            dst.uvs.push_back(au);
+            dst.uvs.push_back(av);
+
+            dst.colors.push_back(v.color[0]);
+            dst.colors.push_back(v.color[1]);
+            dst.colors.push_back(v.color[2]);
+            dst.colors.push_back(v.color[3]);
+        }
+
+        for (std::uint32_t idx : batch.indices) {
+            dst.indices.push_back(base_v + idx);
+        }
+    }
+
+    // Encode atlas PNG
+    auto atlas_png_res = encode_rgba_to_png(atlas.width, atlas.height, atlas.rgba);
+    if (!atlas_png_res) {
+        return atlas_png_res.error();
+    }
+
+    std::error_code ec;
+    const auto out_dir = glb_path.has_parent_path() ? glb_path.parent_path() : std::filesystem::path(".");
+    std::filesystem::create_directories(out_dir, ec);
+    if (ec) {
+        return io::make_error("Failed creating GLB output directory: " + ec.message());
+    }
+
+    std::vector<std::uint8_t> bin;
+    nlohmann::json buffer_views = nlohmann::json::array();
+    nlohmann::json accessors = nlohmann::json::array();
+    nlohmann::json materials = nlohmann::json::array();
+    nlohmann::json primitives = nlohmann::json::array();
+    nlohmann::json images = nlohmann::json::array();
+
+    if (options.embed_textures) {
+        const auto img_bv = append_bin_view(
+            bin, buffer_views, atlas_png_res.value().data(), atlas_png_res.value().size(), 0);
+        images.push_back({
+            {"bufferView", img_bv},
+            {"mimeType", "image/png"},
+            {"name", "MMEP_Atlas"}
+        });
+    } else {
+        const std::string atlas_name = io::path_to_utf8(glb_path.stem()) + "_atlas.png";
+        const auto atlas_path = out_dir / io::path_from_utf8(atlas_name);
+        auto wr = write_rgba_png_file(atlas_path, atlas.width, atlas.height, atlas.rgba);
+        if (!wr) {
+            return wr.error();
+        }
+        images.push_back({
+            {"uri", atlas_name},
+            {"name", "MMEP_Atlas"}
+        });
+    }
+
+    GlbExportStats stats;
+    stats.atlas_width = atlas.width;
+    stats.atlas_height = atlas.height;
+    for (const auto& t : atlas.tiles_by_tex_index) {
+        if (t.width > 0 && t.height > 0) {
+            ++stats.textures_packed;
+        }
+    }
+
+    for (const auto& prim : buckets) {
+        if (prim.indices.empty()) {
+            continue;
+        }
+        const std::size_t vcount = prim.positions.size() / 3;
+        const std::size_t icount = prim.indices.size();
+
+        const auto pos_bv = append_bin_view(bin, buffer_views, prim.positions.data(), prim.positions.size() * sizeof(float), 34962);
+        const auto nrm_bv = append_bin_view(bin, buffer_views, prim.normals.data(), prim.normals.size() * sizeof(float), 34962);
+        const auto uv_bv  = append_bin_view(bin, buffer_views, prim.uvs.data(), prim.uvs.size() * sizeof(float), 34962);
+        const auto col_bv = append_bin_view(bin, buffer_views, prim.colors.data(), prim.colors.size(), 34962);
+        const auto idx_bv = append_bin_view(bin, buffer_views, prim.indices.data(), prim.indices.size() * sizeof(std::uint32_t), 34963);
+
+        const std::size_t pos_acc = accessors.size();
+        accessors.push_back({
+            {"bufferView", pos_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC3"},
+            {"min", {prim.pos_min[0], prim.pos_min[1], prim.pos_min[2]}},
+            {"max", {prim.pos_max[0], prim.pos_max[1], prim.pos_max[2]}}
+        });
+        const std::size_t nrm_acc = accessors.size();
+        accessors.push_back({{"bufferView", nrm_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC3"}});
+        const std::size_t uv_acc = accessors.size();
+        accessors.push_back({{"bufferView", uv_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC2"}});
+        const std::size_t col_acc = accessors.size();
+        accessors.push_back({
+            {"bufferView", col_bv}, {"componentType", 5121}, {"count", vcount}, {"type", "VEC4"}, {"normalized", true}
+        });
+        const std::size_t idx_acc = accessors.size();
+        accessors.push_back({{"bufferView", idx_bv}, {"componentType", 5125}, {"count", icount}, {"type", "SCALAR"}});
+
+        const std::size_t mat_idx = materials.size();
+        nlohmann::json mat = {
+            {"pbrMetallicRoughness", {
+                {"baseColorTexture", {{"index", 0}}},
+                {"metallicFactor", 0.0},
+                {"roughnessFactor", 1.0}
+            }}
+        };
+        if (prim.bucket == assets::AlphaClass::Opaque) {
+            mat["name"] = "MMEP_Opaque";
+            mat["alphaMode"] = "OPAQUE";
+            mat["doubleSided"] = false;
+        } else if (prim.bucket == assets::AlphaClass::Cutout) {
+            mat["name"] = "MMEP_Cutout";
+            mat["alphaMode"] = "MASK";
+            mat["alphaCutoff"] = 0.5;
+            mat["doubleSided"] = options.double_sided_transparent;
+        } else {
+            mat["name"] = "MMEP_Translucent";
+            mat["alphaMode"] = "BLEND";
+            mat["doubleSided"] = options.double_sided_transparent;
+        }
+        materials.push_back(std::move(mat));
+
+        primitives.push_back({
+            {"attributes", {
+                {"POSITION", pos_acc},
+                {"NORMAL", nrm_acc},
+                {"TEXCOORD_0", uv_acc},
+                {"COLOR_0", col_acc}
+            }},
+            {"indices", idx_acc},
+            {"material", mat_idx}
+        });
+
+        stats.vertices_written += vcount;
+        stats.triangles_written += icount / 3;
+        ++stats.materials_written;
+    }
+
+    pad_buffer_4(bin, 0);
+
+    nlohmann::json gltf = {
+        {"asset", {
+            {"version", "2.0"},
+            {"generator", "MMEP"},
+            {"extras", {
+                {"origin", {mesh.origin.x, mesh.origin.y, mesh.origin.z}},
+                {"notice", "Exported by MMEP. Game and third-party mod assets remain subject to their respective licenses."}
+            }}
+        }},
+        {"scene", 0},
+        {"scenes", nlohmann::json::array({{{"name", "MMEP_World"}, {"nodes", {0}}}})},
+        {"nodes", nlohmann::json::array({{{"name", "MMEP_Selection"}, {"mesh", 0}}})},
+        {"meshes", nlohmann::json::array({{{"name", "MMEP_Terrain"}, {"primitives", std::move(primitives)}}})},
+        {"materials", std::move(materials)},
+        {"samplers", nlohmann::json::array({{
+            {"magFilter", 9728}, // GL_NEAREST -> Closest in Blender!
+            {"minFilter", 9728},
+            {"wrapS", 33071},    // GL_CLAMP_TO_EDGE
+            {"wrapT", 33071}
+        }})},
+        {"images", std::move(images)},
+        {"textures", nlohmann::json::array({{{"sampler", 0}, {"source", 0}}})},
+        {"buffers", nlohmann::json::array({{{"byteLength", bin.size()}}})},
+        {"bufferViews", std::move(buffer_views)},
+        {"accessors", std::move(accessors)}
+    };
+
+    const std::string json_str = gltf.dump();
+    std::vector<std::uint8_t> json_bytes(json_str.begin(), json_str.end());
+    pad_buffer_4(json_bytes, 0x20U); // glTF spec requires space (0x20) padding for JSON chunk
+
+    const std::uint64_t total_size = 12ULL + 8ULL + json_bytes.size() + 8ULL + bin.size();
+    if (total_size >= 0xFFFFFFFFULL) {
+        return io::make_error("GLB output exceeds 4 GiB binary glTF limit; export a smaller selection");
+    }
+
+    std::vector<std::uint8_t> glb;
+    glb.reserve(static_cast<std::size_t>(total_size));
+
+    // GLB 12-byte header
+    write_le32(glb, 0x46546C67U); // "glTF"
+    write_le32(glb, 2U);          // version 2
+    write_le32(glb, static_cast<std::uint32_t>(total_size));
+
+    // Chunk 0: JSON
+    write_le32(glb, static_cast<std::uint32_t>(json_bytes.size()));
+    write_le32(glb, 0x4E4F534AU); // "JSON"
+    glb.insert(glb.end(), json_bytes.begin(), json_bytes.end());
+
+    // Chunk 1: BIN
+    write_le32(glb, static_cast<std::uint32_t>(bin.size()));
+    write_le32(glb, 0x004E4942U); // "BIN\0"
+    glb.insert(glb.end(), bin.begin(), bin.end());
+
+    std::ofstream out(glb_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return io::make_error("Cannot open GLB file for writing: " + io::path_to_utf8(glb_path));
+    }
+    out.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+    if (!out) {
+        return io::make_error("Failed writing GLB file: " + io::path_to_utf8(glb_path));
+    }
+
+    stats.glb_bytes = glb.size();
+    return stats;
+}
+
+} // namespace mmep::exporter
