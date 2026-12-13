@@ -71,6 +71,33 @@ TEST_CASE("Camera Reverse-Z perspective and Indev isometric projection", "[rende
         cam.rotate_iso_90(1);
         const double diff = std::fmod(cam.yaw_deg() - yaw0 + 540.0, 360.0) - 180.0;
         REQUIRE(diff == Approx(90.0).margin(1e-4));
+
+        // Проверяем точное авто-вписывание всех 8 углов произвольного AABB в кадр 16:9 и 1:1
+        const mmep::world::BlockPos box_lo{-20, -64, -8};
+        const mmep::world::BlockPos box_hi{35, 12, 22};
+        for (const float test_aspect : {16.0f / 9.0f, 1.0f, 4.0f / 3.0f}) {
+            cam.fit_box_ortho(box_lo, box_hi, test_aspect, 1.08);
+            const glm::mat4 fit_vp = cam.view_projection_relative(test_aspect);
+            const glm::dvec3 ref = cam.reference_origin();
+            float max_abs_ndc_x = 0.0f;
+            float max_abs_ndc_y = 0.0f;
+            for (int ix = 0; ix < 2; ++ix) {
+                for (int iy = 0; iy < 2; ++iy) {
+                    for (int iz = 0; iz < 2; ++iz) {
+                        const glm::dvec3 corner(
+                            static_cast<double>(ix == 0 ? box_lo.x : box_hi.x + 1),
+                            static_cast<double>(iy == 0 ? box_lo.y : box_hi.y + 1),
+                            static_cast<double>(iz == 0 ? box_lo.z : box_hi.z + 1));
+                        const glm::vec4 clip = fit_vp * glm::vec4(glm::vec3(corner - ref), 1.0f);
+                        max_abs_ndc_x = std::max(max_abs_ndc_x, std::fabs(clip.x));
+                        max_abs_ndc_y = std::max(max_abs_ndc_y, std::fabs(clip.y));
+                    }
+                }
+            }
+            REQUIRE(max_abs_ndc_x <= 0.94f);
+            REQUIRE(max_abs_ndc_y <= 0.94f);
+            REQUIRE(std::max(max_abs_ndc_x, max_abs_ndc_y) == Approx(1.0f / 1.08f).margin(1e-3f));
+        }
     }
 
     SECTION("TopDownOrtho has orthonormal basis, zero gimbal lock, 90-degree turns, and Reverse-Z") {

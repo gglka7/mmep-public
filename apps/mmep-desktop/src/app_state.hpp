@@ -116,6 +116,24 @@ enum class DialogAction {
     SaveProfileJson,
     LoadProfileJson,
     ExportOutputFile,
+    ExportIndevPng,
+};
+
+enum class HdScreenshotCameraMode {
+    IndevAutoFit = 0, // Классическая 2.5D изометрия Indev с точным авто-вписыванием бокса
+    TopDownOrtho = 1, // Строго сверху (Орто Сверху) с авто-вписыванием
+    CurrentView  = 2, // Текущий ракурс 3D-камеры вьюпорта
+};
+
+struct HdScreenshotConfig {
+    std::uint32_t width = 3840;
+    std::uint32_t height = 2160;
+    HdScreenshotCameraMode camera_mode = HdScreenshotCameraMode::IndevAutoFit;
+    int ind_quarter_turn = 0; // 0..3 (поворот Indev на 90°)
+    bool transparent_bg = true;
+    bool include_grid = false;
+    std::filesystem::path pending_output_path;
+    bool exit_after_export = false;
 };
 
 struct DialogEvent {
@@ -309,6 +327,7 @@ public:
     mmep::exporter::ObjExportOptions obj_options{};
     mmep::exporter::SchemExportOptions schem_options{};
     std::filesystem::path last_export_path;
+    HdScreenshotConfig hd_screenshot{};
 
     // Асинхронные диалоги и журнал
     DialogQueue dialog_queue;

@@ -547,6 +547,90 @@ void draw_inspector_export(SDL_Window* window, AppState& state, const UiColors& 
     ImGui::PopStyleColor(4);
     ImGui::EndDisabled();
 
+    ImGui::Spacing();
+    ImGui::SeparatorText("HD-скриншот 2.5D Indev / Орто (.png)");
+    {
+        struct ResPreset {
+            const char* label;
+            std::uint32_t w;
+            std::uint32_t h;
+        };
+        static constexpr ResPreset kResPresets[] = {
+            {"1920x1080 (Full HD)", 1920U, 1080U},
+            {"2560x1440 (2K QHD)",  2560U, 1440U},
+            {"3840x2160 (4K UHD)",  3840U, 2160U},
+            {"4096x4096 (4K Квадрат)", 4096U, 4096U},
+            {"7680x4320 (8K UHD)",  7680U, 4320U},
+        };
+        const char* cur_res_label = "Пользовательское";
+        for (const auto& p : kResPresets) {
+            if (state.hd_screenshot.width == p.w && state.hd_screenshot.height == p.h) {
+                cur_res_label = p.label;
+                break;
+            }
+        }
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::BeginCombo("##HdResCombo", cur_res_label)) {
+            for (const auto& p : kResPresets) {
+                const bool sel = (state.hd_screenshot.width == p.w && state.hd_screenshot.height == p.h);
+                if (ImGui::Selectable(p.label, sel)) {
+                    state.hd_screenshot.width = p.w;
+                    state.hd_screenshot.height = p.h;
+                }
+                if (sel) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        static constexpr const char* kCamLabels[] = {
+            "2.5D Indev (авто-кадр)",
+            "Орто Сверху (авто-кадр)",
+            "Текущий ракурс 3D-камеры",
+        };
+        const int cam_idx = static_cast<int>(state.hd_screenshot.camera_mode);
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::BeginCombo("##HdCamCombo", kCamLabels[std::clamp(cam_idx, 0, 2)])) {
+            for (int i = 0; i < 3; ++i) {
+                const bool sel = (cam_idx == i);
+                if (ImGui::Selectable(kCamLabels[i], sel)) {
+                    state.hd_screenshot.camera_mode = static_cast<HdScreenshotCameraMode>(i);
+                }
+                if (sel) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        if (state.hd_screenshot.camera_mode == HdScreenshotCameraMode::IndevAutoFit) {
+            ImGui::TextDisabled("Ракурс Indev:");
+            static constexpr const char* kTurnLabels[4] = {"ЮВ", "ЮЗ", "СЗ", "СВ"};
+            for (int t = 0; t < 4; ++t) {
+                ImGui::SameLine(0.0f, 4.0f);
+                const bool active = (state.hd_screenshot.ind_quarter_turn == t);
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, colors.accent_subtle);
+                    ImGui::PushStyleColor(ImGuiCol_Border, colors.accent);
+                }
+                if (ImGui::SmallButton(kTurnLabels[t])) {
+                    state.hd_screenshot.ind_quarter_turn = t;
+                }
+                if (active) {
+                    ImGui::PopStyleColor(2);
+                }
+            }
+        }
+
+        ImGui::Checkbox("Прозрачный фон PNG (Alpha=0)", &state.hd_screenshot.transparent_bg);
+        ImGui::BeginDisabled(!can_run);
+        if (ImGui::Button("Сохранить HD-скриншот (.png)...", ImVec2(-1.0f, 0.0f))) {
+            open_native_dialog(window, state, DialogAction::ExportIndevPng);
+        }
+        ImGui::EndDisabled();
+    }
+
     ImGui::EndDisabled(); // busy
 
     // Живая статистика меша и последнего экспорта

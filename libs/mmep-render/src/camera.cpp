@@ -103,7 +103,7 @@ void Camera::set_fov_y_deg(float deg) noexcept {
 }
 
 void Camera::set_ortho_height(double blocks_tall) noexcept {
-    ortho_height_ = std::clamp(blocks_tall, 4.0, 2048.0);
+    ortho_height_ = std::clamp(blocks_tall, 4.0, 4096.0);
 }
 
 void Camera::set_top_down_yaw_deg(double deg) noexcept {
@@ -260,6 +260,46 @@ void Camera::focus_box(world::BlockPos min_pos, world::BlockPos max_pos) noexcep
         std::sin(pitch),
         cp * std::sin(yaw)));
     eye_ = center - persp_fwd * (radius * 2.1);
+}
+
+void Camera::fit_box_ortho(
+    world::BlockPos min_pos,
+    world::BlockPos max_pos,
+    float aspect,
+    double margin) noexcept {
+    const double safe_aspect = std::max(0.05, static_cast<double>(aspect));
+    const double safe_margin = std::clamp(margin, 1.0, 2.0);
+
+    const double lo_x = static_cast<double>(std::min(min_pos.x, max_pos.x));
+    const double lo_y = static_cast<double>(std::min(min_pos.y, max_pos.y));
+    const double lo_z = static_cast<double>(std::min(min_pos.z, max_pos.z));
+    const double hi_x = static_cast<double>(std::max(min_pos.x, max_pos.x) + 1);
+    const double hi_y = static_cast<double>(std::max(min_pos.y, max_pos.y) + 1);
+    const double hi_z = static_cast<double>(std::max(min_pos.z, max_pos.z) + 1);
+
+    const glm::dvec3 center(
+        (lo_x + hi_x) * 0.5,
+        (lo_y + hi_y) * 0.5,
+        (lo_z + hi_z) * 0.5);
+    const glm::dvec3 half_ext(
+        (hi_x - lo_x) * 0.5,
+        (hi_y - lo_y) * 0.5,
+        (hi_z - lo_z) * 0.5);
+
+    const glm::dvec3 r = right();
+    const glm::dvec3 u = up();
+
+    // Максимальная проекция полуразмеров AABB на оси экрана (экзактная огибающая всех 8 углов)
+    const double proj_half_x =
+        std::fabs(r.x) * half_ext.x + std::fabs(r.y) * half_ext.y + std::fabs(r.z) * half_ext.z;
+    const double proj_half_y =
+        std::fabs(u.x) * half_ext.x + std::fabs(u.y) * half_ext.y + std::fabs(u.z) * half_ext.z;
+
+    const double req_h_from_y = 2.0 * proj_half_y;
+    const double req_h_from_x = (2.0 * proj_half_x) / safe_aspect;
+
+    iso_target_ = center;
+    set_ortho_height(std::max(req_h_from_y, req_h_from_x) * safe_margin);
 }
 
 glm::mat4 Camera::view_relative() const noexcept {

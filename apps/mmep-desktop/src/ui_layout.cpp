@@ -389,6 +389,9 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
     static const SDL_DialogFileFilter kSchemFilters[] = {
         {"Sponge Schematic v2", "schem"},
     };
+    static const SDL_DialogFileFilter kPngFilters[] = {
+        {"PNG Image (HD Render)", "png"},
+    };
 
     switch (action) {
         case DialogAction::OpenWorldFolder:
@@ -420,6 +423,10 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
             } else {
                 SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kSchemFilters, 1, "mmep_export.schem");
             }
+            break;
+
+        case DialogAction::ExportIndevPng:
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kPngFilters, 1, "mmep_indev_hd.png");
             break;
 
         case DialogAction::None:
@@ -462,6 +469,12 @@ void process_pending_dialogs(AppState& state) {
                 break;
             case DialogAction::ExportOutputFile:
                 state.start_export_job(ev.path);
+                break;
+            case DialogAction::ExportIndevPng:
+                state.hd_screenshot.pending_output_path = ev.path;
+                if (!state.has_loaded_3d_scene && state.session != nullptr && !state.is_job_running()) {
+                    state.start_viewport_mesh_job();
+                }
                 break;
             case DialogAction::None:
                 break;
@@ -511,6 +524,12 @@ bool draw_desktop_ui(
             }
             if (ImGui::MenuItem("Загрузить профиль ассетов (JSON)...", nullptr, false, !busy)) {
                 open_native_dialog(window, state, DialogAction::LoadProfileJson);
+            }
+            ImGui::Separator();
+
+            const bool can_hd_png = (state.session != nullptr && !busy);
+            if (ImGui::MenuItem("Сохранить HD-скриншот (.png)...", nullptr, false, can_hd_png)) {
+                open_native_dialog(window, state, DialogAction::ExportIndevPng);
             }
             ImGui::Separator();
 
@@ -644,7 +663,7 @@ bool draw_desktop_ui(
 
     // 4. Содержимое трёх рабочих панелей + опциональный журнал
     draw_left_world_and_assets_panel(window, state);
-    draw_center_viewport(state, renderer, colors, dt_seconds);
+    draw_center_viewport(window, state, renderer, colors, dt_seconds);
     draw_right_inspector_panel(window, state);
     draw_log_panel_if_open(state, colors);
 
