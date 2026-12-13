@@ -89,7 +89,273 @@ void draw_selection_bounds_editor(AppState& state) {
     }
 }
 
+void format_compact_count(char* buf, std::size_t buf_size, std::uint64_t count) {
+    if (count >= 1'000'000ULL) {
+        std::snprintf(buf, buf_size, "%.1fM", static_cast<double>(count) / 1'000'000.0);
+    } else if (count >= 1'000ULL) {
+        std::snprintf(buf, buf_size, "%.1fK", static_cast<double>(count) / 1'000.0);
+    } else {
+        std::snprintf(buf, buf_size, "%llu", static_cast<unsigned long long>(count));
+    }
+}
+
+void draw_modrinth_browser_tab(SDL_Window* window, AppState& state, const UiColors& colors) {
+    bool mr_busy = false;
+    std::string mr_stage;
+    std::uint64_t prog_now = 0;
+    std::uint64_t prog_total = 0;
+    {
+        std::lock_guard lock(state.modrinth.mutex);
+        mr_busy = state.modrinth.running;
+        mr_stage = state.modrinth.stage;
+        prog_now = state.modrinth.progress_now;
+        prog_total = state.modrinth.progress_total;
+    }
+    const bool busy = mr_busy || state.is_job_running();
+
+    ImGui::BeginDisabled(busy);
+
+    // Строка поиска
+    const float search_btn_w = 72.0f;
+    ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - search_btn_w - 6.0f));
+    const bool enter_pressed = input_text_string(
+        "##ModrinthQuery",
+        state.modrinth.query,
+        ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    if (ImGui::Button("Поиск##ModrinthSearchBtn", ImVec2(search_btn_w, 0.0f)) || enter_pressed) {
+        state.start_modrinth_search();
+    }
+
+    // Фильтры: Тип, Загрузчик, Версия MC, Сортировка
+    static constexpr const char* kTypeLabels[] = {
+        "Все",
+        "Моды",
+        "Ресурспаки",
+        "Модпаки (.mrpack)",
+    };
+    int type_idx = static_cast<int>(state.modrinth.project_type);
+    const float half_w = std::max(70.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f);
+    ImGui::SetNextItemWidth(half_w);
+    if (ImGui::Combo("##MrType", &type_idx, kTypeLabels, 4)) {
+        state.modrinth.project_type = static_cast<mmep::net::ModrinthProjectType>(type_idx);
+    }
+    ImGui::SameLine();
+    static constexpr const char* kLoaderLabels[] = {
+        "Загрузчик: Любой",
+        "fabric",
+        "forge",
+        "neoforge",
+        "quilt",
+    };
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::Combo("##MrLoader", &state.modrinth.loader_idx, kLoaderLabels, 5);
+
+    ImGui::TextDisabled("MC:");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(std::max(55.0f, half_w - 28.0f));
+    input_text_string("##MrMcVer", state.modrinth.game_version);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Опциональный фильтр версии Minecraft (например, 1.20.1). Пусто = любая.");
+    }
+    ImGui::SameLine();
+    static constexpr const char* kSortLabels[] = {
+        "По релевантности",
+        "По загрузкам",
+        "По подпискам",
+        "Сначала новые",
+        "По обновлению",
+    };
+    int sort_idx = static_cast<int>(state.modrinth.sort);
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::Combo("##MrSort", &sort_idx, kSortLabels, 5)) {
+        state.modrinth.sort = static_cast<mmep::net::ModrinthSortIndex>(sort_idx);
+    }
+
+    if (ImGui::SmallButton("Установить локальный .mrpack...")) {
+        open_native_dialog(window, state, DialogAction::ImportMrpackFile);
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("SHA-512 проверка");
+
+    ImGui::EndDisabled();
+
+    // Индикатор сетевой операции
+    if (mr_busy) {
+        ImGui::Spacing();
+        ImGui::TextColored(colors.accent, "%s", mr_stage.c_str());
+        if (prog_total > 0) {
+            const float frac = std::clamp(
+                static_cast<float>(prog_now) / static_cast<float>(prog_total),
+                0.0f,
+                1.0f);
+            char ov[64];
+            std::snprintf(
+                ov,
+                sizeof(ov),
+                "%.1f / %.1f МиБ",
+                static_cast<double>(prog_now) / (1024.0 * 1024.0),
+                static_cast<double>(prog_total) / (1024.0 * 1024.0));
+            ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f), ov);
+        }
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Результаты поиска");
+    if (state.modrinth.hits.empty()) {
+        ImGui::TextDisabled("Введите запрос (например, create, sodium, framedblocks) и нажмите «Поиск».");
+        ImGui::TextDisabled("Запросы идут в публичный Modrinth API v2 без токенов.");
+    } else {
+        ImGui::TextDisabled(
+            "Найдено: %u (показано: %zu)",
+            state.modrinth.total_hits,
+            state.modrinth.hits.size());
+
+        const float list_h = std::clamp(ImGui::GetContentRegionAvail().y * 0.44f, 110.0f, 240.0f);
+        if (ImGui::BeginTable(
+                "##ModrinthHitsTable",
+                3,
+                ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+                    ImGuiTableFlags_SizingStretchProp,
+                ImVec2(0.0f, list_h))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Проект", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+            ImGui::TableSetupColumn("Тип", ImGuiTableColumnFlags_WidthFixed, 68.0f);
+            ImGui::TableSetupColumn("Загр.", ImGuiTableColumnFlags_WidthFixed, 54.0f);
+            ImGui::TableHeadersRow();
+
+            for (int i = 0; i < static_cast<int>(state.modrinth.hits.size()); ++i) {
+                const auto& hit = state.modrinth.hits[static_cast<std::size_t>(i)];
+                ImGui::TableNextRow();
+                ImGui::PushID(i);
+
+                ImGui::TableSetColumnIndex(0);
+                const bool selected = (state.modrinth.selected_hit_idx == i);
+                if (ImGui::Selectable(
+                        hit.title.c_str(),
+                        selected,
+                        ImGuiSelectableFlags_SpanAllColumns)) {
+                    state.modrinth.selected_hit_idx = i;
+                    const std::string pid = hit.project_id.empty() ? hit.slug : hit.project_id;
+                    if (!busy && state.modrinth.versions_project_id != pid) {
+                        state.start_modrinth_fetch_versions(i);
+                    }
+                }
+                if (ImGui::IsItemHovered() && !hit.description.empty()) {
+                    ImGui::SetTooltip("%s\nАвтор: %s | slug: %s",
+                                      hit.description.c_str(),
+                                      hit.author.c_str(),
+                                      hit.slug.c_str());
+                }
+
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextDisabled("%s", hit.project_type.c_str());
+
+                ImGui::TableSetColumnIndex(2);
+                char dl_buf[24];
+                format_compact_count(dl_buf, sizeof(dl_buf), hit.downloads);
+                ImGui::TextDisabled("%s", dl_buf);
+
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+    }
+
+    // Блок версий выбранного проекта
+    if (state.modrinth.selected_hit_idx >= 0 &&
+        state.modrinth.selected_hit_idx < static_cast<int>(state.modrinth.hits.size())) {
+        const auto& hit = state.modrinth.hits[static_cast<std::size_t>(state.modrinth.selected_hit_idx)];
+        const std::string pid = hit.project_id.empty() ? hit.slug : hit.project_id;
+
+        ImGui::Spacing();
+        ImGui::SeparatorText("Выбранный проект и версии");
+        ImGui::TextUnformatted(hit.title.c_str());
+        if (!hit.description.empty()) {
+            ImGui::TextDisabled("%s", hit.description.c_str());
+        }
+
+        ImGui::BeginDisabled(busy);
+        if (ImGui::SmallButton("Загрузить список версий")) {
+            state.start_modrinth_fetch_versions(state.modrinth.selected_hit_idx);
+        }
+        ImGui::EndDisabled();
+
+        if (state.modrinth.versions_project_id == pid && !state.modrinth.versions.empty()) {
+            if (state.modrinth.selected_version_idx < 0 ||
+                state.modrinth.selected_version_idx >= static_cast<int>(state.modrinth.versions.size())) {
+                state.modrinth.selected_version_idx = 0;
+            }
+
+            const auto& cur_v =
+                state.modrinth.versions[static_cast<std::size_t>(state.modrinth.selected_version_idx)];
+            const std::string preview =
+                cur_v.version_number + " (" +
+                (cur_v.game_versions.empty() ? "?" : cur_v.game_versions.front()) + ")";
+
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::BeginCombo("##MrVersionCombo", preview.c_str())) {
+                const std::size_t max_show = std::min<std::size_t>(state.modrinth.versions.size(), 40);
+                for (std::size_t vi = 0; vi < max_show; ++vi) {
+                    const auto& v = state.modrinth.versions[vi];
+                    std::string label = v.version_number;
+                    if (!v.game_versions.empty()) {
+                        label += " [MC " + v.game_versions.front() + "]";
+                    }
+                    if (!v.loaders.empty()) {
+                        label += " (" + v.loaders.front() + ")";
+                    }
+                    label += "##mrver_" + std::to_string(vi);
+                    const bool sel = (static_cast<int>(vi) == state.modrinth.selected_version_idx);
+                    if (ImGui::Selectable(label.c_str(), sel)) {
+                        state.modrinth.selected_version_idx = static_cast<int>(vi);
+                    }
+                    if (sel) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+
+            if (const auto* pf = cur_v.primary_file(); pf != nullptr) {
+                const double kb = static_cast<double>(pf->size) / 1024.0;
+                if (state.fonts.mono != nullptr) {
+                    ImGui::PushFont(state.fonts.mono);
+                }
+                ImGui::TextDisabled("Файл: %s (%.1f КиБ)", pf->filename.c_str(), kb);
+                if (!pf->sha512.empty()) {
+                    ImGui::TextColored(
+                        colors.status_ok,
+                        "SHA-512: %.16s...",
+                        pf->sha512.c_str());
+                }
+                if (state.fonts.mono != nullptr) {
+                    ImGui::PopFont();
+                }
+
+                ImGui::BeginDisabled(busy);
+                ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.07f, 0.08f, 1.0f));
+                if (ImGui::Button("Скачать (SHA-512) и подключить в VFS", ImVec2(-1.0f, 0.0f))) {
+                    state.start_modrinth_download_and_mount(state.modrinth.selected_version_idx);
+                }
+                ImGui::PopStyleColor(4);
+                ImGui::EndDisabled();
+            }
+        } else if (state.modrinth.versions_project_id == pid) {
+            ImGui::TextColored(colors.status_warn, "Нет версий под выбранные фильтры MC / загрузчика.");
+        }
+    }
+}
+
 void draw_inspector_world_and_mods(SDL_Window* window, AppState& state, const UiColors& colors) {
+    if (!ImGui::BeginTabBar("##WorldAndModsInspectorTabs")) {
+        return;
+    }
+
+    if (ImGui::BeginTabItem("Сводка и Профиль")) {
     ImGui::SeparatorText("Сводка мира");
     if (state.session != nullptr) {
         if (ImGui::BeginTable(
@@ -230,6 +496,20 @@ void draw_inspector_world_and_mods(SDL_Window* window, AppState& state, const Ui
     if (ImGui::Button("Перейти в 3. Экспорт ->", ImVec2(-1.0f, 0.0f))) {
         state.mode = WorkspaceMode::Export;
     }
+    ImGui::EndTabItem();
+    }
+
+    ImGuiTabItemFlags mr_tab_flags = ImGuiTabItemFlags_None;
+    if (state.modrinth.focus_tab_requested) {
+        mr_tab_flags |= ImGuiTabItemFlags_SetSelected;
+        state.modrinth.focus_tab_requested = false;
+    }
+    if (ImGui::BeginTabItem("Modrinth API v2", nullptr, mr_tab_flags)) {
+        draw_modrinth_browser_tab(window, state, colors);
+        ImGui::EndTabItem();
+    }
+
+    ImGui::EndTabBar();
 }
 
 void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
@@ -832,13 +1112,21 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
         // Слой Mods
         ImGui::Spacing();
         ImGui::TextDisabled("2. Моды (%zu):", state.asset_profile.mods.size());
-        ImGui::SameLine();
         if (ImGui::SmallButton("+ JAR")) {
             open_native_dialog(window, state, DialogAction::AddModFile);
         }
-        ImGui::SameLine();
+        ImGui::SameLine(0.0f, 4.0f);
         if (ImGui::SmallButton("+ Папка")) {
             open_native_dialog(window, state, DialogAction::AddModsFolder);
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::SmallButton("+ .mrpack")) {
+            open_native_dialog(window, state, DialogAction::ImportMrpackFile);
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::SmallButton("Modrinth")) {
+            state.mode = WorkspaceMode::WorldAndMods;
+            state.modrinth.focus_tab_requested = true;
         }
 
         int remove_mod_idx = -1;

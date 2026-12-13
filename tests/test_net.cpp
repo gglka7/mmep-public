@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 MMEP Contributors
 
+#include "mmep/net/modrinth_client.hpp"
 #include "mmep/net/mojang_versions.hpp"
+#include "mmep/io/hash.hpp"
+#include "mmep/io/zip_archive.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <filesystem>
+#include <fstream>
 
 TEST_CASE("Mojang manifest parser, chronological sort, and normalized search (1164 -> 1.16.4)", "[net][versions]") {
     using namespace mmep::net;
@@ -59,5 +65,199 @@ TEST_CASE("Mojang manifest parser, chronological sort, and normalized search (11
         const auto rb = filter_and_sort_versions(parsed.value(), opt);
         REQUIRE(rb.size() == 1);
         REQUIRE(rb[0].id == "b1.7.3");
+    }
+}
+
+TEST_CASE("Modrinth API v2 URL builders, parsers, security checks, and .mrpack installer", "[net][modrinth]") {
+    using namespace mmep::net;
+
+    SECTION("URL builders encode query and facets properly") {
+        ModrinthSearchQuery q;
+        q.query = "create fabric";
+        q.project_type = ModrinthProjectType::Mod;
+        q.game_version = "1.20.1";
+        q.loader = "fabric";
+        q.sort = ModrinthSortIndex::Downloads;
+        q.limit = 15;
+        q.offset = 5;
+
+        const std::string url = build_modrinth_search_url(q);
+        REQUIRE(url.starts_with("https://api.modrinth.com/v2/search?"));
+        REQUIRE(url.find("query=create%20fabric") != std::string::npos);
+        REQUIRE(url.find("index=downloads") != std::string::npos);
+        REQUIRE(url.find("limit=15") != std::string::npos);
+        REQUIRE(url.find("offset=5") != std::string::npos);
+        REQUIRE(url.find("facets=") != std::string::npos);
+
+        const std::string vurl = build_modrinth_versions_url("sodium", "1.20.1", "fabric");
+        REQUIRE(vurl.starts_with("https://api.modrinth.com/v2/project/sodium/version?"));
+        REQUIRE(vurl.find("loaders=%5B%22fabric%22%5D") != std::string::npos);
+        REQUIRE(vurl.find("game_versions=%5B%221.20.1%22%5D") != std::string::npos);
+    }
+
+    SECTION("Security guards reject unsafe URLs and zip-slip mrpack paths") {
+        REQUIRE(is_safe_http_url("https://cdn.modrinth.com/data/abc/mod.jar"));
+        REQUIRE(is_safe_http_url("http://example.invalid/a.jar"));
+        REQUIRE_FALSE(is_safe_http_url("file:///etc/passwd"));
+        REQUIRE_FALSE(is_safe_http_url("ftp://example.invalid/a.jar"));
+        REQUIRE_FALSE(is_safe_http_url("https://example.invalid/has space.jar"));
+
+        auto ok_rel = sanitize_mrpack_relative_path("mods\\my_mod.jar");
+        REQUIRE(ok_rel.ok());
+        REQUIRE(ok_rel.value() == std::filesystem::path("mods") / "my_mod.jar");
+
+        REQUIRE_FALSE(sanitize_mrpack_relative_path("../escape.jar").ok());
+        REQUIRE_FALSE(sanitize_mrpack_relative_path("mods/../../escape.jar").ok());
+        REQUIRE_FALSE(sanitize_mrpack_relative_path("/etc/passwd").ok());
+        REQUIRE_FALSE(sanitize_mrpack_relative_path("C:\\Windows\\evil.dll").ok());
+        REQUIRE_FALSE(sanitize_mrpack_relative_path("").ok());
+    }
+
+    SECTION("Parses Modrinth /search and /project/{id}/version payloads") {
+        const std::string search_json = R"({
+            "hits": [
+                {
+                    "project_id": "AANobbMI",
+                    "slug": "sodium",
+                    "project_type": "mod",
+                    "title": "Sodium",
+                    "description": "Fast rendering engine",
+                    "author": "jellysquid3",
+                    "downloads": 50000000,
+                    "latest_version": "mc1.20.1-0.5.8",
+                    "versions": ["1.20.1", "1.20.4"],
+                    "categories": ["fabric", "optimization"]
+                }
+            ],
+            "offset": 0,
+            "limit": 20,
+            "total_hits": 1
+        })";
+
+        auto sres = parse_modrinth_search_response(search_json);
+        REQUIRE(sres.ok());
+        REQUIRE(sres.value().total_hits == 1);
+        REQUIRE(sres.value().hits.size() == 1);
+        REQUIRE(sres.value().hits[0].slug == "sodium");
+        REQUIRE(sres.value().hits[0].downloads == 50000000ULL);
+
+        const std::string versions_json = R"([
+            {
+                "id": "v123",
+                "project_id": "AANobbMI",
+                "name": "Sodium 0.5.8",
+                "version_number": "mc1.20.1-0.5.8",
+                "version_type": "release",
+                "date_published": "2024-02-20T00:00:00Z",
+                "game_versions": ["1.20.1"],
+                "loaders": ["fabric"],
+                "files": [
+                    {
+                        "filename": "sodium-sources.jar",
+                        "url": "https://cdn.modrinth.com/data/AANobbMI/versions/v123/sodium-sources.jar",
+                        "size": 1000,
+                        "primary": false,
+                        "hashes": { "sha512": "aaaa", "sha1": "bbbb" }
+                    },
+                    {
+                        "filename": "sodium-fabric-0.5.8.jar",
+                        "url": "https://cdn.modrinth.com/data/AANobbMI/versions/v123/sodium-fabric-0.5.8.jar",
+                        "size": 900000,
+                        "primary": true,
+                        "hashes": { "sha512": "1111", "sha1": "2222" }
+                    }
+                ]
+            }
+        ])";
+
+        auto vres = parse_modrinth_versions_response(versions_json);
+        REQUIRE(vres.ok());
+        REQUIRE(vres.value().size() == 1);
+        const auto* pf = vres.value()[0].primary_file();
+        REQUIRE(pf != nullptr);
+        REQUIRE(pf->filename == "sodium-fabric-0.5.8.jar");
+        REQUIRE(pf->sha512 == "1111");
+    }
+
+    SECTION("Parses modrinth.index.json and installs offline-cached .mrpack with overrides precedence") {
+        const std::vector<std::uint8_t> cached_jar_bytes = {'P', 'K', 3, 4, 'm', 'o', 'd'};
+        const std::string cached_sha512 = mmep::io::sha512_hex(cached_jar_bytes);
+
+        const std::string idx_json = std::string(R"({
+            "formatVersion": 1,
+            "game": "minecraft",
+            "versionId": "1.0.0",
+            "name": "Test Pack",
+            "summary": "Offline unit test pack",
+            "dependencies": { "minecraft": "1.20.1", "fabric-loader": "0.15.11" },
+            "files": [
+                {
+                    "path": "mods/cached_mod.jar",
+                    "hashes": { "sha512": ")") + cached_sha512 + R"(" },
+                    "env": { "client": "required", "server": "required" },
+                    "downloads": ["https://example.invalid/should_not_hit_network.jar"],
+                    "fileSize": 7
+                },
+                {
+                    "path": "mods/server_only.jar",
+                    "hashes": { "sha512": "deadbeef" },
+                    "env": { "client": "unsupported", "server": "required" },
+                    "downloads": ["https://example.invalid/server_only.jar"],
+                    "fileSize": 10
+                }
+            ]
+        })";
+
+        auto parsed_idx = parse_mrpack_index(idx_json);
+        REQUIRE(parsed_idx.ok());
+        REQUIRE(parsed_idx.value().name == "Test Pack");
+        REQUIRE(parsed_idx.value().dependencies.at("minecraft") == "1.20.1");
+        REQUIRE(parsed_idx.value().files.size() == 2);
+
+        const std::filesystem::path tmp_root =
+            std::filesystem::temp_directory_path() / "mmep_test_mrpack_install";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_root, ec);
+        std::filesystem::create_directories(tmp_root / "install" / "mods", ec);
+
+        // Pre-populate cached mod file so install_mrpack_archive validates SHA-512 offline
+        {
+            std::ofstream f(tmp_root / "install" / "mods" / "cached_mod.jar", std::ios::binary);
+            f.write(reinterpret_cast<const char*>(cached_jar_bytes.data()),
+                    static_cast<std::streamsize>(cached_jar_bytes.size()));
+        }
+
+        auto zip_bytes = mmep::io::create_zip_in_memory({
+            {"modrinth.index.json", std::vector<std::uint8_t>(idx_json.begin(), idx_json.end())},
+            {"overrides/config/demo.txt", std::vector<std::uint8_t>{'b', 'a', 's', 'e'}},
+            {"client-overrides/config/demo.txt", std::vector<std::uint8_t>{'c', 'l', 'i', 'e', 'n', 't'}},
+            {"overrides/mods/local_override.jar", std::vector<std::uint8_t>{'P', 'K', 3, 4}},
+            {"overrides/resourcepacks/custom_rp.zip", std::vector<std::uint8_t>{'P', 'K', 3, 4}},
+            {"server-overrides/server.properties", std::vector<std::uint8_t>{'x'}},
+        });
+        REQUIRE(zip_bytes.ok());
+
+        const std::filesystem::path mrpack_file = tmp_root / "test_pack.mrpack";
+        {
+            std::ofstream f(mrpack_file, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(zip_bytes.value().data()),
+                    static_cast<std::streamsize>(zip_bytes.value().size()));
+        }
+
+        auto inst = install_mrpack_archive(mrpack_file, tmp_root / "install");
+        REQUIRE(inst.ok());
+        REQUIRE(inst.value().skipped_server_only == 1);
+        REQUIRE(inst.value().cached_files.size() == 1);
+        REQUIRE(inst.value().downloaded_files.empty());
+        REQUIRE(inst.value().mod_jars.size() == 2);
+        REQUIRE(inst.value().resource_packs.size() == 1);
+        REQUIRE_FALSE(std::filesystem::exists(tmp_root / "install" / "server.properties"));
+
+        // Verify client-overrides/ won over overrides/
+        auto demo_bytes = mmep::io::read_file_bytes(tmp_root / "install" / "config" / "demo.txt");
+        REQUIRE(demo_bytes.ok());
+        REQUIRE(std::string(demo_bytes.value().begin(), demo_bytes.value().end()) == "client");
+
+        std::filesystem::remove_all(tmp_root, ec);
     }
 }

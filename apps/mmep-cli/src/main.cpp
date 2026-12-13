@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_export.hpp"
+#include "cmd_modrinth.hpp"
 #include "cmd_versions.hpp"
 #include "mmep/assets/instance_scanner.hpp"
 #include "mmep/io/hash.hpp"
@@ -34,7 +35,10 @@ void print_usage() {
         << "  mmep-cli scan-instances [path-to-instance-dir]\n"
         << "  mmep-cli export <world_dir> --out <file.obj|glb|schem> --min X Y Z --max X Y Z [options]\n"
         << "  mmep-cli versions [--search <q>] [--snapshots] [--all] [--limit N]\n"
-        << "  mmep-cli install-version <id> [--data-dir <dir>]\n";
+        << "  mmep-cli install-version <id> [--data-dir <dir>]\n"
+        << "  mmep-cli modrinth-search <query> [--type mod|resourcepack|modpack] [--mc <ver>] [--loader <loader>] [--limit N]\n"
+        << "  mmep-cli modrinth-download <slug-or-id> [--out-dir <dir>] [--mc <ver>] [--loader <loader>]\n"
+        << "  mmep-cli install-mrpack <file.mrpack> [--out-dir <dir>]\n";
 }
 
 int cmd_inspect_jar(const std::filesystem::path& path) {
@@ -274,6 +278,15 @@ int main(int argc, char** argv) {
     }
     if (cmd == "install-version") {
         return mmep::cli::cmd_install_version(argc, argv);
+    }
+    if (cmd == "modrinth-search") {
+        return mmep::cli::cmd_modrinth_search(argc, argv);
+    }
+    if (cmd == "modrinth-download") {
+        return mmep::cli::cmd_modrinth_download(argc, argv);
+    }
+    if (cmd == "install-mrpack") {
+        return mmep::cli::cmd_install_mrpack(argc, argv);
     }
     if (cmd == "export") {
         return mmep::cli::cmd_export(argc, argv);

@@ -15,6 +15,7 @@
 #include "mmep/export/schem_exporter.hpp"
 #include "mmep/mesher/mesh_data.hpp"
 #include "mmep/mesher/world_mesher.hpp"
+#include "mmep/net/modrinth_client.hpp"
 #include "mmep/render/camera.hpp"
 #include "mmep/render/texture_atlas.hpp"
 #include "mmep/render/voxel_raycast.hpp"
@@ -117,6 +118,7 @@ enum class DialogAction {
     LoadProfileJson,
     ExportOutputFile,
     ExportIndevPng,
+    ImportMrpackFile,
 };
 
 enum class HdScreenshotCameraMode {
@@ -184,6 +186,41 @@ struct Map2DJobState {
     std::string completion_message;
 
     std::optional<mmep::render::Map2DImage> ready_map;
+};
+
+struct ModrinthBrowserState {
+    // Поля фильтров (UI-поток)
+    std::string query;
+    mmep::net::ModrinthProjectType project_type = mmep::net::ModrinthProjectType::Mod;
+    std::string game_version;
+    int loader_idx = 0; // 0=Любой, 1=fabric, 2=forge, 3=neoforge, 4=quilt
+    mmep::net::ModrinthSortIndex sort = mmep::net::ModrinthSortIndex::Relevance;
+    bool focus_tab_requested = false;
+
+    // Результаты поиска и версий (UI-поток)
+    std::vector<mmep::net::ModrinthProjectHit> hits;
+    std::uint32_t total_hits = 0;
+    int selected_hit_idx = -1;
+    std::string versions_project_id;
+    std::vector<mmep::net::ModrinthVersion> versions;
+    int selected_version_idx = 0;
+
+    // Синхронизация фонового сетевого потока
+    mutable std::mutex mutex;
+    bool running = false;
+    bool worker_finished = false;
+    std::string stage;
+    std::uint64_t progress_now = 0;
+    std::uint64_t progress_total = 0;
+
+    bool has_completion_notice = false;
+    StatusSeverity completion_severity = StatusSeverity::Info;
+    std::string completion_message;
+
+    std::optional<mmep::net::ModrinthSearchResult> ready_search;
+    std::optional<std::pair<std::string, std::vector<mmep::net::ModrinthVersion>>> ready_versions;
+    std::vector<std::filesystem::path> ready_mount_mods;
+    std::vector<std::filesystem::path> ready_mount_resource_packs;
 };
 
 struct Map2DViewState {
@@ -334,9 +371,10 @@ public:
     std::deque<StatusEntry> status_log;
     static constexpr std::size_t kMaxLogEntries = 128;
 
-    // Фоновый экспорт / мешинг и фоновая генерация 2D-карты
+    // Фоновый экспорт / мешинг, 2D-карта и Modrinth API v2
     BackgroundJobState job;
     Map2DJobState map_job;
+    ModrinthBrowserState modrinth;
 
     // Управление логом
     void log_status(StatusSeverity severity, std::string message);
@@ -404,6 +442,12 @@ public:
     [[nodiscard]] std::optional<mmep::render::Map2DImage> take_ready_map_2d();
     void set_active_map_2d_metadata(const mmep::render::Map2DImage& img);
     void start_export_job(const std::filesystem::path& output_path);
+    [[nodiscard]] bool is_modrinth_job_running() const;
+    [[nodiscard]] std::filesystem::path modrinth_cache_dir() const;
+    void start_modrinth_search();
+    void start_modrinth_fetch_versions(int hit_index);
+    void start_modrinth_download_and_mount(int version_index);
+    void start_mrpack_install_and_mount(const std::filesystem::path& mrpack_path);
     void poll_background_job();
 
 private:
@@ -413,6 +457,7 @@ private:
     void join_worker_if_needed();
     void join_map_worker_if_needed();
     void cancel_and_join_map_worker();
+    void join_modrinth_worker_if_needed();
 
     std::unique_ptr<mmep::assets::ModelResolver> editor_models_;
     std::unique_ptr<mmep::assets::TextureRegistry> editor_textures_;
@@ -420,6 +465,7 @@ private:
 
     std::thread worker_thread_;
     std::thread map_worker_thread_;
+    std::thread modrinth_worker_thread_;
 };
 
 } // namespace mmep::desktop
