@@ -133,29 +133,24 @@ float wrap_uv_unit(float coord) noexcept {
     return std::clamp(wrapped, 0.0f, 1.0f);
 }
 
-} // namespace
-
-io::Result<PackedVoxelScene> pack_mesh_for_gpu(
-    const mesher::MeshResult& mesh,
+io::Result<PackedTextureAtlas> build_texture_atlas_for_ids(
+    const std::vector<std::string>& texture_ids,
     assets::TextureRegistry& textures,
     int gutter_px) {
     const int safe_gutter = std::clamp(gutter_px, 0, 4);
-    PackedVoxelScene scene{};
-    scene.origin = mesh.origin;
-
     const std::vector<std::uint8_t> fallback_checker = make_fallback_checkerboard_16x16();
     std::vector<std::shared_ptr<const assets::DecodedTexture>> loaded_refs;
-    loaded_refs.reserve(mesh.texture_ids.size());
+    loaded_refs.reserve(texture_ids.size());
 
     std::vector<TileSource> tiles;
-    tiles.reserve(std::max<std::size_t>(1, mesh.texture_ids.size()));
+    tiles.reserve(std::max<std::size_t>(1, texture_ids.size()));
 
-    if (mesh.texture_ids.empty()) {
+    if (texture_ids.empty()) {
         // Всегда держим валидную 16x16 текстуру даже для пустой сцены
         tiles.push_back(TileSource{0, 16, 16, fallback_checker.data()});
     } else {
-        for (std::size_t i = 0; i < mesh.texture_ids.size(); ++i) {
-            auto tex_res = textures.load_texture(mesh.texture_ids[i]);
+        for (std::size_t i = 0; i < texture_ids.size(); ++i) {
+            auto tex_res = textures.load_texture(texture_ids[i]);
             if (tex_res && tex_res.value() != nullptr &&
                 tex_res.value()->frame_width > 0 &&
                 tex_res.value()->frame_height > 0 &&
@@ -213,13 +208,14 @@ io::Result<PackedVoxelScene> pack_mesh_for_gpu(
         return io::make_error("Texture atlas exceeded 8192x8192 limit while packing GPU viewport textures");
     }
 
-    scene.atlas.width = best_w;
-    scene.atlas.height = best_h;
-    scene.atlas.texture_count = mesh.texture_ids.size();
-    scene.atlas.rgba.assign(
+    PackedTextureAtlas atlas{};
+    atlas.width = best_w;
+    atlas.height = best_h;
+    atlas.texture_count = texture_ids.size();
+    atlas.rgba.assign(
         static_cast<std::size_t>(best_w) * static_cast<std::size_t>(best_h) * 4ULL,
         0);
-    scene.atlas.rects.resize(std::max<std::size_t>(1, mesh.texture_ids.size()));
+    atlas.rects.resize(std::max<std::size_t>(1, texture_ids.size()));
 
     const float inv_w = 1.0f / static_cast<float>(best_w);
     const float inv_h = 1.0f / static_cast<float>(best_h);
@@ -227,17 +223,30 @@ io::Result<PackedVoxelScene> pack_mesh_for_gpu(
     for (std::size_t i = 0; i < tiles.size(); ++i) {
         const auto& src = tiles[i];
         const auto& dst = best_placements[i];
-        blit_tile_with_gutter(scene.atlas.rgba, best_w, best_h, src, dst, safe_gutter);
+        blit_tile_with_gutter(atlas.rgba, best_w, best_h, src, dst, safe_gutter);
 
-        scene.atlas.rects[src.original_index] = AtlasUvRect{
+        const AtlasUvRect uv_rect{
             static_cast<float>(dst.x) * inv_w,
             static_cast<float>(dst.y) * inv_h,
             static_cast<float>(dst.width) * inv_w,
             static_cast<float>(dst.height) * inv_h,
         };
+        atlas.rects[src.original_index] = uv_rect;
+        if (src.original_index < texture_ids.size()) {
+            atlas.uv_by_id.emplace(texture_ids[src.original_index], uv_rect);
+        }
     }
 
-    // Предварительный резерв буферов по 3 бакетам прозрачности
+    return atlas;
+}
+
+void remap_batches_into_buckets(
+    const mesher::MeshResult& mesh,
+    const std::vector<AtlasUvRect>& local_rects,
+    GpuBucketMesh& out_opaque,
+    GpuBucketMesh& out_cutout,
+    GpuBucketMesh& out_translucent,
+    std::size_t& out_total_triangles) {
     std::size_t v_counts[3] = {0, 0, 0};
     std::size_t i_counts[3] = {0, 0, 0};
     for (const auto& batch : mesh.batches) {
@@ -247,28 +256,30 @@ io::Result<PackedVoxelScene> pack_mesh_for_gpu(
             i_counts[b] += batch.indices.size();
         }
     }
-    scene.opaque.vertices.reserve(v_counts[0]);
-    scene.opaque.indices.reserve(i_counts[0]);
-    scene.cutout.vertices.reserve(v_counts[1]);
-    scene.cutout.indices.reserve(i_counts[1]);
-    scene.translucent.vertices.reserve(v_counts[2]);
-    scene.translucent.indices.reserve(i_counts[2]);
+    out_opaque.vertices.reserve(v_counts[0]);
+    out_opaque.indices.reserve(i_counts[0]);
+    out_cutout.vertices.reserve(v_counts[1]);
+    out_cutout.indices.reserve(i_counts[1]);
+    out_translucent.vertices.reserve(v_counts[2]);
+    out_translucent.indices.reserve(i_counts[2]);
 
+    const AtlasUvRect fallback_rect{};
     for (const auto& batch : mesh.batches) {
         if (batch.vertices.empty() || batch.indices.empty()) {
             continue;
         }
 
-        GpuBucketMesh* target = &scene.opaque;
+        GpuBucketMesh* target = &out_opaque;
         if (batch.bucket == assets::AlphaClass::Cutout) {
-            target = &scene.cutout;
+            target = &out_cutout;
         } else if (batch.bucket == assets::AlphaClass::Translucent) {
-            target = &scene.translucent;
+            target = &out_translucent;
         }
 
-        const std::size_t tex_idx =
-            (batch.texture_index < scene.atlas.rects.size()) ? batch.texture_index : 0;
-        const AtlasUvRect& rect = scene.atlas.rects[tex_idx];
+        const AtlasUvRect& rect =
+            (batch.texture_index < local_rects.size())
+                ? local_rects[batch.texture_index]
+                : (local_rects.empty() ? fallback_rect : local_rects[0]);
         const std::uint32_t base_vertex = static_cast<std::uint32_t>(target->vertices.size());
 
         for (const auto& v : batch.vertices) {
@@ -293,12 +304,119 @@ io::Result<PackedVoxelScene> pack_mesh_for_gpu(
         }
     }
 
-    scene.total_triangles =
-        (scene.opaque.indices.size() +
-         scene.cutout.indices.size() +
-         scene.translucent.indices.size()) / 3;
+    out_total_triangles =
+        (out_opaque.indices.size() +
+         out_cutout.indices.size() +
+         out_translucent.indices.size()) / 3;
+}
+
+} // namespace
+
+io::Result<PackedVoxelScene> pack_mesh_for_gpu(
+    const mesher::MeshResult& mesh,
+    assets::TextureRegistry& textures,
+    int gutter_px) {
+    auto atlas_res = build_texture_atlas_for_ids(mesh.texture_ids, textures, gutter_px);
+    if (!atlas_res) {
+        return atlas_res.error();
+    }
+
+    PackedVoxelScene scene{};
+    scene.origin = mesh.origin;
+    scene.atlas = std::move(atlas_res.value());
+    remap_batches_into_buckets(
+        mesh,
+        scene.atlas.rects,
+        scene.opaque,
+        scene.cutout,
+        scene.translucent,
+        scene.total_triangles);
+    return scene;
+}
+
+io::Result<PackedChunkedScene> pack_chunk_meshes_for_gpu(
+    world::BlockPos bounds_min,
+    world::BlockPos bounds_max,
+    const std::vector<std::pair<world::ChunkPos, mesher::MeshResult>>& chunk_meshes,
+    assets::TextureRegistry& textures,
+    int gutter_px) {
+    // 1. Собираем уникальный список всех texture_id по всем чанкам
+    std::vector<std::string> unique_ids;
+    std::unordered_map<std::string, std::size_t> seen;
+    for (const auto& [cpos, mesh] : chunk_meshes) {
+        (void)cpos;
+        for (const auto& tid : mesh.texture_ids) {
+            if (seen.emplace(tid, unique_ids.size()).second) {
+                unique_ids.push_back(tid);
+            }
+        }
+    }
+
+    auto atlas_res = build_texture_atlas_for_ids(unique_ids, textures, gutter_px);
+    if (!atlas_res) {
+        return atlas_res.error();
+    }
+
+    PackedChunkedScene scene{};
+    scene.bounds_min = bounds_min;
+    scene.bounds_max = bounds_max;
+    scene.atlas = std::move(atlas_res.value());
+    scene.chunks.reserve(chunk_meshes.size());
+
+    for (const auto& [cpos, mesh] : chunk_meshes) {
+        PackedChunkMesh chunk_out{};
+        chunk_out.chunk_pos = cpos;
+        chunk_out.origin = mesh.origin;
+
+        std::vector<AtlasUvRect> local_rects;
+        local_rects.reserve(mesh.texture_ids.size());
+        for (const auto& tid : mesh.texture_ids) {
+            if (auto it = scene.atlas.uv_by_id.find(tid); it != scene.atlas.uv_by_id.end()) {
+                local_rects.push_back(it->second);
+            } else {
+                local_rects.push_back(scene.atlas.rects.empty() ? AtlasUvRect{} : scene.atlas.rects[0]);
+            }
+        }
+
+        remap_batches_into_buckets(
+            mesh,
+            local_rects,
+            chunk_out.opaque,
+            chunk_out.cutout,
+            chunk_out.translucent,
+            chunk_out.total_triangles);
+        scene.total_triangles += chunk_out.total_triangles;
+        scene.chunks.push_back(std::move(chunk_out));
+    }
 
     return scene;
+}
+
+std::optional<PackedChunkMesh> remap_chunk_mesh_with_atlas(
+    world::ChunkPos chunk_pos,
+    const mesher::MeshResult& mesh,
+    const std::unordered_map<std::string, AtlasUvRect>& uv_by_id) {
+    std::vector<AtlasUvRect> local_rects;
+    local_rects.reserve(mesh.texture_ids.size());
+    for (const auto& tid : mesh.texture_ids) {
+        auto it = uv_by_id.find(tid);
+        if (it == uv_by_id.end()) {
+            return std::nullopt; // Новая текстура — требуется пересборка атласа
+        }
+        local_rects.push_back(it->second);
+    }
+
+    PackedChunkMesh chunk_out{};
+    chunk_out.chunk_pos = chunk_pos;
+    chunk_out.origin = mesh.origin;
+    remap_batches_into_buckets(
+        mesh,
+        local_rects,
+        chunk_out.opaque,
+        chunk_out.cutout,
+        chunk_out.translucent,
+        chunk_out.total_triangles);
+    return chunk_out;
 }
 
 } // namespace mmep::render

@@ -15,8 +15,27 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <vector>
 
 namespace mmep::render {
+
+enum class GhostPreviewKind : std::uint8_t {
+    None        = 0,
+    BlockBox    = 1, // Одиночный блок (постановка/удаление)
+    CubeBrush   = 2, // Кубическая кисть (центр + радиус)
+    SphereBrush = 3, // Сферическая кисть / Сглаживание / Биом (3 ортогональных круга)
+};
+
+struct GhostPreviewParams {
+    GhostPreviewKind kind = GhostPreviewKind::None;
+    world::BlockPos center{0, 0, 0};
+    int radius = 0;
+    bool has_hit_face = false;
+    world::BlockPos hit_block{0, 0, 0};
+    glm::ivec3 hit_normal{0, 1, 0};
+    std::array<float, 4> color = {0.36f, 0.86f, 0.68f, 0.95f};
+};
 
 struct RenderFrameParams {
     const Camera* camera = nullptr;
@@ -29,6 +48,8 @@ struct RenderFrameParams {
     bool show_cursor_box = true;
     bool enable_fog = true;
 
+    GhostPreviewParams ghost_preview{};
+
     std::array<float, 4> clear_color = {0.098f, 0.110f, 0.133f, 1.0f}; // Студийный графит
     std::array<float, 4> accent_color = {0.851f, 0.510f, 0.169f, 1.0f};
 };
@@ -39,6 +60,7 @@ struct UploadedSceneStats {
     int atlas_width = 0;
     int atlas_height = 0;
     std::size_t texture_count = 0;
+    std::size_t chunk_count = 0;
     std::size_t opaque_triangles = 0;
     std::size_t cutout_triangles = 0;
     std::size_t translucent_triangles = 0;
@@ -68,6 +90,10 @@ public:
 
     // Загружает упакованную сцену (атлас + 3 бакета) в VRAM.
     [[nodiscard]] io::Result<bool> upload_scene(const PackedVoxelScene& scene);
+    // Загружает почанковую сцену (общий атлас + отдельные GPU-буферы по чанкам).
+    [[nodiscard]] io::Result<bool> upload_chunked_scene(const PackedChunkedScene& scene);
+    // Инкрементально обновляет GPU-буферы только указанных измененных чанков без пересборки атласа.
+    [[nodiscard]] io::Result<bool> update_chunks(const std::vector<PackedChunkMesh>& updated_chunks);
     void clear_scene();
 
     // Загружает 2D-карту мира (RGBA8_UNORM) в отдельный GPU-слот для вывода в ImGui (NEAREST).
@@ -87,6 +113,13 @@ private:
         SDL_GPUBuffer* vertex_buffer = nullptr;
         SDL_GPUBuffer* index_buffer = nullptr;
         std::uint32_t index_count = 0;
+    };
+
+    struct ChunkGpuBuckets {
+        world::BlockPos origin{0, 0, 0};
+        GpuBucketBuffers opaque{};
+        GpuBucketBuffers cutout{};
+        GpuBucketBuffers translucent{};
     };
 
     struct LineVertex {
@@ -112,6 +145,8 @@ private:
     };
 
     void release_bucket(GpuBucketBuffers& bucket);
+    void release_chunk_buckets(ChunkGpuBuckets& chunk);
+    void recompute_scene_triangle_stats() noexcept;
     void release_targets();
     [[nodiscard]] bool upload_bucket(
         SDL_GPUCommandBuffer* cmd,
@@ -125,6 +160,16 @@ private:
         std::vector<LineVertex>& out,
         const glm::vec3& lo,
         const glm::vec3& hi,
+        std::array<std::uint8_t, 4> rgba);
+    static void append_hit_face_quad(
+        std::vector<LineVertex>& out,
+        const glm::vec3& block_lo,
+        const glm::ivec3& normal,
+        std::array<std::uint8_t, 4> rgba);
+    static void append_sphere_circles(
+        std::vector<LineVertex>& out,
+        const glm::vec3& center,
+        float radius,
         std::array<std::uint8_t, 4> rgba);
 
     SDL_GPUDevice* device_ = nullptr;
@@ -145,9 +190,7 @@ private:
     std::uint32_t target_h_ = 0;
 
     SDL_GPUTexture* atlas_texture_ = nullptr;
-    GpuBucketBuffers bucket_opaque_{};
-    GpuBucketBuffers bucket_cutout_{};
-    GpuBucketBuffers bucket_translucent_{};
+    std::map<world::ChunkPos, ChunkGpuBuckets> chunk_buckets_;
     UploadedSceneStats scene_stats_{};
 
     SDL_GPUTexture* map_2d_texture_ = nullptr;

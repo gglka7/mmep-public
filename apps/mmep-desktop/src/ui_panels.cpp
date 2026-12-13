@@ -269,7 +269,57 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
 
     ImGui::SliderFloat("Скорость камеры", &state.camera_speed, 2.0f, 128.0f, "%.1f бл/с");
     ImGui::SliderInt("Радиус кисти", &state.brush_radius, 1, 32);
-    ImGui::Checkbox("Маска: заменять только воздух", &state.mask_only_air);
+    if (state.editor_tool == EditorTool::BrushSmooth) {
+        ImGui::SliderInt("Итерации сглаживания", &state.smooth_iterations, 1, 4);
+    }
+
+    if (ImGui::Checkbox("Маска: только воздух", &state.mask_only_air) && state.mask_only_air) {
+        state.mask_only_non_air = false;
+    }
+    if (ImGui::Checkbox("Маска: только блоки (не воздух)", &state.mask_only_non_air) &&
+        state.mask_only_non_air) {
+        state.mask_only_air = false;
+    }
+    ImGui::Checkbox("Маска: ограничить выделением", &state.mask_clip_to_selection);
+    ImGui::Checkbox("Маска: только блок From ID", &state.mask_use_target_block);
+
+    if (state.editor_tool == EditorTool::BrushBiome) {
+        ImGui::Spacing();
+        ImGui::SeparatorText("Кисть биома");
+        ImGui::SetNextItemWidth(-1.0f);
+        input_text_string("##ActiveBiomeId", state.active_biome_id);
+
+        static constexpr const char* kCommonBiomes[] = {
+            "minecraft:plains",
+            "minecraft:forest",
+            "minecraft:birch_forest",
+            "minecraft:taiga",
+            "minecraft:cherry_grove",
+            "minecraft:desert",
+            "minecraft:savanna",
+            "minecraft:jungle",
+            "minecraft:swamp",
+            "minecraft:snowy_plains",
+            "minecraft:badlands",
+            "minecraft:ocean",
+            "minecraft:nether_wastes",
+            "minecraft:the_end",
+        };
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::BeginCombo("##CommonBiomesCombo", state.active_biome_id.c_str())) {
+            for (const char* b : kCommonBiomes) {
+                const bool sel = (state.active_biome_id == b);
+                if (ImGui::Selectable(b, sel)) {
+                    state.active_biome_id = b;
+                }
+                if (sel) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::Checkbox("Биом на всю высоту столбца", &state.biome_full_column);
+    }
 
     ImGui::Spacing();
     ImGui::SeparatorText("Область выделения");

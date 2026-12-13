@@ -10,6 +10,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mmep::render {
@@ -43,9 +47,10 @@ struct PackedTextureAtlas {
     std::size_t texture_count = 0;
     std::vector<std::uint8_t> rgba; // width * height * 4 (RGBA8_UNORM)
     std::vector<AtlasUvRect> rects; // 1-to-1 с MeshResult::texture_ids
+    std::unordered_map<std::string, AtlasUvRect> uv_by_id;
 };
 
-// Готовая CPU-сцена для заливки в SDL_GPU (максимум 3 draw call на всю геометрию мира).
+// Готовая CPU-сцена для заливки в SDL_GPU (единый меш).
 struct PackedVoxelScene {
     world::BlockPos origin{0, 0, 0};
     PackedTextureAtlas atlas;
@@ -55,11 +60,45 @@ struct PackedVoxelScene {
     std::size_t total_triangles = 0;
 };
 
+// Упакованный меш одного чанка для инкрементального обновления на GPU.
+struct PackedChunkMesh {
+    world::ChunkPos chunk_pos{0, 0};
+    world::BlockPos origin{0, 0, 0};
+    GpuBucketMesh opaque;
+    GpuBucketMesh cutout;
+    GpuBucketMesh translucent;
+    std::size_t total_triangles = 0;
+};
+
+// Почанковая CPU-сцена с общим текстурным атласом для быстрого инкрементального редактирования.
+struct PackedChunkedScene {
+    world::BlockPos bounds_min{0, 0, 0};
+    world::BlockPos bounds_max{0, 0, 0};
+    PackedTextureAtlas atlas;
+    std::vector<PackedChunkMesh> chunks;
+    std::size_t total_triangles = 0;
+};
+
 // Пакует MeshResult и его текстуры в единый pow2 RGBA8 атлас (с extruded gutter)
 // и перемапливает UV всех 3 бакетов (Opaque / Cutout / Translucent).
 [[nodiscard]] io::Result<PackedVoxelScene> pack_mesh_for_gpu(
     const mesher::MeshResult& mesh,
     assets::TextureRegistry& textures,
     int gutter_px = 1);
+
+// Пакует набор чанковых MeshResult в единый общий атлас и почанковые GPU-бакеты.
+[[nodiscard]] io::Result<PackedChunkedScene> pack_chunk_meshes_for_gpu(
+    world::BlockPos bounds_min,
+    world::BlockPos bounds_max,
+    const std::vector<std::pair<world::ChunkPos, mesher::MeshResult>>& chunk_meshes,
+    assets::TextureRegistry& textures,
+    int gutter_px = 1);
+
+// Быстрый перемаппинг UV одного чанка с использованием уже загруженного на GPU атласа.
+// Возвращает std::nullopt, если в чанке появилась новая текстура, которой нет в uv_by_id.
+[[nodiscard]] std::optional<PackedChunkMesh> remap_chunk_mesh_with_atlas(
+    world::ChunkPos chunk_pos,
+    const mesher::MeshResult& mesh,
+    const std::unordered_map<std::string, AtlasUvRect>& uv_by_id);
 
 } // namespace mmep::render

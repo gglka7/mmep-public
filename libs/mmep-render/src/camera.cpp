@@ -42,16 +42,27 @@ void Camera::set_mode(CameraMode new_mode) noexcept {
     }
 
     const bool was_persp = (mode_ == CameraMode::Perspective);
+    auto sync_iso_target_from_eye = [&]() {
+        const glm::dvec3 fwd = forward();
+        const glm::dvec3 to_existing = iso_target_ - eye_;
+        const double existing_dist = glm::length(to_existing);
+        // Если камера по-прежнему смотрит на текущий iso_target_ (например после focus_box), сохраняем его точно
+        if (existing_dist > 0.5 && existing_dist < 1024.0 &&
+            glm::dot(to_existing / existing_dist, fwd) > 0.995) {
+            return;
+        }
+        iso_target_ = eye_ + fwd * std::clamp(ortho_height_ * 0.75, 4.0, 128.0);
+    };
+
     if (new_mode == CameraMode::IsometricOrtho) {
         if (was_persp) {
-            // Сохраняем текущую область обзора перед камерой и переходим на изометрический угол
-            iso_target_ = eye_ + forward() * std::clamp(ortho_height_ * 0.75, 12.0, 128.0);
+            sync_iso_target_from_eye();
         }
         mode_ = CameraMode::IsometricOrtho;
         snap_to_indev_isometric();
     } else if (new_mode == CameraMode::TopDownOrtho) {
         if (was_persp) {
-            iso_target_ = eye_ + forward() * std::clamp(ortho_height_ * 0.75, 12.0, 128.0);
+            sync_iso_target_from_eye();
         }
         mode_ = CameraMode::TopDownOrtho;
     } else {

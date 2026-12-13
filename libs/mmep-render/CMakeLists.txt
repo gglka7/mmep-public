@@ -3,13 +3,15 @@
 
 find_package(glm CONFIG REQUIRED)
 
-# 1. GPU-API-независимая математика камеры, упаковка текстурного атласа и 2D-карта мира (тестируется headless в Catch2)
+# 1. GPU-API-независимая математика камеры, упаковка текстурного атласа, DDA-рейкаст и 2D-карта мира (тестируется headless в Catch2)
 add_library(mmep-render-math STATIC
     include/mmep/render/camera.hpp
     include/mmep/render/texture_atlas.hpp
+    include/mmep/render/voxel_raycast.hpp
     include/mmep/render/world_map_2d.hpp
     src/camera.cpp
     src/texture_atlas.cpp
+    src/voxel_raycast.cpp
     src/world_map_2d.cpp
 )
 add_library(mmep::render-math ALIAS mmep-render-math)
