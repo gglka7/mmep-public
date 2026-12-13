@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#pragma once
+
+#include "mmep/io/result.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <string_view>
+
+namespace mmep::net {
+
+using ProgressCallback = std::function<void(std::uint64_t downloaded_bytes, std::uint64_t total_bytes)>;
+
+struct HttpOptions {
+    std::string user_agent = "MMEP/0.0.1 (Minecraft World Editor & Exporter)";
+    long timeout_seconds = 120;
+    long connect_timeout_seconds = 15;
+};
+
+[[nodiscard]] io::Result<std::string> http_get_string(
+    std::string_view url,
+    const HttpOptions& options = {});
+
+// Downloads a file atomically via <target>.mmep.tmp -> rename.
+[[nodiscard]] io::Result<std::uint64_t> http_download_file(
+    std::string_view url,
+    const std::filesystem::path& target_path,
+    const ProgressCallback& on_progress = {},
+    const HttpOptions& options = {});
+
+} // namespace mmep::net

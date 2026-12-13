@@ -8,6 +8,8 @@ MMEP uses the following open-source libraries:
 - **nlohmann/json** — MIT License (https://github.com/nlohmann/json)
 - **spdlog** — MIT License (https://github.com/gabime/spdlog)
 - **stb** (`stb_image`, `stb_image_write`) — MIT / Public Domain (https://github.com/nothings/stb)
+- **libcurl** — curl License (MIT-like, https://curl.se/)
+- **OpenSSL 3** (Linux TLS backend via vcpkg) — Apache License 2.0 (https://www.openssl.org/)
 - **Catch2** (tests only) — Boost Software License 1.0 (https://github.com/catchorg/Catch2)
 
 Full copyright notices and license texts are preserved with the respective dependencies.

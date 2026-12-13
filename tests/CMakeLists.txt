@@ -15,6 +15,7 @@ add_executable(mmep-tests
     test_textures_biomes.cpp
     test_mesher.cpp
     test_export.cpp
+    test_net.cpp
 )
 
 target_include_directories(mmep-tests
@@ -31,6 +32,7 @@ target_link_libraries(mmep-tests
         mmep::assets
         mmep::mesher
         mmep::export
+        mmep::net
         nlohmann_json::nlohmann_json
         Catch2::Catch2WithMain
 )
