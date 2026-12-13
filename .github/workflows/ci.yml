@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 name: CI
 
 on:
@@ -6,34 +7,80 @@ on:
   pull_request:
     branches: [main, dev]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-linux:
     runs-on: ubuntu-latest
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-archives
     steps:
       - uses: actions/checkout@v4
+
       - name: Install build tools
-        run: >
-          sudo apt-get update && sudo apt-get install -y
-          ninja-build pkg-config glslang-tools
-          libx11-dev libxext-dev libxrandr-dev libxcursor-dev
-          libxi-dev libxfixes-dev libxkbcommon-dev
-          libwayland-dev wayland-protocols libvulkan-dev
+        run: |
+          sudo apt-get update && sudo apt-get install -y \
+            ninja-build pkg-config glslang-tools \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols libvulkan-dev
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-linux-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-linux-
+
+      - name: Prepare vcpkg cache directory
+        run: mkdir -p "${VCPKG_DEFAULT_BINARY_CACHE}"
+
       - name: Configure
         run: cmake --preset linux-debug
+
       - name: Build
         run: cmake --build --preset linux-debug
+
       - name: Test
         run: ctest --preset linux-debug
 
   build-windows:
     runs-on: windows-latest
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-archives
     steps:
       - uses: actions/checkout@v4
+
       - name: Setup MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-windows-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-windows-
+
+      - name: Prepare vcpkg cache and verify shader compiler
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
+          $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue
+          if (-not $dxc) {
+            Write-Error "Windows SDK dxc.exe not found on PATH after msvc-dev-cmd"
+            exit 1
+          }
+          Write-Host "Found dxc.exe: $($dxc.Source)"
+
       - name: Configure
         run: cmake --preset windows-debug
+
       - name: Build
         run: cmake --build --preset windows-debug
+
       - name: Test
         run: ctest --preset windows-debug

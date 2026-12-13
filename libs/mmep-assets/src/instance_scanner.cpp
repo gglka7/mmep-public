@@ -17,11 +17,24 @@ namespace mmep::assets {
 namespace {
 
 std::optional<std::filesystem::path> get_env_path(const char* var_name) {
+#ifdef _MSC_VER
+    char* buf = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&buf, &len, var_name) == 0 && buf != nullptr) {
+        std::string val(buf);
+        std::free(buf);
+        if (!val.empty()) {
+            return io::path_from_utf8(val);
+        }
+    }
+    return std::nullopt;
+#else
     const char* val = std::getenv(var_name);
     if (val == nullptr || val[0] == '\0') {
         return std::nullopt;
     }
-    return std::filesystem::path(val);
+    return io::path_from_utf8(val);
+#endif
 }
 
 std::optional<std::string> read_text_file(const std::filesystem::path& path) {

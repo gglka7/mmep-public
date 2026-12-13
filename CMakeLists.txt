@@ -28,6 +28,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 add_library(mmep-warnings INTERFACE)
 if(MSVC)
     target_compile_options(mmep-warnings INTERFACE /W4 /permissive- /utf-8)
+    target_compile_definitions(mmep-warnings INTERFACE
+        NOMINMAX
+        WIN32_LEAN_AND_MEAN
+        _CRT_SECURE_NO_WARNINGS
+    )
 else()
     target_compile_options(mmep-warnings INTERFACE -Wall -Wextra -Wpedantic)
 endif()
