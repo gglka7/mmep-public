@@ -1514,7 +1514,11 @@ void VoxelRenderer::render_into_targets(
                         params.clear_color[1],
                         params.clear_color[2],
                         fog_enabled);
-                    fu.fog_params = glm::vec4(160.0f, 520.0f, force_opaque, 0.0f);
+                    fu.fog_params = glm::vec4(
+                        params.fog_start,
+                        std::max(params.fog_start + 32.0f, params.fog_end),
+                        force_opaque,
+                        0.0f);
                     SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof(fu));
                     bound_pipe = true;
                 }

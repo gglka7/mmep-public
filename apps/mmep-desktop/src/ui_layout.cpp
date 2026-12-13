@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 #include <memory>
 #include <string>
 
@@ -47,6 +48,32 @@ ImVec4 severity_color(const UiColors& colors, StatusSeverity sev) noexcept {
         case StatusSeverity::Error:   return colors.status_err;
     }
     return colors.text_muted;
+}
+
+std::string format_recovery_timestamp(std::int64_t unix_sec) {
+    const std::time_t tt = static_cast<std::time_t>(unix_sec);
+    std::tm tm_val{};
+#ifdef _WIN32
+    if (localtime_s(&tm_val, &tt) != 0) {
+        return "неизвестно";
+    }
+#else
+    if (localtime_r(&tt, &tm_val) == nullptr) {
+        return "неизвестно";
+    }
+#endif
+    char buf[48];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "%04d-%02d-%02d %02d:%02d:%02d",
+        tm_val.tm_year + 1900,
+        tm_val.tm_mon + 1,
+        tm_val.tm_mday,
+        tm_val.tm_hour,
+        tm_val.tm_min,
+        tm_val.tm_sec);
+    return buf;
 }
 
 void open_log_folder_in_os(AppState& state) {
@@ -332,15 +359,27 @@ void draw_bottom_status_bar(
             : 0.0;
         const double rss_mb = static_cast<double>(state.cached_rss_bytes) / (1024.0 * 1024.0);
 
-        char right_buf[160];
-        std::snprintf(
-            right_buf,
-            sizeof(right_buf),
-            "3D:%zu ч. | VRAM:%.0f МиБ | Кэш:%.0f МиБ | RAM:%.0f МиБ",
-            st.chunk_count,
-            vram_mb,
-            cache_mb,
-            rss_mb);
+        char right_buf[220];
+        if (!state.last_autosave_label.empty()) {
+            std::snprintf(
+                right_buf,
+                sizeof(right_buf),
+                "Автосохр:%s | 3D:%zu ч. | VRAM:%.0f МиБ | Кэш:%.0f МиБ | RAM:%.0f МиБ",
+                state.last_autosave_label.c_str(),
+                st.chunk_count,
+                vram_mb,
+                cache_mb,
+                rss_mb);
+        } else {
+            std::snprintf(
+                right_buf,
+                sizeof(right_buf),
+                "3D:%zu ч. | VRAM:%.0f МиБ | Кэш:%.0f МиБ | RAM:%.0f МиБ",
+                st.chunk_count,
+                vram_mb,
+                cache_mb,
+                rss_mb);
+        }
 
         const ImGuiStyle& style = ImGui::GetStyle();
         if (state.fonts.mono != nullptr) {
@@ -597,6 +636,47 @@ bool draw_desktop_ui(
             if (ImGui::MenuItem("Сохранить изменения мира", "Ctrl+S", false, can_save)) {
                 state.show_save_confirm_modal = true;
             }
+            if (ImGui::BeginMenu("Автосохранение")) {
+                ImGui::MenuItem("Включить автосохранение", nullptr, &state.autosave_enabled);
+                ImGui::Separator();
+                ImGui::TextDisabled("Интервал:");
+                if (ImGui::MenuItem("Каждую 1 минуту", nullptr, state.autosave_interval_sec == 60)) {
+                    state.autosave_interval_sec = 60;
+                }
+                if (ImGui::MenuItem("Каждые 2 минуты (рек.)", nullptr, state.autosave_interval_sec == 120)) {
+                    state.autosave_interval_sec = 120;
+                }
+                if (ImGui::MenuItem("Каждые 5 минут", nullptr, state.autosave_interval_sec == 300)) {
+                    state.autosave_interval_sec = 300;
+                }
+                if (ImGui::MenuItem("Каждые 10 минут", nullptr, state.autosave_interval_sec == 600)) {
+                    state.autosave_interval_sec = 600;
+                }
+                ImGui::Separator();
+                ImGui::TextDisabled("Режим записи:");
+                if (ImGui::MenuItem(
+                        "Изолированный снимок (безопасно)",
+                        nullptr,
+                        !state.autosave_write_directly_to_world)) {
+                    state.autosave_write_directly_to_world = false;
+                }
+                if (ImGui::MenuItem(
+                        "Прямо в файлы мира (.mmep.bak)",
+                        nullptr,
+                        state.autosave_write_directly_to_world)) {
+                    state.autosave_write_directly_to_world = true;
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Сделать авто-снимок сейчас", nullptr, false, can_save)) {
+                    state.run_manual_autosave_now();
+                }
+                if (state.pending_autosave_recovery.has_value()) {
+                    if (ImGui::MenuItem("Восстановить найденный снимок...")) {
+                        state.show_autosave_restore_modal = true;
+                    }
+                }
+                ImGui::EndMenu();
+            }
             if (ImGui::MenuItem("Закрыть мир", nullptr, false, state.session != nullptr && !busy)) {
                 state.close_world();
             }
@@ -809,6 +889,53 @@ bool draw_desktop_ui(
         }
         ImGui::SameLine();
         if (ImGui::Button("Отмена", ImVec2(100.0f, 0.0f))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    // 6b. Модальное окно восстановления несохранённых правок из автосохранения
+    if (state.show_autosave_restore_modal && state.pending_autosave_recovery.has_value()) {
+        ImGui::OpenPopup("Восстановление автосохранения");
+        state.show_autosave_restore_modal = false;
+    }
+    if (ImGui::BeginPopupModal(
+            "Восстановление автосохранения",
+            nullptr,
+            ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (state.pending_autosave_recovery.has_value()) {
+            const auto& info = *state.pending_autosave_recovery;
+            const std::string ts = format_recovery_timestamp(info.saved_at_unix);
+            ImGui::TextColored(colors.status_warn, "Обнаружены несохранённые правки после предыдущего сеанса!");
+            ImGui::Spacing();
+            ImGui::Text("Измерение : %s", info.dimension_id.c_str());
+            ImGui::Text("Время     : %s", ts.c_str());
+            ImGui::Text("Чанков    : %zu", info.chunks.size());
+            ImGui::Spacing();
+            ImGui::TextDisabled("Восстановление загрузит правки в память редактора (оригинальные .mca");
+            ImGui::TextDisabled("не будут изменены, пока вы сами не нажмёте «Сохранить» / Ctrl+S).");
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.07f, 0.08f, 1.0f));
+            if (ImGui::Button("Восстановить правки", ImVec2(175.0f, 0.0f))) {
+                state.restore_pending_autosave();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::PopStyleColor(3);
+            ImGui::SameLine();
+            if (ImGui::Button("Удалить снимок", ImVec2(130.0f, 0.0f))) {
+                state.discard_pending_autosave();
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Позже", ImVec2(80.0f, 0.0f))) {
+                ImGui::CloseCurrentPopup();
+            }
+        } else {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();

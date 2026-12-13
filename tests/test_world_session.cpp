@@ -293,3 +293,60 @@ TEST_CASE("3D BrushOps support Cube, Sphere, Smooth, Biome, Masks, and COW Undo/
     REQUIRE(ws.get_biome(BlockPos{6, 62, 6}).value() == desert);
     REQUIRE(ws.get_biome(BlockPos{12, 62, 12}).value() != desert);
 }
+
+TEST_CASE("Crash-recovery autosave snapshot writes and restores dirty chunks without touching .mca", "[world][autosave]") {
+    using namespace mmep::world;
+    TempWorldGuard tmp("autosave");
+
+    const auto region_dir = tmp.dir / "region";
+    const auto snap_dir = tmp.dir / "autosave_snap";
+    std::filesystem::create_directories(region_dir);
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed_chunks;
+    seed_chunks[{0, 0}] = make_test_chunk_payload(0, 0, 4189, kChunkCompZlib, false);
+    REQUIRE(write_region_chunks_atomic(region_dir / "r.0.0.mca", RegionPos{0, 0}, seed_chunks).ok());
+
+    {
+        auto ws_res = WorldSession::open(tmp.dir, "minecraft:overworld", WorldSessionOptions{});
+        REQUIRE(ws_res.ok());
+        auto& ws = *ws_res.value();
+
+        const auto emerald = ws.block_interner().intern_simple("minecraft:emerald_block");
+        REQUIRE(ws.set_block(BlockPos{4, 65, 4}, emerald).ok());
+        REQUIRE(ws.dirty_chunk_count() == 1);
+
+        // Save crash-recovery snapshot (does NOT write to r.0.0.mca and keeps chunk dirty)
+        auto snap_res = ws.write_autosave_snapshot(snap_dir);
+        REQUIRE(snap_res.ok());
+        REQUIRE(snap_res.value() == 1);
+        REQUIRE(ws.dirty_chunk_count() == 1);
+        // Simulate abrupt crash: drop WorldSession without calling save_dirty_chunks()!
+    }
+
+    // Reopen fresh session: original .mca must still have air at (4,65,4)
+    auto ws2_res = WorldSession::open(tmp.dir, "minecraft:overworld", WorldSessionOptions{});
+    REQUIRE(ws2_res.ok());
+    auto& ws2 = *ws2_res.value();
+    REQUIRE(ws2.get_block(BlockPos{4, 65, 4}).value() == kAirStateId);
+
+    // Inspect autosave snapshot
+    auto info_res = inspect_autosave_snapshot(snap_dir);
+    REQUIRE(info_res.ok());
+    REQUIRE(info_res.value().has_value());
+    REQUIRE(info_res.value()->dimension_id == "minecraft:overworld");
+    REQUIRE(info_res.value()->chunks.size() == 1);
+    REQUIRE(info_res.value()->chunks[0] == ChunkPos{0, 0});
+
+    // Restore snapshot -> emerald_block is back and marked dirty for normal save!
+    auto rest_res = ws2.restore_autosave_snapshot(snap_dir);
+    REQUIRE(rest_res.ok());
+    REQUIRE(rest_res.value() == 1);
+    REQUIRE(ws2.dirty_chunk_count() == 1);
+    const auto blk = ws2.get_block(BlockPos{4, 65, 4}).value();
+    REQUIRE(ws2.block_interner().get(blk).id == "minecraft:emerald_block");
+
+    clear_autosave_snapshot(snap_dir);
+    auto after_clear = inspect_autosave_snapshot(snap_dir);
+    REQUIRE(after_clear.ok());
+    REQUIRE_FALSE(after_clear.value().has_value());
+}

@@ -2,10 +2,13 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/world/world_session.hpp"
+#include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/region_file.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <fstream>
 #include <set>
 #include <utility>
 
@@ -784,6 +787,237 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks() {
 
     evict_lru_if_needed();
     return stats;
+}
+
+namespace {
+
+io::Result<bool> write_file_atomic_bytes(
+    const std::filesystem::path& target,
+    std::span<const std::uint8_t> bytes) {
+    std::error_code ec;
+    if (target.has_parent_path()) {
+        std::filesystem::create_directories(target.parent_path(), ec);
+        if (ec) {
+            return io::make_error("Failed creating autosave directory: " + ec.message());
+        }
+    }
+    auto tmp = target;
+    tmp += ".mmep.tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return io::make_error("Cannot open temporary autosave file: " + io::path_to_utf8(tmp));
+        }
+        if (!bytes.empty()) {
+            out.write(
+                reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+        }
+        out.flush();
+        if (!out) {
+            out.close();
+            std::filesystem::remove(tmp, ec);
+            return io::make_error("Failed writing autosave file: " + io::path_to_utf8(target));
+        }
+    }
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return io::make_error("Failed finalizing autosave file: " + ec.message());
+    }
+    return true;
+}
+
+std::filesystem::path autosave_chunk_file(
+    const std::filesystem::path& snapshot_dir,
+    ChunkPos cpos) {
+    return snapshot_dir / "chunks" /
+           ("c." + std::to_string(cpos.x) + "." + std::to_string(cpos.z) + ".nbt");
+}
+
+} // namespace
+
+io::Result<std::optional<AutosaveSnapshotInfo>> inspect_autosave_snapshot(
+    const std::filesystem::path& snapshot_dir) {
+    const std::filesystem::path manifest_path = snapshot_dir / "manifest.nbt";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(manifest_path, ec) || ec) {
+        return std::optional<AutosaveSnapshotInfo>{std::nullopt};
+    }
+
+    auto parsed = nbt::read_nbt_file(manifest_path);
+    if (!parsed) {
+        return parsed.error();
+    }
+    const auto* root = parsed.value().tag.as_compound();
+    if (root == nullptr) {
+        return io::make_error("Autosave manifest root is not a compound tag");
+    }
+
+    AutosaveSnapshotInfo info{};
+    if (const auto* s = root->get_string("dimension_id")) {
+        info.dimension_id = *s;
+    }
+    if (const auto v = root->get_long("saved_at_unix")) {
+        info.saved_at_unix = *v;
+    }
+
+    const nbt::IntArray* xs = nullptr;
+    const nbt::IntArray* zs = nullptr;
+    if (const auto* x_tag = root->get("chunk_x")) {
+        xs = x_tag->as_int_array();
+    }
+    if (const auto* z_tag = root->get("chunk_z")) {
+        zs = z_tag->as_int_array();
+    }
+    if (xs != nullptr && zs != nullptr && xs->size() == zs->size()) {
+        info.chunks.reserve(xs->size());
+        for (std::size_t i = 0; i < xs->size(); ++i) {
+            info.chunks.push_back(ChunkPos{(*xs)[i], (*zs)[i]});
+        }
+    }
+
+    if (info.chunks.empty()) {
+        return std::optional<AutosaveSnapshotInfo>{std::nullopt};
+    }
+    return std::optional<AutosaveSnapshotInfo>{std::move(info)};
+}
+
+void clear_autosave_snapshot(const std::filesystem::path& snapshot_dir) noexcept {
+    std::error_code ec;
+    std::filesystem::remove_all(snapshot_dir, ec);
+}
+
+io::Result<std::size_t> WorldSession::write_autosave_snapshot(
+    const std::filesystem::path& snapshot_dir) {
+    if (options_.read_only) {
+        return io::make_error("Cannot write autosave snapshot in read-only mode");
+    }
+    if (active_tx_.has_value()) {
+        return io::make_error("Cannot write autosave snapshot while a transaction is active");
+    }
+
+    std::vector<ChunkPos> dirty_list;
+    for (const auto& [cpos, entry] : chunks_) {
+        if (entry.chunk && entry.chunk->dirty) {
+            dirty_list.push_back(cpos);
+        }
+    }
+    if (dirty_list.empty()) {
+        clear_autosave_snapshot(snapshot_dir);
+        return std::size_t{0};
+    }
+
+    nbt::WriteOptions w_opts{};
+    w_opts.compression = nbt::CompressionKind::Zlib;
+    w_opts.compression_level = 3; // Быстрое сжатие для незаметного автосохранения
+
+    std::vector<std::int32_t> xs;
+    std::vector<std::int32_t> zs;
+    xs.reserve(dirty_list.size());
+    zs.reserve(dirty_list.size());
+
+    for (const ChunkPos cpos : dirty_list) {
+        const ChunkData& chunk = *chunks_.at(cpos).chunk;
+        auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
+        if (!nbt_res) {
+            return nbt_res.error();
+        }
+        auto wire = nbt::serialize_nbt(nbt_res.value(), w_opts);
+        if (!wire) {
+            return wire.error();
+        }
+        auto wr = write_file_atomic_bytes(autosave_chunk_file(snapshot_dir, cpos), wire.value());
+        if (!wr) {
+            return wr.error();
+        }
+        xs.push_back(cpos.x);
+        zs.push_back(cpos.z);
+    }
+
+    const std::int64_t now_unix = std::chrono::duration_cast<std::chrono::seconds>(
+                                      std::chrono::system_clock::now().time_since_epoch())
+                                      .count();
+
+    nbt::NbtCompound manifest_compound;
+    manifest_compound.set("format_version", nbt::NbtTag(std::int32_t{1}));
+    manifest_compound.set("dimension_id", nbt::NbtTag(dimension_.id));
+    manifest_compound.set("saved_at_unix", nbt::NbtTag(now_unix));
+    manifest_compound.set("chunk_x", nbt::NbtTag(std::move(xs)));
+    manifest_compound.set("chunk_z", nbt::NbtTag(std::move(zs)));
+
+    nbt::NamedTag manifest_root{"MMEPAutosave", nbt::NbtTag(std::move(manifest_compound))};
+    auto m_wire = nbt::serialize_nbt(manifest_root, w_opts);
+    if (!m_wire) {
+        return m_wire.error();
+    }
+    auto m_wr = write_file_atomic_bytes(snapshot_dir / "manifest.nbt", m_wire.value());
+    if (!m_wr) {
+        return m_wr.error();
+    }
+
+    return dirty_list.size();
+}
+
+io::Result<std::size_t> WorldSession::restore_autosave_snapshot(
+    const std::filesystem::path& snapshot_dir) {
+    if (options_.read_only) {
+        return io::make_error("Cannot restore autosave snapshot into read-only session");
+    }
+    if (active_tx_.has_value()) {
+        return io::make_error("Cannot restore autosave snapshot while a transaction is active");
+    }
+
+    auto info_res = inspect_autosave_snapshot(snapshot_dir);
+    if (!info_res) {
+        return info_res.error();
+    }
+    if (!info_res.value().has_value()) {
+        return std::size_t{0};
+    }
+    const auto& info = *info_res.value();
+    if (!info.dimension_id.empty() && info.dimension_id != dimension_.id) {
+        return io::make_error(
+            "Autosave dimension mismatch: snapshot is for '" + info.dimension_id +
+            "', active dimension is '" + dimension_.id + "'");
+    }
+
+    std::size_t restored = 0;
+    for (const ChunkPos cpos : info.chunks) {
+        const auto cpath = autosave_chunk_file(snapshot_dir, cpos);
+        auto parsed = nbt::read_nbt_file(cpath);
+        if (!parsed) {
+            return io::make_error("Failed reading autosave chunk: " + parsed.error().message);
+        }
+        auto decoded = decode_chunk_nbt(parsed.value(), block_interner_, biome_interner_);
+        if (!decoded) {
+            return io::make_error("Failed decoding autosave chunk: " + decoded.error().message);
+        }
+
+        auto chunk_ptr = std::make_unique<ChunkData>(std::move(decoded.value()));
+        chunk_ptr->pos = cpos;
+        chunk_ptr->dirty = true;
+
+        if (auto it = chunks_.find(cpos); it != chunks_.end()) {
+            it->second.chunk = std::move(chunk_ptr);
+            touch_lru(cpos);
+            update_cached_bytes(it->second);
+        } else {
+            lru_order_.push_front(cpos);
+            CacheEntry entry;
+            entry.chunk = std::move(chunk_ptr);
+            entry.lru_it = lru_order_.begin();
+            entry.tracked_bytes = 0;
+            auto [ins_it, inserted] = chunks_.emplace(cpos, std::move(entry));
+            (void)inserted;
+            update_cached_bytes(ins_it->second);
+        }
+        ++restored;
+    }
+
+    undo_stack_.clear();
+    redo_stack_.clear();
+    return restored;
 }
 
 } // namespace mmep::world

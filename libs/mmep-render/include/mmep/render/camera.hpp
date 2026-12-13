@@ -53,6 +53,8 @@ public:
     void set_fov_y_deg(float deg) noexcept;
     void set_ortho_height(double blocks_tall) noexcept;
     void set_top_down_yaw_deg(double deg) noexcept;
+    void set_position(const glm::dvec3& world_eye) noexcept { eye_ = world_eye; }
+    void translate_world(const glm::dvec3& delta) noexcept;
 
     [[nodiscard]] glm::dvec3 forward() const noexcept;
     [[nodiscard]] glm::dvec3 right() const noexcept;
@@ -93,7 +95,7 @@ private:
     // Центр обзора и масштаб для ортографических режимов (IsometricOrtho / TopDownOrtho)
     glm::dvec3 iso_target_{0.0, 72.0, 0.0};
     double ortho_height_ = 48.0; // Видимая высота области в блоках
-    double ortho_half_depth_ = 2048.0;
+    double ortho_half_depth_ = 4096.0;
 
     // Углы Эйлера (градусы): yaw вокруг +Y, pitch [-89..+89]
     double yaw_deg_ = -135.0;
