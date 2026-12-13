@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 MMEP Contributors
 
+#include "mmep/assets/instance_scanner.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/jar_classifier.hpp"
 #include "mmep/nbt/nbt_io.hpp"
@@ -27,7 +28,8 @@ void print_usage() {
         << "  mmep-cli inspect-jar <path-to-jar-or-zip>\n"
         << "  mmep-cli inspect-nbt <path-to-dat-schem-litematic> [max_depth]\n"
         << "  mmep-cli inspect-mca <path-to-region.mca> [local_cx local_cz]\n"
-        << "  mmep-cli inspect-world <path-to-world-dir>\n";
+        << "  mmep-cli inspect-world <path-to-world-dir>\n"
+        << "  mmep-cli scan-instances [path-to-instance-dir]\n";
 }
 
 int cmd_inspect_jar(const std::filesystem::path& path) {
@@ -209,6 +211,40 @@ int cmd_inspect_world(const std::filesystem::path& world_dir) {
     return 0;
 }
 
+
+nlohmann::json instance_to_json(const mmep::assets::DiscoveredInstance& inst) {
+    nlohmann::json j = {
+        {"launcher", mmep::assets::launcher_kind_name(inst.launcher)},
+        {"name", inst.name},
+        {"mods_count", inst.mods.size()},
+        {"resource_packs_count", inst.resource_packs.size()},
+        {"worlds_count", inst.worlds.size()}
+    };
+    if (inst.minecraft_version) j["minecraft_version"] = *inst.minecraft_version;
+    if (inst.mod_loader)        j["mod_loader"] = *inst.mod_loader;
+    j["has_vanilla_jar"] = inst.vanilla_client_jar.has_value();
+    return j;
+}
+
+int cmd_scan_instances(int argc, char** argv) {
+    if (argc >= 3) {
+        auto res = mmep::assets::scan_instance_directory(argv[2]);
+        if (!res) {
+            spdlog::error("scan-instances failed: {}", res.error().message);
+            return 1;
+        }
+        std::cout << instance_to_json(res.value()).dump(2) << '\n';
+        return 0;
+    }
+    const auto found = mmep::assets::discover_local_instances();
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& inst : found) {
+        arr.push_back(instance_to_json(inst));
+    }
+    std::cout << arr.dump(2) << '\n';
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -227,6 +263,9 @@ int main(int argc, char** argv) {
     const std::string_view cmd = argv[1];
     if (cmd == "inspect-jar" && argc >= 3) {
         return cmd_inspect_jar(argv[2]);
+    }
+    if (cmd == "scan-instances") {
+        return cmd_scan_instances(argc, argv);
     }
     if (cmd == "inspect-world" && argc >= 3) {
         return cmd_inspect_world(argv[2]);

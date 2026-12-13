@@ -23,6 +23,12 @@ io::Result<BlockState> decode_palette_entry(const nbt::NbtTag& entry, PaletteSch
     const auto* comp = entry.as_compound();
     if (!comp) return io::make_error("Block palette entry must be Compound or String");
 
+    if (const auto* wrapped_id = comp->get_string("")) {
+        st.id = *wrapped_id;
+        st.compact_string_form = true;
+        schema = PaletteSchema::ModernIdProperties;
+        return st;
+    }
     if (const auto* modern_id = comp->get_string("id")) {
         st.id = *modern_id;
         schema = PaletteSchema::ModernIdProperties;
@@ -49,7 +55,9 @@ nbt::NbtTag encode_palette_entry(const BlockState& st, PaletteSchema schema) {
     if (st.raw_palette_nbt.has_value()) {
         if (schema == PaletteSchema::ModernIdProperties) {
             if (st.raw_palette_nbt->as_string()) return *st.raw_palette_nbt;
-            if (const auto* c = st.raw_palette_nbt->as_compound(); c && c->contains("id")) return *st.raw_palette_nbt;
+            if (const auto* c = st.raw_palette_nbt->as_compound(); c && (c->contains("id") || c->contains(""))) {
+                return *st.raw_palette_nbt;
+            }
         } else {
             if (const auto* c = st.raw_palette_nbt->as_compound(); c && c->contains("Name")) return *st.raw_palette_nbt;
         }
@@ -299,7 +307,7 @@ io::Result<nbt::NamedTag> encode_chunk_nbt(
                 for (auto& e : pal_list.items) {
                     if (const auto* s = e.as_string()) {
                         nbt::NbtCompound promoted;
-                        promoted.set("id", nbt::NbtTag(*s));
+                        promoted.set("", nbt::NbtTag(*s));
                         e = nbt::NbtTag(std::move(promoted));
                     }
                 }

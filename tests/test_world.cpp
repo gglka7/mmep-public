@@ -292,3 +292,53 @@ TEST_CASE("SessionLock detects active lock and blocks concurrent writes", "[worl
     REQUIRE_FALSE(SessionLock::is_locked(tmp.path));
     REQUIRE(SessionLock::acquire(tmp.path).ok());
 }
+
+TEST_CASE("Chunk codec supports 26.3 mixed compound and empty-key wrapped palette", "[world][chunk]") {
+    using namespace mmep::world;
+
+    mmep::nbt::NbtCompound root;
+    root.set("DataVersion", mmep::nbt::NbtTag(static_cast<std::int32_t>(5023)));
+    root.set("xPos", mmep::nbt::NbtTag(static_cast<std::int32_t>(0)));
+    root.set("zPos", mmep::nbt::NbtTag(static_cast<std::int32_t>(0)));
+    root.set("yPos", mmep::nbt::NbtTag(static_cast<std::int32_t>(-4)));
+
+    mmep::nbt::NbtCompound sec;
+    sec.set("Y", mmep::nbt::NbtTag(static_cast<std::int8_t>(0)));
+
+    mmep::nbt::NbtCompound bs;
+    mmep::nbt::NbtList pal;
+    pal.element_type = mmep::nbt::TagType::Compound;
+
+    mmep::nbt::NbtCompound wrapped_stone;
+    wrapped_stone.set("", mmep::nbt::NbtTag(std::string("minecraft:stone")));
+    pal.items.push_back(mmep::nbt::NbtTag(std::move(wrapped_stone)));
+
+    mmep::nbt::NbtCompound stairs;
+    stairs.set("id", mmep::nbt::NbtTag(std::string("minecraft:oak_stairs")));
+    mmep::nbt::NbtCompound props;
+    props.set("facing", mmep::nbt::NbtTag(std::string("north")));
+    stairs.set("properties", mmep::nbt::NbtTag(std::move(props)));
+    pal.items.push_back(mmep::nbt::NbtTag(std::move(stairs)));
+
+    bs.set("palette", mmep::nbt::NbtTag(std::move(pal)));
+    std::vector<std::uint16_t> idx(4096, 0);
+    idx[0] = 1;
+    auto packed = pack_palette_indices(idx, 2, 4);
+    REQUIRE(packed.ok());
+    bs.set("data", mmep::nbt::NbtTag(std::move(packed.value())));
+    sec.set("block_states", mmep::nbt::NbtTag(std::move(bs)));
+
+    mmep::nbt::NbtList secs;
+    secs.element_type = mmep::nbt::TagType::Compound;
+    secs.items.push_back(mmep::nbt::NbtTag(std::move(sec)));
+    root.set("sections", mmep::nbt::NbtTag(std::move(secs)));
+
+    BlockStateInterner b_int;
+    BiomeInterner bm_int;
+    auto decoded = decode_chunk_nbt(
+        mmep::nbt::NamedTag{"", mmep::nbt::NbtTag(std::move(root))}, b_int, bm_int);
+    REQUIRE(decoded.ok());
+    REQUIRE(decoded.value().palette_schema == PaletteSchema::ModernIdProperties);
+    REQUIRE(b_int.get(decoded.value().get_block(0, 0, 0)).id == "minecraft:oak_stairs");
+    REQUIRE(b_int.get(decoded.value().get_block(1, 0, 0)).id == "minecraft:stone");
+}

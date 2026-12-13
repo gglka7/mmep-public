@@ -9,6 +9,8 @@ add_executable(mmep-tests
     test_nbt.cpp
     test_world.cpp
     test_world_session.cpp
+    test_assets.cpp
+    test_models.cpp
 )
 
 target_link_libraries(mmep-tests
@@ -17,6 +19,7 @@ target_link_libraries(mmep-tests
         mmep::io
         mmep::nbt
         mmep::world
+        mmep::assets
         Catch2::Catch2WithMain
 )
 
