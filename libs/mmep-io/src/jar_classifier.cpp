@@ -111,7 +111,7 @@ JarInspection classify_archive(const ZipArchive& archive) {
     info.entry_count = archive.entry_count();
     info.has_client_assets = archive.has_prefix("assets/minecraft/");
     info.has_legacy_terrain_atlas = archive.contains("terrain.png");
-    info.has_mojang_license_file = archive.contains("LICENSE");
+    info.has_mojang_license_file = archive.contains("LICENSE") || archive.contains("META-INF/LICENSE");
     info.has_pack_mcmeta = archive.contains("pack.mcmeta");
 
     parse_version_json(archive, info);
