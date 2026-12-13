@@ -9,7 +9,8 @@ project(MMEP
     LANGUAGES C CXX
 )
 
-option(MMEP_BUILD_TESTS "Build MMEP unit tests" ON)
+option(MMEP_BUILD_TESTS   "Build MMEP unit tests" ON)
+option(MMEP_BUILD_DESKTOP "Build SDL3 + Dear ImGui desktop application" ON)
 set(MMEP_LINK_JOBS "2" CACHE STRING "Max concurrent link jobs (Ninja job pool)")
 
 if(CMAKE_GENERATOR MATCHES "Ninja")
@@ -45,6 +46,10 @@ add_subdirectory(libs/mmep-mesher)
 add_subdirectory(libs/mmep-export)
 add_subdirectory(libs/mmep-net)
 add_subdirectory(apps/mmep-cli)
+
+if(MMEP_BUILD_DESKTOP)
+    add_subdirectory(apps/mmep-desktop)
+endif()
 
 if(MMEP_BUILD_TESTS)
     enable_testing()
