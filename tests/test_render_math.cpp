@@ -465,3 +465,52 @@ TEST_CASE("Amanatides & Woo 3D DDA raycast hits all 6 faces, negative coords, an
     REQUIRE(ortho_hit->face_normal == glm::ivec3(0, 1, 0));
     REQUIRE(ortho_hit->adjacent == BlockPos{target.x, target.y + 1, target.z});
 }
+
+TEST_CASE("DynamicTextureAtlas keeps UVs immutable and reports minimal dirty rows for streaming", "[render][atlas]") {
+    using namespace mmep::assets;
+    using namespace mmep::mesher;
+    using namespace mmep::render;
+
+    AssetVfs vfs;
+    TextureRegistry textures(vfs);
+    DynamicTextureAtlas atlas(256, 256, 1);
+
+    // После инициализации fallback-тайл занимает первые 18 строк
+    const auto init_dirty = atlas.take_dirty_rows();
+    REQUIRE(init_dirty.valid());
+    REQUIRE(init_dirty.y_start == 0);
+    REQUIRE(init_dirty.y_height == 18);
+    REQUIRE_FALSE(atlas.take_dirty_rows().valid());
+
+    // Создадим два мини-меша с разными отсутствующими текстурами (fallback) и проверим стабильность UV
+    MeshResult m1;
+    m1.origin = {0, 0, 0};
+    m1.texture_ids = {"minecraft:block/stone"};
+    MeshBatch b1;
+    b1.texture_index = 0;
+    b1.bucket = AlphaClass::Opaque;
+    b1.vertices = {
+        {{0, 0, 0}, {0, 1, 0}, {0, 0}, {255, 255, 255, 255}},
+        {{1, 0, 0}, {0, 1, 0}, {1, 0}, {255, 255, 255, 255}},
+        {{1, 0, 1}, {0, 1, 0}, {1, 1}, {255, 255, 255, 255}},
+    };
+    b1.indices = {0, 1, 2};
+    m1.batches.push_back(std::move(b1));
+
+    const auto c1 = atlas.pack_chunk_mesh({0, 0}, m1, textures);
+    REQUIRE(c1.total_triangles == 1);
+    REQUIRE(c1.estimated_gpu_bytes() == 3ULL * 36ULL + 3ULL * 4ULL);
+    const auto uv_stone_before = atlas.uv_by_id().at("minecraft:block/stone");
+
+    // Добавляем второй чанк с новой текстурой — UV первого чанка не должны измениться!
+    MeshResult m2 = m1;
+    m2.texture_ids = {"minecraft:block/dirt"};
+    const auto c2 = atlas.pack_chunk_mesh({1, 0}, m2, textures);
+    REQUIRE(c2.total_triangles == 1);
+    const auto uv_stone_after = atlas.uv_by_id().at("minecraft:block/stone");
+    REQUIRE(uv_stone_after.u0 == Approx(uv_stone_before.u0));
+    REQUIRE(uv_stone_after.v0 == Approx(uv_stone_before.v0));
+    REQUIRE(uv_stone_after.du == Approx(uv_stone_before.du));
+    REQUIRE(uv_stone_after.dv == Approx(uv_stone_before.dv));
+    REQUIRE(atlas.texture_count() == 2);
+}

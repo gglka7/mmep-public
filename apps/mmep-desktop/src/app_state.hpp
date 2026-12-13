@@ -34,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -156,11 +157,30 @@ struct BlockPropertyDraft {
     std::string value;
 };
 
+struct Stream3DBatch {
+    bool reset_scene = false;
+    int atlas_w = 0;
+    int atlas_h = 0;
+    mmep::world::BlockPos origin{0, 0, 0};
+    mmep::world::BlockPos bounds_min{0, 0, 0};
+    mmep::world::BlockPos bounds_max{0, 0, 0};
+    int dirty_y_start = 0;
+    int dirty_y_height = 0;
+    std::vector<std::uint8_t> atlas_rgba_slice;
+    std::size_t atlas_texture_count = 0;
+    std::vector<mmep::render::PackedChunkMesh> chunks;
+    std::vector<mmep::world::ChunkPos> evict_chunks;
+};
+
 struct BackgroundJobState {
     mutable std::mutex mutex;
     bool running = false;
     bool worker_finished = false;
+    bool is_streaming_3d = false;
+    std::atomic<bool> cancel_requested{false};
     std::string stage;
+    std::size_t progress_done = 0;
+    std::size_t progress_total = 0;
 
     bool has_mesh_stats = false;
     mmep::mesher::MeshStats last_mesh_stats;
@@ -172,6 +192,7 @@ struct BackgroundJobState {
     std::string completion_message;
 
     std::optional<mmep::render::PackedChunkedScene> ready_chunked_scene;
+    std::deque<Stream3DBatch> stream_batches;
 };
 
 struct Map2DJobState {
@@ -278,10 +299,18 @@ public:
     GpuBackendPreference gpu_pref = GpuBackendPreference::Auto;
     bool gpu_restart_hint = false;
 
-    // Модальные окна и панели
+    // Модальные окна, панели и лог-файл
     bool show_about_modal = false;
     bool show_save_confirm_modal = false;
     bool show_log_panel = false;
+    bool show_left_panel = true;
+    bool show_right_panel = true;
+    bool show_controls_help = false;
+    int left_panel_tab_request = -1;  // 0=Мир, 1=Ресурсы, 2=Modrinth
+    int right_panel_tab_request = -1; // 0=Редактор, 1=Экспорт
+    std::filesystem::path active_log_path;
+    std::uint64_t cached_rss_bytes = 0;
+    std::uint64_t safe_rss_budget_bytes = 0;
 
     // Миры и лаунчеры
     std::vector<mmep::assets::DiscoveredInstance> local_instances;
@@ -293,6 +322,8 @@ public:
     std::unique_ptr<mmep::world::WorldSession> session;
     std::optional<mmep::world::BlockPos> world_spawn;
     std::vector<mmep::world::ChunkPos> world_existing_chunks;
+    std::int32_t world_bounds_min_y = -64;
+    std::int32_t world_bounds_max_y = 319;
 
     // Стек Asset VFS (shared_ptr для безопасного фонового чтения 2D-картой)
     mmep::assets::AssetProfile asset_profile;
@@ -323,12 +354,20 @@ public:
     bool viewport_brush_dragging = false;
     std::optional<mmep::world::BlockPos> last_brush_stamp_pos;
 
-    // Загруженные границы 3D-сцены и инкрементальные обновления чанков
+    // Загруженные границы 3D-сцены, спиральный стриминг и инкрементальные обновления чанков
     bool has_loaded_3d_scene = false;
     mmep::world::BlockPos loaded_3d_min{0, 0, 0};
     mmep::world::BlockPos loaded_3d_max{0, 0, 0};
     std::unordered_map<std::string, mmep::render::AtlasUvRect> active_atlas_uvs;
     std::vector<mmep::render::PackedChunkMesh> pending_chunk_updates;
+    std::set<mmep::world::ChunkPos> loaded_3d_chunks;
+    int stream_radius_chunks = 10;
+    bool stream_auto_follow_camera = false;
+    bool stream_cull_caves_auto = true;
+    std::size_t stream_max_gpu_mb = 384;
+    mmep::world::ChunkPos last_stream_center_chunk{0, 0};
+    bool has_stream_center = false;
+    bool streaming_scene_initialized = false;
 
     // 3D-рейкаст под курсором и Ghost-превью
     std::optional<mmep::render::VoxelHit> hover_hit_3d;
@@ -431,14 +470,21 @@ public:
     // Экспорт и фоновые задачи
     void apply_export_preset(ExportPreset preset);
     [[nodiscard]] bool is_job_running() const;
+    [[nodiscard]] bool is_streaming_3d_running() const;
     [[nodiscard]] bool is_map_job_running() const;
+    void cancel_background_job();
     void start_mesh_preview_job();
     void start_viewport_mesh_job();
+    void start_viewport_mesh_around_camera(bool incremental_follow = false);
     void start_viewport_mesh_job_for_bounds(mmep::world::BlockPos lo, mmep::world::BlockPos hi);
+    void maybe_trigger_auto_camera_stream();
     void start_map_2d_job();
     [[nodiscard]] std::optional<mmep::render::PackedChunkedScene> take_ready_chunked_scene();
+    [[nodiscard]] std::optional<Stream3DBatch> take_next_stream_batch();
+    [[nodiscard]] bool has_pending_stream_batches() const;
     [[nodiscard]] std::vector<mmep::render::PackedChunkMesh> take_pending_chunk_updates();
     void set_active_3d_scene_metadata(const mmep::render::PackedChunkedScene& scene);
+    void apply_stream_batch_metadata(const Stream3DBatch& batch);
     [[nodiscard]] std::optional<mmep::render::Map2DImage> take_ready_map_2d();
     void set_active_map_2d_metadata(const mmep::render::Map2DImage& img);
     void start_export_job(const std::filesystem::path& output_path);
@@ -454,7 +500,17 @@ private:
     void rebuild_vfs_block_index();
     void reset_editor_asset_caches();
     void ensure_editor_asset_caches();
+    void ensure_streaming_atlas();
+    void start_streaming_3d_chunks(
+        std::vector<mmep::world::ChunkPos> sorted_targets,
+        std::vector<mmep::world::ChunkPos> evict_chunks,
+        mmep::world::BlockPos clip_lo,
+        mmep::world::BlockPos clip_hi,
+        bool clip_xz_to_box,
+        bool reset_scene,
+        mmep::world::ChunkPos center_chunk);
     void join_worker_if_needed();
+    void cancel_and_join_worker();
     void join_map_worker_if_needed();
     void cancel_and_join_map_worker();
     void join_modrinth_worker_if_needed();
@@ -462,6 +518,7 @@ private:
     std::unique_ptr<mmep::assets::ModelResolver> editor_models_;
     std::unique_ptr<mmep::assets::TextureRegistry> editor_textures_;
     std::unique_ptr<mmep::assets::BiomeColorRegistry> editor_biomes_;
+    std::unique_ptr<mmep::render::DynamicTextureAtlas> streaming_atlas_;
 
     std::thread worker_thread_;
     std::thread map_worker_thread_;
