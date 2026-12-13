@@ -167,7 +167,8 @@ TEST_CASE("Exporters generate valid OBJ/MTL, GLB (NEAREST + COLOR_0), and Sponge
     const auto obj_path = tmp.dir / "out" / "scene.obj";
     auto obj_stats = export_mesh_to_obj(mesh, textures, obj_path);
     REQUIRE(obj_stats.ok());
-    REQUIRE(obj_stats.value().triangles_written > 0);
+    REQUIRE(obj_stats.value().quads_written > 0);
+    REQUIRE(obj_stats.value().triangles_written == obj_stats.value().quads_written * 2);
     REQUIRE(obj_stats.value().materials_written == 4);
     REQUIRE(obj_stats.value().textures_exported == 4);
     REQUIRE(std::filesystem::exists(obj_path));
@@ -196,7 +197,10 @@ TEST_CASE("Exporters generate valid OBJ/MTL, GLB (NEAREST + COLOR_0), and Sponge
     REQUIRE(gltf["asset"]["generator"] == "MMEP");
     REQUIRE(gltf["samplers"][0]["magFilter"] == 9728); // GL_NEAREST -> Closest in Blender!
     REQUIRE(gltf["materials"].size() == 3);
-    REQUIRE(gltf["meshes"][0]["primitives"][0]["attributes"].contains("COLOR_0"));
+    // Untinted geometry omits COLOR_0 for fast Blender EEVEE shading and splits into separate nodes
+    REQUIRE(gltf["meshes"].size() == 3);
+    REQUIRE(gltf["nodes"].size() == 4); // MMEP_World + 3 child layer meshes
+    REQUIRE_FALSE(gltf["meshes"][0]["primitives"][0]["attributes"].contains("COLOR_0"));
 
     // 5. Test Sponge .schem v2 export (with vanilla_only filtering modded Yuushya block)
     const auto schem_path = tmp.dir / "out" / "scene.schem";

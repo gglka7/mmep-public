@@ -247,3 +247,71 @@ TEST_CASE("WorldMesher face-culls 2x2x2 cube, handles glass, waterlogged, and gr
         REQUIRE(found_tinted_overlay);
     }
 }
+
+TEST_CASE("WorldMesher Cave Culling strips isolated sealed underground caves", "[mesher][caves]") {
+    using namespace mmep::assets;
+    using namespace mmep::world;
+    using namespace mmep::mesher;
+
+    auto pack_zip = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/stone.png", make_solid_png(128, 128, 128, 255)},
+        {"assets/minecraft/models/block/stone.json", to_bytes(R"({
+            "elements": [{
+                "from": [0, 0, 0], "to": [16, 16, 16],
+                "faces": {
+                    "down":  { "texture": "minecraft:block/stone", "cullface": "down" },
+                    "up":    { "texture": "minecraft:block/stone", "cullface": "up" },
+                    "north": { "texture": "minecraft:block/stone", "cullface": "north" },
+                    "south": { "texture": "minecraft:block/stone", "cullface": "south" },
+                    "west":  { "texture": "minecraft:block/stone", "cullface": "west" },
+                    "east":  { "texture": "minecraft:block/stone", "cullface": "east" }
+                }
+            }]
+        })")},
+        {"assets/minecraft/blockstates/stone.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/stone"}}})")}
+    });
+    REQUIRE(pack_zip.ok());
+
+    AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"vanilla", "Vanilla", SourceLayer::VanillaBase, {}, true, 0},
+                                      pack_zip.value()).ok());
+    ModelResolver models(vfs);
+    TextureRegistry textures(vfs);
+    BiomeColorRegistry biomes(vfs);
+
+    // 5x5x5 solid stone block with a sealed 1x1x1 hollow cave at center (2,2,2) and open air layer at y=5
+    TempMeshWorld tmp("cave_cull");
+    BlockStateInterner b_int;
+    BiomeInterner bm_int;
+    ChunkData c;
+    c.pos = ChunkPos{0, 0};
+    c.data_version = 4189;
+    const auto stone = b_int.intern_simple("minecraft:stone");
+    for (int y = 0; y < 5; ++y) {
+        for (int z = 0; z < 5; ++z) {
+            for (int x = 0; x < 5; ++x) {
+                if (x == 2 && y == 2 && z == 2) continue; // Sealed hollow pocket
+                c.set_block(x, y, z, stone);
+            }
+        }
+    }
+    write_single_chunk_world(tmp.dir, c, b_int, bm_int);
+
+    WorldSessionOptions ro;
+    ro.read_only = true;
+    auto ws = WorldSession::open(tmp.dir, "minecraft:overworld", ro);
+    REQUIRE(ws.ok());
+
+    MeshOptions no_cave_cull;
+    no_cave_cull.cull_caves = false;
+    auto m_all = mesh_world_box(*ws.value(), models, textures, biomes, BlockPos{0, 0, 0}, BlockPos{4, 5, 4}, no_cave_cull);
+    REQUIRE(m_all.ok());
+
+    MeshOptions with_cave_cull;
+    with_cave_cull.cull_caves = true;
+    auto m_culled = mesh_world_box(*ws.value(), models, textures, biomes, BlockPos{0, 0, 0}, BlockPos{4, 5, 4}, with_cave_cull);
+    REQUIRE(m_culled.ok());
+
+    // Without cave culling, the 6 inner faces of the sealed pocket are emitted; with cave culling they disappear!
+    REQUIRE(m_culled.value().stats.faces_emitted < m_all.value().stats.faces_emitted);
+}

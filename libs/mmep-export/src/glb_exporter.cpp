@@ -33,7 +33,7 @@ struct PackedAtlas {
     int width = 0;
     int height = 0;
     std::vector<std::uint8_t> rgba;
-    std::vector<AtlasTile> tiles_by_tex_index; // indexed by mesh texture_index
+    std::vector<AtlasTile> tiles_by_tex_index;
 };
 
 int next_pow2(int v) noexcept {
@@ -67,6 +67,15 @@ void blit_pixel(
         (static_cast<std::size_t>(dst_y) * static_cast<std::size_t>(dst_w) +
          static_cast<std::size_t>(dst_x)) * 4;
     std::memcpy(dst.data() + off, src_px, 4);
+}
+
+bool batch_has_vertex_tint(const mesher::MeshBatch& batch) noexcept {
+    for (const auto& v : batch.vertices) {
+        if (v.color[0] != 255 || v.color[1] != 255 || v.color[2] != 255 || v.color[3] != 255) {
+            return true;
+        }
+    }
+    return false;
 }
 
 io::Result<PackedAtlas> build_texture_atlas(
@@ -129,7 +138,6 @@ io::Result<PackedAtlas> build_texture_atlas(
         return atlas;
     }
 
-    // Sort tallest-first for compact shelf packing
     std::sort(tiles.begin(), tiles.end(), [](const AtlasTile& a, const AtlasTile& b) {
         if (a.height != b.height) return a.height > b.height;
         return a.width > b.width;
@@ -170,7 +178,6 @@ io::Result<PackedAtlas> build_texture_atlas(
         static_cast<std::size_t>(atlas_w) * static_cast<std::size_t>(atlas_h) * 4, 0);
 
     for (auto& tile : tiles) {
-        // Blit tile pixels + extrude border pixels into the gutter
         for (int dy = -gutter_px; dy < tile.height + gutter_px; ++dy) {
             const int sy = std::clamp(dy, 0, tile.height - 1);
             for (int dx = -gutter_px; dx < tile.width + gutter_px; ++dx) {
@@ -186,7 +193,6 @@ io::Result<PackedAtlas> build_texture_atlas(
                     tile.rgba.data() + src_off);
             }
         }
-        // Keep metadata (coordinates & size) indexed by original texture_index
         AtlasTile meta;
         meta.texture_index = tile.texture_index;
         meta.width = tile.width;
@@ -199,12 +205,15 @@ io::Result<PackedAtlas> build_texture_atlas(
     return atlas;
 }
 
-struct MergedPrimitive {
-    assets::AlphaClass bucket = assets::AlphaClass::Opaque;
+struct SplitBucket {
+    std::string name;
+    assets::AlphaClass alpha = assets::AlphaClass::Opaque;
+    bool tinted = false;
+
     std::vector<float> positions;
     std::vector<float> normals;
     std::vector<float> uvs;
-    std::vector<std::uint8_t> colors;
+    std::vector<std::uint8_t> colors; // Only populated when tinted == true
     std::vector<std::uint32_t> indices;
     std::array<float, 3> pos_min = {
         std::numeric_limits<float>::max(),
@@ -257,11 +266,15 @@ io::Result<GlbExportStats> export_mesh_to_glb(
     }
     const PackedAtlas& atlas = atlas_res.value();
 
-    // Merge batches into 3 buckets (Opaque / Cutout / Translucent) with remapped atlas UVs
-    std::array<MergedPrimitive, 3> buckets;
-    buckets[0].bucket = assets::AlphaClass::Opaque;
-    buckets[1].bucket = assets::AlphaClass::Cutout;
-    buckets[2].bucket = assets::AlphaClass::Translucent;
+    // 6 clean buckets: separating Opaque / Cutout / Translucent into independent glTF nodes
+    // and omitting COLOR_0 on untinted geometry eliminates EEVEE alpha-sort & vertex-color overhead!
+    std::array<SplitBucket, 6> buckets;
+    buckets[0] = SplitBucket{"MMEP_Opaque",             assets::AlphaClass::Opaque,      false};
+    buckets[1] = SplitBucket{"MMEP_Opaque_Tinted",      assets::AlphaClass::Opaque,      true};
+    buckets[2] = SplitBucket{"MMEP_Cutout",             assets::AlphaClass::Cutout,      false};
+    buckets[3] = SplitBucket{"MMEP_Cutout_Tinted",      assets::AlphaClass::Cutout,      true};
+    buckets[4] = SplitBucket{"MMEP_Translucent",        assets::AlphaClass::Translucent, false};
+    buckets[5] = SplitBucket{"MMEP_Translucent_Tinted", assets::AlphaClass::Translucent, true};
 
     const float inv_aw = 1.0f / static_cast<float>(atlas.width);
     const float inv_ah = 1.0f / static_cast<float>(atlas.height);
@@ -271,7 +284,9 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         if (batch.vertices.empty() || batch.indices.empty()) {
             continue;
         }
-        auto& dst = buckets[static_cast<std::size_t>(batch.bucket)];
+        const bool is_tinted = batch_has_vertex_tint(batch);
+        const std::size_t slot = static_cast<std::size_t>(batch.bucket) * 2 + (is_tinted ? 1U : 0U);
+        auto& dst = buckets[slot];
         const auto base_v = static_cast<std::uint32_t>(dst.positions.size() / 3);
 
         const AtlasTile tile = (batch.texture_index < atlas.tiles_by_tex_index.size())
@@ -303,10 +318,12 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             dst.uvs.push_back(au);
             dst.uvs.push_back(av);
 
-            dst.colors.push_back(v.color[0]);
-            dst.colors.push_back(v.color[1]);
-            dst.colors.push_back(v.color[2]);
-            dst.colors.push_back(v.color[3]);
+            if (is_tinted) {
+                dst.colors.push_back(v.color[0]);
+                dst.colors.push_back(v.color[1]);
+                dst.colors.push_back(v.color[2]);
+                dst.colors.push_back(v.color[3]);
+            }
         }
 
         for (std::uint32_t idx : batch.indices) {
@@ -314,7 +331,6 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         }
     }
 
-    // Encode atlas PNG
     auto atlas_png_res = encode_rgba_to_png(atlas.width, atlas.height, atlas.rgba);
     if (!atlas_png_res) {
         return atlas_png_res.error();
@@ -331,7 +347,8 @@ io::Result<GlbExportStats> export_mesh_to_glb(
     nlohmann::json buffer_views = nlohmann::json::array();
     nlohmann::json accessors = nlohmann::json::array();
     nlohmann::json materials = nlohmann::json::array();
-    nlohmann::json primitives = nlohmann::json::array();
+    nlohmann::json meshes = nlohmann::json::array();
+    nlohmann::json nodes = nlohmann::json::array();
     nlohmann::json images = nlohmann::json::array();
 
     if (options.embed_textures) {
@@ -355,46 +372,18 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         });
     }
 
-    GlbExportStats stats;
-    stats.atlas_width = atlas.width;
-    stats.atlas_height = atlas.height;
-    for (const auto& t : atlas.tiles_by_tex_index) {
-        if (t.width > 0 && t.height > 0) {
-            ++stats.textures_packed;
+    // Node 0 is the parent container "MMEP_World"
+    nodes.push_back({{"name", "MMEP_World"}});
+    nlohmann::json child_node_indices = nlohmann::json::array();
+
+    // Shared material per AlphaClass (at most 3 materials total!)
+    std::array<int, 3> alpha_mat_index = {-1, -1, -1};
+    auto get_or_create_material = [&](assets::AlphaClass alpha) -> int {
+        const std::size_t idx = static_cast<std::size_t>(alpha);
+        if (alpha_mat_index[idx] >= 0) {
+            return alpha_mat_index[idx];
         }
-    }
-
-    for (const auto& prim : buckets) {
-        if (prim.indices.empty()) {
-            continue;
-        }
-        const std::size_t vcount = prim.positions.size() / 3;
-        const std::size_t icount = prim.indices.size();
-
-        const auto pos_bv = append_bin_view(bin, buffer_views, prim.positions.data(), prim.positions.size() * sizeof(float), 34962);
-        const auto nrm_bv = append_bin_view(bin, buffer_views, prim.normals.data(), prim.normals.size() * sizeof(float), 34962);
-        const auto uv_bv  = append_bin_view(bin, buffer_views, prim.uvs.data(), prim.uvs.size() * sizeof(float), 34962);
-        const auto col_bv = append_bin_view(bin, buffer_views, prim.colors.data(), prim.colors.size(), 34962);
-        const auto idx_bv = append_bin_view(bin, buffer_views, prim.indices.data(), prim.indices.size() * sizeof(std::uint32_t), 34963);
-
-        const std::size_t pos_acc = accessors.size();
-        accessors.push_back({
-            {"bufferView", pos_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC3"},
-            {"min", {prim.pos_min[0], prim.pos_min[1], prim.pos_min[2]}},
-            {"max", {prim.pos_max[0], prim.pos_max[1], prim.pos_max[2]}}
-        });
-        const std::size_t nrm_acc = accessors.size();
-        accessors.push_back({{"bufferView", nrm_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC3"}});
-        const std::size_t uv_acc = accessors.size();
-        accessors.push_back({{"bufferView", uv_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC2"}});
-        const std::size_t col_acc = accessors.size();
-        accessors.push_back({
-            {"bufferView", col_bv}, {"componentType", 5121}, {"count", vcount}, {"type", "VEC4"}, {"normalized", true}
-        });
-        const std::size_t idx_acc = accessors.size();
-        accessors.push_back({{"bufferView", idx_bv}, {"componentType", 5125}, {"count", icount}, {"type", "SCALAR"}});
-
-        const std::size_t mat_idx = materials.size();
+        const int mat_id = static_cast<int>(materials.size());
         nlohmann::json mat = {
             {"pbrMetallicRoughness", {
                 {"baseColorTexture", {{"index", 0}}},
@@ -402,11 +391,11 @@ io::Result<GlbExportStats> export_mesh_to_glb(
                 {"roughnessFactor", 1.0}
             }}
         };
-        if (prim.bucket == assets::AlphaClass::Opaque) {
+        if (alpha == assets::AlphaClass::Opaque) {
             mat["name"] = "MMEP_Opaque";
             mat["alphaMode"] = "OPAQUE";
             mat["doubleSided"] = false;
-        } else if (prim.bucket == assets::AlphaClass::Cutout) {
+        } else if (alpha == assets::AlphaClass::Cutout) {
             mat["name"] = "MMEP_Cutout";
             mat["alphaMode"] = "MASK";
             mat["alphaCutoff"] = 0.5;
@@ -417,22 +406,83 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             mat["doubleSided"] = options.double_sided_transparent;
         }
         materials.push_back(std::move(mat));
+        alpha_mat_index[idx] = mat_id;
+        return mat_id;
+    };
 
-        primitives.push_back({
-            {"attributes", {
-                {"POSITION", pos_acc},
-                {"NORMAL", nrm_acc},
-                {"TEXCOORD_0", uv_acc},
-                {"COLOR_0", col_acc}
-            }},
-            {"indices", idx_acc},
-            {"material", mat_idx}
+    GlbExportStats stats;
+    stats.atlas_width = atlas.width;
+    stats.atlas_height = atlas.height;
+    for (const auto& t : atlas.tiles_by_tex_index) {
+        if (t.width > 0 && t.height > 0) {
+            ++stats.textures_packed;
+        }
+    }
+
+    for (const auto& b : buckets) {
+        if (b.indices.empty()) {
+            continue;
+        }
+        const std::size_t vcount = b.positions.size() / 3;
+        const std::size_t icount = b.indices.size();
+
+        const auto pos_bv = append_bin_view(bin, buffer_views, b.positions.data(), b.positions.size() * sizeof(float), 34962);
+        const auto nrm_bv = append_bin_view(bin, buffer_views, b.normals.data(), b.normals.size() * sizeof(float), 34962);
+        const auto uv_bv  = append_bin_view(bin, buffer_views, b.uvs.data(), b.uvs.size() * sizeof(float), 34962);
+
+        const std::size_t pos_acc = accessors.size();
+        accessors.push_back({
+            {"bufferView", pos_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC3"},
+            {"min", {b.pos_min[0], b.pos_min[1], b.pos_min[2]}},
+            {"max", {b.pos_max[0], b.pos_max[1], b.pos_max[2]}}
         });
+        const std::size_t nrm_acc = accessors.size();
+        accessors.push_back({{"bufferView", nrm_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC3"}});
+        const std::size_t uv_acc = accessors.size();
+        accessors.push_back({{"bufferView", uv_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC2"}});
+
+        nlohmann::json attrs = {
+            {"POSITION", pos_acc},
+            {"NORMAL", nrm_acc},
+            {"TEXCOORD_0", uv_acc}
+        };
+
+        if (b.tinted && !b.colors.empty()) {
+            const auto col_bv = append_bin_view(bin, buffer_views, b.colors.data(), b.colors.size(), 34962);
+            const std::size_t col_acc = accessors.size();
+            accessors.push_back({
+                {"bufferView", col_bv}, {"componentType", 5121}, {"count", vcount}, {"type", "VEC4"}, {"normalized", true}
+            });
+            attrs["COLOR_0"] = col_acc;
+        }
+
+        const auto idx_bv = append_bin_view(bin, buffer_views, b.indices.data(), b.indices.size() * sizeof(std::uint32_t), 34963);
+        const std::size_t idx_acc = accessors.size();
+        accessors.push_back({{"bufferView", idx_bv}, {"componentType", 5125}, {"count", icount}, {"type", "SCALAR"}});
+
+        const int mat_idx = get_or_create_material(b.alpha);
+        const std::size_t mesh_idx = meshes.size();
+        meshes.push_back({
+            {"name", b.name},
+            {"primitives", nlohmann::json::array({{
+                {"attributes", std::move(attrs)},
+                {"indices", idx_acc},
+                {"material", mat_idx}
+            }})}
+        });
+
+        const std::size_t node_idx = nodes.size();
+        nodes.push_back({{"name", b.name}, {"mesh", mesh_idx}});
+        child_node_indices.push_back(node_idx);
 
         stats.vertices_written += vcount;
         stats.triangles_written += icount / 3;
-        ++stats.materials_written;
     }
+
+    if (!child_node_indices.empty()) {
+        nodes[0]["children"] = std::move(child_node_indices);
+    }
+    stats.materials_written = materials.size();
 
     pad_buffer_4(bin, 0);
 
@@ -446,14 +496,14 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             }}
         }},
         {"scene", 0},
-        {"scenes", nlohmann::json::array({{{"name", "MMEP_World"}, {"nodes", {0}}}})},
-        {"nodes", nlohmann::json::array({{{"name", "MMEP_Selection"}, {"mesh", 0}}})},
-        {"meshes", nlohmann::json::array({{{"name", "MMEP_Terrain"}, {"primitives", std::move(primitives)}}})},
+        {"scenes", nlohmann::json::array({{{"name", "MMEP_Scene"}, {"nodes", {0}}}})},
+        {"nodes", std::move(nodes)},
+        {"meshes", std::move(meshes)},
         {"materials", std::move(materials)},
         {"samplers", nlohmann::json::array({{
             {"magFilter", 9728}, // GL_NEAREST -> Closest in Blender!
             {"minFilter", 9728},
-            {"wrapS", 33071},    // GL_CLAMP_TO_EDGE
+            {"wrapS", 33071},
             {"wrapT", 33071}
         }})},
         {"images", std::move(images)},
@@ -465,7 +515,7 @@ io::Result<GlbExportStats> export_mesh_to_glb(
 
     const std::string json_str = gltf.dump();
     std::vector<std::uint8_t> json_bytes(json_str.begin(), json_str.end());
-    pad_buffer_4(json_bytes, 0x20U); // glTF spec requires space (0x20) padding for JSON chunk
+    pad_buffer_4(json_bytes, 0x20U);
 
     const std::uint64_t total_size = 12ULL + 8ULL + json_bytes.size() + 8ULL + bin.size();
     if (total_size >= 0xFFFFFFFFULL) {
@@ -474,20 +524,16 @@ io::Result<GlbExportStats> export_mesh_to_glb(
 
     std::vector<std::uint8_t> glb;
     glb.reserve(static_cast<std::size_t>(total_size));
-
-    // GLB 12-byte header
-    write_le32(glb, 0x46546C67U); // "glTF"
-    write_le32(glb, 2U);          // version 2
+    write_le32(glb, 0x46546C67U);
+    write_le32(glb, 2U);
     write_le32(glb, static_cast<std::uint32_t>(total_size));
 
-    // Chunk 0: JSON
     write_le32(glb, static_cast<std::uint32_t>(json_bytes.size()));
-    write_le32(glb, 0x4E4F534AU); // "JSON"
+    write_le32(glb, 0x4E4F534AU);
     glb.insert(glb.end(), json_bytes.begin(), json_bytes.end());
 
-    // Chunk 1: BIN
     write_le32(glb, static_cast<std::uint32_t>(bin.size()));
-    write_le32(glb, 0x004E4942U); // "BIN\0"
+    write_le32(glb, 0x004E4942U);
     glb.insert(glb.end(), bin.begin(), bin.end());
 
     std::ofstream out(glb_path, std::ios::binary | std::ios::trunc);

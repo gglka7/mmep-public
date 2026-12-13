@@ -200,15 +200,35 @@ io::Result<ObjExportStats> export_mesh_to_obj(
             obj_out << "vn " << v.normal[0] << " " << v.normal[1] << " " << v.normal[2] << "\n";
         }
 
-        for (std::size_t i = 0; i + 2 < batch.indices.size(); i += 3) {
-            const std::size_t i0 = v_base + batch.indices[i + 0];
-            const std::size_t i1 = v_base + batch.indices[i + 1];
-            const std::size_t i2 = v_base + batch.indices[i + 2];
-            obj_out << "f "
-                    << i0 << "/" << i0 << "/" << i0 << " "
-                    << i1 << "/" << i1 << "/" << i1 << " "
-                    << i2 << "/" << i2 << "/" << i2 << "\n";
-            ++stats.triangles_written;
+        std::size_t i = 0;
+        while (i + 2 < batch.indices.size()) {
+            // Reconstruct clean 4-vertex quad when two consecutive triangles share a diagonal (0,1,2 + 0,2,3)
+            if (i + 5 < batch.indices.size() &&
+                batch.indices[i + 0] == batch.indices[i + 3] &&
+                batch.indices[i + 2] == batch.indices[i + 4]) {
+                const std::size_t q0 = v_base + batch.indices[i + 0];
+                const std::size_t q1 = v_base + batch.indices[i + 1];
+                const std::size_t q2 = v_base + batch.indices[i + 2];
+                const std::size_t q3 = v_base + batch.indices[i + 5];
+                obj_out << "f "
+                        << q0 << "/" << q0 << "/" << q0 << " "
+                        << q1 << "/" << q1 << "/" << q1 << " "
+                        << q2 << "/" << q2 << "/" << q2 << " "
+                        << q3 << "/" << q3 << "/" << q3 << "\n";
+                ++stats.quads_written;
+                stats.triangles_written += 2;
+                i += 6;
+            } else {
+                const std::size_t i0 = v_base + batch.indices[i + 0];
+                const std::size_t i1 = v_base + batch.indices[i + 1];
+                const std::size_t i2 = v_base + batch.indices[i + 2];
+                obj_out << "f "
+                        << i0 << "/" << i0 << "/" << i0 << " "
+                        << i1 << "/" << i1 << "/" << i1 << " "
+                        << i2 << "/" << i2 << "/" << i2 << "\n";
+                ++stats.triangles_written;
+                i += 3;
+            }
         }
 
         v_base += batch.vertices.size();

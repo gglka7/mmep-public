@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <queue>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -458,6 +459,77 @@ io::Result<MeshResult> mesh_world_box(
         };
     };
 
+    // Optional Cave Culling: 6-neighbor BFS through non-opaque cells starting from sky/open air
+    const std::size_t box_w = static_cast<std::size_t>(x1 - x0 + 1);
+    const std::size_t box_h = static_cast<std::size_t>(y1 - y0 + 1);
+    const std::size_t box_l = static_cast<std::size_t>(z1 - z0 + 1);
+    std::vector<std::uint8_t> cave_reachable;
+    std::vector<std::uint8_t> cave_solid;
+
+    auto cell_index = [&](std::size_t lx, std::size_t ly, std::size_t lz) noexcept -> std::size_t {
+        return (ly * box_l + lz) * box_w + lx;
+    };
+
+    if (options.cull_caves) {
+        const std::size_t total_cells = box_w * box_h * box_l;
+        cave_solid.assign(total_cells, 0);
+        cave_reachable.assign(total_cells, 0);
+
+        for (std::size_t ly = 0; ly < box_h; ++ly) {
+            for (std::size_t lz = 0; lz < box_l; ++lz) {
+                for (std::size_t lx = 0; lx < box_w; ++lx) {
+                    const auto sid = get_block_fast(
+                        x0 + static_cast<std::int32_t>(lx),
+                        y0 + static_cast<std::int32_t>(ly),
+                        z0 + static_cast<std::int32_t>(lz));
+                    if (is_full_opaque_occluder(sid)) {
+                        cave_solid[cell_index(lx, ly, lz)] = 1;
+                    }
+                }
+            }
+        }
+
+        std::queue<std::array<std::size_t, 3>> q;
+        auto seed_cell = [&](std::size_t lx, std::size_t ly, std::size_t lz) {
+            const std::size_t idx = cell_index(lx, ly, lz);
+            if (!cave_solid[idx] && !cave_reachable[idx]) {
+                cave_reachable[idx] = 1;
+                q.push({lx, ly, lz});
+            }
+        };
+
+        // Seed from top sky layer first
+        for (std::size_t lz = 0; lz < box_l; ++lz) {
+            for (std::size_t lx = 0; lx < box_w; ++lx) {
+                seed_cell(lx, box_h - 1, lz);
+            }
+        }
+        // Fallback if top layer is completely solid (e.g. closed interior room selection)
+        if (q.empty()) {
+            for (std::size_t ly = 0; ly < box_h; ++ly) {
+                for (std::size_t lx = 0; lx < box_w; ++lx) {
+                    seed_cell(lx, ly, 0);
+                    seed_cell(lx, ly, box_l - 1);
+                }
+                for (std::size_t lz = 0; lz < box_l; ++lz) {
+                    seed_cell(0, ly, lz);
+                    seed_cell(box_w - 1, ly, lz);
+                }
+            }
+        }
+
+        while (!q.empty()) {
+            const auto [cx, cy, cz] = q.front();
+            q.pop();
+            if (cx > 0)         seed_cell(cx - 1, cy, cz);
+            if (cx + 1 < box_w) seed_cell(cx + 1, cy, cz);
+            if (cy > 0)         seed_cell(cx, cy - 1, cz);
+            if (cy + 1 < box_h) seed_cell(cx, cy + 1, cz);
+            if (cz > 0)         seed_cell(cx, cy, cz - 1);
+            if (cz + 1 < box_l) seed_cell(cx, cy, cz + 1);
+        }
+    }
+
     BatchCollector collector(textures, result);
 
     for (std::int32_t wy = y0; wy <= y1; ++wy) {
@@ -473,6 +545,29 @@ io::Result<MeshResult> mesh_world_box(
                     continue;
                 }
                 ++result.stats.non_air_blocks;
+
+                if (options.cull_caves) {
+                    const auto clx = static_cast<std::size_t>(wx - x0);
+                    const auto cly = static_cast<std::size_t>(wy - y0);
+                    const auto clz = static_cast<std::size_t>(wz - z0);
+                    const std::size_t cidx = cell_index(clx, cly, clz);
+                    bool visible = false;
+                    if (!cave_solid[cidx]) {
+                        visible = (cave_reachable[cidx] != 0);
+                    } else if (cly + 1 == box_h) {
+                        visible = true;
+                    } else {
+                        if (clx > 0 && cave_reachable[cell_index(clx - 1, cly, clz)])         visible = true;
+                        else if (clx + 1 < box_w && cave_reachable[cell_index(clx + 1, cly, clz)]) visible = true;
+                        else if (cly > 0 && cave_reachable[cell_index(clx, cly - 1, clz)])         visible = true;
+                        else if (cly + 1 < box_h && cave_reachable[cell_index(clx, cly + 1, clz)]) visible = true;
+                        else if (clz > 0 && cave_reachable[cell_index(clx, cly, clz - 1)])         visible = true;
+                        else if (clz + 1 < box_l && cave_reachable[cell_index(clx, cly, clz + 1)]) visible = true;
+                    }
+                    if (!visible) {
+                        continue;
+                    }
+                }
 
                 const float bx = static_cast<float>(wx - result.origin.x);
                 const float by = static_cast<float>(wy - result.origin.y);
@@ -634,9 +729,13 @@ io::Result<MeshResult> mesh_world_box(
 
                             const Vec3 normal = compute_quad_normal(corners[0], corners[1], corners[2]);
 
-                            // Micro-offset coplanar overlay faces (e.g. grass_block side overlay) to prevent Z-fighting
+                            // Micro-offset coplanar overlay faces (grass side overlay) and zero-thickness decals/posters
                             const bool is_overlay = (elem_idx > 0 && face.tintindex >= 0);
-                            const float push = is_overlay ? kOverlayEpsilon : 0.0f;
+                            const bool is_zero_thick_plane =
+                                (std::fabs(hi[0] - lo[0]) < 1e-4f) ||
+                                (std::fabs(hi[1] - lo[1]) < 1e-4f) ||
+                                (std::fabs(hi[2] - lo[2]) < 1e-4f);
+                            const float push = (is_overlay || is_zero_thick_plane) ? kOverlayEpsilon : 0.0f;
                             for (auto& p : corners) {
                                 p[0] += bx + normal[0] * push;
                                 p[1] += by + normal[1] * push;

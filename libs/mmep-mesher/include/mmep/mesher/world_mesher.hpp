@@ -14,6 +14,7 @@ namespace mmep::mesher {
 
 struct MeshOptions {
     bool face_culling = true;
+    bool cull_caves = false;       // BFS from sky/open air to strip isolated underground caves
     bool center_xz_origin = false; // If true, places local (0, 0, 0) at bottom-center of selection
     int biome_blend_radius = 2;    // 0 = sharp biome borders, 2 = 5x5 smooth biome blend
     bool include_fluids = true;    // Emit geometry for water, lava, waterlogged=true, seagrass/kelp
