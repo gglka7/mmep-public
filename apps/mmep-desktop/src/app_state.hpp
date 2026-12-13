@@ -27,6 +27,7 @@
 #include "mmep/world/world_session.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -159,6 +160,7 @@ struct BlockPropertyDraft {
 
 struct Stream3DBatch {
     bool reset_scene = false;
+    bool has_y_bounds = false;
     int atlas_w = 0;
     int atlas_h = 0;
     mmep::world::BlockPos origin{0, 0, 0};
@@ -278,6 +280,11 @@ struct ActiveMap2DMetadata {
     [[nodiscard]] std::optional<std::int32_t> surface_y_at(
         std::int32_t world_x,
         std::int32_t world_z) const noexcept;
+    [[nodiscard]] std::optional<std::pair<std::int32_t, std::int32_t>> surface_y_range_in_box(
+        std::int32_t min_x,
+        std::int32_t min_z,
+        std::int32_t max_x,
+        std::int32_t max_z) const noexcept;
 };
 
 class AppState {
@@ -302,6 +309,7 @@ public:
     // Модальные окна, панели и лог-файл
     bool show_about_modal = false;
     bool show_save_confirm_modal = false;
+    bool show_autosave_restore_modal = false;
     bool show_log_panel = false;
     bool show_left_panel = true;
     bool show_right_panel = true;
@@ -311,6 +319,15 @@ public:
     std::filesystem::path active_log_path;
     std::uint64_t cached_rss_bytes = 0;
     std::uint64_t safe_rss_budget_bytes = 0;
+
+    // Автосохранение и восстановление после сбоя
+    bool autosave_enabled = true;
+    int autosave_interval_sec = 120; // 0=Выкл, 60=1 мин, 120=2 мин, 300=5 мин, 600=10 мин
+    bool autosave_write_directly_to_world = false; // false=безопасный теневой снимок, true=прямо в .mca
+    std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
+    bool autosave_had_dirty_chunks = false;
+    std::string last_autosave_label;
+    std::optional<mmep::world::AutosaveSnapshotInfo> pending_autosave_recovery;
 
     // Миры и лаунчеры
     std::vector<mmep::assets::DiscoveredInstance> local_instances;
@@ -381,6 +398,9 @@ public:
     mmep::world::BlockPos selection_min{-16, 60, -16};
     mmep::world::BlockPos selection_max{16, 96, 16};
     float camera_speed = 16.0f;
+    bool camera_walk_physics = false;
+    glm::dvec3 camera_velocity{0.0, 0.0, 0.0};
+    bool camera_on_ground = false;
     int brush_radius = 4;
     int smooth_iterations = 1;
     bool mask_only_air = false;
@@ -466,6 +486,16 @@ public:
     void perform_undo();
     void perform_redo();
     void save_world_changes();
+    void autofit_selection_y_to_blocks();
+    [[nodiscard]] std::optional<std::int32_t> probe_surface_y_at(std::int32_t world_x, std::int32_t world_z);
+
+    // Автосохранение и восстановление после сбоя
+    [[nodiscard]] std::filesystem::path current_autosave_snapshot_dir() const;
+    void tick_autosave();
+    void run_manual_autosave_now();
+    void flush_emergency_autosave_on_exit();
+    void restore_pending_autosave();
+    void discard_pending_autosave();
 
     // Экспорт и фоновые задачи
     void apply_export_preset(ExportPreset preset);

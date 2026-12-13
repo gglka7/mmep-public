@@ -52,6 +52,19 @@ struct SaveStats {
     std::size_t backups_created = 0;
 };
 
+struct AutosaveSnapshotInfo {
+    std::string dimension_id;
+    std::int64_t saved_at_unix = 0;
+    std::vector<ChunkPos> chunks;
+};
+
+// Inspects an isolated crash-recovery autosave directory (returns std::nullopt if none exists).
+[[nodiscard]] io::Result<std::optional<AutosaveSnapshotInfo>> inspect_autosave_snapshot(
+    const std::filesystem::path& snapshot_dir);
+
+// Deletes an autosave snapshot directory safely (no-op if it doesn't exist).
+void clear_autosave_snapshot(const std::filesystem::path& snapshot_dir) noexcept;
+
 // Discovers all dimensions in a Minecraft save directory (supports both classic 1.18-1.21 and 26.1+ layouts
 // as well as modded dimensions under dimensions/<namespace>/<name>/).
 [[nodiscard]] std::vector<DimensionInfo> discover_dimensions(const std::filesystem::path& world_dir);
@@ -115,6 +128,13 @@ public:
 
     // Persists only dirty chunks atomically (creates one-time .mmep.bak per modified region if enabled)
     [[nodiscard]] io::Result<SaveStats> save_dirty_chunks();
+
+    // Crash-recovery autosave: writes/restores dirty chunks to an isolated snapshot directory
+    // WITHOUT modifying original .mca region files or clearing dirty flags.
+    [[nodiscard]] io::Result<std::size_t> write_autosave_snapshot(
+        const std::filesystem::path& snapshot_dir);
+    [[nodiscard]] io::Result<std::size_t> restore_autosave_snapshot(
+        const std::filesystem::path& snapshot_dir);
 
 private:
     struct ChunkSnapshot {
