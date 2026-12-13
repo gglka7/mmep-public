@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#include "mmep/assets/block_model.hpp"
+#include "mmep/assets/obj_loader.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <set>
+#include <utility>
+
+namespace mmep::assets {
+namespace {
+
+constexpr int kMaxParentDepth = 32;
+constexpr int kMaxTextureHops = 16;
+
+std::string normalize_resource_id(std::string_view raw) {
+    if (raw.find(':') != std::string_view::npos) {
+        return std::string(raw);
+    }
+    return "minecraft:" + std::string(raw);
+}
+
+std::string json_scalar_to_string(const nlohmann::json& j) {
+    if (j.is_string()) {
+        return j.get<std::string>();
+    }
+    if (j.is_boolean()) {
+        return j.get<bool>() ? "true" : "false";
+    }
+    if (j.is_number_integer()) {
+        return std::to_string(j.get<std::int64_t>());
+    }
+    return {};
+}
+
+std::array<float, 4> compute_default_uv(
+    const std::array<float, 3>& from,
+    const std::array<float, 3>& to,
+    Direction dir) noexcept {
+    switch (dir) {
+        case Direction::Down:  return {from[0], 16.0f - to[2], to[0], 16.0f - from[2]};
+        case Direction::Up:    return {from[0], from[2], to[0], to[2]};
+        case Direction::North: return {16.0f - to[0], 16.0f - to[1], 16.0f - from[0], 16.0f - from[1]};
+        case Direction::South: return {from[0], 16.0f - to[1], to[0], 16.0f - from[1]};
+        case Direction::West:  return {from[2], 16.0f - to[1], to[2], 16.0f - from[1]};
+        case Direction::East:  return {16.0f - to[2], 16.0f - to[1], 16.0f - from[2], 16.0f - from[1]};
+    }
+    return {0.0f, 0.0f, 16.0f, 16.0f};
+}
+
+std::string resolve_texture_ref(
+    std::string_view ref,
+    const std::unordered_map<std::string, std::string>& textures) {
+    std::string current(ref);
+    for (int hop = 0; hop < kMaxTextureHops; ++hop) {
+        if (current.empty() || current.front() != '#') {
+            return current.empty() ? std::string{} : normalize_resource_id(current);
+        }
+        const std::string key = current.substr(1);
+        auto it = textures.find(key);
+        if (it == textures.end()) {
+            return current; // Unresolved placeholder
+        }
+        current = it->second;
+    }
+    return current;
+}
+
+bool approx_eq(float a, float b) noexcept {
+    return std::fabs(a - b) <= 1e-3f;
+}
+
+bool compute_is_full_opaque_cube(const BlockModel& model) noexcept {
+    for (const auto& elem : model.elements) {
+        if (elem.rotation.has_value() && !approx_eq(elem.rotation->angle, 0.0f)) {
+            continue;
+        }
+        const bool full_bounds =
+            approx_eq(elem.from[0], 0.0f) && approx_eq(elem.from[1], 0.0f) && approx_eq(elem.from[2], 0.0f) &&
+            approx_eq(elem.to[0], 16.0f) && approx_eq(elem.to[1], 16.0f) && approx_eq(elem.to[2], 16.0f);
+        if (!full_bounds) {
+            continue;
+        }
+        bool all_faces = true;
+        for (const auto& f : elem.faces) {
+            if (!f.has_value()) {
+                all_faces = false;
+                break;
+            }
+        }
+        if (all_faces) {
+            return true;
+        }
+    }
+    return false;
+}
+
+ModelVariantRef parse_variant_ref(const nlohmann::json& j) {
+    ModelVariantRef ref;
+    if (j.contains("model") && j["model"].is_string()) {
+        ref.model_id = normalize_resource_id(j["model"].get<std::string>());
+    }
+    ref.x = j.value("x", 0);
+    ref.y = j.value("y", 0);
+    ref.uvlock = j.value("uvlock", false);
+    ref.weight = std::max(1, j.value("weight", 1));
+    return ref;
+}
+
+std::vector<ModelVariantRef> parse_variant_list(const nlohmann::json& j) {
+    std::vector<ModelVariantRef> out;
+    if (j.is_object()) {
+        out.push_back(parse_variant_ref(j));
+    } else if (j.is_array()) {
+        for (const auto& item : j) {
+            if (item.is_object()) {
+                out.push_back(parse_variant_ref(item));
+            }
+        }
+    }
+    return out;
+}
+
+std::map<std::string, std::string> parse_variant_key(std::string_view key) {
+    std::map<std::string, std::string> props;
+    if (key.empty()) {
+        return props;
+    }
+    std::size_t pos = 0;
+    while (pos < key.size()) {
+        std::size_t comma = key.find(',', pos);
+        if (comma == std::string_view::npos) {
+            comma = key.size();
+        }
+        const std::string_view pair = key.substr(pos, comma - pos);
+        pos = (comma < key.size()) ? comma + 1 : comma;
+
+        const auto eq = pair.find('=');
+        if (eq != std::string_view::npos) {
+            props.emplace(std::string(pair.substr(0, eq)), std::string(pair.substr(eq + 1)));
+        }
+    }
+    return props;
+}
+
+bool value_matches_pipe_list(std::string_view actual, std::string_view allowed_pattern) {
+    std::size_t pos = 0;
+    while (pos <= allowed_pattern.size()) {
+        std::size_t bar = allowed_pattern.find('|', pos);
+        if (bar == std::string_view::npos) {
+            bar = allowed_pattern.size();
+        }
+        if (allowed_pattern.substr(pos, bar - pos) == actual) {
+            return true;
+        }
+        if (bar == allowed_pattern.size()) {
+            break;
+        }
+        pos = bar + 1;
+    }
+    return false;
+}
+
+struct WhenCondition {
+    enum class Kind { Always, MatchAllProps, OrGroup, AndGroup };
+    Kind kind = Kind::Always;
+    std::map<std::string, std::string> props;
+    std::vector<WhenCondition> children;
+
+    bool evaluate(const std::map<std::string, std::string>& state_props) const {
+        switch (kind) {
+            case Kind::Always:
+                return true;
+            case Kind::MatchAllProps:
+                for (const auto& [k, pattern] : props) {
+                    auto it = state_props.find(k);
+                    if (it == state_props.end()) {
+                        return false;
+                    }
+                    if (!value_matches_pipe_list(it->second, pattern)) {
+                        return false;
+                    }
+                }
+                return true;
+            case Kind::OrGroup:
+                for (const auto& child : children) {
+                    if (child.evaluate(state_props)) {
+                        return true;
+                    }
+                }
+                return false;
+            case Kind::AndGroup:
+                for (const auto& child : children) {
+                    if (!child.evaluate(state_props)) {
+                        return false;
+                    }
+                }
+                return true;
+        }
+        return false;
+    }
+};
+
+WhenCondition parse_when_condition(const nlohmann::json& j, std::set<std::string>& relevant_out) {
+    WhenCondition cond;
+    if (!j.is_object() || j.empty()) {
+        cond.kind = WhenCondition::Kind::Always;
+        return cond;
+    }
+    if (j.contains("OR") && j["OR"].is_array()) {
+        cond.kind = WhenCondition::Kind::OrGroup;
+        for (const auto& item : j["OR"]) {
+            cond.children.push_back(parse_when_condition(item, relevant_out));
+        }
+        return cond;
+    }
+    if (j.contains("AND") && j["AND"].is_array()) {
+        cond.kind = WhenCondition::Kind::AndGroup;
+        for (const auto& item : j["AND"]) {
+            cond.children.push_back(parse_when_condition(item, relevant_out));
+        }
+        return cond;
+    }
+
+    cond.kind = WhenCondition::Kind::MatchAllProps;
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        relevant_out.insert(it.key());
+        cond.props.emplace(it.key(), json_scalar_to_string(it.value()));
+    }
+    return cond;
+}
+
+const ModelVariantRef& pick_weighted_variant(
+    const std::vector<ModelVariantRef>& list,
+    std::uint64_t hash) noexcept {
+    if (list.size() == 1) {
+        return list.front();
+    }
+    std::uint64_t total_weight = 0;
+    for (const auto& v : list) {
+        total_weight += static_cast<std::uint64_t>(std::max(1, v.weight));
+    }
+    std::uint64_t pick = (total_weight > 0) ? (hash % total_weight) : 0;
+    for (const auto& v : list) {
+        const auto w = static_cast<std::uint64_t>(std::max(1, v.weight));
+        if (pick < w) {
+            return v;
+        }
+        pick -= w;
+    }
+    return list.back();
+}
+
+} // namespace
+
+std::optional<Direction> parse_direction(std::string_view name) noexcept {
+    if (name == "down")  return Direction::Down;
+    if (name == "up")    return Direction::Up;
+    if (name == "north") return Direction::North;
+    if (name == "south") return Direction::South;
+    if (name == "west")  return Direction::West;
+    if (name == "east")  return Direction::East;
+    return std::nullopt;
+}
+
+std::string_view direction_name(Direction dir) noexcept {
+    switch (dir) {
+        case Direction::Down:  return "down";
+        case Direction::Up:    return "up";
+        case Direction::North: return "north";
+        case Direction::South: return "south";
+        case Direction::West:  return "west";
+        case Direction::East:  return "east";
+    }
+    return "up";
+}
+
+std::uint64_t hash_block_position(std::int32_t x, std::int32_t y, std::int32_t z) noexcept {
+    // Deterministic SplitMix64 hash over world block coordinates
+    std::uint64_t h = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) * 3129871ULL) ^
+                      (static_cast<std::uint64_t>(static_cast<std::uint32_t>(z)) * 116129781ULL) ^
+                      static_cast<std::uint64_t>(static_cast<std::uint32_t>(y));
+    h = (h ^ (h >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+    h = (h ^ (h >> 27U)) * 0x94D049BB133111EBULL;
+    return h ^ (h >> 31U);
+}
+
+struct ModelResolver::ParsedBlockState {
+    struct VariantRule {
+        std::map<std::string, std::string> required_props;
+        std::vector<ModelVariantRef> options;
+    };
+    struct MultipartRule {
+        WhenCondition when;
+        std::vector<ModelVariantRef> apply;
+    };
+
+    bool is_multipart = false;
+    bool has_weighted_variants = false;
+    std::vector<std::string> relevant_properties;
+    std::vector<VariantRule> variants;
+    std::vector<MultipartRule> multipart;
+};
+
+ModelResolver::ModelResolver(const AssetVfs& vfs) : vfs_(vfs) {}
+ModelResolver::~ModelResolver() = default;
+
+void ModelResolver::clear_cache() {
+    std::lock_guard lock(mutex_);
+    model_cache_.clear();
+    blockstate_cache_.clear();
+    appearance_cache_.clear();
+}
+
+io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model(std::string_view model_id) {
+    std::lock_guard lock(mutex_);
+    return load_model_locked(model_id, 0);
+}
+
+io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
+    std::string_view raw_model_id,
+    int depth) {
+    if (depth > kMaxParentDepth) {
+        return io::make_error("Model parent inheritance cycle or depth > 32: " + std::string(raw_model_id));
+    }
+
+    const std::string model_id = normalize_resource_id(raw_model_id);
+    if (auto it = model_cache_.find(model_id); it != model_cache_.end()) {
+        return it->second;
+    }
+
+    const std::string vfs_path = resource_location_to_vfs_path(model_id, "assets", "models", ".json");
+    auto text_res = vfs_.read_string(vfs_path);
+    if (!text_res) {
+        return text_res.error();
+    }
+
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(text_res.value());
+    } catch (const std::exception& e) {
+        return io::make_error("Invalid model JSON " + vfs_path + ": " + e.what());
+    }
+
+    auto model = std::make_shared<BlockModel>();
+    model->id = model_id;
+
+    // 1. Inherit parent model if specified
+    if (j.contains("parent") && j["parent"].is_string()) {
+        const std::string parent_id = j["parent"].get<std::string>();
+        if (parent_id != "builtin/generated" && parent_id != "builtin/entity" &&
+            parent_id != "minecraft:builtin/generated" && parent_id != "minecraft:builtin/entity") {
+            auto parent_res = load_model_locked(parent_id, depth + 1);
+            if (parent_res) {
+                const BlockModel& parent = *parent_res.value();
+                model->ambient_occlusion = parent.ambient_occlusion;
+                model->textures = parent.textures;
+                model->elements = parent.elements;
+                model->obj_triangles = parent.obj_triangles;
+            }
+        }
+    }
+
+    if (j.contains("ambientocclusion") && j["ambientocclusion"].is_boolean()) {
+        model->ambient_occlusion = j["ambientocclusion"].get<bool>();
+    }
+
+    // 2. Merge child texture definitions
+    if (j.contains("textures") && j["textures"].is_object()) {
+        for (auto it = j["textures"].begin(); it != j["textures"].end(); ++it) {
+            if (it.value().is_string()) {
+                model->textures[it.key()] = it.value().get<std::string>();
+            }
+        }
+    }
+
+    // 3. Parse Forge / NeoForge custom OBJ model loader if specified
+    if (j.contains("loader") && j["loader"].is_string()) {
+        const std::string loader = j["loader"].get<std::string>();
+        if ((loader == "neoforge:obj" || loader == "forge:obj") &&
+            j.contains("model") && j["model"].is_string()) {
+            const std::string obj_loc = j["model"].get<std::string>();
+            const bool flip_v = j.value("flip_v", true);
+
+            // Try direct assets/<ns>/<path> first, then assets/<ns>/models/<path>
+            std::string obj_path = resource_location_to_vfs_path(obj_loc, "assets", "", "");
+            if (!vfs_.exists(obj_path)) {
+                obj_path = resource_location_to_vfs_path(obj_loc, "assets", "models", "");
+            }
+            if (auto obj_text = vfs_.read_string(obj_path)) {
+                if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
+                    model->obj_triangles = std::move(tris.value());
+                }
+            }
+        }
+    }
+
+    // 4. Parse elements (replaces parent elements when present)
+    if (j.contains("elements") && j["elements"].is_array()) {
+        model->elements.clear();
+        for (const auto& ej : j["elements"]) {
+            if (!ej.is_object()) {
+                continue;
+            }
+            ModelElement elem;
+            if (ej.contains("from") && ej["from"].is_array() && ej["from"].size() == 3) {
+                elem.from = {ej["from"][0].get<float>(), ej["from"][1].get<float>(), ej["from"][2].get<float>()};
+            }
+            if (ej.contains("to") && ej["to"].is_array() && ej["to"].size() == 3) {
+                elem.to = {ej["to"][0].get<float>(), ej["to"][1].get<float>(), ej["to"][2].get<float>()};
+            }
+            elem.shade = ej.value("shade", true);
+
+            if (ej.contains("rotation") && ej["rotation"].is_object()) {
+                const auto& rj = ej["rotation"];
+                ElementRotation rot;
+                if (rj.contains("origin") && rj["origin"].is_array() && rj["origin"].size() == 3) {
+                    rot.origin = {rj["origin"][0].get<float>(), rj["origin"][1].get<float>(), rj["origin"][2].get<float>()};
+                }
+                if (rj.contains("axis") && rj["axis"].is_string() && !rj["axis"].get<std::string>().empty()) {
+                    rot.axis = rj["axis"].get<std::string>()[0];
+                }
+                rot.angle = rj.value("angle", 0.0f);
+                rot.rescale = rj.value("rescale", false);
+                elem.rotation = rot;
+            }
+
+            if (ej.contains("faces") && ej["faces"].is_object()) {
+                for (auto fit = ej["faces"].begin(); fit != ej["faces"].end(); ++fit) {
+                    const auto dir = parse_direction(fit.key());
+                    if (!dir || !fit.value().is_object()) {
+                        continue;
+                    }
+                    const auto& fj = fit.value();
+                    ModelFace face;
+                    if (fj.contains("uv") && fj["uv"].is_array() && fj["uv"].size() == 4) {
+                        face.uv = {
+                            fj["uv"][0].get<float>(), fj["uv"][1].get<float>(),
+                            fj["uv"][2].get<float>(), fj["uv"][3].get<float>()
+                        };
+                    } else {
+                        face.uv = compute_default_uv(elem.from, elem.to, *dir);
+                    }
+                    face.texture = fj.value("texture", "");
+                    if (fj.contains("cullface") && fj["cullface"].is_string()) {
+                        face.cullface = parse_direction(fj["cullface"].get<std::string>());
+                    }
+                    face.rotation = fj.value("rotation", 0);
+                    face.tintindex = fj.value("tintindex", -1);
+                    elem.faces[static_cast<std::size_t>(*dir)] = std::move(face);
+                }
+            }
+            model->elements.push_back(std::move(elem));
+        }
+    }
+
+    // 5. Resolve all #texture references across inherited and own faces
+    for (auto& elem : model->elements) {
+        for (auto& face_opt : elem.faces) {
+            if (face_opt.has_value()) {
+                face_opt->texture = resolve_texture_ref(face_opt->texture, model->textures);
+            }
+        }
+    }
+
+    model->is_full_opaque_cube = compute_is_full_opaque_cube(*model);
+    std::shared_ptr<const BlockModel> const_model = std::move(model);
+    model_cache_.emplace(model_id, const_model);
+    return const_model;
+}
+
+std::shared_ptr<const ModelResolver::ParsedBlockState> ModelResolver::load_blockstate_locked(
+    std::string_view raw_block_id) {
+    const std::string block_id = normalize_resource_id(raw_block_id);
+    if (auto it = blockstate_cache_.find(block_id); it != blockstate_cache_.end()) {
+        return it->second;
+    }
+
+    const std::string vfs_path = resource_location_to_vfs_path(block_id, "assets", "blockstates", ".json");
+    auto text_res = vfs_.read_string(vfs_path);
+    if (!text_res) {
+        blockstate_cache_.emplace(block_id, nullptr);
+        return nullptr;
+    }
+
+    nlohmann::json j;
+    try {
+        j = nlohmann::json::parse(text_res.value());
+    } catch (...) {
+        blockstate_cache_.emplace(block_id, nullptr);
+        return nullptr;
+    }
+
+    auto parsed = std::make_shared<ParsedBlockState>();
+    std::set<std::string> relevant;
+
+    if (j.contains("multipart") && j["multipart"].is_array()) {
+        parsed->is_multipart = true;
+        for (const auto& part : j["multipart"]) {
+            if (!part.is_object() || !part.contains("apply")) {
+                continue;
+            }
+            ParsedBlockState::MultipartRule rule;
+            if (part.contains("when")) {
+                rule.when = parse_when_condition(part["when"], relevant);
+            }
+            rule.apply = parse_variant_list(part["apply"]);
+            if (rule.apply.size() > 1) {
+                parsed->has_weighted_variants = true;
+            }
+            if (!rule.apply.empty()) {
+                parsed->multipart.push_back(std::move(rule));
+            }
+        }
+    } else if (j.contains("variants") && j["variants"].is_object()) {
+        for (auto it = j["variants"].begin(); it != j["variants"].end(); ++it) {
+            ParsedBlockState::VariantRule rule;
+            rule.required_props = parse_variant_key(it.key());
+            for (const auto& [k, v] : rule.required_props) {
+                (void)v;
+                relevant.insert(k);
+            }
+            rule.options = parse_variant_list(it.value());
+            if (rule.options.size() > 1) {
+                parsed->has_weighted_variants = true;
+            }
+            if (!rule.options.empty()) {
+                parsed->variants.push_back(std::move(rule));
+            }
+        }
+    }
+
+    parsed->relevant_properties.assign(relevant.begin(), relevant.end());
+    blockstate_cache_.emplace(block_id, parsed);
+    return parsed;
+}
+
+ResolvedBlockAppearance ModelResolver::resolve(
+    std::string_view raw_block_id,
+    const std::map<std::string, std::string>& properties,
+    std::uint64_t position_hash) {
+    std::lock_guard lock(mutex_);
+    const std::string block_id = normalize_resource_id(raw_block_id);
+    const auto bs = load_blockstate_locked(block_id);
+    if (!bs) {
+        ResolvedBlockAppearance missing;
+        missing.is_missing_fallback = true;
+        return missing;
+    }
+
+    // Build projection key using ONLY properties referenced by this block's blockstate JSON
+    std::string cache_key = block_id;
+    for (const auto& prop_name : bs->relevant_properties) {
+        cache_key.push_back('|');
+        cache_key.append(prop_name);
+        cache_key.push_back('=');
+        if (auto it = properties.find(prop_name); it != properties.end()) {
+            cache_key.append(it->second);
+        }
+    }
+
+    if (!bs->has_weighted_variants) {
+        if (auto it = appearance_cache_.find(cache_key); it != appearance_cache_.end()) {
+            return it->second;
+        }
+    }
+
+    ResolvedBlockAppearance result;
+    auto attach_variant = [&](const ModelVariantRef& ref) {
+        auto model_res = load_model_locked(ref.model_id, 0);
+        if (!model_res) {
+            return;
+        }
+        AppliedModelPart part;
+        part.model = std::move(model_res.value());
+        part.rot_x = ref.x;
+        part.rot_y = ref.y;
+        part.uvlock = ref.uvlock;
+        if (part.model->is_full_opaque_cube) {
+            result.is_full_opaque_cube = true;
+        }
+        result.parts.push_back(std::move(part));
+    };
+
+    if (bs->is_multipart) {
+        std::uint64_t part_idx = 0;
+        for (const auto& rule : bs->multipart) {
+            if (rule.when.evaluate(properties)) {
+                const auto& chosen = pick_weighted_variant(rule.apply, position_hash ^ (part_idx * 0x9E3779B97F4A7C15ULL));
+                attach_variant(chosen);
+            }
+            ++part_idx;
+        }
+    } else {
+        const ParsedBlockState::VariantRule* matched = nullptr;
+        for (const auto& rule : bs->variants) {
+            bool ok = true;
+            for (const auto& [rk, rv] : rule.required_props) {
+                auto it = properties.find(rk);
+                if (it == properties.end() || it->second != rv) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                matched = &rule;
+                break;
+            }
+        }
+        if (matched != nullptr) {
+            attach_variant(pick_weighted_variant(matched->options, position_hash));
+        }
+    }
+
+    if (result.parts.empty()) {
+        result.is_missing_fallback = true;
+    }
+
+    if (!bs->has_weighted_variants) {
+        appearance_cache_.emplace(std::move(cache_key), result);
+    }
+    return result;
+}
+
+std::vector<std::string> ModelResolver::get_relevant_properties(std::string_view block_id) {
+    std::lock_guard lock(mutex_);
+    const auto bs = load_blockstate_locked(block_id);
+    if (!bs) {
+        return {};
+    }
+    return bs->relevant_properties;
+}
+
+std::vector<std::string> ModelResolver::list_block_ids() const {
+    const auto files = vfs_.list_paths("assets/", ".json");
+    std::vector<std::string> ids;
+    for (const auto& p : files) {
+        // Match "assets/<ns>/blockstates/<name>.json"
+        const std::string_view sv(p);
+        const auto after_assets = sv.substr(7);
+        const auto slash = after_assets.find('/');
+        if (slash == std::string_view::npos) {
+            continue;
+        }
+        const auto ns = after_assets.substr(0, slash);
+        const auto rest = after_assets.substr(slash + 1);
+        if (!rest.starts_with("blockstates/")) {
+            continue;
+        }
+        auto name = rest.substr(12);
+        name.remove_suffix(5); // strip ".json"
+        ids.push_back(std::string(ns) + ":" + std::string(name));
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+std::size_t ModelResolver::cached_model_count() const {
+    std::lock_guard lock(mutex_);
+    return model_cache_.size();
+}
+
+std::size_t ModelResolver::cached_appearance_count() const {
+    std::lock_guard lock(mutex_);
+    return appearance_cache_.size();
+}
+
+} // namespace mmep::assets

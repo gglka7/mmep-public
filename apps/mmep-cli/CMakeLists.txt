@@ -11,6 +11,7 @@ target_link_libraries(mmep-cli
         mmep::io
         mmep::nbt
         mmep::world
+        mmep::assets
         nlohmann_json::nlohmann_json
         spdlog::spdlog
 )
