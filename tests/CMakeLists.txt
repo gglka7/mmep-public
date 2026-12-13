@@ -13,6 +13,7 @@ add_executable(mmep-tests
     test_assets.cpp
     test_models.cpp
     test_textures_biomes.cpp
+    test_mesher.cpp
 )
 
 target_include_directories(mmep-tests
@@ -27,6 +28,7 @@ target_link_libraries(mmep-tests
         mmep::nbt
         mmep::world
         mmep::assets
+        mmep::mesher
         Catch2::Catch2WithMain
 )
 

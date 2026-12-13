@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 MMEP Contributors
+
+add_library(mmep-mesher STATIC
+    src/world_mesher.cpp
+)
+add_library(mmep::mesher ALIAS mmep-mesher)
+
+target_include_directories(mmep-mesher
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
+target_link_libraries(mmep-mesher
+    PUBLIC
+        mmep::world
+        mmep::assets
+    PRIVATE
+        mmep-warnings
+        spdlog::spdlog
+)
