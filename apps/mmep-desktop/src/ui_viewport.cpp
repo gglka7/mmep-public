@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "ui_viewport.hpp"
+#include "ui_panels.hpp"
 
 #include <glm/glm.hpp>
 #include <imgui.h>
@@ -880,6 +881,7 @@ void draw_map_2d_canvas(
 } // namespace
 
 void draw_center_viewport(
+    SDL_Window* window,
     AppState& state,
     const mmep::render::VoxelRenderer& renderer,
     const UiColors& colors,
@@ -1031,6 +1033,29 @@ void draw_center_viewport(
                         state.viewport_enable_fog = !state.viewport_enable_fog;
                     }
                 }
+                ImGui::SameLine();
+                ImGui::TextDisabled("|");
+                ImGui::SameLine();
+                const bool can_hd_shot = (state.session != nullptr && !state.is_job_running());
+                ImGui::BeginDisabled(!can_hd_shot);
+                if (ImGui::Button("HD PNG")) {
+                    if (is_indev) {
+                        state.hd_screenshot.camera_mode = HdScreenshotCameraMode::IndevAutoFit;
+                    } else if (is_topdown) {
+                        state.hd_screenshot.camera_mode = HdScreenshotCameraMode::TopDownOrtho;
+                    } else {
+                        state.hd_screenshot.camera_mode = HdScreenshotCameraMode::CurrentView;
+                    }
+                    open_native_dialog(window, state, DialogAction::ExportIndevPng);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "Сохранить оффскрин HD PNG (%ux%u, %s).\nПодробные пресеты — во вкладке «Экспорт».",
+                        state.hd_screenshot.width,
+                        state.hd_screenshot.height,
+                        state.hd_screenshot.transparent_bg ? "прозрачный фон" : "фон вьюпорта");
+                }
+                ImGui::EndDisabled();
             }
 
             const ImVec2 tb_min = ImGui::GetWindowPos();

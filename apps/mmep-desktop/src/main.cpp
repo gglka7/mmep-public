@@ -5,6 +5,7 @@
 #include "ui_layout.hpp"
 #include "ui_theme.hpp"
 
+#include "mmep/export/png_encode.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/render/voxel_renderer.hpp"
 
@@ -16,9 +17,11 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <string_view>
 
@@ -31,6 +34,10 @@ struct LaunchOptions {
     std::filesystem::path world_dir;
     std::filesystem::path vanilla_jar;
     std::filesystem::path mods_dir;
+    std::filesystem::path export_indev_png;
+    std::uint32_t png_width = 3840;
+    std::uint32_t png_height = 2160;
+    bool png_opaque = false;
     bool read_only = false;
 };
 
@@ -57,12 +64,26 @@ LaunchOptions parse_launch_options(int argc, char** argv) {
             opts.initial_view = mmep::desktop::ViewportMode::IsometricIndev;
         } else if (arg == "--read-only") {
             opts.read_only = true;
+        } else if (arg == "--png-opaque") {
+            opts.png_opaque = true;
         } else if (arg.starts_with("--world=")) {
             opts.world_dir = mmep::io::path_from_utf8(arg.substr(8));
         } else if (arg.starts_with("--vanilla-jar=")) {
             opts.vanilla_jar = mmep::io::path_from_utf8(arg.substr(14));
         } else if (arg.starts_with("--mods-dir=")) {
             opts.mods_dir = mmep::io::path_from_utf8(arg.substr(11));
+        } else if (arg.starts_with("--export-indev-png=")) {
+            opts.export_indev_png = mmep::io::path_from_utf8(arg.substr(19));
+        } else if (arg.starts_with("--png-width=")) {
+            try {
+                opts.png_width = static_cast<std::uint32_t>(
+                    std::clamp(std::stoi(std::string(arg.substr(12))), 64, 8192));
+            } catch (...) {}
+        } else if (arg.starts_with("--png-height=")) {
+            try {
+                opts.png_height = static_cast<std::uint32_t>(
+                    std::clamp(std::stoi(std::string(arg.substr(13))), 64, 8192));
+            } catch (...) {}
         }
     }
     return opts;
@@ -158,6 +179,14 @@ int main(int argc, char** argv) {
     if (!launch.world_dir.empty() && state.open_world(launch.world_dir)) {
         state.request_clear_gpu_scene = false;
         state.start_viewport_mesh_job();
+        if (!launch.export_indev_png.empty()) {
+            state.hd_screenshot.width = launch.png_width;
+            state.hd_screenshot.height = launch.png_height;
+            state.hd_screenshot.transparent_bg = !launch.png_opaque;
+            state.hd_screenshot.camera_mode = mmep::desktop::HdScreenshotCameraMode::IndevAutoFit;
+            state.hd_screenshot.pending_output_path = launch.export_indev_png;
+            state.hd_screenshot.exit_after_export = true;
+        }
     }
 
     ImGui_ImplSDL3_InitForSDLGPU(window);
@@ -180,6 +209,7 @@ int main(int argc, char** argv) {
             active_frames_remaining > 0 ||
             state.is_job_running() ||
             state.is_map_job_running() ||
+            !state.hd_screenshot.pending_output_path.empty() ||
             state.camera_interaction_active ||
             state.viewport_dragging_rmb ||
             state.viewport_dragging_mmb ||
@@ -251,6 +281,98 @@ int main(int argc, char** argv) {
                 state.set_active_map_2d_metadata(*ready_map);
             }
             active_frames_remaining = std::max(active_frames_remaining, 2);
+        }
+
+        // Оффскрин HD PNG экспорт (выполняется на главном GPU-потоке после готовности 3D-сцены)
+        if (!state.hd_screenshot.pending_output_path.empty() && !state.is_job_running()) {
+            if (!state.has_loaded_3d_scene) {
+                state.log_status(
+                    mmep::desktop::StatusSeverity::Error,
+                    "HD PNG отменён: 3D-сцена пуста или не удалось построить меш.");
+                state.hd_screenshot.pending_output_path.clear();
+                if (state.hd_screenshot.exit_after_export) {
+                    running = false;
+                    break;
+                }
+            } else {
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::filesystem::path out_path = state.hd_screenshot.pending_output_path;
+            state.hd_screenshot.pending_output_path.clear();
+
+            const std::uint32_t w = std::clamp<std::uint32_t>(state.hd_screenshot.width, 64U, 8192U);
+            const std::uint32_t h = std::clamp<std::uint32_t>(state.hd_screenshot.height, 64U, 8192U);
+            const float aspect = static_cast<float>(w) / static_cast<float>(h);
+
+            mmep::render::Camera shot_cam = state.camera;
+            if (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::IndevAutoFit) {
+                shot_cam.set_mode(mmep::render::CameraMode::IsometricOrtho);
+                shot_cam.snap_to_indev_isometric();
+                if (state.hd_screenshot.ind_quarter_turn != 0) {
+                    shot_cam.rotate_iso_90(state.hd_screenshot.ind_quarter_turn);
+                }
+                shot_cam.fit_box_ortho(state.loaded_3d_min, state.loaded_3d_max, aspect, 1.08);
+            } else if (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::TopDownOrtho) {
+                shot_cam.set_mode(mmep::render::CameraMode::TopDownOrtho);
+                shot_cam.set_top_down_yaw_deg(0.0);
+                shot_cam.fit_box_ortho(state.loaded_3d_min, state.loaded_3d_max, aspect, 1.06);
+            }
+
+            const auto ui_colors = mmep::desktop::make_ui_colors(state.accent);
+            mmep::render::RenderFrameParams shot_params{};
+            shot_params.camera = &shot_cam;
+            shot_params.selection_min = state.loaded_3d_min;
+            shot_params.selection_max = state.loaded_3d_max;
+            shot_params.show_grid = state.hd_screenshot.include_grid;
+            shot_params.show_selection_box = false;
+            shot_params.show_cursor_box = false;
+            shot_params.enable_fog =
+                (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::CurrentView) &&
+                state.viewport_enable_fog;
+            shot_params.clear_color = state.hd_screenshot.transparent_bg
+                ? std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}
+                : std::array<float, 4>{
+                      ui_colors.bg_canvas.x,
+                      ui_colors.bg_canvas.y,
+                      ui_colors.bg_canvas.z,
+                      1.0f,
+                  };
+
+            auto rgba_res = voxel_renderer.render_offscreen_rgba(w, h, shot_params);
+            if (!rgba_res) {
+                state.log_status(
+                    mmep::desktop::StatusSeverity::Error,
+                    "Ошибка HD-рендера PNG: " + rgba_res.error().message);
+            } else {
+                auto png_res = mmep::exporter::write_rgba_png_file(
+                    out_path,
+                    static_cast<int>(w),
+                    static_cast<int>(h),
+                    rgba_res.value());
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+                if (!png_res) {
+                    state.log_status(
+                        mmep::desktop::StatusSeverity::Error,
+                        "Ошибка записи HD PNG: " + png_res.error().message);
+                } else {
+                    std::error_code ec;
+                    const auto fsize_kb = std::filesystem::file_size(out_path, ec) / 1024ULL;
+                    std::ostringstream oss;
+                    oss << "HD PNG сохранен за " << ms << " мс: "
+                        << mmep::io::path_to_utf8(out_path.filename())
+                        << " (" << w << "x" << h << ", " << fsize_kb << " КиБ"
+                        << (state.hd_screenshot.transparent_bg ? ", прозрачный фон)" : ")");
+                    state.log_status(mmep::desktop::StatusSeverity::Success, oss.str());
+                }
+            }
+
+            if (state.hd_screenshot.exit_after_export) {
+                running = false;
+                break;
+            }
+            active_frames_remaining = std::max(active_frames_remaining, 2);
+            }
         }
 
         if ((SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0) {

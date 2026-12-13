@@ -69,6 +69,12 @@ public:
 
     // Наводит камеру на мировой бокс [min_pos..max_pos] с удобным обзором
     void focus_box(world::BlockPos min_pos, world::BlockPos max_pos) noexcept;
+    // Точно вписывает все 8 углов мирового бокса в кадр орто-проекции (Indev / TopDown) с заданным aspect и отступом
+    void fit_box_ortho(
+        world::BlockPos min_pos,
+        world::BlockPos max_pos,
+        float aspect,
+        double margin = 1.08) noexcept;
 
     // Матрицы для SDL_GPU (Y-up NDC, Reverse-Z depth [1.0 near .. 0.0 far])
     [[nodiscard]] glm::mat4 view_relative() const noexcept;
