@@ -48,6 +48,8 @@ struct RenderFrameParams {
     bool show_selection_box = true;
     bool show_cursor_box = true;
     bool enable_fog = true;
+    float fog_start = 280.0f;
+    float fog_end = 1280.0f;
 
     GhostPreviewParams ghost_preview{};
 

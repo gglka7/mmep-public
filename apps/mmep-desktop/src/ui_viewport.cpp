@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace mmep::desktop {
 
@@ -104,6 +105,246 @@ void draw_compass_2d(ImDrawList* dl, ImVec2 center, const UiColors& colors) {
     dl->AddText(ImVec2(center.x - 25.0f, center.y - 6.5f), col_ew, "W");
 }
 
+bool is_fluid_walk_block(std::string_view id) noexcept {
+    return id == "minecraft:water" ||
+           id == "minecraft:lava" ||
+           id == "minecraft:bubble_column" ||
+           id == "minecraft:seagrass" ||
+           id == "minecraft:tall_seagrass" ||
+           id == "minecraft:kelp" ||
+           id == "minecraft:kelp_plant";
+}
+
+bool is_passable_walk_block(const mmep::world::BlockState& st) noexcept {
+    if (st.is_air()) {
+        return true;
+    }
+    const std::string_view id = st.id;
+    if (is_fluid_walk_block(id) ||
+        id == "minecraft:light" ||
+        id == "minecraft:structure_void" ||
+        id == "minecraft:grass" ||
+        id == "minecraft:short_grass" ||
+        id == "minecraft:tall_grass" ||
+        id == "minecraft:fern" ||
+        id == "minecraft:large_fern" ||
+        id == "minecraft:dead_bush" ||
+        id == "minecraft:vine" ||
+        id == "minecraft:snow" ||
+        id == "minecraft:cobweb" ||
+        id == "minecraft:sugar_cane" ||
+        id == "minecraft:torch" ||
+        id == "minecraft:wall_torch" ||
+        id == "minecraft:soul_torch" ||
+        id == "minecraft:redstone_torch" ||
+        id == "minecraft:rail" ||
+        id == "minecraft:powered_rail" ||
+        id == "minecraft:detector_rail" ||
+        id == "minecraft:activator_rail" ||
+        id == "minecraft:lever" ||
+        id == "minecraft:redstone_wire" ||
+        id == "minecraft:tripwire") {
+        return true;
+    }
+    static constexpr std::string_view kPassableSuffixes[] = {
+        "_carpet", "_flower", "_tulip", "_sapling", "_mushroom",
+        "_sign", "_banner", "_button", "_pressure_plate", "_torch",
+        "_roots", "_sprouts", "_vines", "_vines_plant",
+    };
+    for (const auto suf : kPassableSuffixes) {
+        if (id.ends_with(suf)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_solid_world_block(mmep::world::WorldSession& session, std::int32_t x, std::int32_t y, std::int32_t z) {
+    auto res = session.get_block(mmep::world::BlockPos{x, y, z});
+    if (!res || res.value() == mmep::world::kAirStateId) {
+        return false;
+    }
+    return !is_passable_walk_block(session.block_interner().get(res.value()));
+}
+
+bool is_fluid_world_block(mmep::world::WorldSession& session, std::int32_t x, std::int32_t y, std::int32_t z) {
+    auto res = session.get_block(mmep::world::BlockPos{x, y, z});
+    if (!res || res.value() == mmep::world::kAirStateId) {
+        return false;
+    }
+    return is_fluid_walk_block(session.block_interner().get(res.value()).id);
+}
+
+constexpr double kWalkEyeHeight = 1.62;
+constexpr double kWalkRadius = 0.28;
+constexpr double kWalkHeight = 1.80;
+
+bool aabb_collides_world(mmep::world::WorldSession& session, const glm::dvec3& feet) {
+    const auto x0 = static_cast<std::int32_t>(std::floor(feet.x - kWalkRadius));
+    const auto x1 = static_cast<std::int32_t>(std::floor(feet.x + kWalkRadius));
+    const auto y0 = static_cast<std::int32_t>(std::floor(feet.y + 0.01));
+    const auto y1 = static_cast<std::int32_t>(std::floor(feet.y + kWalkHeight - 0.01));
+    const auto z0 = static_cast<std::int32_t>(std::floor(feet.z - kWalkRadius));
+    const auto z1 = static_cast<std::int32_t>(std::floor(feet.z + kWalkRadius));
+
+    for (std::int32_t y = y0; y <= y1; ++y) {
+        for (std::int32_t z = z0; z <= z1; ++z) {
+            for (std::int32_t x = x0; x <= x1; ++x) {
+                if (is_solid_world_block(session, x, y, z)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+void step_camera_walk_physics(
+    AppState& state,
+    double move_fwd,
+    double move_right,
+    bool jump_or_up,
+    bool crouch_or_down,
+    bool sprint,
+    bool slow,
+    float dt_seconds) {
+    if (state.session == nullptr || state.is_job_running()) {
+        return;
+    }
+    auto& session = *state.session;
+
+    const double total_dt = std::clamp(static_cast<double>(dt_seconds), 0.001, 0.05);
+    const int substeps = (total_dt > 0.02) ? 2 : 1;
+    const double dt = total_dt / static_cast<double>(substeps);
+
+    glm::dvec3 feet = state.camera.position() - glm::dvec3(0.0, kWalkEyeHeight, 0.0);
+
+    // Если игрок включил физику внутри твёрдого блока — мягко поднимаем его до 4 блоков вверх
+    if (aabb_collides_world(session, feet)) {
+        for (int lift = 1; lift <= 4; ++lift) {
+            const glm::dvec3 candidate(feet.x, std::floor(feet.y) + static_cast<double>(lift), feet.z);
+            if (!aabb_collides_world(session, candidate)) {
+                feet = candidate;
+                break;
+            }
+        }
+    }
+
+    const glm::dvec3 h_fwd = state.camera.horizontal_forward();
+    const glm::dvec3 r_dir = state.camera.right();
+    glm::dvec3 wish = h_fwd * move_fwd + r_dir * move_right;
+    const double wish_len = glm::length(wish);
+    if (wish_len > 1e-6) {
+        wish /= wish_len;
+    }
+
+    const double walk_speed = slow ? 2.4 : (sprint ? 10.5 : 5.6);
+
+    for (int step = 0; step < substeps; ++step) {
+        const auto bx = static_cast<std::int32_t>(std::floor(feet.x));
+        const auto by_feet = static_cast<std::int32_t>(std::floor(feet.y + 0.25));
+        const auto bz = static_cast<std::int32_t>(std::floor(feet.z));
+        const bool in_fluid = is_fluid_world_block(session, bx, by_feet, bz);
+
+        const double target_vx = wish.x * (in_fluid ? walk_speed * 0.65 : walk_speed);
+        const double target_vz = wish.z * (in_fluid ? walk_speed * 0.65 : walk_speed);
+        const double accel_rate = in_fluid ? 6.0 : (state.camera_on_ground ? 16.0 : 4.5);
+        const double blend = 1.0 - std::exp(-accel_rate * dt);
+        state.camera_velocity.x += (target_vx - state.camera_velocity.x) * blend;
+        state.camera_velocity.z += (target_vz - state.camera_velocity.z) * blend;
+
+        if (in_fluid) {
+            state.camera_on_ground = false;
+            double target_vy = -1.6;
+            if (jump_or_up) {
+                target_vy = 4.5;
+            } else if (crouch_or_down) {
+                target_vy = -4.5;
+            }
+            state.camera_velocity.y += (target_vy - state.camera_velocity.y) * (1.0 - std::exp(-8.0 * dt));
+        } else {
+            if (jump_or_up && state.camera_on_ground) {
+                state.camera_velocity.y = 8.8;
+                state.camera_on_ground = false;
+            }
+            state.camera_velocity.y = std::max(-48.0, state.camera_velocity.y - 26.0 * dt);
+        }
+
+        // Ось X (с авто-подъёмом на 1 блок по ступенькам/склонам)
+        if (std::fabs(state.camera_velocity.x) > 1e-5) {
+            const glm::dvec3 try_x(feet.x + state.camera_velocity.x * dt, feet.y, feet.z);
+            if (!aabb_collides_world(session, try_x)) {
+                feet.x = try_x.x;
+            } else if (state.camera_on_ground || in_fluid) {
+                const glm::dvec3 step_up(try_x.x, std::floor(feet.y) + 1.02, feet.z);
+                const glm::dvec3 head_clear(feet.x, std::floor(feet.y) + 1.02, feet.z);
+                if (!aabb_collides_world(session, head_clear) && !aabb_collides_world(session, step_up)) {
+                    feet.x = step_up.x;
+                    feet.y = std::floor(feet.y) + 1.0;
+                } else {
+                    state.camera_velocity.x = 0.0;
+                }
+            } else {
+                state.camera_velocity.x = 0.0;
+            }
+        }
+
+        // Ось Z (с авто-подъёмом на 1 блок)
+        if (std::fabs(state.camera_velocity.z) > 1e-5) {
+            const glm::dvec3 try_z(feet.x, feet.y, feet.z + state.camera_velocity.z * dt);
+            if (!aabb_collides_world(session, try_z)) {
+                feet.z = try_z.z;
+            } else if (state.camera_on_ground || in_fluid) {
+                const glm::dvec3 step_up(feet.x, std::floor(feet.y) + 1.02, try_z.z);
+                const glm::dvec3 head_clear(feet.x, std::floor(feet.y) + 1.02, feet.z);
+                if (!aabb_collides_world(session, head_clear) && !aabb_collides_world(session, step_up)) {
+                    feet.z = step_up.z;
+                    feet.y = std::floor(feet.y) + 1.0;
+                } else {
+                    state.camera_velocity.z = 0.0;
+                }
+            } else {
+                state.camera_velocity.z = 0.0;
+            }
+        }
+
+        // Ось Y (гравитация, приземление и потолок)
+        const double next_y = feet.y + state.camera_velocity.y * dt;
+        const glm::dvec3 try_y(feet.x, next_y, feet.z);
+        if (!aabb_collides_world(session, try_y)) {
+            feet.y = next_y;
+            state.camera_on_ground = false;
+            // Защита от падения в бесконечную пустоту под миром
+            const double floor_guard = static_cast<double>(state.world_bounds_min_y) - 24.0;
+            if (feet.y < floor_guard) {
+                feet.y = floor_guard;
+                state.camera_velocity.y = 0.0;
+                state.camera_on_ground = true;
+            }
+        } else if (state.camera_velocity.y < 0.0) {
+            feet.y = std::floor(next_y + 0.01) + 1.0;
+            state.camera_velocity.y = 0.0;
+            state.camera_on_ground = true;
+        } else {
+            state.camera_velocity.y = 0.0;
+        }
+    }
+
+    state.camera.set_position(feet + glm::dvec3(0.0, kWalkEyeHeight, 0.0));
+
+    const bool still_moving =
+        wish_len > 1e-4 ||
+        jump_or_up ||
+        crouch_or_down ||
+        !state.camera_on_ground ||
+        glm::length(state.camera_velocity) > 0.03;
+    if (still_moving) {
+        state.camera_interaction_active = true;
+    } else {
+        state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+    }
+}
+
 void handle_viewport_camera_input(
     AppState& state,
     bool canvas_hovered,
@@ -163,8 +404,12 @@ void handle_viewport_camera_input(
     if (canvas_hovered && std::fabs(io.MouseWheel) > 1e-4f) {
         state.camera_interaction_active = true;
         if (!is_ortho && state.viewport_dragging_rmb) {
-            const float scaled = state.camera_speed * std::pow(1.18f, io.MouseWheel);
-            state.camera_speed = std::clamp(scaled, 2.0f, 128.0f);
+            const float scaled = state.camera_speed * std::pow(1.20f, io.MouseWheel);
+            state.camera_speed = std::clamp(scaled, 1.0f, 2000.0f);
+        } else if (!is_ortho) {
+            const double dolly_step = std::max(4.0, static_cast<double>(state.camera_speed) * 0.25);
+            state.camera.translate_world(
+                state.camera.forward() * (static_cast<double>(io.MouseWheel) * dolly_step));
         } else {
             state.camera.zoom_ortho(static_cast<double>(io.MouseWheel));
         }
@@ -175,48 +420,87 @@ void handle_viewport_camera_input(
         !io.KeyCtrl &&
         (viewport_focused || canvas_hovered || state.viewport_dragging_rmb || state.viewport_dragging_mmb);
 
-    if (!can_use_keys) {
-        return;
-    }
-
-    if (ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {
-        state.cycle_viewport_mode();
-        state.camera_interaction_active = true;
-        return;
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) {
-        state.camera.rotate_iso_90(-1);
-        state.camera_interaction_active = true;
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_E, false)) {
-        state.camera.rotate_iso_90(+1);
-        state.camera_interaction_active = true;
-    }
-    if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
-        state.focus_camera_on_selection();
-        state.camera_interaction_active = true;
-    }
-
     double move_fwd = 0.0;
     double move_right = 0.0;
     double move_up = 0.0;
-    if (ImGui::IsKeyDown(ImGuiKey_W)) {
-        move_fwd += 1.0;
+    bool jump_or_up = false;
+    bool crouch_or_down = false;
+
+    if (can_use_keys) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {
+            state.cycle_viewport_mode();
+            state.camera_interaction_active = true;
+            return;
+        }
+        if (is_ortho) {
+            if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) {
+                state.camera.rotate_iso_90(-1);
+                state.camera_interaction_active = true;
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_E, false)) {
+                state.camera.rotate_iso_90(+1);
+                state.camera_interaction_active = true;
+            }
+        } else if (!io.KeyAlt && ImGui::IsKeyPressed(ImGuiKey_G, false)) {
+            state.camera_walk_physics = !state.camera_walk_physics;
+            state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+            state.camera_on_ground = false;
+            state.camera_interaction_active = true;
+            state.log_status(
+                StatusSeverity::Info,
+                state.camera_walk_physics
+                    ? "Интерактивная физика ходьбы включена (WASD + Space/Q прыжок, Shift бег, G — выкл)."
+                    : "Свободный полёт камеры включён (WASD + Q вверх / E вниз, Shift ускорение x3).");
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
+            state.focus_camera_on_selection();
+            state.camera_interaction_active = true;
+        }
+
+        if (ImGui::IsKeyDown(ImGuiKey_W)) {
+            move_fwd += 1.0;
+        }
+        if (ImGui::IsKeyDown(ImGuiKey_S)) {
+            move_fwd -= 1.0;
+        }
+        if (ImGui::IsKeyDown(ImGuiKey_D)) {
+            move_right += 1.0;
+        }
+        if (ImGui::IsKeyDown(ImGuiKey_A)) {
+            move_right -= 1.0;
+        }
+
+        // В 3D-перспективе: Q / Space — вверх (+Y), E / C — вниз (-Y), Shift — ускорение x3!
+        if (!is_ortho) {
+            if (ImGui::IsKeyDown(ImGuiKey_Q) || ImGui::IsKeyDown(ImGuiKey_Space)) {
+                move_up += 1.0;
+                jump_or_up = true;
+            }
+            if (ImGui::IsKeyDown(ImGuiKey_E) || ImGui::IsKeyDown(ImGuiKey_C)) {
+                move_up -= 1.0;
+                crouch_or_down = true;
+            }
+        } else {
+            if (ImGui::IsKeyDown(ImGuiKey_Space)) {
+                move_up += 1.0;
+            }
+            if (ImGui::IsKeyDown(ImGuiKey_C)) {
+                move_up -= 1.0;
+            }
+        }
     }
-    if (ImGui::IsKeyDown(ImGuiKey_S)) {
-        move_fwd -= 1.0;
-    }
-    if (ImGui::IsKeyDown(ImGuiKey_D)) {
-        move_right += 1.0;
-    }
-    if (ImGui::IsKeyDown(ImGuiKey_A)) {
-        move_right -= 1.0;
-    }
-    if (ImGui::IsKeyDown(ImGuiKey_Space)) {
-        move_up += 1.0;
-    }
-    if (ImGui::IsKeyDown(ImGuiKey_LeftShift) || ImGui::IsKeyDown(ImGuiKey_C)) {
-        move_up -= 1.0;
+
+    if (!is_ortho && state.camera_walk_physics && state.session != nullptr && !state.is_job_running()) {
+        step_camera_walk_physics(
+            state,
+            move_fwd,
+            move_right,
+            jump_or_up,
+            crouch_or_down,
+            io.KeyShift,
+            io.KeyAlt,
+            dt_seconds);
+        return;
     }
 
     if (move_fwd != 0.0 || move_right != 0.0 || move_up != 0.0) {
@@ -225,8 +509,11 @@ void handle_viewport_camera_input(
         double speed = is_ortho
             ? std::max(static_cast<double>(state.camera_speed), state.camera.ortho_height() * 0.70)
             : static_cast<double>(state.camera_speed);
+        if (io.KeyShift) {
+            speed *= 3.0;
+        }
         if (io.KeyAlt) {
-            speed *= 0.35;
+            speed *= 0.25;
         }
         state.camera.move_local(move_fwd * speed * dt, move_right * speed * dt, move_up * speed * dt);
     }
@@ -280,7 +567,7 @@ void handle_viewport_3d_editing(
 
     const mmep::render::Ray64 ray = state.camera.screen_ray(ndc_x, ndc_y, aspect);
     mmep::render::RaycastOptions ray_opts{};
-    ray_opts.max_distance = 5000.0;
+    ray_opts.max_distance = 16000.0;
     ray_opts.include_fluids = state.mesh_options.include_fluids;
 
     const auto hit = mmep::render::raycast_world_box(
@@ -455,7 +742,7 @@ void draw_map_2d_canvas(
         const double wx_before = screen_to_world_x(static_cast<double>(io.MousePos.x));
         const double wz_before = screen_to_world_z(static_cast<double>(io.MousePos.y));
         const double factor = std::pow(1.20, static_cast<double>(io.MouseWheel));
-        view.pixels_per_block = std::clamp(view.pixels_per_block * factor, 0.06, 48.0);
+        view.pixels_per_block = std::clamp(view.pixels_per_block * factor, 0.015, 64.0);
         view.center_x = wx_before - (static_cast<double>(io.MousePos.x) - center_sx) / view.pixels_per_block;
         view.center_z = wz_before - (static_cast<double>(io.MousePos.y) - center_sy) / view.pixels_per_block;
         state.camera_interaction_active = true;
@@ -482,7 +769,7 @@ void draw_map_2d_canvas(
     const auto hover_bx = static_cast<std::int32_t>(std::floor(hover_wx));
     const auto hover_bz = static_cast<std::int32_t>(std::floor(hover_wz));
 
-    auto apply_map_selection = [&](std::int32_t ax, std::int32_t az, std::int32_t bx, std::int32_t bz, bool snap_chunks) {
+    auto apply_map_selection = [&](std::int32_t ax, std::int32_t az, std::int32_t bx, std::int32_t bz, bool snap_chunks) -> bool {
         std::int32_t lo_x = std::min(ax, bx);
         std::int32_t hi_x = std::max(ax, bx);
         std::int32_t lo_z = std::min(az, bz);
@@ -497,14 +784,24 @@ void draw_map_2d_canvas(
         state.selection_max.x = hi_x;
         state.selection_min.z = lo_z;
         state.selection_max.z = hi_z;
+
+        // Автоматически вычисляем верхнюю высоту Y строго по самому высокому невоздушному блоку в выделенной области
+        if (auto surf_range = state.map_2d_meta.surface_y_range_in_box(lo_x, lo_z, hi_x, hi_z)) {
+            state.selection_min.y = std::min(state.world_bounds_min_y, surf_range->first);
+            state.selection_max.y = surf_range->second;
+            return true;
+        }
+        return false;
     };
 
+    const bool was_dragging_select = view.dragging_select;
+    bool map_y_matched = false;
     if (canvas_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         view.dragging_select = true;
         view.select_anchor_x = hover_bx;
         view.select_anchor_z = hover_bz;
         ImGui::SetWindowFocus();
-        apply_map_selection(hover_bx, hover_bz, hover_bx, hover_bz, io.KeyShift);
+        map_y_matched = apply_map_selection(hover_bx, hover_bz, hover_bx, hover_bz, io.KeyShift);
 
         state.cursor_block.x = hover_bx;
         state.cursor_block.z = hover_bz;
@@ -517,8 +814,16 @@ void draw_map_2d_canvas(
         view.dragging_select = false;
     }
     if (view.dragging_select) {
-        apply_map_selection(view.select_anchor_x, view.select_anchor_z, hover_bx, hover_bz, io.KeyShift);
+        map_y_matched = apply_map_selection(view.select_anchor_x, view.select_anchor_z, hover_bx, hover_bz, io.KeyShift);
         state.camera_interaction_active = true;
+    } else if (was_dragging_select) {
+        // При отпускании рамки: если область не покрыта 2D-картой — дозондируем точные блоки Y напрямую
+        if (!map_y_matched && state.session != nullptr && !state.is_job_running()) {
+            const auto [lo, hi] = state.normalized_selection();
+            if (!state.map_2d_meta.surface_y_range_in_box(lo.x, lo.z, hi.x, hi.z).has_value()) {
+                state.autofit_selection_y_to_blocks();
+            }
+        }
     }
 
     const bool can_use_keys =
@@ -941,14 +1246,14 @@ void draw_center_viewport(
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.07f, 0.08f, 1.0f));
                 if (ImGui::Button("Открыть в 3D (вокруг центра)")) {
-                    const mmep::world::BlockPos lo{
-                        static_cast<std::int32_t>(std::floor(state.map_2d_view.center_x)) - 24,
-                        state.world_bounds_min_y,
-                        static_cast<std::int32_t>(std::floor(state.map_2d_view.center_z)) - 24};
-                    const mmep::world::BlockPos hi{
-                        static_cast<std::int32_t>(std::floor(state.map_2d_view.center_x)) + 24,
-                        state.world_bounds_max_y,
-                        static_cast<std::int32_t>(std::floor(state.map_2d_view.center_z)) + 24};
+                    const auto cx = static_cast<std::int32_t>(std::floor(state.map_2d_view.center_x));
+                    const auto cz = static_cast<std::int32_t>(std::floor(state.map_2d_view.center_z));
+                    const std::int32_t surf_hi = state.map_2d_meta.surface_y_range_in_box(
+                        cx - 24, cz - 24, cx + 24, cz + 24)
+                        .value_or(std::make_pair(state.world_bounds_min_y, state.world_bounds_max_y))
+                        .second;
+                    const mmep::world::BlockPos lo{cx - 24, std::max(state.world_bounds_min_y, surf_hi - 32), cz - 24};
+                    const mmep::world::BlockPos hi{cx + 24, surf_hi, cz + 24};
                     state.camera.focus_box(lo, hi);
                     state.set_viewport_mode(ViewportMode::Perspective3D);
                     state.start_viewport_mesh_around_camera(false);
@@ -979,7 +1284,7 @@ void draw_center_viewport(
                 }
             } else {
                 // 3D / Орто / 2.5D: управление спиральной прогрузкой от камеры и лимитами памяти
-                static constexpr int kRadiusOptions[] = {4, 6, 8, 10, 12, 16, 24, 32};
+                static constexpr int kRadiusOptions[] = {4, 6, 8, 10, 12, 16, 24, 32, 48};
                 char rad_label[24];
                 std::snprintf(rad_label, sizeof(rad_label), "R: %d ч.", state.stream_radius_chunks);
                 ImGui::SetNextItemWidth(76.0f);
@@ -1126,6 +1431,17 @@ void draw_center_viewport(
                     ImGui::SameLine();
                     if (draw_viewport_toggle_chip("Туман", state.viewport_enable_fog, colors)) {
                         state.viewport_enable_fog = !state.viewport_enable_fog;
+                    }
+                    ImGui::SameLine();
+                    if (draw_viewport_toggle_chip("Физика (G)", state.camera_walk_physics, colors)) {
+                        state.camera_walk_physics = !state.camera_walk_physics;
+                        state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+                        state.camera_on_ground = false;
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip(
+                            "Интерактивная ходьба с гравитацией и коллизией блоков (клавиша G).\n"
+                            "WASD — шаг, Shift — бег, Space/Q — прыжок, авто-подъём на 1 блок.");
                     }
                 }
                 ImGui::SameLine();
@@ -1342,13 +1658,24 @@ void draw_center_viewport(
                     if (state.fonts.mono != nullptr) {
                         ImGui::PushFont(state.fonts.mono);
                     }
-                    ImGui::Text(
-                        "X:%.0f  Y:%.0f  Z:%.0f  |  Чанк (%d, %d)",
-                        ref_pt.x,
-                        ref_pt.y,
-                        ref_pt.z,
-                        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.x))),
-                        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))));
+                    if (!is_ortho && state.camera_walk_physics) {
+                        ImGui::Text(
+                            "X:%.0f  Y:%.0f  Z:%.0f  |  Чанк (%d, %d)  |  [ХОДЬБА]",
+                            ref_pt.x,
+                            ref_pt.y,
+                            ref_pt.z,
+                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.x))),
+                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))));
+                    } else {
+                        ImGui::Text(
+                            "X:%.0f  Y:%.0f  Z:%.0f  |  Чанк (%d, %d)  |  %.0f бл/с",
+                            ref_pt.x,
+                            ref_pt.y,
+                            ref_pt.z,
+                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.x))),
+                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))),
+                            state.camera_speed);
+                    }
 
                     if (scene_stats.has_scene) {
                         const std::size_t total_tris =
@@ -1401,10 +1728,12 @@ void draw_center_viewport(
                     ImGui::TextColored(colors.accent, "Управление вьюпортом");
                     ImGui::Separator();
                     ImGui::TextDisabled("1 / 2 / 3 / 4 или Tab — переключение вида");
-                    ImGui::TextDisabled("ПКМ + WASD / Space / Shift — полёт в 3D");
+                    ImGui::TextDisabled("WASD + ПКМ — полёт | Q / Space — вверх, E / C — вниз");
+                    ImGui::TextDisabled("Shift — ускорение x3 | Alt — плавный режим x0.25");
+                    ImGui::TextDisabled("G — интерактивная ходьба (гравитация + коллизия)");
+                    ImGui::TextDisabled("ПКМ + Колесо — скорость (до 2000 бл/с)");
                     ImGui::TextDisabled("ПКМ / СКМ — панорама (2D, Орто, 2.5D)");
-                    ImGui::TextDisabled("Колесо — масштаб / скорость полёта");
-                    ImGui::TextDisabled("Q / E — поворот Орто/2.5D на 90° | F — фокус");
+                    ImGui::TextDisabled("Q / E (в Орто/2.5D) — поворот 90° | F — фокус");
                     ImGui::TextDisabled("Alt+ЛКМ — поставить блок | Del/X — сломать");
                     ImGui::TextDisabled("I или Shift+СКМ — пипетка блока и биома");
                     ImGui::TextDisabled("[ / ] — радиус кисти | Esc — стоп прогрузки");
@@ -1485,7 +1814,7 @@ void draw_center_viewport(
                             renderer.target_height());
                     } else {
                         ImGui::TextDisabled(
-                            "ЛКМ: курсор (Shift/Ctrl: углы, Alt: поставить, Del: сломать) | I: пипетка | ПКМ+WASD: полет | Tab: режим | %s (%ux%u)",
+                            "WASD + Q(вверх)/E(вниз) + Shift(x3) | G: физика ходьбы | ПКМ+Колесо: скорость | Alt+ЛКМ: блок | I: пипетка | %s (%ux%u)",
                             state.active_gpu_driver.c_str(),
                             renderer.target_width(),
                             renderer.target_height());

@@ -267,6 +267,7 @@ int main(int argc, char** argv) {
         const auto now_tp = std::chrono::steady_clock::now();
         if (std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - last_rss_poll).count() >= 500) {
             state.cached_rss_bytes = mmep::desktop::get_process_rss_bytes();
+            state.tick_autosave();
             last_rss_poll = now_tp;
         }
 
@@ -505,6 +506,9 @@ int main(int argc, char** argv) {
                 frame_params.show_grid = state.viewport_show_grid;
                 frame_params.show_selection_box = state.viewport_show_selection_box;
                 frame_params.show_cursor_box = state.viewport_show_cursor_box;
+                const float view_blocks = static_cast<float>(std::max(16, state.stream_radius_chunks * 16));
+                frame_params.fog_start = std::max(280.0f, view_blocks * 0.90f);
+                frame_params.fog_end = std::max(1280.0f, view_blocks * 2.60f);
                 frame_params.enable_fog = state.viewport_enable_fog;
                 frame_params.ghost_preview = state.ghost_preview;
                 frame_params.clear_color = {
@@ -541,6 +545,8 @@ int main(int argc, char** argv) {
             --active_frames_remaining;
         }
     }
+
+    state.flush_emergency_autosave_on_exit();
 
     SDL_WaitForGPUIdle(gpu_device);
     voxel_renderer.shutdown();

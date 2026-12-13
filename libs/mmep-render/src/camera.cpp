@@ -68,7 +68,7 @@ void Camera::set_mode(CameraMode new_mode) noexcept {
     } else {
         // Возвращаемся в перспективу на комфортной дистанции от iso_target_ по 3D-углам yaw/pitch
         mode_ = CameraMode::Perspective;
-        const double dist = std::clamp(ortho_height_ * 0.90, 8.0, 384.0);
+        const double dist = std::clamp(ortho_height_ * 0.90, 8.0, 1024.0);
         eye_ = iso_target_ - forward() * dist;
     }
 }
@@ -95,7 +95,7 @@ glm::dvec3 Camera::position() const noexcept {
     if (mode_ == CameraMode::Perspective) {
         return eye_;
     }
-    return iso_target_ - forward() * std::clamp(ortho_height_ * 1.5, 32.0, 512.0);
+    return iso_target_ - forward() * std::clamp(ortho_height_ * 1.5, 32.0, 2048.0);
 }
 
 void Camera::set_fov_y_deg(float deg) noexcept {
@@ -103,11 +103,19 @@ void Camera::set_fov_y_deg(float deg) noexcept {
 }
 
 void Camera::set_ortho_height(double blocks_tall) noexcept {
-    ortho_height_ = std::clamp(blocks_tall, 4.0, 4096.0);
+    ortho_height_ = std::clamp(blocks_tall, 2.0, 16384.0);
 }
 
 void Camera::set_top_down_yaw_deg(double deg) noexcept {
     top_down_yaw_deg_ = wrap_angle_deg(deg);
+}
+
+void Camera::translate_world(const glm::dvec3& delta) noexcept {
+    if (mode_ == CameraMode::Perspective) {
+        eye_ += delta;
+    } else {
+        iso_target_ += delta;
+    }
 }
 
 glm::dvec3 Camera::forward() const noexcept {
@@ -323,7 +331,7 @@ glm::mat4 Camera::projection(float aspect) const noexcept {
         // Ортографическая Reverse-Z проекция: z_view in [-H, +H] -> z_ndc in [0.0, 1.0]
         const float half_h = static_cast<float>(ortho_height_ * 0.5);
         const float half_w = half_h * safe_aspect;
-        const float half_d = static_cast<float>(ortho_half_depth_);
+        const float half_d = static_cast<float>(std::max(ortho_half_depth_, ortho_height_ * 1.5));
         p[0][0] = 1.0f / half_w;
         p[1][1] = 1.0f / half_h;
         p[2][2] = 0.5f / half_d;
@@ -355,11 +363,12 @@ Ray64 Camera::screen_ray(float ndc_x, float ndc_y, float aspect) const noexcept 
 
     const double half_h = ortho_height_ * 0.5;
     const double half_w = half_h * static_cast<double>(safe_aspect);
+    const double eff_half_d = std::max(ortho_half_depth_, ortho_height_ * 1.5);
     const glm::dvec3 origin =
         iso_target_ +
         r * (static_cast<double>(ndc_x) * half_w) +
         u * (static_cast<double>(ndc_y) * half_h) -
-        fwd * ortho_half_depth_;
+        fwd * eff_half_d;
     return Ray64{origin, fwd};
 }
 

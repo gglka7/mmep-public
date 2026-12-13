@@ -93,6 +93,15 @@ void draw_selection_bounds_editor(AppState& state) {
     if (state.fonts.mono != nullptr) {
         ImGui::PopFont();
     }
+
+    ImGui::BeginDisabled(state.session == nullptr || state.is_job_running());
+    if (ImGui::SmallButton("Авто Y (по блокам)")) {
+        state.autofit_selection_y_to_blocks();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Точно выставить высоту Y по самому низкому и самому высокому невоздушному блоку в области");
+    }
+    ImGui::EndDisabled();
 }
 
 const char* editor_tool_hint(EditorTool tool) noexcept {
@@ -661,7 +670,17 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
 
     // 5. Скорость камеры и курсор (свёрнуто, чтобы не захламлять)
     if (ImGui::CollapsingHeader("Камера и Курсор")) {
-        ImGui::SliderFloat("Скорость полёта", &state.camera_speed, 2.0f, 128.0f, "%.0f бл/с");
+        ImGui::SliderFloat(
+            "Скорость полёта",
+            &state.camera_speed,
+            1.0f,
+            2000.0f,
+            "%.0f бл/с",
+            ImGuiSliderFlags_Logarithmic);
+        if (ImGui::Checkbox("Физика ходьбы (гравитация и коллизия, G)", &state.camera_walk_physics)) {
+            state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+            state.camera_on_ground = false;
+        }
         int cursor_arr[3] = {state.cursor_block.x, state.cursor_block.y, state.cursor_block.z};
         if (ImGui::DragInt3("Курсор (X Y Z)", cursor_arr, 1.0f)) {
             state.cursor_block = mmep::world::BlockPos{cursor_arr[0], cursor_arr[1], cursor_arr[2]};
@@ -1021,15 +1040,19 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         ImGui::InputInt2("##GotoXZ", goto_xz);
                         ImGui::SameLine();
                         if (ImGui::Button("Перейти##GotoBtn", ImVec2(-1.0f, 0.0f))) {
-                            const int target_y = std::clamp(
-                                (state.world_bounds_min_y + state.world_bounds_max_y) / 2,
-                                state.world_bounds_min_y,
-                                state.world_bounds_max_y);
+                            const int target_y = state.probe_surface_y_at(goto_xz[0], goto_xz[1]).value_or(
+                                std::clamp(
+                                    (state.world_bounds_min_y + state.world_bounds_max_y) / 2,
+                                    state.world_bounds_min_y,
+                                    state.world_bounds_max_y));
                             state.map_2d_view.center_x = static_cast<double>(goto_xz[0]);
                             state.map_2d_view.center_z = static_cast<double>(goto_xz[1]);
                             state.cursor_block = mmep::world::BlockPos{goto_xz[0], target_y, goto_xz[1]};
-                            const mmep::world::BlockPos lo{goto_xz[0] - 24, state.world_bounds_min_y, goto_xz[1] - 24};
-                            const mmep::world::BlockPos hi{goto_xz[0] + 24, state.world_bounds_max_y, goto_xz[1] + 24};
+                            const mmep::world::BlockPos lo{
+                                goto_xz[0] - 24,
+                                std::max(state.world_bounds_min_y, target_y - 32),
+                                goto_xz[1] - 24};
+                            const mmep::world::BlockPos hi{goto_xz[0] + 24, target_y + 4, goto_xz[1] + 24};
                             state.camera.focus_box(lo, hi);
                             if (state.viewport_mode != ViewportMode::Map2D) {
                                 state.start_viewport_mesh_around_camera(false);
@@ -1039,15 +1062,17 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             if (ImGui::SmallButton("Перейти к спавну")) {
                                 goto_xz[0] = state.world_spawn->x;
                                 goto_xz[1] = state.world_spawn->z;
+                                const int sp_y = state.probe_surface_y_at(goto_xz[0], goto_xz[1])
+                                    .value_or(state.world_spawn->y);
                                 state.map_2d_view.center_x = static_cast<double>(state.world_spawn->x);
                                 state.map_2d_view.center_z = static_cast<double>(state.world_spawn->z);
                                 const mmep::world::BlockPos lo{
                                     state.world_spawn->x - 24,
-                                    state.world_bounds_min_y,
+                                    std::max(state.world_bounds_min_y, sp_y - 32),
                                     state.world_spawn->z - 24};
                                 const mmep::world::BlockPos hi{
                                     state.world_spawn->x + 24,
-                                    state.world_bounds_max_y,
+                                    sp_y + 4,
                                     state.world_spawn->z + 24};
                                 state.camera.focus_box(lo, hi);
                                 if (state.viewport_mode != ViewportMode::Map2D) {
