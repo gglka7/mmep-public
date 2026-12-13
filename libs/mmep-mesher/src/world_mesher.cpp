@@ -531,6 +531,7 @@ io::Result<MeshResult> mesh_world_box(
                 const auto app = models.resolve(st.id, st.properties, pos_hash);
                 if (app.is_missing_fallback) {
                     ++result.stats.missing_model_blocks;
+                    ++result.stats.missing_block_counts[st.id];
                     if (!options.emit_missing_cubes) {
                         continue;
                     }
