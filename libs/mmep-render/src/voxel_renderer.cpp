@@ -1,0 +1,952 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#include "mmep/render/voxel_renderer.hpp"
+
+#include "mmep_render_shaders.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace mmep::render {
+
+namespace {
+
+constexpr SDL_GPUTextureFormat kColorTargetFormat = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+
+std::array<std::uint8_t, 4> float4_to_rgba8(const std::array<float, 4>& c, float alpha_scale = 1.0f) noexcept {
+    auto to_u8 = [](float v) -> std::uint8_t {
+        return static_cast<std::uint8_t>(std::clamp(std::lround(v * 255.0f), 0L, 255L));
+    };
+    return {to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), to_u8(c[3] * alpha_scale)};
+}
+
+SDL_GPUShader* create_shader_from_embedded(
+    SDL_GPUDevice* device,
+    SDL_GPUShaderStage stage,
+    std::span<const std::uint8_t> spv,
+    std::span<const std::uint8_t> dxil,
+    std::uint32_t num_samplers,
+    std::uint32_t num_uniform_buffers) {
+    const SDL_GPUShaderFormat supported = SDL_GetGPUShaderFormats(device);
+
+    SDL_GPUShaderFormat chosen_format = SDL_GPU_SHADERFORMAT_INVALID;
+    std::span<const std::uint8_t> code{};
+
+    if ((supported & SDL_GPU_SHADERFORMAT_SPIRV) != 0 && !spv.empty()) {
+        chosen_format = SDL_GPU_SHADERFORMAT_SPIRV;
+        code = spv;
+    } else if ((supported & SDL_GPU_SHADERFORMAT_DXIL) != 0 && !dxil.empty()) {
+        chosen_format = SDL_GPU_SHADERFORMAT_DXIL;
+        code = dxil;
+    } else {
+        return nullptr;
+    }
+
+    SDL_GPUShaderCreateInfo info{};
+    info.code_size = code.size();
+    info.code = code.data();
+    info.entrypoint = "main";
+    info.format = chosen_format;
+    info.stage = stage;
+    info.num_samplers = num_samplers;
+    info.num_storage_textures = 0;
+    info.num_storage_buffers = 0;
+    info.num_uniform_buffers = num_uniform_buffers;
+
+    return SDL_CreateGPUShader(device, &info);
+}
+
+} // namespace
+
+VoxelRenderer::~VoxelRenderer() {
+    shutdown();
+}
+
+io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
+    if (device == nullptr) {
+        return io::make_error("SDL_GPUDevice is null");
+    }
+    shutdown();
+    device_ = device;
+
+    if (SDL_GPUTextureSupportsFormat(
+            device_,
+            SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+            SDL_GPU_TEXTURETYPE_2D,
+            SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) {
+        depth_format_ = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
+    } else {
+        depth_format_ = SDL_GPU_TEXTUREFORMAT_D24_UNORM;
+    }
+
+    SDL_GPUShader* voxel_vs = create_shader_from_embedded(
+        device_,
+        SDL_GPU_SHADERSTAGE_VERTEX,
+        shaders::kVoxelVertSpv,
+        shaders::kVoxelVertDxil,
+        0,
+        1);
+    SDL_GPUShader* voxel_fs = create_shader_from_embedded(
+        device_,
+        SDL_GPU_SHADERSTAGE_FRAGMENT,
+        shaders::kVoxelFragSpv,
+        shaders::kVoxelFragDxil,
+        1,
+        1);
+    SDL_GPUShader* lines_vs = create_shader_from_embedded(
+        device_,
+        SDL_GPU_SHADERSTAGE_VERTEX,
+        shaders::kLinesVertSpv,
+        shaders::kLinesVertDxil,
+        0,
+        1);
+    SDL_GPUShader* lines_fs = create_shader_from_embedded(
+        device_,
+        SDL_GPU_SHADERSTAGE_FRAGMENT,
+        shaders::kLinesFragSpv,
+        shaders::kLinesFragDxil,
+        0,
+        0);
+
+    auto release_temp_shaders = [&]() {
+        if (voxel_vs != nullptr) {
+            SDL_ReleaseGPUShader(device_, voxel_vs);
+        }
+        if (voxel_fs != nullptr) {
+            SDL_ReleaseGPUShader(device_, voxel_fs);
+        }
+        if (lines_vs != nullptr) {
+            SDL_ReleaseGPUShader(device_, lines_vs);
+        }
+        if (lines_fs != nullptr) {
+            SDL_ReleaseGPUShader(device_, lines_fs);
+        }
+    };
+
+    if (voxel_vs == nullptr || voxel_fs == nullptr || lines_vs == nullptr || lines_fs == nullptr) {
+        release_temp_shaders();
+        shutdown();
+        return io::make_error(
+            std::string("Failed to create SDL_GPU shaders for active driver: ") + SDL_GetError());
+    }
+
+    // 1. Vertex input описания для вокселей (36 байт)
+    SDL_GPUVertexBufferDescription voxel_vb_desc{};
+    voxel_vb_desc.slot = 0;
+    voxel_vb_desc.pitch = sizeof(GpuVoxelVertex);
+    voxel_vb_desc.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+
+    SDL_GPUVertexAttribute voxel_attrs[4]{};
+    voxel_attrs[0].location = 0;
+    voxel_attrs[0].buffer_slot = 0;
+    voxel_attrs[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    voxel_attrs[0].offset = 0;
+
+    voxel_attrs[1].location = 1;
+    voxel_attrs[1].buffer_slot = 0;
+    voxel_attrs[1].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    voxel_attrs[1].offset = 12;
+
+    voxel_attrs[2].location = 2;
+    voxel_attrs[2].buffer_slot = 0;
+    voxel_attrs[2].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+    voxel_attrs[2].offset = 24;
+
+    voxel_attrs[3].location = 3;
+    voxel_attrs[3].buffer_slot = 0;
+    voxel_attrs[3].format = SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
+    voxel_attrs[3].offset = 32;
+
+    SDL_GPUColorTargetDescription color_opaque_desc{};
+    color_opaque_desc.format = kColorTargetFormat;
+
+    SDL_GPUColorTargetDescription color_blend_desc{};
+    color_blend_desc.format = kColorTargetFormat;
+    color_blend_desc.blend_state.enable_blend = true;
+    color_blend_desc.blend_state.src_color_blendfactor = SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+    color_blend_desc.blend_state.dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    color_blend_desc.blend_state.color_blend_op = SDL_GPU_BLENDOP_ADD;
+    color_blend_desc.blend_state.src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE;
+    color_blend_desc.blend_state.dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+    color_blend_desc.blend_state.alpha_blend_op = SDL_GPU_BLENDOP_ADD;
+
+    SDL_GPUGraphicsPipelineCreateInfo base_voxel{};
+    base_voxel.vertex_shader = voxel_vs;
+    base_voxel.fragment_shader = voxel_fs;
+    base_voxel.vertex_input_state.vertex_buffer_descriptions = &voxel_vb_desc;
+    base_voxel.vertex_input_state.num_vertex_buffers = 1;
+    base_voxel.vertex_input_state.vertex_attributes = voxel_attrs;
+    base_voxel.vertex_input_state.num_vertex_attributes = 4;
+    base_voxel.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+    base_voxel.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    base_voxel.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    base_voxel.depth_stencil_state.enable_depth_test = true;
+    base_voxel.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL; // Reverse-Z
+    base_voxel.target_info.num_color_targets = 1;
+    base_voxel.target_info.has_depth_stencil_target = true;
+    base_voxel.target_info.depth_stencil_format = depth_format_;
+
+    // Pipeline Opaque
+    base_voxel.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
+    base_voxel.depth_stencil_state.enable_depth_write = true;
+    base_voxel.target_info.color_target_descriptions = &color_opaque_desc;
+    pipeline_opaque_ = SDL_CreateGPUGraphicsPipeline(device_, &base_voxel);
+
+    // Pipeline Cutout (двусторонний, depth write ON, discard в фрагментном шейдере)
+    base_voxel.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    base_voxel.depth_stencil_state.enable_depth_write = true;
+    base_voxel.target_info.color_target_descriptions = &color_opaque_desc;
+    pipeline_cutout_ = SDL_CreateGPUGraphicsPipeline(device_, &base_voxel);
+
+    // Pipeline Translucent (двусторонний, depth write OFF, alpha blend)
+    base_voxel.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    base_voxel.depth_stencil_state.enable_depth_write = false;
+    base_voxel.target_info.color_target_descriptions = &color_blend_desc;
+    pipeline_translucent_ = SDL_CreateGPUGraphicsPipeline(device_, &base_voxel);
+
+    // 2. Пайплайны 3D-линий (сетка, рамка выделения, курсор)
+    SDL_GPUVertexBufferDescription lines_vb_desc{};
+    lines_vb_desc.slot = 0;
+    lines_vb_desc.pitch = sizeof(LineVertex);
+    lines_vb_desc.input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
+
+    SDL_GPUVertexAttribute lines_attrs[2]{};
+    lines_attrs[0].location = 0;
+    lines_attrs[0].buffer_slot = 0;
+    lines_attrs[0].format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3;
+    lines_attrs[0].offset = 0;
+
+    lines_attrs[1].location = 1;
+    lines_attrs[1].buffer_slot = 0;
+    lines_attrs[1].format = SDL_GPU_VERTEXELEMENTFORMAT_UBYTE4_NORM;
+    lines_attrs[1].offset = 12;
+
+    SDL_GPUGraphicsPipelineCreateInfo lines_info{};
+    lines_info.vertex_shader = lines_vs;
+    lines_info.fragment_shader = lines_fs;
+    lines_info.vertex_input_state.vertex_buffer_descriptions = &lines_vb_desc;
+    lines_info.vertex_input_state.num_vertex_buffers = 1;
+    lines_info.vertex_input_state.vertex_attributes = lines_attrs;
+    lines_info.vertex_input_state.num_vertex_attributes = 2;
+    lines_info.primitive_type = SDL_GPU_PRIMITIVETYPE_LINELIST;
+    lines_info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+    lines_info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    lines_info.depth_stencil_state.enable_depth_test = true;
+    lines_info.depth_stencil_state.enable_depth_write = false;
+    lines_info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
+    lines_info.target_info.num_color_targets = 1;
+    lines_info.target_info.color_target_descriptions = &color_blend_desc;
+    lines_info.target_info.has_depth_stencil_target = true;
+    lines_info.target_info.depth_stencil_format = depth_format_;
+    pipeline_lines_ = SDL_CreateGPUGraphicsPipeline(device_, &lines_info);
+
+    // X-Ray проход для линий выделения сквозь стены
+    lines_info.depth_stencil_state.enable_depth_test = false;
+    pipeline_lines_xray_ = SDL_CreateGPUGraphicsPipeline(device_, &lines_info);
+
+    release_temp_shaders();
+
+    SDL_GPUSamplerCreateInfo sampler_info{};
+    sampler_info.min_filter = SDL_GPU_FILTER_NEAREST;
+    sampler_info.mag_filter = SDL_GPU_FILTER_NEAREST;
+    sampler_info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+    sampler_info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    sampler_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    nearest_sampler_ = SDL_CreateGPUSampler(device_, &sampler_info);
+
+    if (pipeline_opaque_ == nullptr ||
+        pipeline_cutout_ == nullptr ||
+        pipeline_translucent_ == nullptr ||
+        pipeline_lines_ == nullptr ||
+        pipeline_lines_xray_ == nullptr ||
+        nearest_sampler_ == nullptr) {
+        shutdown();
+        return io::make_error(
+            std::string("Failed to create SDL_GPU pipelines/sampler: ") + SDL_GetError());
+    }
+
+    initialized_ = true;
+    return true;
+}
+
+void VoxelRenderer::shutdown() {
+    if (device_ == nullptr) {
+        return;
+    }
+
+    clear_scene();
+    clear_map_2d();
+    release_targets();
+
+    if (lines_vb_ != nullptr) {
+        SDL_ReleaseGPUBuffer(device_, lines_vb_);
+        lines_vb_ = nullptr;
+    }
+    if (lines_tb_ != nullptr) {
+        SDL_ReleaseGPUTransferBuffer(device_, lines_tb_);
+        lines_tb_ = nullptr;
+    }
+    lines_capacity_ = 0;
+
+    if (nearest_sampler_ != nullptr) {
+        SDL_ReleaseGPUSampler(device_, nearest_sampler_);
+        nearest_sampler_ = nullptr;
+    }
+    if (pipeline_opaque_ != nullptr) {
+        SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_opaque_);
+        pipeline_opaque_ = nullptr;
+    }
+    if (pipeline_cutout_ != nullptr) {
+        SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_cutout_);
+        pipeline_cutout_ = nullptr;
+    }
+    if (pipeline_translucent_ != nullptr) {
+        SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_translucent_);
+        pipeline_translucent_ = nullptr;
+    }
+    if (pipeline_lines_ != nullptr) {
+        SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_lines_);
+        pipeline_lines_ = nullptr;
+    }
+    if (pipeline_lines_xray_ != nullptr) {
+        SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_lines_xray_);
+        pipeline_lines_xray_ = nullptr;
+    }
+
+    device_ = nullptr;
+    initialized_ = false;
+}
+
+void VoxelRenderer::release_bucket(GpuBucketBuffers& bucket) {
+    if (device_ == nullptr) {
+        return;
+    }
+    if (bucket.vertex_buffer != nullptr) {
+        SDL_ReleaseGPUBuffer(device_, bucket.vertex_buffer);
+        bucket.vertex_buffer = nullptr;
+    }
+    if (bucket.index_buffer != nullptr) {
+        SDL_ReleaseGPUBuffer(device_, bucket.index_buffer);
+        bucket.index_buffer = nullptr;
+    }
+    bucket.index_count = 0;
+}
+
+void VoxelRenderer::release_targets() {
+    if (device_ == nullptr) {
+        return;
+    }
+    if (color_target_ != nullptr) {
+        SDL_ReleaseGPUTexture(device_, color_target_);
+        color_target_ = nullptr;
+    }
+    if (depth_target_ != nullptr) {
+        SDL_ReleaseGPUTexture(device_, depth_target_);
+        depth_target_ = nullptr;
+    }
+    target_w_ = 0;
+    target_h_ = 0;
+}
+
+void VoxelRenderer::resize_if_needed(std::uint32_t width, std::uint32_t height) {
+    if (!initialized_ || device_ == nullptr) {
+        return;
+    }
+    const std::uint32_t clamped_w = std::clamp<std::uint32_t>(width, 1U, 8192U);
+    const std::uint32_t clamped_h = std::clamp<std::uint32_t>(height, 1U, 8192U);
+    if (color_target_ != nullptr && depth_target_ != nullptr &&
+        target_w_ == clamped_w && target_h_ == clamped_h) {
+        return;
+    }
+
+    release_targets();
+
+    SDL_GPUTextureCreateInfo color_info{};
+    color_info.type = SDL_GPU_TEXTURETYPE_2D;
+    color_info.format = kColorTargetFormat;
+    color_info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    color_info.width = clamped_w;
+    color_info.height = clamped_h;
+    color_info.layer_count_or_depth = 1;
+    color_info.num_levels = 1;
+    color_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    color_target_ = SDL_CreateGPUTexture(device_, &color_info);
+
+    SDL_GPUTextureCreateInfo depth_info{};
+    depth_info.type = SDL_GPU_TEXTURETYPE_2D;
+    depth_info.format = depth_format_;
+    depth_info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+    depth_info.width = clamped_w;
+    depth_info.height = clamped_h;
+    depth_info.layer_count_or_depth = 1;
+    depth_info.num_levels = 1;
+    depth_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+    depth_target_ = SDL_CreateGPUTexture(device_, &depth_info);
+
+    if (color_target_ == nullptr || depth_target_ == nullptr) {
+        release_targets();
+        return;
+    }
+
+    target_w_ = clamped_w;
+    target_h_ = clamped_h;
+}
+
+bool VoxelRenderer::upload_bucket(
+    SDL_GPUCommandBuffer* cmd,
+    SDL_GPUCopyPass* copy_pass,
+    const GpuBucketMesh& src,
+    GpuBucketBuffers& dst,
+    std::vector<SDL_GPUTransferBuffer*>& temp_transfers) {
+    (void)cmd;
+    if (src.vertices.empty() || src.indices.empty()) {
+        return true;
+    }
+
+    const std::uint32_t vb_bytes = static_cast<std::uint32_t>(src.vertices.size() * sizeof(GpuVoxelVertex));
+    const std::uint32_t ib_bytes = static_cast<std::uint32_t>(src.indices.size() * sizeof(std::uint32_t));
+
+    SDL_GPUBufferCreateInfo vb_info{};
+    vb_info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+    vb_info.size = vb_bytes;
+    dst.vertex_buffer = SDL_CreateGPUBuffer(device_, &vb_info);
+
+    SDL_GPUBufferCreateInfo ib_info{};
+    ib_info.usage = SDL_GPU_BUFFERUSAGE_INDEX;
+    ib_info.size = ib_bytes;
+    dst.index_buffer = SDL_CreateGPUBuffer(device_, &ib_info);
+
+    if (dst.vertex_buffer == nullptr || dst.index_buffer == nullptr) {
+        release_bucket(dst);
+        return false;
+    }
+
+    SDL_GPUTransferBufferCreateInfo tb_info{};
+    tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    tb_info.size = vb_bytes + ib_bytes;
+    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device_, &tb_info);
+    if (tb == nullptr) {
+        release_bucket(dst);
+        return false;
+    }
+    temp_transfers.push_back(tb);
+
+    auto* mapped = static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(device_, tb, false));
+    if (mapped == nullptr) {
+        release_bucket(dst);
+        return false;
+    }
+    std::memcpy(mapped, src.vertices.data(), vb_bytes);
+    std::memcpy(mapped + vb_bytes, src.indices.data(), ib_bytes);
+    SDL_UnmapGPUTransferBuffer(device_, tb);
+
+    SDL_GPUTransferBufferLocation vb_src{tb, 0};
+    SDL_GPUBufferRegion vb_dst{dst.vertex_buffer, 0, vb_bytes};
+    SDL_UploadToGPUBuffer(copy_pass, &vb_src, &vb_dst, false);
+
+    SDL_GPUTransferBufferLocation ib_src{tb, vb_bytes};
+    SDL_GPUBufferRegion ib_dst{dst.index_buffer, 0, ib_bytes};
+    SDL_UploadToGPUBuffer(copy_pass, &ib_src, &ib_dst, false);
+
+    dst.index_count = static_cast<std::uint32_t>(src.indices.size());
+    return true;
+}
+
+io::Result<bool> VoxelRenderer::upload_scene(const PackedVoxelScene& scene) {
+    if (!initialized_ || device_ == nullptr) {
+        return io::make_error("VoxelRenderer is not initialized");
+    }
+    if (scene.atlas.width <= 0 || scene.atlas.height <= 0 || scene.atlas.rgba.empty()) {
+        return io::make_error("PackedVoxelScene has empty texture atlas");
+    }
+
+    SDL_GPUTextureCreateInfo tex_info{};
+    tex_info.type = SDL_GPU_TEXTURETYPE_2D;
+    tex_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    tex_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    tex_info.width = static_cast<std::uint32_t>(scene.atlas.width);
+    tex_info.height = static_cast<std::uint32_t>(scene.atlas.height);
+    tex_info.layer_count_or_depth = 1;
+    tex_info.num_levels = 1;
+    tex_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+
+    SDL_GPUTexture* new_atlas = SDL_CreateGPUTexture(device_, &tex_info);
+    if (new_atlas == nullptr) {
+        return io::make_error(
+            std::string("Failed to create GPU atlas texture: ") + SDL_GetError());
+    }
+
+    SDL_GPUTransferBufferCreateInfo atlas_tb_info{};
+    atlas_tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    atlas_tb_info.size = static_cast<std::uint32_t>(scene.atlas.rgba.size());
+    SDL_GPUTransferBuffer* atlas_tb = SDL_CreateGPUTransferBuffer(device_, &atlas_tb_info);
+    if (atlas_tb == nullptr) {
+        SDL_ReleaseGPUTexture(device_, new_atlas);
+        return io::make_error(
+            std::string("Failed to create atlas transfer buffer: ") + SDL_GetError());
+    }
+
+    void* atlas_mapped = SDL_MapGPUTransferBuffer(device_, atlas_tb, false);
+    if (atlas_mapped == nullptr) {
+        SDL_ReleaseGPUTransferBuffer(device_, atlas_tb);
+        SDL_ReleaseGPUTexture(device_, new_atlas);
+        return io::make_error("Failed to map atlas transfer buffer");
+    }
+    std::memcpy(atlas_mapped, scene.atlas.rgba.data(), scene.atlas.rgba.size());
+    SDL_UnmapGPUTransferBuffer(device_, atlas_tb);
+
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+
+    SDL_GPUTextureTransferInfo tex_src{};
+    tex_src.transfer_buffer = atlas_tb;
+    tex_src.offset = 0;
+    tex_src.pixels_per_row = static_cast<std::uint32_t>(scene.atlas.width);
+    tex_src.rows_per_layer = static_cast<std::uint32_t>(scene.atlas.height);
+
+    SDL_GPUTextureRegion tex_dst{};
+    tex_dst.texture = new_atlas;
+    tex_dst.w = static_cast<std::uint32_t>(scene.atlas.width);
+    tex_dst.h = static_cast<std::uint32_t>(scene.atlas.height);
+    tex_dst.d = 1;
+    SDL_UploadToGPUTexture(copy_pass, &tex_src, &tex_dst, false);
+
+    std::vector<SDL_GPUTransferBuffer*> temp_transfers;
+    temp_transfers.push_back(atlas_tb);
+
+    GpuBucketBuffers new_opaque{};
+    GpuBucketBuffers new_cutout{};
+    GpuBucketBuffers new_translucent{};
+
+    const bool ok =
+        upload_bucket(cmd, copy_pass, scene.opaque, new_opaque, temp_transfers) &&
+        upload_bucket(cmd, copy_pass, scene.cutout, new_cutout, temp_transfers) &&
+        upload_bucket(cmd, copy_pass, scene.translucent, new_translucent, temp_transfers);
+
+    SDL_EndGPUCopyPass(copy_pass);
+    SDL_SubmitGPUCommandBuffer(cmd);
+
+    for (SDL_GPUTransferBuffer* tb : temp_transfers) {
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+    }
+
+    if (!ok) {
+        release_bucket(new_opaque);
+        release_bucket(new_cutout);
+        release_bucket(new_translucent);
+        SDL_ReleaseGPUTexture(device_, new_atlas);
+        return io::make_error("Failed to upload voxel geometry buffers to GPU");
+    }
+
+    clear_scene();
+    atlas_texture_ = new_atlas;
+    bucket_opaque_ = new_opaque;
+    bucket_cutout_ = new_cutout;
+    bucket_translucent_ = new_translucent;
+
+    scene_stats_.has_scene = true;
+    scene_stats_.origin = scene.origin;
+    scene_stats_.atlas_width = scene.atlas.width;
+    scene_stats_.atlas_height = scene.atlas.height;
+    scene_stats_.texture_count = scene.atlas.texture_count;
+    scene_stats_.opaque_triangles = bucket_opaque_.index_count / 3;
+    scene_stats_.cutout_triangles = bucket_cutout_.index_count / 3;
+    scene_stats_.translucent_triangles = bucket_translucent_.index_count / 3;
+
+    return true;
+}
+
+void VoxelRenderer::clear_scene() {
+    if (device_ != nullptr && atlas_texture_ != nullptr) {
+        SDL_ReleaseGPUTexture(device_, atlas_texture_);
+        atlas_texture_ = nullptr;
+    }
+    release_bucket(bucket_opaque_);
+    release_bucket(bucket_cutout_);
+    release_bucket(bucket_translucent_);
+    scene_stats_ = UploadedSceneStats{};
+}
+
+io::Result<bool> VoxelRenderer::upload_map_2d(const Map2DImage& image) {
+    if (!initialized_ || device_ == nullptr) {
+        return io::make_error("VoxelRenderer is not initialized");
+    }
+    if (image.empty() || image.width > 8192 || image.height > 8192) {
+        return io::make_error("Map2DImage is empty or exceeds 8192x8192 GPU texture limit");
+    }
+    const std::size_t expected_bytes =
+        static_cast<std::size_t>(image.width) * static_cast<std::size_t>(image.height) * 4ULL;
+    if (image.rgba.size() < expected_bytes) {
+        return io::make_error("Map2DImage RGBA buffer size mismatch");
+    }
+
+    SDL_GPUTextureCreateInfo tex_info{};
+    tex_info.type = SDL_GPU_TEXTURETYPE_2D;
+    tex_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    tex_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    tex_info.width = static_cast<std::uint32_t>(image.width);
+    tex_info.height = static_cast<std::uint32_t>(image.height);
+    tex_info.layer_count_or_depth = 1;
+    tex_info.num_levels = 1;
+    tex_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+
+    SDL_GPUTexture* new_tex = SDL_CreateGPUTexture(device_, &tex_info);
+    if (new_tex == nullptr) {
+        return io::make_error(
+            std::string("Failed to create GPU 2D map texture: ") + SDL_GetError());
+    }
+
+    SDL_GPUTransferBufferCreateInfo tb_info{};
+    tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    tb_info.size = static_cast<std::uint32_t>(expected_bytes);
+    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device_, &tb_info);
+    if (tb == nullptr) {
+        SDL_ReleaseGPUTexture(device_, new_tex);
+        return io::make_error(
+            std::string("Failed to create 2D map transfer buffer: ") + SDL_GetError());
+    }
+
+    void* mapped = SDL_MapGPUTransferBuffer(device_, tb, false);
+    if (mapped == nullptr) {
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        SDL_ReleaseGPUTexture(device_, new_tex);
+        return io::make_error("Failed to map 2D map transfer buffer");
+    }
+    std::memcpy(mapped, image.rgba.data(), expected_bytes);
+    SDL_UnmapGPUTransferBuffer(device_, tb);
+
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+
+    SDL_GPUTextureTransferInfo tex_src{};
+    tex_src.transfer_buffer = tb;
+    tex_src.offset = 0;
+    tex_src.pixels_per_row = static_cast<std::uint32_t>(image.width);
+    tex_src.rows_per_layer = static_cast<std::uint32_t>(image.height);
+
+    SDL_GPUTextureRegion tex_dst{};
+    tex_dst.texture = new_tex;
+    tex_dst.w = static_cast<std::uint32_t>(image.width);
+    tex_dst.h = static_cast<std::uint32_t>(image.height);
+    tex_dst.d = 1;
+    SDL_UploadToGPUTexture(copy_pass, &tex_src, &tex_dst, false);
+
+    SDL_EndGPUCopyPass(copy_pass);
+    SDL_SubmitGPUCommandBuffer(cmd);
+    SDL_ReleaseGPUTransferBuffer(device_, tb);
+
+    clear_map_2d();
+    map_2d_texture_ = new_tex;
+    map_2d_width_ = image.width;
+    map_2d_height_ = image.height;
+    return true;
+}
+
+void VoxelRenderer::clear_map_2d() {
+    if (device_ != nullptr && map_2d_texture_ != nullptr) {
+        SDL_ReleaseGPUTexture(device_, map_2d_texture_);
+        map_2d_texture_ = nullptr;
+    }
+    map_2d_width_ = 0;
+    map_2d_height_ = 0;
+}
+
+void VoxelRenderer::ensure_line_buffers(std::size_t required_vertices) {
+    if (required_vertices <= lines_capacity_ && lines_vb_ != nullptr && lines_tb_ != nullptr) {
+        return;
+    }
+
+    const std::size_t new_cap = std::max<std::size_t>(2048, required_vertices * 2);
+    const std::uint32_t byte_size = static_cast<std::uint32_t>(new_cap * sizeof(LineVertex));
+
+    if (lines_vb_ != nullptr) {
+        SDL_ReleaseGPUBuffer(device_, lines_vb_);
+        lines_vb_ = nullptr;
+    }
+    if (lines_tb_ != nullptr) {
+        SDL_ReleaseGPUTransferBuffer(device_, lines_tb_);
+        lines_tb_ = nullptr;
+    }
+
+    SDL_GPUBufferCreateInfo vb_info{};
+    vb_info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+    vb_info.size = byte_size;
+    lines_vb_ = SDL_CreateGPUBuffer(device_, &vb_info);
+
+    SDL_GPUTransferBufferCreateInfo tb_info{};
+    tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    tb_info.size = byte_size;
+    lines_tb_ = SDL_CreateGPUTransferBuffer(device_, &tb_info);
+
+    lines_capacity_ = (lines_vb_ != nullptr && lines_tb_ != nullptr) ? new_cap : 0;
+}
+
+void VoxelRenderer::append_box_edges(
+    std::vector<LineVertex>& out,
+    const glm::vec3& lo,
+    const glm::vec3& hi,
+    std::array<std::uint8_t, 4> rgba) {
+    auto push_seg = [&](const glm::vec3& a, const glm::vec3& b) {
+        out.push_back(LineVertex{{a.x, a.y, a.z}, {rgba[0], rgba[1], rgba[2], rgba[3]}});
+        out.push_back(LineVertex{{b.x, b.y, b.z}, {rgba[0], rgba[1], rgba[2], rgba[3]}});
+    };
+
+    const glm::vec3 p000(lo.x, lo.y, lo.z);
+    const glm::vec3 p100(hi.x, lo.y, lo.z);
+    const glm::vec3 p101(hi.x, lo.y, hi.z);
+    const glm::vec3 p001(lo.x, lo.y, hi.z);
+    const glm::vec3 p010(lo.x, hi.y, lo.z);
+    const glm::vec3 p110(hi.x, hi.y, lo.z);
+    const glm::vec3 p111(hi.x, hi.y, hi.z);
+    const glm::vec3 p011(lo.x, hi.y, hi.z);
+
+    push_seg(p000, p100);
+    push_seg(p100, p101);
+    push_seg(p101, p001);
+    push_seg(p001, p000);
+
+    push_seg(p010, p110);
+    push_seg(p110, p111);
+    push_seg(p111, p011);
+    push_seg(p011, p010);
+
+    push_seg(p000, p010);
+    push_seg(p100, p110);
+    push_seg(p101, p111);
+    push_seg(p001, p011);
+}
+
+void VoxelRenderer::render(SDL_GPUCommandBuffer* cmd, const RenderFrameParams& params) {
+    if (!initialized_ || cmd == nullptr || params.camera == nullptr ||
+        color_target_ == nullptr || depth_target_ == nullptr ||
+        target_w_ == 0 || target_h_ == 0) {
+        return;
+    }
+
+    const Camera& cam = *params.camera;
+    const glm::dvec3 ref_origin = cam.reference_origin();
+    const float aspect = static_cast<float>(target_w_) / static_cast<float>(target_h_);
+    const glm::mat4 vp = cam.view_projection_relative(aspect);
+
+    // 1. Строим вершины 3D-сетки, рамки выделения и курсора в camera-relative пространстве
+    std::vector<LineVertex> depth_lines;
+    std::vector<LineVertex> xray_lines;
+    depth_lines.reserve(512);
+    xray_lines.reserve(48);
+
+    const world::BlockPos sel_lo{
+        std::min(params.selection_min.x, params.selection_max.x),
+        std::min(params.selection_min.y, params.selection_max.y),
+        std::min(params.selection_min.z, params.selection_max.z),
+    };
+    const world::BlockPos sel_hi{
+        std::max(params.selection_min.x, params.selection_max.x),
+        std::max(params.selection_min.y, params.selection_max.y),
+        std::max(params.selection_min.z, params.selection_max.z),
+    };
+
+    if (params.show_grid) {
+        const double grid_y = static_cast<double>(sel_lo.y) - 0.01 - ref_origin.y;
+        const int center_x = ((sel_lo.x + sel_hi.x) / 2) & ~15;
+        const int center_z = ((sel_lo.z + sel_hi.z) / 2) & ~15;
+        constexpr int kHalfSpan = 128;
+        constexpr int kStep = 16; // Чанковая сетка 16x16
+
+        const std::array<std::uint8_t, 4> col_minor{52, 58, 70, 150};
+        const std::array<std::uint8_t, 4> col_axis_x{205, 82, 82, 220};
+        const std::array<std::uint8_t, 4> col_axis_z{82, 144, 215, 220};
+
+        for (int offset = -kHalfSpan; offset <= kHalfSpan; offset += kStep) {
+            const double wx = static_cast<double>(center_x + offset);
+            const double wz = static_cast<double>(center_z + offset);
+
+            const float rx = static_cast<float>(wx - ref_origin.x);
+            const float rz0 = static_cast<float>(static_cast<double>(center_z - kHalfSpan) - ref_origin.z);
+            const float rz1 = static_cast<float>(static_cast<double>(center_z + kHalfSpan) - ref_origin.z);
+            const auto c_z = (center_x + offset == 0) ? col_axis_z : col_minor;
+            depth_lines.push_back(LineVertex{{rx, static_cast<float>(grid_y), rz0}, {c_z[0], c_z[1], c_z[2], c_z[3]}});
+            depth_lines.push_back(LineVertex{{rx, static_cast<float>(grid_y), rz1}, {c_z[0], c_z[1], c_z[2], c_z[3]}});
+
+            const float rz = static_cast<float>(wz - ref_origin.z);
+            const float rx0 = static_cast<float>(static_cast<double>(center_x - kHalfSpan) - ref_origin.x);
+            const float rx1 = static_cast<float>(static_cast<double>(center_x + kHalfSpan) - ref_origin.x);
+            const auto c_x = (center_z + offset == 0) ? col_axis_x : col_minor;
+            depth_lines.push_back(LineVertex{{rx0, static_cast<float>(grid_y), rz}, {c_x[0], c_x[1], c_x[2], c_x[3]}});
+            depth_lines.push_back(LineVertex{{rx1, static_cast<float>(grid_y), rz}, {c_x[0], c_x[1], c_x[2], c_x[3]}});
+        }
+    }
+
+    if (params.show_selection_box) {
+        const glm::vec3 lo(
+            static_cast<float>(static_cast<double>(sel_lo.x) - 0.02 - ref_origin.x),
+            static_cast<float>(static_cast<double>(sel_lo.y) - 0.02 - ref_origin.y),
+            static_cast<float>(static_cast<double>(sel_lo.z) - 0.02 - ref_origin.z));
+        const glm::vec3 hi(
+            static_cast<float>(static_cast<double>(sel_hi.x + 1) + 0.02 - ref_origin.x),
+            static_cast<float>(static_cast<double>(sel_hi.y + 1) + 0.02 - ref_origin.y),
+            static_cast<float>(static_cast<double>(sel_hi.z + 1) + 0.02 - ref_origin.z));
+
+        append_box_edges(depth_lines, lo, hi, float4_to_rgba8(params.accent_color, 1.0f));
+        append_box_edges(xray_lines, lo, hi, float4_to_rgba8(params.accent_color, 0.30f));
+    }
+
+    if (params.show_cursor_box) {
+        const glm::vec3 lo(
+            static_cast<float>(static_cast<double>(params.cursor_block.x) - 0.015 - ref_origin.x),
+            static_cast<float>(static_cast<double>(params.cursor_block.y) - 0.015 - ref_origin.y),
+            static_cast<float>(static_cast<double>(params.cursor_block.z) - 0.015 - ref_origin.z));
+        const glm::vec3 hi(
+            static_cast<float>(static_cast<double>(params.cursor_block.x + 1) + 0.015 - ref_origin.x),
+            static_cast<float>(static_cast<double>(params.cursor_block.y + 1) + 0.015 - ref_origin.y),
+            static_cast<float>(static_cast<double>(params.cursor_block.z + 1) + 0.015 - ref_origin.z));
+        append_box_edges(depth_lines, lo, hi, {236, 240, 246, 235});
+    }
+
+    const std::size_t depth_count = depth_lines.size();
+    const std::size_t xray_count = xray_lines.size();
+    const std::size_t total_line_verts = depth_count + xray_count;
+
+    if (total_line_verts > 0) {
+        ensure_line_buffers(total_line_verts);
+        if (lines_vb_ != nullptr && lines_tb_ != nullptr && total_line_verts <= lines_capacity_) {
+            auto* mapped = static_cast<LineVertex*>(SDL_MapGPUTransferBuffer(device_, lines_tb_, true));
+            if (mapped != nullptr) {
+                if (depth_count > 0) {
+                    std::memcpy(mapped, depth_lines.data(), depth_count * sizeof(LineVertex));
+                }
+                if (xray_count > 0) {
+                    std::memcpy(mapped + depth_count, xray_lines.data(), xray_count * sizeof(LineVertex));
+                }
+                SDL_UnmapGPUTransferBuffer(device_, lines_tb_);
+
+                SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+                SDL_GPUTransferBufferLocation src_loc{lines_tb_, 0};
+                SDL_GPUBufferRegion dst_reg{
+                    lines_vb_,
+                    0,
+                    static_cast<std::uint32_t>(total_line_verts * sizeof(LineVertex)),
+                };
+                SDL_UploadToGPUBuffer(copy_pass, &src_loc, &dst_reg, true);
+                SDL_EndGPUCopyPass(copy_pass);
+            }
+        }
+    }
+
+    // 2. Оффскрин RenderPass с Reverse-Z (очистка глубины в 0.0)
+    SDL_GPUColorTargetInfo color_target{};
+    color_target.texture = color_target_;
+    color_target.clear_color = SDL_FColor{
+        params.clear_color[0],
+        params.clear_color[1],
+        params.clear_color[2],
+        params.clear_color[3],
+    };
+    color_target.load_op = SDL_GPU_LOADOP_CLEAR;
+    color_target.store_op = SDL_GPU_STOREOP_STORE;
+
+    SDL_GPUDepthStencilTargetInfo depth_target{};
+    depth_target.texture = depth_target_;
+    depth_target.clear_depth = 0.0f; // Reverse-Z: дальняя плоскость = 0.0
+    depth_target.load_op = SDL_GPU_LOADOP_CLEAR;
+    depth_target.store_op = SDL_GPU_STOREOP_DONT_CARE;
+    depth_target.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+    depth_target.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+
+    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &color_target, 1, &depth_target);
+
+    SDL_GPUViewport vp_rect{};
+    vp_rect.x = 0.0f;
+    vp_rect.y = 0.0f;
+    vp_rect.w = static_cast<float>(target_w_);
+    vp_rect.h = static_cast<float>(target_h_);
+    vp_rect.min_depth = 0.0f;
+    vp_rect.max_depth = 1.0f;
+    SDL_SetGPUViewport(pass, &vp_rect);
+
+    SDL_Rect scissor{0, 0, static_cast<int>(target_w_), static_cast<int>(target_h_)};
+    SDL_SetGPUScissor(pass, &scissor);
+
+    // 3. Отрисовка 3D воксельных бакетов
+    if (scene_stats_.has_scene && atlas_texture_ != nullptr) {
+        const glm::vec3 mesh_offset(
+            static_cast<float>(static_cast<double>(scene_stats_.origin.x) - ref_origin.x),
+            static_cast<float>(static_cast<double>(scene_stats_.origin.y) - ref_origin.y),
+            static_cast<float>(static_cast<double>(scene_stats_.origin.z) - ref_origin.z));
+
+        VoxelVertUniforms vu{};
+        vu.view_proj = vp;
+        vu.mesh_offset = glm::vec4(mesh_offset, 0.0f);
+        SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof(vu));
+
+        SDL_GPUTextureSamplerBinding tex_binding{atlas_texture_, nearest_sampler_};
+        SDL_BindGPUFragmentSamplers(pass, 0, &tex_binding, 1);
+
+        const float fog_enabled =
+            (params.enable_fog && cam.mode() == CameraMode::Perspective) ? 1.0f : 0.0f;
+
+        auto draw_bucket = [&](
+                               SDL_GPUGraphicsPipeline* pipe,
+                               const GpuBucketBuffers& bucket,
+                               float alpha_cutoff,
+                               float force_opaque) {
+            if (bucket.vertex_buffer == nullptr || bucket.index_buffer == nullptr || bucket.index_count == 0) {
+                return;
+            }
+            SDL_BindGPUGraphicsPipeline(pass, pipe);
+
+            VoxelFragUniforms fu{};
+            fu.sun_dir = glm::vec4(0.45f, 0.82f, 0.35f, alpha_cutoff);
+            fu.fog_color = glm::vec4(
+                params.clear_color[0],
+                params.clear_color[1],
+                params.clear_color[2],
+                fog_enabled);
+            fu.fog_params = glm::vec4(160.0f, 520.0f, force_opaque, 0.0f);
+            SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof(fu));
+
+            SDL_GPUBufferBinding vb_bind{bucket.vertex_buffer, 0};
+            SDL_BindGPUVertexBuffers(pass, 0, &vb_bind, 1);
+            SDL_GPUBufferBinding ib_bind{bucket.index_buffer, 0};
+            SDL_BindGPUIndexBuffer(pass, &ib_bind, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            SDL_DrawGPUIndexedPrimitives(pass, bucket.index_count, 1, 0, 0, 0);
+        };
+
+        draw_bucket(pipeline_opaque_, bucket_opaque_, 0.0f, 1.0f);
+        draw_bucket(pipeline_cutout_, bucket_cutout_, 0.5f, 0.0f);
+        draw_bucket(pipeline_translucent_, bucket_translucent_, 0.0f, 0.0f);
+    }
+
+    // 4. Отрисовка 3D-сетки, рамки выделения и курсора
+    if (total_line_verts > 0 && lines_vb_ != nullptr) {
+        LinesVertUniforms lu{};
+        lu.view_proj = vp;
+        lu.offset = glm::vec4(0.0f, 0.0f, 0.0f, 0.0f);
+        SDL_PushGPUVertexUniformData(cmd, 0, &lu, sizeof(lu));
+
+        SDL_GPUBufferBinding vb_bind{lines_vb_, 0};
+        SDL_BindGPUVertexBuffers(pass, 0, &vb_bind, 1);
+
+        if (depth_count > 0) {
+            SDL_BindGPUGraphicsPipeline(pass, pipeline_lines_);
+            SDL_DrawGPUPrimitives(pass, static_cast<std::uint32_t>(depth_count), 1, 0, 0);
+        }
+        if (xray_count > 0) {
+            SDL_BindGPUGraphicsPipeline(pass, pipeline_lines_xray_);
+            SDL_DrawGPUPrimitives(
+                pass,
+                static_cast<std::uint32_t>(xray_count),
+                1,
+                static_cast<std::uint32_t>(depth_count),
+                0);
+        }
+    }
+
+    SDL_EndGPURenderPass(pass);
+}
+
+} // namespace mmep::render
