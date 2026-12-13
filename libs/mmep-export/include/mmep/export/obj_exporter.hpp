@@ -21,6 +21,7 @@ struct ObjExportOptions {
 
 struct ObjExportStats {
     std::size_t vertices_written = 0;
+    std::size_t quads_written = 0;
     std::size_t triangles_written = 0;
     std::size_t materials_written = 0;
     std::size_t textures_exported = 0;
