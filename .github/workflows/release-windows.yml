@@ -1,0 +1,219 @@
+# SPDX-License-Identifier: MPL-2.0
+name: Windows Portable Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: "Version label for archive name (e.g. 0.1.0-rc1 or dev)"
+        required: false
+        default: "dev"
+        type: string
+      build_preset:
+        description: "CMake preset to build"
+        required: false
+        default: "windows-release"
+        type: choice
+        options:
+          - windows-release
+          - windows-debug
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package-windows-portable:
+    runs-on: windows-latest
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-archives
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 toolchain
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Resolve build preset and archive label
+        id: meta
+        shell: pwsh
+        run: |
+          $preset = "${{ inputs.build_preset }}"
+          if ([string]::IsNullOrWhiteSpace($preset)) {
+            $preset = "windows-release"
+          }
+          if ("${{ github.ref }}".StartsWith("refs/tags/")) {
+            $label = "${{ github.ref_name }}"
+          } else {
+            $label = "${{ inputs.version_label }}"
+            if ([string]::IsNullOrWhiteSpace($label)) {
+              $label = "dev"
+            }
+          }
+          $safeLabel = ($label -replace '[^A-Za-z0-9._-]', '-')
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "preset=$preset"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "label=$safeLabel"
+          Write-Host "Preset: $preset | Label: $safeLabel"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-windows-${{ steps.meta.outputs.preset }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-windows-${{ steps.meta.outputs.preset }}-
+            vcpkg-windows-
+
+      - name: Verify toolchain and shader compiler
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
+          $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue
+          if (-not $dxc) {
+            Write-Error "Windows SDK dxc.exe not found on PATH"
+            exit 1
+          }
+          Write-Host "DXC (Direct3D 12 DXIL): $($dxc.Source)"
+          $glslang = Get-Command glslangValidator.exe -ErrorAction SilentlyContinue
+          if ($glslang) {
+            Write-Host "glslangValidator (Vulkan SPIR-V): $($glslang.Source)"
+          } else {
+            Write-Host "glslangValidator not installed; shipping Direct3D 12 DXIL shaders."
+          }
+
+      - name: Configure
+        run: cmake --preset ${{ steps.meta.outputs.preset }}
+
+      - name: Build
+        run: cmake --build --preset ${{ steps.meta.outputs.preset }}
+
+      - name: Run unit tests
+        run: ctest --preset ${{ steps.meta.outputs.preset }}
+
+      - name: Stage portable bundle and verify DLL self-containment
+        id: stage
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $preset = "${{ steps.meta.outputs.preset }}"
+          $label = "${{ steps.meta.outputs.label }}"
+          $buildDir = Join-Path $PWD "build\$preset"
+          $distDir = Join-Path $PWD "dist"
+          $bundleName = "mmep-$label-windows-x64-portable"
+          $stageDir = Join-Path $distDir $bundleName
+          $zipPath = Join-Path $distDir "$bundleName.zip"
+          $shaPath = Join-Path $distDir "SHA256SUMS.txt"
+
+          if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $desktopExe = Join-Path $buildDir "apps\mmep-desktop\mmep-desktop.exe"
+          $cliExe = Join-Path $buildDir "apps\mmep-cli\mmep-cli.exe"
+          if (-not (Test-Path $desktopExe)) { throw "Missing $desktopExe" }
+          if (-not (Test-Path $cliExe)) { throw "Missing $cliExe" }
+
+          Copy-Item -Path $desktopExe -Destination $stageDir
+          Copy-Item -Path $cliExe -Destination $stageDir
+
+          # Copy all runtime DLLs built by vcpkg / applocal deployment
+          $vcpkgBinSub = if ($preset -eq "windows-debug") { "vcpkg_installed\x64-windows\debug\bin\*.dll" } else { "vcpkg_installed\x64-windows\bin\*.dll" }
+          $dllSources = @(
+            (Join-Path $buildDir "apps\mmep-desktop\*.dll"),
+            (Join-Path $buildDir "apps\mmep-cli\*.dll"),
+            (Join-Path $buildDir $vcpkgBinSub)
+          )
+          foreach ($pattern in $dllSources) {
+            if (Test-Path (Split-Path $pattern)) {
+              Get-ChildItem -Path $pattern -ErrorAction SilentlyContinue | ForEach-Object {
+                Copy-Item -Path $_.FullName -Destination $stageDir -Force
+              }
+            }
+          }
+
+          # Bundle Microsoft app-local Release CRT DLLs for zero-install portability (Release only)
+          if ($preset -eq "windows-release" -and -not [string]::IsNullOrWhiteSpace($env:VCToolsRedistDir)) {
+            $crtDirs = Get-ChildItem -Path (Join-Path $env:VCToolsRedistDir "x64") -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue
+            foreach ($dir in $crtDirs) {
+              Get-ChildItem -Path $dir.FullName -Filter "*.dll" | ForEach-Object {
+                Copy-Item -Path $_.FullName -Destination $stageDir -Force
+              }
+            }
+          }
+
+          # Copy license and attribution files
+          foreach ($doc in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "README.md")) {
+            if (Test-Path $doc) {
+              Copy-Item -Path $doc -Destination $stageDir
+            }
+          }
+
+          @"
+          MMEP Portable ($label, Windows x64)
+          NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
+
+          Quick Start:
+            - Double-click mmep-desktop.exe to launch the 3D World Editor & Exporter (Direct3D 12).
+            - Optional CLI flags for mmep-desktop.exe:
+                mmep-desktop.exe --world="C:\path\to\world" --read-only
+                mmep-desktop.exe --backend=d3d12
+                mmep-desktop.exe --view=2d | --view=3d | --view=ortho | --view=indev
+            - CLI utility:
+                mmep-cli.exe version
+                mmep-cli.exe modrinth-search sodium --mc 1.20.1 --loader fabric
+
+          License: MPL-2.0 (see LICENSE, NOTICE, THIRD_PARTY_NOTICES.md).
+          "@ | Set-Content -Path (Join-Path $stageDir "PORTABLE_README.txt") -Encoding UTF8
+
+          # Smoke-test staged CLI binary directly from portable folder (verifies zero missing DLLs)
+          Write-Host "Running portable smoke test: $stageDir\mmep-cli.exe version"
+          & (Join-Path $stageDir "mmep-cli.exe") version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Portable smoke test failed with exit code $LASTEXITCODE"
+          }
+
+          Write-Host "Staged portable files:"
+          Get-ChildItem -Path $stageDir | Format-Table Name, Length -AutoSize
+
+          Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $bundleName.zip" | Set-Content -Path $shaPath -Encoding ASCII
+          Write-Host "Created archive: $zipPath ($hash)"
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_path=$zipPath"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "sha_path=$shaPath"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "bundle_name=$bundleName"
+
+      - name: Upload portable Windows ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.stage.outputs.bundle_name }}
+          path: |
+            ${{ steps.stage.outputs.zip_path }}
+            ${{ steps.stage.outputs.sha_path }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on v* tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $zipPath = "${{ steps.stage.outputs.zip_path }}"
+          $shaPath = "${{ steps.stage.outputs.sha_path }}"
+          $existing = gh release view "$tag" 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "$tag" "$zipPath" "$shaPath" --clobber
+          } else {
+            gh release create "$tag" "$zipPath" "$shaPath" `
+              --title "MMEP $tag" `
+              --generate-notes
+          }

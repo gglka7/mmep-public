@@ -39,11 +39,19 @@ if(MMEP_BUILD_DESKTOP)
     file(MAKE_DIRECTORY "${MMEP_SHADER_BIN_DIR}")
 
     find_program(MMEP_GLSLANG_VALIDATOR NAMES glslangValidator)
-    find_program(MMEP_DXC NAMES dxc dxc.exe
-        HINTS
-            "$ENV{WindowsSdkDir}/bin/$ENV{WindowsSDKVersion}/x64"
-            "$ENV{VULKAN_SDK}/Bin"
-    )
+    set(MMEP_DXC_HINTS)
+    if(DEFINED ENV{WindowsSdkDir} AND DEFINED ENV{WindowsSDKVersion})
+        file(TO_CMAKE_PATH "$ENV{WindowsSdkDir}" _mmep_win_sdk_dir)
+        file(TO_CMAKE_PATH "$ENV{WindowsSDKVersion}" _mmep_win_sdk_ver)
+        string(REGEX REPLACE "/+$" "" _mmep_win_sdk_dir "${_mmep_win_sdk_dir}")
+        string(REGEX REPLACE "/+$" "" _mmep_win_sdk_ver "${_mmep_win_sdk_ver}")
+        list(APPEND MMEP_DXC_HINTS "${_mmep_win_sdk_dir}/bin/${_mmep_win_sdk_ver}/x64")
+    endif()
+    if(DEFINED ENV{VULKAN_SDK})
+        file(TO_CMAKE_PATH "$ENV{VULKAN_SDK}" _mmep_vk_sdk)
+        list(APPEND MMEP_DXC_HINTS "${_mmep_vk_sdk}/Bin")
+    endif()
+    find_program(MMEP_DXC NAMES dxc dxc.exe HINTS ${MMEP_DXC_HINTS})
 
     if(NOT MMEP_GLSLANG_VALIDATOR AND NOT MMEP_DXC)
         message(FATAL_ERROR
