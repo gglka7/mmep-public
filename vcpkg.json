@@ -10,7 +10,8 @@
     "spdlog",
     "catch2",
     "stb",
-    "curl"
+    "curl",
+    "glm"
   ],
   "builtin-baseline": "d07e37a8b507a250a09696253b41e1a82df0240e"
 }
