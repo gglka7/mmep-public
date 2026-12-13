@@ -66,7 +66,7 @@ void print_export_help() {
         << "    [--jar <client.jar>] [--mod <mod.jar> ...] [--mods-dir <dir>]\n"
         << "    [--rp <pack.zip|dir> ...] [--dim <minecraft:overworld>]\n"
         << "    [--scale <1.0>] [--blend <2>] [--center] [--no-cull]\n"
-        << "    [--no-textures] [--external-atlas] [--vanilla-only]\n";
+        << "    [--no-textures] [--external-atlas] [--cull-caves] [--vanilla-only]\n";
 }
 
 } // namespace
@@ -94,6 +94,7 @@ int cmd_export(int argc, char** argv) {
     int biome_blend = 2;
     bool center_origin = false;
     bool face_culling = true;
+    bool cull_caves = false;
     bool export_textures = true;
     bool embed_textures = true;
     bool vanilla_only = false;
@@ -146,6 +147,8 @@ int cmd_export(int argc, char** argv) {
             center_origin = true;
         } else if (arg == "--no-cull") {
             face_culling = false;
+        } else if (arg == "--cull-caves") {
+            cull_caves = true;
         } else if (arg == "--no-textures") {
             export_textures = false;
         } else if (arg == "--external-atlas") {
@@ -277,6 +280,7 @@ int cmd_export(int argc, char** argv) {
 
     mesher::MeshOptions mopt;
     mopt.face_culling = face_culling;
+    mopt.cull_caves = cull_caves;
     mopt.center_xz_origin = center_origin;
     mopt.biome_blend_radius = biome_blend;
 
