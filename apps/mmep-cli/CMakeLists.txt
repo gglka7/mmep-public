@@ -4,6 +4,7 @@
 add_executable(mmep-cli
     src/main.cpp
     src/cmd_export.cpp
+    src/cmd_modrinth.cpp
     src/cmd_versions.cpp
 )
 

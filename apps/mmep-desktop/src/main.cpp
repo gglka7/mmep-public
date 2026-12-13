@@ -209,6 +209,7 @@ int main(int argc, char** argv) {
             active_frames_remaining > 0 ||
             state.is_job_running() ||
             state.is_map_job_running() ||
+            state.is_modrinth_job_running() ||
             !state.hd_screenshot.pending_output_path.empty() ||
             state.camera_interaction_active ||
             state.viewport_dragging_rmb ||

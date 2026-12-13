@@ -392,6 +392,10 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
     static const SDL_DialogFileFilter kPngFilters[] = {
         {"PNG Image (HD Render)", "png"},
     };
+    static const SDL_DialogFileFilter kMrpackFilters[] = {
+        {"Modrinth Modpack (.mrpack)", "mrpack"},
+        {"Все файлы", "*"},
+    };
 
     switch (action) {
         case DialogAction::OpenWorldFolder:
@@ -427,6 +431,10 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
 
         case DialogAction::ExportIndevPng:
             SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kPngFilters, 1, "mmep_indev_hd.png");
+            break;
+
+        case DialogAction::ImportMrpackFile:
+            SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kMrpackFilters, 2, nullptr, false);
             break;
 
         case DialogAction::None:
@@ -476,6 +484,9 @@ void process_pending_dialogs(AppState& state) {
                     state.start_viewport_mesh_job();
                 }
                 break;
+            case DialogAction::ImportMrpackFile:
+                state.start_mrpack_install_and_mount(ev.path);
+                break;
             case DialogAction::None:
                 break;
         }
@@ -524,6 +535,10 @@ bool draw_desktop_ui(
             }
             if (ImGui::MenuItem("Загрузить профиль ассетов (JSON)...", nullptr, false, !busy)) {
                 open_native_dialog(window, state, DialogAction::LoadProfileJson);
+            }
+            if (ImGui::MenuItem("Установить модпак Modrinth (.mrpack)...", nullptr, false,
+                                !busy && !state.is_modrinth_job_running())) {
+                open_native_dialog(window, state, DialogAction::ImportMrpackFile);
             }
             ImGui::Separator();
 
