@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#include "mmep/assets/asset_vfs.hpp"
+#include "mmep/assets/biome_colors.hpp"
+#include "mmep/assets/block_model.hpp"
+#include "mmep/assets/texture_registry.hpp"
+#include "mmep/io/zip_archive.hpp"
+#include "mmep/mesher/world_mesher.hpp"
+#include "mmep/nbt/nbt_io.hpp"
+#include "mmep/world/region_file.hpp"
+#include "mmep/world/world_session.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <stb_image_write.h>
+
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+std::vector<std::uint8_t> to_bytes(std::string_view sv) {
+    return std::vector<std::uint8_t>(sv.begin(), sv.end());
+}
+
+std::vector<std::uint8_t> make_solid_png(std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
+    std::vector<std::uint8_t> px = {
+        r, g, b, a,  r, g, b, a,
+        r, g, b, a,  r, g, b, a
+    };
+    std::vector<std::uint8_t> out;
+    auto cb = [](void* ctx, void* data, int size) {
+        auto* vec = static_cast<std::vector<std::uint8_t>*>(ctx);
+        const auto* bytes = static_cast<const std::uint8_t*>(data);
+        vec->insert(vec->end(), bytes, bytes + size);
+    };
+    const int ok = stbi_write_png_to_func(cb, &out, 2, 2, 4, px.data(), 8);
+    REQUIRE(ok != 0);
+    return out;
+}
+
+struct TempMeshWorld {
+    std::filesystem::path dir;
+
+    explicit TempMeshWorld(std::string suffix) {
+        dir = std::filesystem::temp_directory_path() / ("mmep_mesh_" + suffix);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir / "region", ec);
+    }
+
+    ~TempMeshWorld() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+void write_single_chunk_world(
+    const std::filesystem::path& world_dir,
+    const mmep::world::ChunkData& chunk,
+    const mmep::world::BlockStateInterner& b_int,
+    const mmep::world::BiomeInterner& bm_int) {
+    auto nbt_res = mmep::world::encode_chunk_nbt(chunk, b_int, bm_int);
+    REQUIRE(nbt_res.ok());
+    auto wire_res = mmep::nbt::serialize_nbt(nbt_res.value());
+    REQUIRE(wire_res.ok());
+
+    std::map<mmep::world::RegionChunkKey, std::optional<mmep::world::RawChunkPayload>> updates;
+    updates[{0, 0}] = mmep::world::RawChunkPayload{
+        mmep::world::kChunkCompZlib, 1000, std::move(wire_res.value())};
+    REQUIRE(mmep::world::write_region_chunks_atomic(
+                world_dir / "region" / "r.0.0.mca", mmep::world::RegionPos{0, 0}, updates)
+                .ok());
+}
+
+} // namespace
+
+TEST_CASE("WorldMesher face-culls 2x2x2 cube, handles glass, waterlogged, and grass overlay", "[mesher]") {
+    using namespace mmep::assets;
+    using namespace mmep::world;
+    using namespace mmep::mesher;
+
+    auto pack_zip = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/stone.png", make_solid_png(128, 128, 128, 255)},
+        {"assets/minecraft/textures/block/glass.png", make_solid_png(200, 220, 255, 128)},
+        {"assets/minecraft/textures/block/water_still.png", make_solid_png(40, 100, 220, 160)},
+        {"assets/minecraft/textures/block/grass_side_overlay.png", make_solid_png(255, 255, 255, 255)},
+        {"assets/minecraft/textures/colormap/grass.png", make_solid_png(90, 180, 60, 255)},
+
+        {"assets/minecraft/models/block/cube_all.json", to_bytes(R"({
+            "elements": [{
+                "from": [0, 0, 0], "to": [16, 16, 16],
+                "faces": {
+                    "down":  { "texture": "#all", "cullface": "down" },
+                    "up":    { "texture": "#all", "cullface": "up" },
+                    "north": { "texture": "#all", "cullface": "north" },
+                    "south": { "texture": "#all", "cullface": "south" },
+                    "west":  { "texture": "#all", "cullface": "west" },
+                    "east":  { "texture": "#all", "cullface": "east" }
+                }
+            }]
+        })")},
+        {"assets/minecraft/models/block/stone.json", to_bytes(R"({
+            "parent": "minecraft:block/cube_all",
+            "textures": { "all": "minecraft:block/stone" }
+        })")},
+        {"assets/minecraft/models/block/glass.json", to_bytes(R"({
+            "parent": "minecraft:block/cube_all",
+            "textures": { "all": "minecraft:block/glass" }
+        })")},
+        {"assets/minecraft/models/block/grass_block.json", to_bytes(R"({
+            "elements": [
+                {
+                    "from": [0, 0, 0], "to": [16, 16, 16],
+                    "faces": {
+                        "south": { "texture": "minecraft:block/stone", "cullface": "south" }
+                    }
+                },
+                {
+                    "from": [0, 0, 0], "to": [16, 16, 16],
+                    "faces": {
+                        "south": { "texture": "minecraft:block/grass_side_overlay", "cullface": "south", "tintindex": 0 }
+                    }
+                }
+            ]
+        })")},
+        {"assets/minecraft/models/block/slab.json", to_bytes(R"({
+            "elements": [{
+                "from": [0, 0, 0], "to": [16, 8, 16],
+                "faces": {
+                    "up": { "texture": "minecraft:block/stone" }
+                }
+            }]
+        })")},
+
+        {"assets/minecraft/blockstates/stone.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/stone"}}})")},
+        {"assets/minecraft/blockstates/glass.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/glass"}}})")},
+        {"assets/minecraft/blockstates/grass_block.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/grass_block"}}})")},
+        {"assets/minecraft/blockstates/oak_slab.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/slab"}}})")}
+    });
+    REQUIRE(pack_zip.ok());
+
+    AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"vanilla", "Vanilla", SourceLayer::VanillaBase, {}, true, 0},
+                                      pack_zip.value()).ok());
+    ModelResolver models(vfs);
+    TextureRegistry textures(vfs);
+    BiomeColorRegistry biomes(vfs);
+
+    SECTION("2x2x2 solid stone cube culls all 24 internal faces cleanly") {
+        TempMeshWorld tmp("cube2x2");
+        BlockStateInterner b_int;
+        BiomeInterner bm_int;
+
+        ChunkData c;
+        c.pos = ChunkPos{0, 0};
+        c.data_version = 4189;
+        const auto stone = b_int.intern_simple("minecraft:stone");
+        for (int y = 0; y < 2; ++y) {
+            for (int z = 0; z < 2; ++z) {
+                for (int x = 0; x < 2; ++x) {
+                    c.set_block(x, y, z, stone);
+                }
+            }
+        }
+        write_single_chunk_world(tmp.dir, c, b_int, bm_int);
+
+        WorldSessionOptions ro;
+        ro.read_only = true;
+        auto ws = WorldSession::open(tmp.dir, "minecraft:overworld", ro);
+        REQUIRE(ws.ok());
+
+        auto mesh_res = mesh_world_box(
+            *ws.value(), models, textures, biomes, BlockPos{0, 0, 0}, BlockPos{1, 1, 1});
+        REQUIRE(mesh_res.ok());
+
+        const auto& m = mesh_res.value();
+        REQUIRE(m.stats.non_air_blocks == 8);
+        REQUIRE(m.stats.faces_emitted == 24);
+        REQUIRE(m.stats.faces_culled == 24);
+        REQUIRE(m.stats.total_triangles == 48);
+        REQUIRE(m.batches.size() == 1);
+        REQUIRE(m.batches[0].bucket == AlphaClass::Opaque);
+    }
+
+    SECTION("Adjacent translucent glass culls internal face; waterlogged slab emits slab + water; grass overlay offsets") {
+        TempMeshWorld tmp("specials");
+        BlockStateInterner b_int;
+        BiomeInterner bm_int;
+
+        ChunkData c;
+        c.pos = ChunkPos{0, 0};
+        c.data_version = 4189;
+        const auto glass = b_int.intern_simple("minecraft:glass");
+        const auto grass = b_int.intern_simple("minecraft:grass_block");
+
+        BlockState wl_slab;
+        wl_slab.id = "minecraft:oak_slab";
+        wl_slab.properties = {{"waterlogged", "true"}};
+        const auto slab_id = b_int.intern(wl_slab);
+
+        // Two adjacent glass blocks at (0,0,0) and (1,0,0) -> 10 outer faces, 2 internal faces culled
+        c.set_block(0, 0, 0, glass);
+        c.set_block(1, 0, 0, glass);
+        // Waterlogged slab at (4,0,0) -> 1 slab face + 6 water faces
+        c.set_block(4, 0, 0, slab_id);
+        // Grass block at (8,0,0) -> base south face at z=1.0 + overlay south face at z=1.001 tinted green
+        c.set_block(8, 0, 0, grass);
+
+        write_single_chunk_world(tmp.dir, c, b_int, bm_int);
+
+        WorldSessionOptions ro;
+        ro.read_only = true;
+        auto ws = WorldSession::open(tmp.dir, "minecraft:overworld", ro);
+        REQUIRE(ws.ok());
+
+        auto mesh_res = mesh_world_box(
+            *ws.value(), models, textures, biomes, BlockPos{0, 0, 0}, BlockPos{8, 0, 0});
+        REQUIRE(mesh_res.ok());
+
+        const auto& m = mesh_res.value();
+        REQUIRE(m.stats.faces_culled == 2); // Shared face between the two glass blocks
+        bool found_water_batch = false;
+        bool found_tinted_overlay = false;
+
+        for (const auto& batch : m.batches) {
+            const auto& tid = m.texture_ids[batch.texture_index];
+            if (tid == "minecraft:block/water_still" && batch.bucket == AlphaClass::Translucent) {
+                found_water_batch = true;
+                REQUIRE(batch.vertices.size() == 24); // 6 faces * 4 vertices
+            }
+            if (tid == "minecraft:block/grass_side_overlay") {
+                found_tinted_overlay = true;
+                REQUIRE(batch.vertices.size() == 4);
+                // Must have biome green tint applied and anti-Z-fighting offset (+0.001 along +Z)
+                REQUIRE(batch.vertices[0].color[0] == 90);
+                REQUIRE(batch.vertices[0].color[1] == 180);
+                REQUIRE(batch.vertices[0].color[2] == 60);
+                REQUIRE(std::fabs(batch.vertices[0].pos[2] - 1.001f) < 1e-4f);
+            }
+        }
+        REQUIRE(found_water_batch);
+        REQUIRE(found_tinted_overlay);
+    }
+}
