@@ -62,3 +62,12 @@ target_link_libraries(mmep-desktop
         glm::glm
         spdlog::spdlog
 )
+
+if(MSVC)
+    # В Release-сборке запускаем mmep-desktop.exe как чистое GUI-приложение без консольного окна,
+    # сохраняя стандартную точку входа main(argc, argv) для CLI-флагов (--backend, --world и т.д.).
+    target_link_options(mmep-desktop PRIVATE
+        $<$<CONFIG:Release>:/SUBSYSTEM:WINDOWS>
+        $<$<CONFIG:Release>:/ENTRY:mainCRTStartup>
+    )
+endif()
