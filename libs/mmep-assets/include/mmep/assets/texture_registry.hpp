@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#pragma once
+
+#include "mmep/assets/asset_vfs.hpp"
+#include "mmep/io/result.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace mmep::assets {
+
+enum class AlphaClass : std::uint8_t {
+    Opaque      = 0, // All pixels alpha == 255
+    Cutout      = 1, // Binary transparency (leaves, glass, flowers -> MASK)
+    Translucent = 2, // Partial alpha 1..254 (water, ice, stained glass -> BLEND)
+};
+
+[[nodiscard]] std::string_view alpha_class_name(AlphaClass cls) noexcept;
+
+struct AnimationMeta {
+    bool animated = false;
+    int frame_time = 1;
+    bool interpolate = false;
+    int frame_count = 1;
+};
+
+// GPU-API-independent decoded texture (ready for SDL_GPU texture arrays and Blender GLB atlas).
+struct DecodedTexture {
+    std::string id;
+    int full_width = 0;
+    int full_height = 0;
+    int frame_width = 0;
+    int frame_height = 0;
+    AlphaClass alpha_class = AlphaClass::Opaque;
+    AnimationMeta animation;
+    std::array<std::uint8_t, 4> average_rgba = {255, 255, 255, 255};
+    std::vector<std::uint8_t> rgba_first_frame; // frame_width * frame_height * 4
+};
+
+// Decodes a PNG image buffer directly into a DecodedTexture (also useful for colormaps and tests).
+[[nodiscard]] io::Result<DecodedTexture> decode_png_texture(
+    std::string id,
+    std::span<const std::uint8_t> png_bytes,
+    std::string_view mcmeta_json = {});
+
+// Thread-safe lazy texture decoder & cache over AssetVfs.
+class TextureRegistry {
+public:
+    explicit TextureRegistry(const AssetVfs& vfs);
+    ~TextureRegistry();
+    TextureRegistry(const TextureRegistry&) = delete;
+    TextureRegistry& operator=(const TextureRegistry&) = delete;
+
+    void clear_cache();
+
+    [[nodiscard]] io::Result<std::shared_ptr<const DecodedTexture>> load_texture(
+        std::string_view texture_id);
+
+    [[nodiscard]] std::size_t cached_count() const;
+
+private:
+    const AssetVfs& vfs_;
+    mutable std::mutex mutex_;
+    std::unordered_map<std::string, std::shared_ptr<const DecodedTexture>> cache_;
+};
+
+} // namespace mmep::assets

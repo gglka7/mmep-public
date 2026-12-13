@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/io/zip_archive.hpp"
+#include "mmep/io/path_utf8.hpp"
 
 #if __has_include(<miniz/miniz.h>)
 #include <miniz/miniz.h>
@@ -9,18 +10,24 @@
 #include <miniz.h>
 #endif
 
+#include <cstdio>
 #include <cstring>
 
 namespace mmep::io {
 
 struct ZipArchive::Impl {
     mz_zip_archive zip{};
+    std::FILE* file_handle = nullptr;
     std::vector<std::uint8_t> owned_memory;
     bool initialized = false;
 
     ~Impl() {
         if (initialized) {
             mz_zip_reader_end(&zip);
+        }
+        if (file_handle != nullptr) {
+            std::fclose(file_handle);
+            file_handle = nullptr;
         }
     }
 };
@@ -31,10 +38,28 @@ ZipArchive::ZipArchive(ZipArchive&&) noexcept = default;
 ZipArchive& ZipArchive::operator=(ZipArchive&&) noexcept = default;
 
 Result<ZipArchive> ZipArchive::open_file(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (ec) {
+        return make_error("Cannot stat ZIP/JAR file: " + path_to_utf8(path) + " (" + ec.message() + ")");
+    }
+
+    std::FILE* fp = nullptr;
+#ifdef _WIN32
+    if (_wfopen_s(&fp, path.c_str(), L"rb") != 0 || fp == nullptr) {
+        return make_error("Failed to open ZIP/JAR file: " + path_to_utf8(path));
+    }
+#else
+    fp = std::fopen(path.c_str(), "rb");
+    if (fp == nullptr) {
+        return make_error("Failed to open ZIP/JAR file: " + path_to_utf8(path));
+    }
+#endif
+
     ZipArchive archive;
-    const std::string utf8_path = path.string();
-    if (!mz_zip_reader_init_file(&archive.impl_->zip, utf8_path.c_str(), 0)) {
-        return make_error("Failed to open ZIP/JAR file: " + utf8_path);
+    archive.impl_->file_handle = fp;
+    if (!mz_zip_reader_init_cfile(&archive.impl_->zip, fp, static_cast<mz_uint64>(sz), 0)) {
+        return make_error("Failed to parse ZIP/JAR file: " + path_to_utf8(path));
     }
     archive.impl_->initialized = true;
     return archive;

@@ -2,6 +2,7 @@
 # Copyright (c) 2026 MMEP Contributors
 
 find_package(Catch2 3 CONFIG REQUIRED)
+find_path(MMEP_STB_INCLUDE_DIR "stb_image_write.h" REQUIRED)
 
 add_executable(mmep-tests
     test_smoke.cpp
@@ -11,6 +12,12 @@ add_executable(mmep-tests
     test_world_session.cpp
     test_assets.cpp
     test_models.cpp
+    test_textures_biomes.cpp
+)
+
+target_include_directories(mmep-tests
+    PRIVATE
+        "${MMEP_STB_INCLUDE_DIR}"
 )
 
 target_link_libraries(mmep-tests

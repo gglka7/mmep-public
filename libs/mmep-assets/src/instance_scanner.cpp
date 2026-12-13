@@ -3,6 +3,7 @@
 
 #include "mmep/assets/instance_scanner.hpp"
 #include "mmep/io/hash.hpp"
+#include "mmep/io/path_utf8.hpp"
 #include "mmep/io/jar_classifier.hpp"
 
 #include <nlohmann/json.hpp>
@@ -375,7 +376,7 @@ io::Result<std::string> serialize_asset_profile(const AssetProfile& profile) {
             arr.push_back({
                 {"id", d.id},
                 {"display_name", d.display_name},
-                {"path", d.path.string()},
+                {"path", io::path_to_utf8(d.path)},
                 {"enabled", d.enabled},
                 {"order", d.order_in_layer}
             });
@@ -387,7 +388,7 @@ io::Result<std::string> serialize_asset_profile(const AssetProfile& profile) {
         {"schema_version", 1},
         {"minecraft_version", profile.minecraft_version},
         {"target_pack_format", profile.target_pack_format},
-        {"vanilla_client_jar", profile.vanilla_client_jar.string()},
+        {"vanilla_client_jar", io::path_to_utf8(profile.vanilla_client_jar)},
         {"mods", encode_list(profile.mods)},
         {"resource_packs", encode_list(profile.resource_packs)}
     };
@@ -400,7 +401,7 @@ io::Result<AssetProfile> parse_asset_profile(std::string_view json_text) {
         AssetProfile prof;
         prof.minecraft_version = j.value("minecraft_version", "");
         prof.target_pack_format = j.value("target_pack_format", 46);
-        prof.vanilla_client_jar = std::filesystem::path(j.value("vanilla_client_jar", ""));
+        prof.vanilla_client_jar = io::path_from_utf8(j.value("vanilla_client_jar", ""));
 
         auto decode_list = [&](const char* key, SourceLayer layer, std::vector<SourceDescriptor>& dst) {
             if (!j.contains(key) || !j[key].is_array()) {
@@ -412,7 +413,7 @@ io::Result<AssetProfile> parse_asset_profile(std::string_view json_text) {
                 SourceDescriptor desc;
                 desc.id = item.value("id", "src_" + std::to_string(idx));
                 desc.display_name = item.value("display_name", desc.id);
-                desc.path = std::filesystem::path(item.value("path", ""));
+                desc.path = io::path_from_utf8(item.value("path", ""));
                 desc.enabled = item.value("enabled", true);
                 desc.order_in_layer = item.value("order", idx);
                 desc.layer = layer;
