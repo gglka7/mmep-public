@@ -94,6 +94,7 @@ public:
     void begin_transaction(std::string label);
     void commit_transaction();
     void rollback_transaction();
+    [[nodiscard]] bool has_active_transaction() const noexcept { return active_tx_.has_value(); }
 
     [[nodiscard]] io::Result<bool> set_block(BlockPos pos, RuntimeStateId state);
     [[nodiscard]] io::Result<bool> set_biome(BlockPos pos, BiomeId biome);

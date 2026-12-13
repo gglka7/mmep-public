@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/nbt/nbt_io.hpp"
+#include "mmep/world/brush_ops.hpp"
 #include "mmep/world/region_file.hpp"
 #include "mmep/world/world_session.hpp"
 
@@ -222,4 +223,73 @@ TEST_CASE("WorldSession edits, BlockEntity Undo/Redo, LRU pinning, POI invalidat
     REQUIRE(c_reloaded.value()->source_compression_id == kChunkCompLz4);
     REQUIRE(c_reloaded.value()->data_version == 4189);
     REQUIRE(c_reloaded.value()->block_entities.empty());
+}
+
+TEST_CASE("3D BrushOps support Cube, Sphere, Smooth, Biome, Masks, and COW Undo/Redo", "[world][brush]") {
+    using namespace mmep::world;
+    TempWorldGuard tmp("brushes");
+
+    const auto region_dir = tmp.dir / "region";
+    std::filesystem::create_directories(region_dir);
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed_chunks;
+    seed_chunks[{0, 0}] = make_test_chunk_payload(0, 0, 4189, kChunkCompZlib, false);
+    REQUIRE(write_region_chunks_atomic(region_dir / "r.0.0.mca", RegionPos{0, 0}, seed_chunks).ok());
+
+    auto ws_res = WorldSession::open(tmp.dir, "minecraft:overworld", WorldSessionOptions{});
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+
+    const auto stone = ws.block_interner().intern_simple("minecraft:stone");
+    const auto dirt = ws.block_interner().intern_simple("minecraft:dirt");
+    const auto oak = ws.block_interner().intern_simple("minecraft:oak_planks");
+    const auto desert = ws.biome_interner().intern("minecraft:desert");
+
+    // 1. Cube brush with only_air mask: should fill air without overwriting existing stone floor
+    REQUIRE(ws.fill_box(BlockPos{0, 60, 0}, BlockPos{15, 62, 15}, stone).ok());
+    BrushMask mask_air{};
+    mask_air.only_air = true;
+    auto cube_res = apply_shape_brush(ws, BlockPos{8, 63, 8}, BrushShape::Cube, 1, dirt, mask_air);
+    REQUIRE(cube_res.ok());
+    REQUIRE(cube_res.value().has_dirty_bounds);
+    REQUIRE(cube_res.value().stats.blocks_changed == 18); // 3x2x3 above y=62 (y=63,64); y=62 stone untouched
+    REQUIRE(ws.get_block(BlockPos{8, 62, 8}).value() == stone);
+    REQUIRE(ws.get_block(BlockPos{8, 63, 8}).value() == dirt);
+
+    // Undo restores all 18 blocks cleanly
+    REQUIRE(ws.undo().ok());
+    REQUIRE(ws.get_block(BlockPos{8, 63, 8}).value() == kAirStateId);
+
+    // 2. Sphere brush with only_non_air + target_block_id mask
+    BrushMask mask_stone{};
+    mask_stone.only_non_air = true;
+    mask_stone.target_block_id = "minecraft:stone";
+    auto sph_res = apply_shape_brush(ws, BlockPos{8, 62, 8}, BrushShape::Sphere, 2, oak, mask_stone);
+    REQUIRE(sph_res.ok());
+    REQUIRE(sph_res.value().stats.blocks_changed > 0);
+    REQUIRE(ws.get_block(BlockPos{8, 62, 8}).value() == oak);
+    REQUIRE(ws.get_block(BlockPos{8, 63, 8}).value() == kAirStateId); // air above stays air
+    REQUIRE(ws.get_block(BlockPos{6, 60, 6}).value() == stone);       // outside sphere stays stone
+
+    // 3. Smooth brush: erodes a 1-block protruding spike and fills a 1-block pit while keeping flat ground
+    REQUIRE(ws.fill_box(BlockPos{0, 60, 0}, BlockPos{15, 62, 15}, stone).ok());
+    REQUIRE(ws.set_block(BlockPos{5, 63, 5}, dirt).ok());       // spike above flat ground
+    REQUIRE(ws.set_block(BlockPos{10, 62, 10}, kAirStateId).ok()); // 1-block pit in flat ground
+    auto smooth_res = apply_smooth_brush(ws, BlockPos{8, 62, 8}, 5, 1);
+    REQUIRE(smooth_res.ok());
+    REQUIRE(ws.get_block(BlockPos{5, 63, 5}).value() == kAirStateId); // spike eroded
+    REQUIRE(ws.get_block(BlockPos{10, 62, 10}).value() == stone);     // pit filled with majority stone
+    REQUIRE(ws.get_block(BlockPos{8, 62, 8}).value() == stone);       // flat plane preserved
+    REQUIRE(ws.get_block(BlockPos{8, 63, 8}).value() == kAirStateId); // air above plane preserved
+
+    // 4. Biome brush with clip_to_box mask
+    BrushMask clip_mask{};
+    clip_mask.clip_to_box = true;
+    clip_mask.clip_min = BlockPos{4, 60, 4};
+    clip_mask.clip_max = BlockPos{8, 64, 8};
+    auto bio_res = apply_biome_brush(ws, BlockPos{6, 62, 6}, 4, desert, true, 60, 64, clip_mask);
+    REQUIRE(bio_res.ok());
+    REQUIRE(bio_res.value().stats.blocks_changed > 0);
+    REQUIRE(ws.get_biome(BlockPos{6, 62, 6}).value() == desert);
+    REQUIRE(ws.get_biome(BlockPos{12, 62, 12}).value() != desert);
 }

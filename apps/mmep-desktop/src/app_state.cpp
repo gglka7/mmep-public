@@ -657,13 +657,21 @@ bool AppState::open_world(
         vfs->set_target_pack_format(fmt);
         vfs_indexed_files = vfs->indexed_file_count();
     }
+    reset_editor_asset_caches();
 
     {
         std::lock_guard lock(job.mutex);
         job.has_mesh_stats = false;
         job.last_export_summary.clear();
-        job.ready_gpu_scene.reset();
+        job.ready_chunked_scene.reset();
     }
+    has_loaded_3d_scene = false;
+    active_atlas_uvs.clear();
+    pending_chunk_updates.clear();
+    hover_hit_3d.reset();
+    hover_block_label.clear();
+    hover_biome_label.clear();
+    ghost_preview = mmep::render::GhostPreviewParams{};
     request_clear_gpu_scene = true;
     request_clear_map_2d = true;
 
@@ -813,8 +821,15 @@ void AppState::close_world() {
         std::lock_guard lock(job.mutex);
         job.has_mesh_stats = false;
         job.last_export_summary.clear();
-        job.ready_gpu_scene.reset();
+        job.ready_chunked_scene.reset();
     }
+    has_loaded_3d_scene = false;
+    active_atlas_uvs.clear();
+    pending_chunk_updates.clear();
+    hover_hit_3d.reset();
+    hover_block_label.clear();
+    hover_biome_label.clear();
+    ghost_preview = mmep::render::GhostPreviewParams{};
     request_clear_gpu_scene = true;
     request_clear_map_2d = true;
     log_status(StatusSeverity::Info, "Мир закрыт.");
@@ -935,6 +950,7 @@ void AppState::set_mod_enabled(std::size_t idx, bool enabled) {
     asset_profile.mods[idx].enabled = enabled;
     if (vfs != nullptr && vfs->set_source_enabled(asset_profile.mods[idx].id, enabled)) {
         vfs_indexed_files = vfs->indexed_file_count();
+        reset_editor_asset_caches();
         rebuild_vfs_block_index();
         if (session != nullptr && !world_existing_chunks.empty()) {
             start_map_2d_job();
@@ -952,6 +968,7 @@ void AppState::set_resource_pack_enabled(std::size_t idx, bool enabled) {
     asset_profile.resource_packs[idx].enabled = enabled;
     if (vfs != nullptr && vfs->set_source_enabled(asset_profile.resource_packs[idx].id, enabled)) {
         vfs_indexed_files = vfs->indexed_file_count();
+        reset_editor_asset_caches();
         rebuild_vfs_block_index();
         if (session != nullptr && !world_existing_chunks.empty()) {
             start_map_2d_job();
@@ -1022,10 +1039,32 @@ void AppState::rebuild_vfs() {
 
     vfs = std::move(fresh_vfs);
     vfs_indexed_files = vfs->indexed_file_count();
+    reset_editor_asset_caches();
     rebuild_vfs_block_index();
 
     if (session != nullptr && !world_existing_chunks.empty()) {
         start_map_2d_job();
+    }
+}
+
+void AppState::reset_editor_asset_caches() {
+    editor_models_.reset();
+    editor_textures_.reset();
+    editor_biomes_.reset();
+}
+
+void AppState::ensure_editor_asset_caches() {
+    if (vfs == nullptr) {
+        return;
+    }
+    if (!editor_models_) {
+        editor_models_ = std::make_unique<mmep::assets::ModelResolver>(*vfs);
+    }
+    if (!editor_textures_) {
+        editor_textures_ = std::make_unique<mmep::assets::TextureRegistry>(*vfs);
+    }
+    if (!editor_biomes_) {
+        editor_biomes_ = std::make_unique<mmep::assets::BiomeColorRegistry>(*vfs);
     }
 }
 
@@ -1156,10 +1195,28 @@ mmep::world::BlockState AppState::build_active_block_state() const {
     return state;
 }
 
+mmep::world::BrushMask AppState::build_active_brush_mask() const {
+    mmep::world::BrushMask mask{};
+    mask.only_air = mask_only_air;
+    mask.only_non_air = mask_only_non_air;
+    mask.clip_to_box = mask_clip_to_selection;
+    if (mask_clip_to_selection) {
+        const auto [lo, hi] = normalized_selection();
+        mask.clip_min = lo;
+        mask.clip_max = hi;
+    }
+    if (mask_use_target_block && !replace_target_block_id.empty()) {
+        mask.target_block_id = normalize_block_id(replace_target_block_id);
+    }
+    return mask;
+}
+
 void AppState::set_viewport_mode(ViewportMode new_mode) noexcept {
     viewport_mode = new_mode;
     viewport_dragging_rmb = false;
     viewport_dragging_mmb = false;
+    viewport_brush_dragging = false;
+    last_brush_stamp_pos.reset();
     map_2d_view.dragging_pan = false;
     map_2d_view.dragging_select = false;
     switch (new_mode) {
@@ -1232,6 +1289,223 @@ void AppState::fit_map_2d_to_world(float canvas_w, float canvas_h) noexcept {
     map_2d_view.pixels_per_block = std::clamp(std::min(fit_x, fit_z), 0.06, 16.0);
 }
 
+void AppState::pick_eyedropper_at(mmep::world::BlockPos pos) {
+    if (session == nullptr || is_job_running()) {
+        return;
+    }
+    auto blk_res = session->get_block(pos);
+    if (!blk_res) {
+        return;
+    }
+    const mmep::world::BlockState& st = session->block_interner().get(blk_res.value());
+    active_block_id = st.id;
+    active_block_props.clear();
+    for (const auto& [k, v] : st.properties) {
+        active_block_props.push_back(BlockPropertyDraft{k, v});
+    }
+
+    std::string picked_biome;
+    if (auto bio_res = session->get_biome(pos)) {
+        active_biome_id = session->biome_interner().get(bio_res.value());
+        picked_biome = active_biome_id;
+    }
+
+    cursor_block = pos;
+    log_status(
+        StatusSeverity::Info,
+        "Пипетка: " + st.canonical_key() +
+            (picked_biome.empty() ? "" : (" | Биом: " + picked_biome)));
+}
+
+void AppState::place_single_block_at(mmep::world::BlockPos pos) {
+    if (session == nullptr || is_job_running()) {
+        return;
+    }
+    if (session->is_read_only()) {
+        log_status(StatusSeverity::Warning, "Мир открыт в режиме только для чтения (Read-Only).");
+        return;
+    }
+    const mmep::world::BlockState st = build_active_block_state();
+    const mmep::world::RuntimeStateId sid = session->block_interner().intern(st);
+    auto res = session->set_block(pos, sid);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка установки блока: " + res.error().message);
+        return;
+    }
+    if (res.value()) {
+        cursor_block = pos;
+        remesh_dirty_bounds(pos, pos);
+    }
+}
+
+void AppState::break_single_block_at(mmep::world::BlockPos pos) {
+    if (session == nullptr || is_job_running()) {
+        return;
+    }
+    if (session->is_read_only()) {
+        log_status(StatusSeverity::Warning, "Мир открыт в режиме только для чтения (Read-Only).");
+        return;
+    }
+    auto res = session->set_block(pos, mmep::world::kAirStateId);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка удаления блока: " + res.error().message);
+        return;
+    }
+    if (res.value()) {
+        cursor_block = pos;
+        remesh_dirty_bounds(pos, pos);
+    }
+}
+
+void AppState::begin_brush_stroke() {
+    if (session == nullptr || session->is_read_only() || is_job_running()) {
+        return;
+    }
+    if (!session->has_active_transaction()) {
+        session->begin_transaction(std::string(editor_tool_label(editor_tool)));
+    }
+}
+
+void AppState::apply_active_brush_at(mmep::world::BlockPos center, bool erase_mode) {
+    if (session == nullptr || is_job_running()) {
+        return;
+    }
+    if (session->is_read_only()) {
+        log_status(StatusSeverity::Warning, "Мир открыт в режиме только для чтения (Read-Only).");
+        return;
+    }
+
+    const mmep::world::BrushMask mask = build_active_brush_mask();
+    mmep::io::Result<mmep::world::BrushResult> res = mmep::world::BrushResult{};
+
+    if (editor_tool == EditorTool::BrushCube || editor_tool == EditorTool::BrushSphere) {
+        const auto shape = (editor_tool == EditorTool::BrushSphere)
+            ? mmep::world::BrushShape::Sphere
+            : mmep::world::BrushShape::Cube;
+        mmep::world::RuntimeStateId fill_id = mmep::world::kAirStateId;
+        mmep::world::BrushMask effective_mask = mask;
+        if (erase_mode) {
+            fill_id = mmep::world::kAirStateId;
+            effective_mask.only_air = false; // Стирание работает по невоздушным блокам
+        } else {
+            fill_id = session->block_interner().intern(build_active_block_state());
+        }
+        res = mmep::world::apply_shape_brush(*session, center, shape, brush_radius, fill_id, effective_mask);
+    } else if (editor_tool == EditorTool::BrushSmooth) {
+        res = mmep::world::apply_smooth_brush(*session, center, brush_radius, smooth_iterations, mask);
+    } else if (editor_tool == EditorTool::BrushBiome) {
+        const std::string biome_str = normalize_block_id(active_biome_id);
+        const mmep::world::BiomeId bid = session->biome_interner().intern(biome_str);
+        const std::int32_t y_lo = has_loaded_3d_scene ? loaded_3d_min.y : normalized_selection().first.y;
+        const std::int32_t y_hi = has_loaded_3d_scene ? loaded_3d_max.y : normalized_selection().second.y;
+        res = mmep::world::apply_biome_brush(
+            *session, center, brush_radius, bid, biome_full_column, y_lo, y_hi, mask);
+    } else {
+        return;
+    }
+
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка кисти: " + res.error().message);
+        return;
+    }
+    if (res.value().has_dirty_bounds && res.value().stats.blocks_changed > 0) {
+        cursor_block = center;
+        remesh_dirty_bounds(res.value().dirty_min, res.value().dirty_max);
+    }
+}
+
+void AppState::end_brush_stroke() {
+    if (session != nullptr && session->has_active_transaction()) {
+        session->commit_transaction();
+    }
+    viewport_brush_dragging = false;
+    last_brush_stamp_pos.reset();
+}
+
+void AppState::remesh_dirty_bounds(mmep::world::BlockPos dirty_lo, mmep::world::BlockPos dirty_hi) {
+    if (!has_loaded_3d_scene || session == nullptr || vfs == nullptr || is_job_running()) {
+        return;
+    }
+
+    // Расширяем на +-1 по XZ, чтобы обновить face-culling на границах соседних чанков
+    const std::int32_t x0 = std::max(loaded_3d_min.x, std::min(dirty_lo.x, dirty_hi.x) - 1);
+    const std::int32_t x1 = std::min(loaded_3d_max.x, std::max(dirty_lo.x, dirty_hi.x) + 1);
+    const std::int32_t z0 = std::max(loaded_3d_min.z, std::min(dirty_lo.z, dirty_hi.z) - 1);
+    const std::int32_t z1 = std::min(loaded_3d_max.z, std::max(dirty_lo.z, dirty_hi.z) + 1);
+    if (x0 > x1 || z0 > z1) {
+        return;
+    }
+
+    const std::int32_t cx0 = mmep::world::block_to_chunk(x0);
+    const std::int32_t cx1 = mmep::world::block_to_chunk(x1);
+    const std::int32_t cz0 = mmep::world::block_to_chunk(z0);
+    const std::int32_t cz1 = mmep::world::block_to_chunk(z1);
+
+    const std::size_t chunk_count =
+        static_cast<std::size_t>(cx1 - cx0 + 1) * static_cast<std::size_t>(cz1 - cz0 + 1);
+    if (chunk_count == 0) {
+        return;
+    }
+
+    // Для крупных правок (> 6 чанков) или пустого атласа запускаем фоновый пере-мешинг всей 3D-сцены
+    if (chunk_count > 6 || active_atlas_uvs.empty()) {
+        start_viewport_mesh_job_for_bounds(loaded_3d_min, loaded_3d_max);
+        return;
+    }
+
+    ensure_editor_asset_caches();
+    if (!editor_models_ || !editor_textures_ || !editor_biomes_) {
+        return;
+    }
+
+    mmep::mesher::MeshOptions v_opts = mesh_options;
+    v_opts.cull_caves = false;
+    v_opts.center_xz_origin = false;
+
+    std::vector<mmep::render::PackedChunkMesh> updates;
+    updates.reserve(chunk_count);
+    bool needs_atlas_rebuild = false;
+
+    for (std::int32_t cz = cz0; cz <= cz1 && !needs_atlas_rebuild; ++cz) {
+        for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+            const mmep::world::BlockPos c_lo{
+                std::max(loaded_3d_min.x, cx * 16),
+                loaded_3d_min.y,
+                std::max(loaded_3d_min.z, cz * 16),
+            };
+            const mmep::world::BlockPos c_hi{
+                std::min(loaded_3d_max.x, cx * 16 + 15),
+                loaded_3d_max.y,
+                std::min(loaded_3d_max.z, cz * 16 + 15),
+            };
+
+            auto mesh_res = mmep::mesher::mesh_world_box(
+                *session, *editor_models_, *editor_textures_, *editor_biomes_, c_lo, c_hi, v_opts);
+            if (!mesh_res) {
+                continue;
+            }
+
+            auto remapped = mmep::render::remap_chunk_mesh_with_atlas(
+                mmep::world::ChunkPos{cx, cz}, mesh_res.value(), active_atlas_uvs);
+            if (!remapped.has_value()) {
+                // Появилась новая текстура, которой нет в текущем атласе GPU -> пересобираем сцену
+                needs_atlas_rebuild = true;
+                break;
+            }
+            updates.push_back(std::move(*remapped));
+        }
+    }
+
+    if (needs_atlas_rebuild) {
+        start_viewport_mesh_job_for_bounds(loaded_3d_min, loaded_3d_max);
+        return;
+    }
+
+    for (auto& u : updates) {
+        pending_chunk_updates.push_back(std::move(u));
+    }
+}
+
 void AppState::execute_fill_selection() {
     if (session == nullptr || is_job_running()) {
         return;
@@ -1272,6 +1546,9 @@ void AppState::execute_fill_selection() {
         "Fill выполнен (" + key + "): изменено блоков " +
             std::to_string(res.value().blocks_changed) +
             ", чанков " + std::to_string(res.value().chunks_touched));
+    if (res.value().blocks_changed > 0) {
+        remesh_dirty_bounds(lo, hi);
+    }
 }
 
 void AppState::execute_replace_selection() {
@@ -1312,6 +1589,9 @@ void AppState::execute_replace_selection() {
         StatusSeverity::Success,
         "Replace (" + from_id_str + " -> " + to_key + "): изменено блоков " +
             std::to_string(res.value().blocks_changed));
+    if (res.value().blocks_changed > 0) {
+        remesh_dirty_bounds(lo, hi);
+    }
 }
 
 void AppState::perform_undo() {
@@ -1324,6 +1604,9 @@ void AppState::perform_undo() {
         return;
     }
     log_status(StatusSeverity::Info, "Отмена (Undo) выполнена.");
+    if (has_loaded_3d_scene) {
+        remesh_dirty_bounds(loaded_3d_min, loaded_3d_max);
+    }
 }
 
 void AppState::perform_redo() {
@@ -1336,6 +1619,9 @@ void AppState::perform_redo() {
         return;
     }
     log_status(StatusSeverity::Info, "Повтор (Redo) выполнен.");
+    if (has_loaded_3d_scene) {
+        remesh_dirty_bounds(loaded_3d_min, loaded_3d_max);
+    }
 }
 
 void AppState::save_world_changes() {
@@ -1511,6 +1797,13 @@ void AppState::start_mesh_preview_job() {
 }
 
 void AppState::start_viewport_mesh_job() {
+    const auto [lo, hi] = normalized_selection();
+    start_viewport_mesh_job_for_bounds(lo, hi);
+}
+
+void AppState::start_viewport_mesh_job_for_bounds(
+    mmep::world::BlockPos raw_lo,
+    mmep::world::BlockPos raw_hi) {
     join_worker_if_needed();
     if (is_job_running()) {
         return;
@@ -1524,44 +1817,107 @@ void AppState::start_viewport_mesh_job() {
         return;
     }
 
-    const auto [lo, hi] = normalized_selection();
-    const mmep::mesher::MeshOptions m_opts = mesh_options;
-    mmep::world::WorldSession* session_ptr = session.get();
-    const mmep::assets::AssetVfs* vfs_ptr = vfs.get();
+    const mmep::world::BlockPos lo{
+        std::min(raw_lo.x, raw_hi.x),
+        std::min(raw_lo.y, raw_hi.y),
+        std::min(raw_lo.z, raw_hi.z),
+    };
+    const mmep::world::BlockPos hi{
+        std::max(raw_lo.x, raw_hi.x),
+        std::max(raw_lo.y, raw_hi.y),
+        std::max(raw_lo.z, raw_hi.z),
+    };
 
+    // Для интерактивного 3D-вьюпорта отключаем cull_caves (сохраняем интерьеры и пещеры) и режем по чанкам
+    mmep::mesher::MeshOptions m_opts = mesh_options;
+    m_opts.cull_caves = false;
+    m_opts.center_xz_origin = false;
+
+    mmep::world::WorldSession* session_ptr = session.get();
+    const std::shared_ptr<const mmep::assets::AssetVfs> vfs_snap = vfs;
+
+    pending_chunk_updates.clear();
     {
         std::lock_guard lock(job.mutex);
         job.running = true;
         job.worker_finished = false;
-        job.ready_gpu_scene.reset();
-        job.stage = "Мешинг области выделения для 3D-вьюпорта...";
+        job.ready_chunked_scene.reset();
+        job.stage = "Почанковый мешинг области для 3D-вьюпорта...";
     }
 
-    worker_thread_ = std::thread([this, session_ptr, vfs_ptr, lo, hi, m_opts]() {
+    worker_thread_ = std::thread([this, session_ptr, vfs_snap, lo, hi, m_opts]() {
         const auto t0 = std::chrono::steady_clock::now();
-        mmep::assets::ModelResolver models(*vfs_ptr);
-        mmep::assets::TextureRegistry textures(*vfs_ptr);
-        mmep::assets::BiomeColorRegistry biomes(*vfs_ptr);
+        mmep::assets::ModelResolver models(*vfs_snap);
+        mmep::assets::TextureRegistry textures(*vfs_snap);
+        mmep::assets::BiomeColorRegistry biomes(*vfs_snap);
 
-        auto mesh_res = mmep::mesher::mesh_world_box(*session_ptr, models, textures, biomes, lo, hi, m_opts);
-        if (!mesh_res) {
-            std::lock_guard lock(job.mutex);
-            job.completion_severity = StatusSeverity::Error;
-            job.completion_message = "Ошибка мешинга: " + mesh_res.error().message;
-            job.running = false;
-            job.worker_finished = true;
-            job.stage.clear();
-            job.has_completion_notice = true;
-            wake_ui_loop();
-            return;
+        const std::int32_t cx0 = mmep::world::block_to_chunk(lo.x);
+        const std::int32_t cx1 = mmep::world::block_to_chunk(hi.x);
+        const std::int32_t cz0 = mmep::world::block_to_chunk(lo.z);
+        const std::int32_t cz1 = mmep::world::block_to_chunk(hi.z);
+
+        std::vector<std::pair<mmep::world::ChunkPos, mmep::mesher::MeshResult>> chunk_meshes;
+        const std::size_t total_chunks =
+            static_cast<std::size_t>(cx1 - cx0 + 1) * static_cast<std::size_t>(cz1 - cz0 + 1);
+        chunk_meshes.reserve(total_chunks);
+
+        mmep::mesher::MeshStats agg_stats{};
+        std::size_t done_chunks = 0;
+
+        for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+            for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+                const mmep::world::BlockPos c_lo{
+                    std::max(lo.x, cx * 16),
+                    lo.y,
+                    std::max(lo.z, cz * 16),
+                };
+                const mmep::world::BlockPos c_hi{
+                    std::min(hi.x, cx * 16 + 15),
+                    hi.y,
+                    std::min(hi.z, cz * 16 + 15),
+                };
+
+                auto mesh_res = mmep::mesher::mesh_world_box(
+                    *session_ptr, models, textures, biomes, c_lo, c_hi, m_opts);
+                if (!mesh_res) {
+                    std::lock_guard lock(job.mutex);
+                    job.completion_severity = StatusSeverity::Error;
+                    job.completion_message = "Ошибка мешинга: " + mesh_res.error().message;
+                    job.running = false;
+                    job.worker_finished = true;
+                    job.stage.clear();
+                    job.has_completion_notice = true;
+                    wake_ui_loop();
+                    return;
+                }
+
+                const auto& st = mesh_res.value().stats;
+                agg_stats.blocks_visited += st.blocks_visited;
+                agg_stats.non_air_blocks += st.non_air_blocks;
+                agg_stats.faces_emitted += st.faces_emitted;
+                agg_stats.faces_culled += st.faces_culled;
+                agg_stats.total_triangles += st.total_triangles;
+                agg_stats.missing_model_blocks += st.missing_model_blocks;
+                for (const auto& [k, v] : st.missing_block_counts) {
+                    agg_stats.missing_block_counts[k] += v;
+                }
+
+                chunk_meshes.emplace_back(mmep::world::ChunkPos{cx, cz}, std::move(mesh_res.value()));
+                ++done_chunks;
+                if (total_chunks > 8 && ((done_chunks & 3ULL) == 0 || done_chunks == total_chunks)) {
+                    std::lock_guard lock(job.mutex);
+                    job.stage = "Мешинг 3D-чанков: " + std::to_string(done_chunks) + " / " +
+                                std::to_string(total_chunks) + "...";
+                }
+            }
         }
 
         {
             std::lock_guard lock(job.mutex);
-            job.stage = "Упаковка текстурного атласа и GPU-буферов...";
+            job.stage = "Упаковка текстурного атласа и почанковых GPU-буферов...";
         }
 
-        auto packed_res = mmep::render::pack_mesh_for_gpu(mesh_res.value(), textures, 1);
+        auto packed_res = mmep::render::pack_chunk_meshes_for_gpu(lo, hi, chunk_meshes, textures, 1);
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0)
                             .count();
@@ -1574,21 +1930,22 @@ void AppState::start_viewport_mesh_job() {
             } else {
                 const int atlas_w = packed_res.value().atlas.width;
                 const int atlas_h = packed_res.value().atlas.height;
-                const std::size_t tex_count = mesh_res.value().texture_ids.size();
+                const std::size_t tex_count = packed_res.value().atlas.texture_count;
+                const std::size_t c_count = packed_res.value().chunks.size();
 
                 job.has_mesh_stats = true;
-                job.last_mesh_stats = mesh_res.value().stats;
+                job.last_mesh_stats = agg_stats;
                 job.last_texture_count = tex_count;
-                job.ready_gpu_scene = std::move(packed_res.value());
+                job.ready_chunked_scene = std::move(packed_res.value());
                 job.completion_severity = StatusSeverity::Success;
                 job.completion_message =
                     "3D-сцена готова за " + std::to_string(ms) + " мс: " +
-                    std::to_string(job.last_mesh_stats.total_triangles) +
-                    " треуг., атлас " + std::to_string(atlas_w) + "x" + std::to_string(atlas_h) +
+                    std::to_string(agg_stats.total_triangles) + " треуг. (" +
+                    std::to_string(c_count) + " чанков), атлас " +
+                    std::to_string(atlas_w) + "x" + std::to_string(atlas_h) +
                     " (" + std::to_string(tex_count) + " текс.)" +
-                    (job.last_mesh_stats.missing_model_blocks > 0
-                         ? (", без модели: " +
-                            std::to_string(job.last_mesh_stats.missing_model_blocks))
+                    (agg_stats.missing_model_blocks > 0
+                         ? (", без модели: " + std::to_string(agg_stats.missing_model_blocks))
                          : "");
             }
             job.running = false;
@@ -1600,14 +1957,27 @@ void AppState::start_viewport_mesh_job() {
     });
 }
 
-std::optional<mmep::render::PackedVoxelScene> AppState::take_ready_gpu_scene() {
+std::optional<mmep::render::PackedChunkedScene> AppState::take_ready_chunked_scene() {
     std::lock_guard lock(job.mutex);
-    if (!job.ready_gpu_scene.has_value()) {
+    if (!job.ready_chunked_scene.has_value()) {
         return std::nullopt;
     }
-    auto scene = std::move(job.ready_gpu_scene);
-    job.ready_gpu_scene.reset();
+    auto scene = std::move(job.ready_chunked_scene);
+    job.ready_chunked_scene.reset();
     return scene;
+}
+
+std::vector<mmep::render::PackedChunkMesh> AppState::take_pending_chunk_updates() {
+    std::vector<mmep::render::PackedChunkMesh> out;
+    out.swap(pending_chunk_updates);
+    return out;
+}
+
+void AppState::set_active_3d_scene_metadata(const mmep::render::PackedChunkedScene& scene) {
+    has_loaded_3d_scene = true;
+    loaded_3d_min = scene.bounds_min;
+    loaded_3d_max = scene.bounds_max;
+    active_atlas_uvs = scene.atlas.uv_by_id;
 }
 
 void AppState::start_map_2d_job() {

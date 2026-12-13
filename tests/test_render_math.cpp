@@ -10,6 +10,7 @@
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/render/camera.hpp"
 #include "mmep/render/texture_atlas.hpp"
+#include "mmep/render/voxel_raycast.hpp"
 #include "mmep/render/world_map_2d.hpp"
 #include "mmep/world/region_file.hpp"
 #include "mmep/world/world_session.hpp"
@@ -191,6 +192,28 @@ TEST_CASE("TextureAtlas packs MeshResult into 3 GPU buckets with fallback checke
         REQUIRE(v.uv[1] >= 0.0f);
         REQUIRE(v.uv[1] <= 1.0f);
     }
+
+    // Проверяем почанковую упаковку и инкрементальный перемаппинг UV
+    std::vector<std::pair<mmep::world::ChunkPos, mmep::mesher::MeshResult>> chunk_list;
+    chunk_list.emplace_back(mmep::world::ChunkPos{0, 0}, mesh);
+    auto chunked_res = mmep::render::pack_chunk_meshes_for_gpu({0, 60, 0}, {15, 70, 15}, chunk_list, textures, 1);
+    REQUIRE(chunked_res.ok());
+    REQUIRE(chunked_res.value().chunks.size() == 1);
+    REQUIRE(chunked_res.value().total_triangles == 2);
+    REQUIRE(chunked_res.value().atlas.uv_by_id.contains("minecraft:block/stone"));
+
+    // Перемаппинг чанка с уже известными текстурами успешен
+    auto remapped_ok = mmep::render::remap_chunk_mesh_with_atlas(
+        {0, 0}, mesh, chunked_res.value().atlas.uv_by_id);
+    REQUIRE(remapped_ok.has_value());
+    REQUIRE(remapped_ok->total_triangles == 2);
+
+    // Новая текстура, которой нет в атласе -> std::nullopt (сигнал к пересборке атласа)
+    mmep::mesher::MeshResult new_tex_mesh = mesh;
+    new_tex_mesh.texture_ids.push_back("minecraft:block/diamond_block");
+    REQUIRE_FALSE(mmep::render::remap_chunk_mesh_with_atlas(
+                      {0, 0}, new_tex_mesh, chunked_res.value().atlas.uv_by_id)
+                      .has_value());
 }
 
 namespace {
@@ -355,4 +378,63 @@ TEST_CASE("WorldMap2D scans chunks with VFS textures, biome tint, water depth, a
     REQUIRE(deep_w[2] > deep_w[1]);
     REQUIRE(img.surface_y_at(4, 4) == 10);
     REQUIRE((deep_w[0] + deep_w[1] + deep_w[2]) < (shallow_w[0] + shallow_w[1] + shallow_w[2]));
+}
+
+TEST_CASE("Amanatides & Woo 3D DDA raycast hits all 6 faces, negative coords, and ortho rays", "[render][raycast]") {
+    using namespace mmep::render;
+    using namespace mmep::world;
+
+    const BlockPos target{-5, -40, -12};
+    auto single_block = [&](BlockPos p) -> std::optional<RuntimeStateId> {
+        if (p == target) {
+            return RuntimeStateId{7};
+        }
+        return std::nullopt;
+    };
+
+    const BlockPos box_min{-20, -64, -20};
+    const BlockPos box_max{20, 16, 20};
+    const glm::dvec3 center(-4.5, -39.5, -11.5);
+
+    struct FaceCase {
+        glm::dvec3 offset;
+        glm::ivec3 expected_normal;
+    };
+    const std::array<FaceCase, 6> cases{{
+        {{ 10.0,  0.0,  0.0}, { 1,  0,  0}},
+        {{-10.0,  0.0,  0.0}, {-1,  0,  0}},
+        {{  0.0, 10.0,  0.0}, { 0,  1,  0}},
+        {{  0.0,-10.0,  0.0}, { 0, -1,  0}},
+        {{  0.0,  0.0, 10.0}, { 0,  0,  1}},
+        {{  0.0,  0.0,-10.0}, { 0,  0, -1}},
+    }};
+
+    for (const auto& fc : cases) {
+        const Ray64 ray{center + fc.offset, glm::normalize(-fc.offset)};
+        const auto hit = raycast_voxels_dda(ray, box_min, box_max, single_block);
+        REQUIRE(hit.has_value());
+        REQUIRE(hit->block == target);
+        REQUIRE(hit->face_normal == fc.expected_normal);
+        REQUIRE(hit->adjacent == BlockPos{
+            target.x + fc.expected_normal.x,
+            target.y + fc.expected_normal.y,
+            target.z + fc.expected_normal.z});
+        REQUIRE(hit->state_id == 7U);
+        REQUIRE(hit->distance == Approx(9.5).margin(1e-3));
+    }
+
+    // Луч мимо цели
+    const Ray64 miss_ray{center + glm::dvec3(0.0, 10.0, 3.0), glm::dvec3(0.0, -1.0, 0.0)};
+    REQUIRE_FALSE(raycast_voxels_dda(miss_ray, box_min, box_max, single_block).has_value());
+
+    // Ортографический луч (TopDownOrtho стартует за 2048 блоков выше цели)
+    Camera cam;
+    cam.focus_box(target, target);
+    cam.set_mode(CameraMode::TopDownOrtho);
+    const Ray64 ortho_ray = cam.screen_ray(0.0f, 0.0f, 16.0f / 9.0f);
+    const auto ortho_hit = raycast_voxels_dda(ortho_ray, box_min, box_max, single_block);
+    REQUIRE(ortho_hit.has_value());
+    REQUIRE(ortho_hit->block == target);
+    REQUIRE(ortho_hit->face_normal == glm::ivec3(0, 1, 0));
+    REQUIRE(ortho_hit->adjacent == BlockPos{target.x, target.y + 1, target.z});
 }
