@@ -9,10 +9,12 @@
 #include "mmep/world/coords.hpp"
 #include "mmep/world/session_lock.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -43,6 +45,15 @@ struct EditStats {
     std::size_t blocks_changed = 0;
     std::size_t block_entities_removed = 0;
     std::size_t chunks_touched = 0;
+    bool cancelled = false;
+};
+
+struct BulkEditOptions {
+    unsigned int thread_count = 0; // 0 = auto (hardware_concurrency)
+    bool record_undo = true;
+    const std::vector<ChunkPos>* existing_chunks_filter = nullptr;
+    const std::atomic<bool>* cancel_flag = nullptr;
+    std::function<void(std::size_t chunks_done, std::size_t chunks_total, std::size_t blocks_changed)> on_progress;
 };
 
 struct SaveStats {
@@ -98,6 +109,7 @@ public:
     [[nodiscard]] std::size_t loaded_chunk_count() const noexcept { return chunks_.size(); }
     [[nodiscard]] std::size_t dirty_chunk_count() const noexcept;
     [[nodiscard]] std::size_t cached_memory_bytes() const noexcept { return cached_bytes_; }
+    void set_max_cache_bytes(std::size_t bytes);
     [[nodiscard]] std::uint64_t edit_revision() const noexcept { return edit_revision_; }
     [[nodiscard]] const std::vector<ChunkPos>& last_undo_redo_chunks() const noexcept {
         return last_undo_redo_chunks_;
@@ -121,6 +133,24 @@ public:
         BlockPos max_pos,
         RuntimeStateId from_state,
         RuntimeStateId to_state);
+
+    // Multithreaded, section-accelerated bulk operations with unlimited area, progress & cancel
+    [[nodiscard]] io::Result<EditStats> fill_box_parallel(
+        BlockPos min_pos,
+        BlockPos max_pos,
+        RuntimeStateId state,
+        const BulkEditOptions& opts = {});
+    [[nodiscard]] io::Result<EditStats> replace_matching_box_parallel(
+        BlockPos min_pos,
+        BlockPos max_pos,
+        const std::function<bool(RuntimeStateId)>& match_pred,
+        RuntimeStateId to_state,
+        const BulkEditOptions& opts = {});
+    [[nodiscard]] io::Result<EditStats> set_biome_box_parallel(
+        BlockPos min_pos,
+        BlockPos max_pos,
+        BiomeId biome,
+        const BulkEditOptions& opts = {});
 
     // Undo / Redo
     [[nodiscard]] bool can_undo() const noexcept { return !undo_stack_.empty(); }

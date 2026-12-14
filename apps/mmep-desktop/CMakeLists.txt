@@ -41,12 +41,18 @@ add_executable(mmep-desktop
     src/app_settings.cpp
     src/block_catalog.hpp
     src/block_catalog.cpp
+    src/mod_metadata.hpp
+    src/mod_metadata.cpp
     src/ui_theme.hpp
     src/ui_theme.cpp
+    src/ui_icons.hpp
+    src/ui_icons.cpp
     src/app_state.hpp
     src/app_state.cpp
     src/ui_layout.hpp
     src/ui_layout.cpp
+    src/ui_mods_manager.hpp
+    src/ui_mods_manager.cpp
     src/ui_viewport.hpp
     src/ui_viewport.cpp
     src/ui_panels.hpp

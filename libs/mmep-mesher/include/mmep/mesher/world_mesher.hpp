@@ -10,6 +10,7 @@
 #include "mmep/mesher/mesh_data.hpp"
 #include "mmep/world/world_session.hpp"
 
+#include <map>
 #include <set>
 #include <string>
 
@@ -18,6 +19,8 @@ namespace mmep::mesher {
 struct MeshOptions {
     bool face_culling = true;
     bool cull_caves = false;             // BFS from sky/open air to strip isolated underground caves
+    bool surface_only = false;           // Fast large-area mode: meshes only visible top surface & cliffs (skips deep underground)
+    int surface_margin_below = 8;        // Depth margin below surface / cliff drop for overhangs & water
     bool center_xz_origin = false;       // If true, places local (0, 0, 0) at bottom-center of selection
     int biome_blend_radius = 2;          // 0 = sharp biome borders, 2 = 5x5 smooth biome blend
     bool include_fluids = true;          // Emit geometry for water, lava, waterlogged=true, seagrass/kelp
@@ -30,6 +33,23 @@ struct MeshOptions {
     std::set<std::string> excluded_block_ids; // Точные ID блоков, исключённых из меша
     std::string only_block_substring;    // Если не пусто — строить только блоки, содержащие подстроку (без учёта регистра)
 };
+
+// Thread-safe read-only snapshot of preloaded chunks for lock-free multithreaded meshing.
+struct ChunkGridSnapshot {
+    const world::BlockStateInterner* block_interner = nullptr;
+    const world::BiomeInterner* biome_interner = nullptr;
+    std::map<world::ChunkPos, const world::ChunkData*> chunks;
+};
+
+// Meshes [min_pos..max_pos] from an immutable chunk snapshot (safe to call concurrently from worker threads).
+[[nodiscard]] io::Result<MeshResult> mesh_snapshot_box(
+    const ChunkGridSnapshot& snapshot,
+    assets::ModelResolver& models,
+    assets::TextureRegistry& textures,
+    assets::BiomeColorRegistry& biomes,
+    world::BlockPos min_pos,
+    world::BlockPos max_pos,
+    const MeshOptions& options = {});
 
 // Generates clean, origin-relative 3D mesh batches for an arbitrary world box [min_pos..max_pos].
 // Reads 1-block neighbor border outside the box for seamless Face Culling and biome blending.

@@ -31,10 +31,13 @@ struct UserSettings {
     bool swap_qe_vertical = false; // false = как в Blender (E вверх, Q вниз); true = Q вверх, E вниз
     float walk_speed = 5.6f;
 
-    // 3. 3D и Производительность
-    int default_stream_radius = 10;
-    int max_gpu_vram_mb = 384;
-    int world_cache_mb = 512;
+    // 3. 3D и Производительность (поддержка больших областей и многопоточности)
+    int default_stream_radius = 16;           // 4..128 чанков
+    int max_gpu_vram_mb = 1024;               // 256..6144 МиБ
+    int world_cache_mb = 1024;                // 256..8192 МиБ
+    int worker_threads = 0;                   // 0 = авто (по ядрам CPU), 1..16
+    int ram_budget_percent = 55;              // 30..75 % от ОЗУ системы
+    int auto_surface_threshold_chunks = 300;  // Авто-режим «Только поверхность» при > N чанков (0 = выкл)
     bool auto_cull_caves = true;
     bool colorize_without_client_jar = true;
 
