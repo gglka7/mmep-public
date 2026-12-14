@@ -107,13 +107,22 @@ UserSettings load_user_settings() {
         }
 
         if (j.contains("default_stream_radius") && j["default_stream_radius"].is_number_integer()) {
-            s.default_stream_radius = std::clamp(j["default_stream_radius"].get<int>(), 2, 48);
+            s.default_stream_radius = std::clamp(j["default_stream_radius"].get<int>(), 4, 128);
         }
         if (j.contains("max_gpu_vram_mb") && j["max_gpu_vram_mb"].is_number_integer()) {
-            s.max_gpu_vram_mb = std::clamp(j["max_gpu_vram_mb"].get<int>(), 128, 2048);
+            s.max_gpu_vram_mb = std::clamp(j["max_gpu_vram_mb"].get<int>(), 256, 6144);
         }
         if (j.contains("world_cache_mb") && j["world_cache_mb"].is_number_integer()) {
-            s.world_cache_mb = std::clamp(j["world_cache_mb"].get<int>(), 128, 2048);
+            s.world_cache_mb = std::clamp(j["world_cache_mb"].get<int>(), 256, 8192);
+        }
+        if (j.contains("worker_threads") && j["worker_threads"].is_number_integer()) {
+            s.worker_threads = std::clamp(j["worker_threads"].get<int>(), 0, 16);
+        }
+        if (j.contains("ram_budget_percent") && j["ram_budget_percent"].is_number_integer()) {
+            s.ram_budget_percent = std::clamp(j["ram_budget_percent"].get<int>(), 30, 75);
+        }
+        if (j.contains("auto_surface_threshold_chunks") && j["auto_surface_threshold_chunks"].is_number_integer()) {
+            s.auto_surface_threshold_chunks = std::clamp(j["auto_surface_threshold_chunks"].get<int>(), 0, 4096);
         }
         if (j.contains("auto_cull_caves") && j["auto_cull_caves"].is_boolean()) {
             s.auto_cull_caves = j["auto_cull_caves"].get<bool>();
@@ -187,6 +196,9 @@ bool save_user_settings(const UserSettings& s) {
     j["default_stream_radius"] = s.default_stream_radius;
     j["max_gpu_vram_mb"] = s.max_gpu_vram_mb;
     j["world_cache_mb"] = s.world_cache_mb;
+    j["worker_threads"] = s.worker_threads;
+    j["ram_budget_percent"] = s.ram_budget_percent;
+    j["auto_surface_threshold_chunks"] = s.auto_surface_threshold_chunks;
     j["auto_cull_caves"] = s.auto_cull_caves;
     j["colorize_without_client_jar"] = s.colorize_without_client_jar;
 

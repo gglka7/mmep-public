@@ -8,6 +8,7 @@
 #include "mmep/world/chunk_section.hpp"
 #include "mmep/world/coords.hpp"
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -49,6 +50,38 @@ struct ChunkData {
     [[nodiscard]] BiomeId get_biome(int lx, int world_y, int lz) const noexcept;
     void set_biome(int lx, int world_y, int lz, BiomeId biome);
     bool remove_block_entity_at(BlockPos pos);
+
+    // Fast single-clone-per-section bulk operations (thread-safe on disjoint ChunkData instances)
+    struct LocalEditResult {
+        std::size_t blocks_changed = 0;
+        std::size_t block_entities_removed = 0;
+    };
+    LocalEditResult fill_local_box(
+        int lx0,
+        int lx1,
+        std::int32_t y0,
+        std::int32_t y1,
+        int lz0,
+        int lz1,
+        RuntimeStateId state);
+    LocalEditResult replace_local_box(
+        int lx0,
+        int lx1,
+        std::int32_t y0,
+        std::int32_t y1,
+        int lz0,
+        int lz1,
+        const std::function<bool(RuntimeStateId)>& match_pred,
+        RuntimeStateId to_state);
+    std::size_t fill_biome_local_box(
+        int lx0,
+        int lx1,
+        std::int32_t y0,
+        std::int32_t y1,
+        int lz0,
+        int lz1,
+        BiomeId biome);
+
     [[nodiscard]] std::size_t approximate_memory_bytes() const noexcept;
 };
 

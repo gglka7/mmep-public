@@ -7,9 +7,11 @@
 #include "mmep/world/region_file.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <fstream>
 #include <set>
+#include <thread>
 #include <utility>
 
 namespace mmep::world {
@@ -326,6 +328,11 @@ std::size_t WorldSession::dirty_chunk_count() const noexcept {
     return count;
 }
 
+void WorldSession::set_max_cache_bytes(std::size_t bytes) {
+    options_.max_cache_bytes = std::max<std::size_t>(bytes, 32ULL * 1024ULL * 1024ULL);
+    evict_lru_if_needed(std::nullopt);
+}
+
 io::Result<RuntimeStateId> WorldSession::get_block(BlockPos pos) {
     const ChunkPos cpos{block_to_chunk(pos.x), block_to_chunk(pos.z)};
     auto chunk_res = get_chunk(cpos);
@@ -520,6 +527,30 @@ io::Result<EditStats> WorldSession::fill_box(
     BlockPos min_pos,
     BlockPos max_pos,
     RuntimeStateId state) {
+    return fill_box_parallel(min_pos, max_pos, state, BulkEditOptions{});
+}
+
+io::Result<EditStats> WorldSession::replace_box(
+    BlockPos min_pos,
+    BlockPos max_pos,
+    RuntimeStateId from_state,
+    RuntimeStateId to_state) {
+    if (from_state == to_state) {
+        return EditStats{};
+    }
+    return replace_matching_box_parallel(
+        min_pos,
+        max_pos,
+        [from_state](RuntimeStateId sid) { return sid == from_state; },
+        to_state,
+        BulkEditOptions{});
+}
+
+io::Result<EditStats> WorldSession::fill_box_parallel(
+    BlockPos min_pos,
+    BlockPos max_pos,
+    RuntimeStateId state,
+    const BulkEditOptions& opts) {
     if (options_.read_only) {
         return io::make_error("Cannot edit world opened in read-only mode");
     }
@@ -531,17 +562,67 @@ io::Result<EditStats> WorldSession::fill_box(
     const std::int32_t z0 = std::min(min_pos.z, max_pos.z);
     const std::int32_t z1 = std::max(min_pos.z, max_pos.z);
 
-    const bool auto_tx = !active_tx_.has_value();
+    const std::int32_t cx0 = block_to_chunk(x0);
+    const std::int32_t cx1 = block_to_chunk(x1);
+    const std::int32_t cz0 = block_to_chunk(z0);
+    const std::int32_t cz1 = block_to_chunk(z1);
+
+    std::vector<ChunkPos> targets;
+    if (opts.existing_chunks_filter != nullptr) {
+        for (const auto& c : *opts.existing_chunks_filter) {
+            if (c.x >= cx0 && c.x <= cx1 && c.z >= cz0 && c.z <= cz1) {
+                targets.push_back(c);
+            }
+        }
+    } else {
+        const std::int64_t span_x = static_cast<std::int64_t>(cx1) - cx0 + 1;
+        const std::int64_t span_z = static_cast<std::int64_t>(cz1) - cz0 + 1;
+        targets.reserve(static_cast<std::size_t>(std::max<std::int64_t>(0, span_x * span_z)));
+        for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+            for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+                targets.push_back(ChunkPos{cx, cz});
+            }
+        }
+    }
+
+    const bool auto_tx = opts.record_undo && !active_tx_.has_value();
     if (auto_tx) {
         begin_transaction("Fill Box");
     }
 
-    EditStats stats;
-    std::set<ChunkPos> touched;
+    unsigned int workers = opts.thread_count;
+    if (workers == 0) {
+        const unsigned int hw = std::thread::hardware_concurrency();
+        workers = std::clamp(hw > 0 ? hw : 4U, 1U, 12U);
+    }
+    const std::size_t batch_size = std::max<std::size_t>(64ULL, static_cast<std::size_t>(workers) * 16ULL);
 
-    for (std::int32_t cz = block_to_chunk(z0); cz <= block_to_chunk(z1); ++cz) {
-        for (std::int32_t cx = block_to_chunk(x0); cx <= block_to_chunk(x1); ++cx) {
-            const ChunkPos cpos{cx, cz};
+    EditStats total_stats{};
+    std::size_t processed_chunks = 0;
+
+    struct BatchItem {
+        ChunkPos cpos;
+        ChunkData* chunk = nullptr;
+        int lx0 = 0;
+        int lx1 = 15;
+        int lz0 = 0;
+        int lz1 = 15;
+        bool had_before_tx = false;
+        ChunkData::LocalEditResult result{};
+    };
+
+    for (std::size_t base = 0; base < targets.size(); base += batch_size) {
+        if (opts.cancel_flag != nullptr && opts.cancel_flag->load(std::memory_order_relaxed)) {
+            total_stats.cancelled = true;
+            break;
+        }
+
+        const std::size_t end = std::min(targets.size(), base + batch_size);
+        std::vector<BatchItem> batch;
+        batch.reserve(end - base);
+
+        for (std::size_t i = base; i < end; ++i) {
+            const ChunkPos cpos = targets[i];
             auto chunk_res = get_chunk(cpos);
             if (!chunk_res) {
                 if (auto_tx) rollback_transaction();
@@ -551,52 +632,101 @@ io::Result<EditStats> WorldSession::fill_box(
             if (chunk == nullptr || chunk->read_only_warning) {
                 continue;
             }
+            const std::int32_t bx0 = std::max(x0, cpos.x * 16);
+            const std::int32_t bx1 = std::min(x1, cpos.x * 16 + 15);
+            const std::int32_t bz0 = std::max(z0, cpos.z * 16);
+            const std::int32_t bz1 = std::min(z1, cpos.z * 16 + 15);
 
-            const std::int32_t bx0 = std::max(x0, cx * 16);
-            const std::int32_t bx1 = std::min(x1, cx * 16 + 15);
-            const std::int32_t bz0 = std::max(z0, cz * 16);
-            const std::int32_t bz1 = std::min(z1, cz * 16 + 15);
-
-            for (std::int32_t y = y0; y <= y1; ++y) {
-                for (std::int32_t z = bz0; z <= bz1; ++z) {
-                    const int lz = block_local_in_section(z);
-                    for (std::int32_t x = bx0; x <= bx1; ++x) {
-                        const int lx = block_local_in_section(x);
-                        if (chunk->get_block(lx, y, lz) == state) {
-                            continue;
-                        }
-                        record_chunk_before_mutation(cpos, *chunk);
-                        chunk->set_block(lx, y, lz, state);
-                        if (chunk->remove_block_entity_at(BlockPos{x, y, z})) {
-                            ++stats.block_entities_removed;
-                        }
-                        ++stats.blocks_changed;
-                        touched.insert(cpos);
-                    }
+            BatchItem item{};
+            item.cpos = cpos;
+            item.chunk = chunk;
+            item.lx0 = block_local_in_section(bx0);
+            item.lx1 = block_local_in_section(bx1);
+            item.lz0 = block_local_in_section(bz0);
+            item.lz1 = block_local_in_section(bz1);
+            if (opts.record_undo && active_tx_.has_value()) {
+                item.had_before_tx = active_tx_->before.contains(cpos);
+                if (!item.had_before_tx) {
+                    active_tx_->before.emplace(cpos, capture_snapshot(*chunk));
                 }
             }
+            batch.push_back(item);
+        }
+
+        const std::size_t active_workers =
+            (batch.size() >= 2 && workers > 1) ? std::min<std::size_t>(workers, batch.size()) : 1ULL;
+        if (active_workers <= 1) {
+            for (auto& item : batch) {
+                item.result = item.chunk->fill_local_box(
+                    item.lx0, item.lx1, y0, y1, item.lz0, item.lz1, state);
+            }
+        } else {
+            std::atomic<std::size_t> next_i{0};
+            std::vector<std::thread> pool;
+            pool.reserve(active_workers);
+            for (std::size_t t = 0; t < active_workers; ++t) {
+                pool.emplace_back([&]() {
+                    while (true) {
+                        const std::size_t idx = next_i.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= batch.size()) {
+                            break;
+                        }
+                        auto& item = batch[idx];
+                        item.result = item.chunk->fill_local_box(
+                            item.lx0, item.lx1, y0, y1, item.lz0, item.lz1, state);
+                    }
+                });
+            }
+            for (auto& th : pool) {
+                th.join();
+            }
+        }
+
+        for (const auto& item : batch) {
+            if (item.result.blocks_changed > 0) {
+                total_stats.blocks_changed += item.result.blocks_changed;
+                total_stats.block_entities_removed += item.result.block_entities_removed;
+                ++total_stats.chunks_touched;
+                if (auto cit = chunks_.find(item.cpos); cit != chunks_.end()) {
+                    update_cached_bytes(cit->second);
+                }
+            } else if (opts.record_undo && active_tx_.has_value() && !item.had_before_tx) {
+                active_tx_->before.erase(item.cpos);
+            }
+        }
+
+        processed_chunks = end;
+        if (opts.on_progress) {
+            opts.on_progress(processed_chunks, targets.size(), total_stats.blocks_changed);
         }
     }
 
-    stats.chunks_touched = touched.size();
-    if (stats.blocks_changed > 0) {
+    if (total_stats.cancelled) {
+        if (auto_tx) {
+            rollback_transaction();
+        }
+        return total_stats;
+    }
+
+    if (total_stats.blocks_changed > 0) {
         ++edit_revision_;
     }
     if (auto_tx) {
         commit_transaction();
     }
-    return stats;
+    return total_stats;
 }
 
-io::Result<EditStats> WorldSession::replace_box(
+io::Result<EditStats> WorldSession::replace_matching_box_parallel(
     BlockPos min_pos,
     BlockPos max_pos,
-    RuntimeStateId from_state,
-    RuntimeStateId to_state) {
+    const std::function<bool(RuntimeStateId)>& match_pred,
+    RuntimeStateId to_state,
+    const BulkEditOptions& opts) {
     if (options_.read_only) {
         return io::make_error("Cannot edit world opened in read-only mode");
     }
-    if (from_state == to_state) {
+    if (!match_pred) {
         return EditStats{};
     }
 
@@ -607,17 +737,67 @@ io::Result<EditStats> WorldSession::replace_box(
     const std::int32_t z0 = std::min(min_pos.z, max_pos.z);
     const std::int32_t z1 = std::max(min_pos.z, max_pos.z);
 
-    const bool auto_tx = !active_tx_.has_value();
+    const std::int32_t cx0 = block_to_chunk(x0);
+    const std::int32_t cx1 = block_to_chunk(x1);
+    const std::int32_t cz0 = block_to_chunk(z0);
+    const std::int32_t cz1 = block_to_chunk(z1);
+
+    std::vector<ChunkPos> targets;
+    if (opts.existing_chunks_filter != nullptr) {
+        for (const auto& c : *opts.existing_chunks_filter) {
+            if (c.x >= cx0 && c.x <= cx1 && c.z >= cz0 && c.z <= cz1) {
+                targets.push_back(c);
+            }
+        }
+    } else {
+        const std::int64_t span_x = static_cast<std::int64_t>(cx1) - cx0 + 1;
+        const std::int64_t span_z = static_cast<std::int64_t>(cz1) - cz0 + 1;
+        targets.reserve(static_cast<std::size_t>(std::max<std::int64_t>(0, span_x * span_z)));
+        for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+            for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+                targets.push_back(ChunkPos{cx, cz});
+            }
+        }
+    }
+
+    const bool auto_tx = opts.record_undo && !active_tx_.has_value();
     if (auto_tx) {
         begin_transaction("Replace Box");
     }
 
-    EditStats stats;
-    std::set<ChunkPos> touched;
+    unsigned int workers = opts.thread_count;
+    if (workers == 0) {
+        const unsigned int hw = std::thread::hardware_concurrency();
+        workers = std::clamp(hw > 0 ? hw : 4U, 1U, 12U);
+    }
+    const std::size_t batch_size = std::max<std::size_t>(64ULL, static_cast<std::size_t>(workers) * 16ULL);
 
-    for (std::int32_t cz = block_to_chunk(z0); cz <= block_to_chunk(z1); ++cz) {
-        for (std::int32_t cx = block_to_chunk(x0); cx <= block_to_chunk(x1); ++cx) {
-            const ChunkPos cpos{cx, cz};
+    EditStats total_stats{};
+    std::size_t processed_chunks = 0;
+
+    struct BatchItem {
+        ChunkPos cpos;
+        ChunkData* chunk = nullptr;
+        int lx0 = 0;
+        int lx1 = 15;
+        int lz0 = 0;
+        int lz1 = 15;
+        bool had_before_tx = false;
+        ChunkData::LocalEditResult result{};
+    };
+
+    for (std::size_t base = 0; base < targets.size(); base += batch_size) {
+        if (opts.cancel_flag != nullptr && opts.cancel_flag->load(std::memory_order_relaxed)) {
+            total_stats.cancelled = true;
+            break;
+        }
+
+        const std::size_t end = std::min(targets.size(), base + batch_size);
+        std::vector<BatchItem> batch;
+        batch.reserve(end - base);
+
+        for (std::size_t i = base; i < end; ++i) {
+            const ChunkPos cpos = targets[i];
             auto chunk_res = get_chunk(cpos);
             if (!chunk_res) {
                 if (auto_tx) rollback_transaction();
@@ -627,41 +807,259 @@ io::Result<EditStats> WorldSession::replace_box(
             if (chunk == nullptr || chunk->read_only_warning) {
                 continue;
             }
+            const std::int32_t bx0 = std::max(x0, cpos.x * 16);
+            const std::int32_t bx1 = std::min(x1, cpos.x * 16 + 15);
+            const std::int32_t bz0 = std::max(z0, cpos.z * 16);
+            const std::int32_t bz1 = std::min(z1, cpos.z * 16 + 15);
 
-            const std::int32_t bx0 = std::max(x0, cx * 16);
-            const std::int32_t bx1 = std::min(x1, cx * 16 + 15);
-            const std::int32_t bz0 = std::max(z0, cz * 16);
-            const std::int32_t bz1 = std::min(z1, cz * 16 + 15);
-
-            for (std::int32_t y = y0; y <= y1; ++y) {
-                for (std::int32_t z = bz0; z <= bz1; ++z) {
-                    const int lz = block_local_in_section(z);
-                    for (std::int32_t x = bx0; x <= bx1; ++x) {
-                        const int lx = block_local_in_section(x);
-                        if (chunk->get_block(lx, y, lz) != from_state) {
-                            continue;
-                        }
-                        record_chunk_before_mutation(cpos, *chunk);
-                        chunk->set_block(lx, y, lz, to_state);
-                        if (chunk->remove_block_entity_at(BlockPos{x, y, z})) {
-                            ++stats.block_entities_removed;
-                        }
-                        ++stats.blocks_changed;
-                        touched.insert(cpos);
-                    }
+            BatchItem item{};
+            item.cpos = cpos;
+            item.chunk = chunk;
+            item.lx0 = block_local_in_section(bx0);
+            item.lx1 = block_local_in_section(bx1);
+            item.lz0 = block_local_in_section(bz0);
+            item.lz1 = block_local_in_section(bz1);
+            if (opts.record_undo && active_tx_.has_value()) {
+                item.had_before_tx = active_tx_->before.contains(cpos);
+                if (!item.had_before_tx) {
+                    active_tx_->before.emplace(cpos, capture_snapshot(*chunk));
                 }
             }
+            batch.push_back(item);
+        }
+
+        const std::size_t active_workers =
+            (batch.size() >= 2 && workers > 1) ? std::min<std::size_t>(workers, batch.size()) : 1ULL;
+        if (active_workers <= 1) {
+            for (auto& item : batch) {
+                item.result = item.chunk->replace_local_box(
+                    item.lx0, item.lx1, y0, y1, item.lz0, item.lz1, match_pred, to_state);
+            }
+        } else {
+            std::atomic<std::size_t> next_i{0};
+            std::vector<std::thread> pool;
+            pool.reserve(active_workers);
+            for (std::size_t t = 0; t < active_workers; ++t) {
+                pool.emplace_back([&]() {
+                    while (true) {
+                        const std::size_t idx = next_i.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= batch.size()) {
+                            break;
+                        }
+                        auto& item = batch[idx];
+                        item.result = item.chunk->replace_local_box(
+                            item.lx0, item.lx1, y0, y1, item.lz0, item.lz1, match_pred, to_state);
+                    }
+                });
+            }
+            for (auto& th : pool) {
+                th.join();
+            }
+        }
+
+        for (const auto& item : batch) {
+            if (item.result.blocks_changed > 0) {
+                total_stats.blocks_changed += item.result.blocks_changed;
+                total_stats.block_entities_removed += item.result.block_entities_removed;
+                ++total_stats.chunks_touched;
+                if (auto cit = chunks_.find(item.cpos); cit != chunks_.end()) {
+                    update_cached_bytes(cit->second);
+                }
+            } else if (opts.record_undo && active_tx_.has_value() && !item.had_before_tx) {
+                active_tx_->before.erase(item.cpos);
+            }
+        }
+
+        processed_chunks = end;
+        if (opts.on_progress) {
+            opts.on_progress(processed_chunks, targets.size(), total_stats.blocks_changed);
         }
     }
 
-    stats.chunks_touched = touched.size();
-    if (stats.blocks_changed > 0) {
+    if (total_stats.cancelled) {
+        if (auto_tx) {
+            rollback_transaction();
+        }
+        return total_stats;
+    }
+
+    if (total_stats.blocks_changed > 0) {
         ++edit_revision_;
     }
     if (auto_tx) {
         commit_transaction();
     }
-    return stats;
+    return total_stats;
+}
+
+io::Result<EditStats> WorldSession::set_biome_box_parallel(
+    BlockPos min_pos,
+    BlockPos max_pos,
+    BiomeId biome,
+    const BulkEditOptions& opts) {
+    if (options_.read_only) {
+        return io::make_error("Cannot edit world opened in read-only mode");
+    }
+
+    const std::int32_t x0 = std::min(min_pos.x, max_pos.x);
+    const std::int32_t x1 = std::max(min_pos.x, max_pos.x);
+    const std::int32_t y0 = std::min(min_pos.y, max_pos.y);
+    const std::int32_t y1 = std::max(min_pos.y, max_pos.y);
+    const std::int32_t z0 = std::min(min_pos.z, max_pos.z);
+    const std::int32_t z1 = std::max(min_pos.z, max_pos.z);
+
+    const std::int32_t cx0 = block_to_chunk(x0);
+    const std::int32_t cx1 = block_to_chunk(x1);
+    const std::int32_t cz0 = block_to_chunk(z0);
+    const std::int32_t cz1 = block_to_chunk(z1);
+
+    std::vector<ChunkPos> targets;
+    if (opts.existing_chunks_filter != nullptr) {
+        for (const auto& c : *opts.existing_chunks_filter) {
+            if (c.x >= cx0 && c.x <= cx1 && c.z >= cz0 && c.z <= cz1) {
+                targets.push_back(c);
+            }
+        }
+    } else {
+        const std::int64_t span_x = static_cast<std::int64_t>(cx1) - cx0 + 1;
+        const std::int64_t span_z = static_cast<std::int64_t>(cz1) - cz0 + 1;
+        targets.reserve(static_cast<std::size_t>(std::max<std::int64_t>(0, span_x * span_z)));
+        for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+            for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+                targets.push_back(ChunkPos{cx, cz});
+            }
+        }
+    }
+
+    const bool auto_tx = opts.record_undo && !active_tx_.has_value();
+    if (auto_tx) {
+        begin_transaction("Set Biome Box");
+    }
+
+    unsigned int workers = opts.thread_count;
+    if (workers == 0) {
+        const unsigned int hw = std::thread::hardware_concurrency();
+        workers = std::clamp(hw > 0 ? hw : 4U, 1U, 12U);
+    }
+    const std::size_t batch_size = std::max<std::size_t>(64ULL, static_cast<std::size_t>(workers) * 16ULL);
+
+    EditStats total_stats{};
+    std::size_t processed_chunks = 0;
+
+    struct BatchItem {
+        ChunkPos cpos;
+        ChunkData* chunk = nullptr;
+        int lx0 = 0;
+        int lx1 = 15;
+        int lz0 = 0;
+        int lz1 = 15;
+        bool had_before_tx = false;
+        std::size_t changed = 0;
+    };
+
+    for (std::size_t base = 0; base < targets.size(); base += batch_size) {
+        if (opts.cancel_flag != nullptr && opts.cancel_flag->load(std::memory_order_relaxed)) {
+            total_stats.cancelled = true;
+            break;
+        }
+
+        const std::size_t end = std::min(targets.size(), base + batch_size);
+        std::vector<BatchItem> batch;
+        batch.reserve(end - base);
+
+        for (std::size_t i = base; i < end; ++i) {
+            const ChunkPos cpos = targets[i];
+            auto chunk_res = get_chunk(cpos);
+            if (!chunk_res) {
+                if (auto_tx) rollback_transaction();
+                return chunk_res.error();
+            }
+            ChunkData* chunk = chunk_res.value();
+            if (chunk == nullptr || chunk->read_only_warning) {
+                continue;
+            }
+            const std::int32_t bx0 = std::max(x0, cpos.x * 16);
+            const std::int32_t bx1 = std::min(x1, cpos.x * 16 + 15);
+            const std::int32_t bz0 = std::max(z0, cpos.z * 16);
+            const std::int32_t bz1 = std::min(z1, cpos.z * 16 + 15);
+
+            BatchItem item{};
+            item.cpos = cpos;
+            item.chunk = chunk;
+            item.lx0 = block_local_in_section(bx0);
+            item.lx1 = block_local_in_section(bx1);
+            item.lz0 = block_local_in_section(bz0);
+            item.lz1 = block_local_in_section(bz1);
+            if (opts.record_undo && active_tx_.has_value()) {
+                item.had_before_tx = active_tx_->before.contains(cpos);
+                if (!item.had_before_tx) {
+                    active_tx_->before.emplace(cpos, capture_snapshot(*chunk));
+                }
+            }
+            batch.push_back(item);
+        }
+
+        const std::size_t active_workers =
+            (batch.size() >= 2 && workers > 1) ? std::min<std::size_t>(workers, batch.size()) : 1ULL;
+        if (active_workers <= 1) {
+            for (auto& item : batch) {
+                item.changed = item.chunk->fill_biome_local_box(
+                    item.lx0, item.lx1, y0, y1, item.lz0, item.lz1, biome);
+            }
+        } else {
+            std::atomic<std::size_t> next_i{0};
+            std::vector<std::thread> pool;
+            pool.reserve(active_workers);
+            for (std::size_t t = 0; t < active_workers; ++t) {
+                pool.emplace_back([&]() {
+                    while (true) {
+                        const std::size_t idx = next_i.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= batch.size()) {
+                            break;
+                        }
+                        auto& item = batch[idx];
+                        item.changed = item.chunk->fill_biome_local_box(
+                            item.lx0, item.lx1, y0, y1, item.lz0, item.lz1, biome);
+                    }
+                });
+            }
+            for (auto& th : pool) {
+                th.join();
+            }
+        }
+
+        for (const auto& item : batch) {
+            if (item.changed > 0) {
+                total_stats.blocks_changed += item.changed;
+                ++total_stats.chunks_touched;
+                if (auto cit = chunks_.find(item.cpos); cit != chunks_.end()) {
+                    update_cached_bytes(cit->second);
+                }
+            } else if (opts.record_undo && active_tx_.has_value() && !item.had_before_tx) {
+                active_tx_->before.erase(item.cpos);
+            }
+        }
+
+        processed_chunks = end;
+        if (opts.on_progress) {
+            opts.on_progress(processed_chunks, targets.size(), total_stats.blocks_changed);
+        }
+    }
+
+    if (total_stats.cancelled) {
+        if (auto_tx) {
+            rollback_transaction();
+        }
+        return total_stats;
+    }
+
+    if (total_stats.blocks_changed > 0) {
+        ++edit_revision_;
+    }
+    if (auto_tx) {
+        commit_transaction();
+    }
+    return total_stats;
 }
 
 io::Result<bool> WorldSession::undo() {

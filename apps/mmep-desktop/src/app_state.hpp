@@ -5,6 +5,7 @@
 
 #include "app_settings.hpp"
 #include "block_catalog.hpp"
+#include "mod_metadata.hpp"
 #include "ui_theme.hpp"
 
 #include "mmep/assets/asset_vfs.hpp"
@@ -145,6 +146,7 @@ struct HdScreenshotConfig {
 struct DialogEvent {
     DialogAction action = DialogAction::None;
     std::filesystem::path path;
+    std::vector<std::filesystem::path> paths;
 };
 
 struct DialogQueue {
@@ -152,6 +154,7 @@ struct DialogQueue {
     std::deque<DialogEvent> pending;
 
     void push(DialogAction action, std::filesystem::path path);
+    void push_many(DialogAction action, std::vector<std::filesystem::path> paths);
     [[nodiscard]] std::vector<DialogEvent> drain();
 };
 
@@ -181,6 +184,7 @@ struct BackgroundJobState {
     bool running = false;
     bool worker_finished = false;
     bool is_streaming_3d = false;
+    bool is_bulk_edit = false;
     std::atomic<bool> cancel_requested{false};
     std::string stage;
     std::size_t progress_done = 0;
@@ -194,6 +198,11 @@ struct BackgroundJobState {
     bool has_completion_notice = false;
     StatusSeverity completion_severity = StatusSeverity::Info;
     std::string completion_message;
+
+    bool post_edit_remesh_needed = false;
+    bool post_edit_refresh_map = false;
+    mmep::world::BlockPos post_edit_lo{0, 0, 0};
+    mmep::world::BlockPos post_edit_hi{0, 0, 0};
 
     std::optional<mmep::render::PackedChunkedScene> ready_chunked_scene;
     std::deque<Stream3DBatch> stream_batches;
@@ -352,6 +361,11 @@ public:
     bool show_recovery_browser_modal = false;
     bool show_preferences_modal = false;
     int preferences_tab = 0;
+    bool show_mods_manager_modal = false;
+    int mods_manager_tab = 0; // 0=Моды, 1=Ресурспаки, 2=Клиент JAR, 3=Modrinth, 4=Инстансы
+    int selected_mod_idx = -1;
+    int selected_rp_idx = -1;
+    std::string mod_list_filter;
     bool show_log_panel = false;
     bool show_left_panel = true;
     bool show_right_panel = true;
@@ -399,6 +413,7 @@ public:
     std::shared_ptr<mmep::assets::AssetVfs> vfs;
     std::size_t vfs_indexed_files = 0;
     std::vector<std::string> vfs_block_ids;
+    ModMetadataCache mod_meta_cache;
 
     // Режим вьюпорта, 3D-камера и 2D-карта
     ViewportMode viewport_mode = ViewportMode::Map2D;
@@ -430,10 +445,11 @@ public:
     std::unordered_map<std::string, mmep::render::AtlasUvRect> active_atlas_uvs;
     std::vector<mmep::render::PackedChunkMesh> pending_chunk_updates;
     std::set<mmep::world::ChunkPos> loaded_3d_chunks;
-    int stream_radius_chunks = 10;
+    int stream_radius_chunks = 16;
     bool stream_auto_follow_camera = false;
     bool stream_cull_caves_auto = true;
-    std::size_t stream_max_gpu_mb = 384;
+    bool stream_surface_only_override = false;
+    std::size_t stream_max_gpu_mb = 1024;
     mmep::world::ChunkPos last_stream_center_chunk{0, 0};
     bool has_stream_center = false;
     bool streaming_scene_initialized = false;
@@ -465,6 +481,8 @@ public:
 
     int brush_radius = 4;
     int smooth_iterations = 1;
+    bool brush_eraser_mode = false;
+    bool replace_match_any_state = true;
     bool mask_only_air = false;
     bool mask_only_non_air = false;
     bool mask_clip_to_selection = false;
@@ -523,9 +541,12 @@ public:
     // Управление Asset VFS
     void set_vanilla_jar(const std::filesystem::path& jar_path);
     void add_mod_source(const std::filesystem::path& path);
+    void add_mod_sources_batch(const std::vector<std::filesystem::path>& paths);
     void add_mods_from_directory(const std::filesystem::path& dir_path);
     void add_resource_pack_source(const std::filesystem::path& path);
     void set_mod_enabled(std::size_t idx, bool enabled);
+    void set_all_mods_enabled(bool enabled);
+    void move_mod(std::size_t idx, int delta);
     void set_resource_pack_enabled(std::size_t idx, bool enabled);
     void move_resource_pack(std::size_t idx, int delta);
     void remove_mod(std::size_t idx);
@@ -552,7 +573,10 @@ public:
     void end_brush_stroke();
     void remesh_dirty_bounds(mmep::world::BlockPos dirty_lo, mmep::world::BlockPos dirty_hi);
     void execute_fill_selection();
+    void execute_clear_selection();
     void execute_replace_selection();
+    void execute_set_biome_selection();
+    void execute_quick_clean_selection(int preset); // 0=осушить, 1=убрать растения/листву, 2=убрать снег
     void perform_undo();
     void perform_redo();
     void save_world_changes();
@@ -576,13 +600,16 @@ public:
 
     // Экспорт и фоновые задачи
     void apply_export_preset(ExportPreset preset);
+    [[nodiscard]] unsigned int resolved_worker_thread_count() const noexcept;
     [[nodiscard]] bool is_job_running() const;
     [[nodiscard]] bool is_streaming_3d_running() const;
+    [[nodiscard]] bool is_bulk_edit_running() const;
     [[nodiscard]] bool is_map_job_running() const;
     void cancel_background_job();
     void start_mesh_preview_job();
     void start_viewport_mesh_job();
     void start_viewport_mesh_around_camera(bool incremental_follow = false);
+    void start_viewport_mesh_whole_world_surface();
     void start_viewport_mesh_job_for_bounds(mmep::world::BlockPos lo, mmep::world::BlockPos hi);
     void maybe_trigger_auto_camera_stream();
     void start_map_2d_job();

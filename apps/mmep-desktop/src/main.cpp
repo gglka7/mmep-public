@@ -168,7 +168,9 @@ int main(int argc, char** argv) {
 
     mmep::desktop::AppState state;
     state.active_log_path = active_log_path;
-    state.safe_rss_budget_bytes = mmep::desktop::compute_safe_rss_budget_bytes();
+    if (state.safe_rss_budget_bytes == 0) {
+        state.safe_rss_budget_bytes = mmep::desktop::compute_safe_rss_budget_bytes();
+    }
     state.cached_rss_bytes = mmep::desktop::get_process_rss_bytes();
     state.active_gpu_driver = (active_driver != nullptr) ? active_driver : "unknown";
     state.gpu_pref = launch.gpu_pref;

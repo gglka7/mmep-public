@@ -581,14 +581,21 @@ private:
 
 } // namespace
 
-io::Result<MeshResult> mesh_world_box(
-    world::WorldSession& session,
+io::Result<MeshResult> mesh_snapshot_box(
+    const ChunkGridSnapshot& snapshot,
     assets::ModelResolver& models,
     assets::TextureRegistry& textures,
     assets::BiomeColorRegistry& biomes,
     world::BlockPos min_pos,
     world::BlockPos max_pos,
     const MeshOptions& options) {
+    if (snapshot.block_interner == nullptr || snapshot.biome_interner == nullptr) {
+        return io::make_error("ChunkGridSnapshot missing block/biome interners");
+    }
+    const auto& block_interner = *snapshot.block_interner;
+    const auto& biome_interner = *snapshot.biome_interner;
+    const auto& chunk_cache = snapshot.chunks;
+
     const std::int32_t x0 = std::min(min_pos.x, max_pos.x);
     const std::int32_t x1 = std::max(min_pos.x, max_pos.x);
     const std::int32_t y0 = std::min(min_pos.y, max_pos.y);
@@ -603,30 +610,10 @@ io::Result<MeshResult> mesh_world_box(
         result.origin = world::BlockPos{x0, y0, z0};
     }
 
-    // Pre-fetch chunks covering selection + border (for fast neighbor culling & biome blending)
-    const int border = std::max(1, options.biome_blend_radius);
-    const std::int32_t cx_min = world::block_to_chunk(x0 - border);
-    const std::int32_t cx_max = world::block_to_chunk(x1 + border);
-    const std::int32_t cz_min = world::block_to_chunk(z0 - border);
-    const std::int32_t cz_max = world::block_to_chunk(z1 + border);
-
-    std::map<world::ChunkPos, const world::ChunkData*> chunk_cache;
-    for (std::int32_t cz = cz_min; cz <= cz_max; ++cz) {
-        for (std::int32_t cx = cx_min; cx <= cx_max; ++cx) {
-            auto c_res = session.get_chunk(world::ChunkPos{cx, cz});
-            if (!c_res) {
-                return c_res.error();
-            }
-            if (c_res.value() != nullptr) {
-                chunk_cache.emplace(world::ChunkPos{cx, cz}, c_res.value());
-            }
-        }
-    }
-
     auto get_block_fast = [&](std::int32_t wx, std::int32_t wy, std::int32_t wz) -> world::RuntimeStateId {
         const world::ChunkPos cp{world::block_to_chunk(wx), world::block_to_chunk(wz)};
         auto it = chunk_cache.find(cp);
-        if (it == chunk_cache.end()) {
+        if (it == chunk_cache.end() || it->second == nullptr) {
             return world::kAirStateId;
         }
         return it->second->get_block(
@@ -636,7 +623,7 @@ io::Result<MeshResult> mesh_world_box(
     auto get_biome_fast = [&](std::int32_t wx, std::int32_t wy, std::int32_t wz) -> world::BiomeId {
         const world::ChunkPos cp{world::block_to_chunk(wx), world::block_to_chunk(wz)};
         auto it = chunk_cache.find(cp);
-        if (it == chunk_cache.end()) {
+        if (it == chunk_cache.end() || it->second == nullptr) {
             return world::kDefaultBiomeId;
         }
         return it->second->get_biome(
@@ -652,7 +639,7 @@ io::Result<MeshResult> mesh_world_box(
         if (auto it = full_opaque_cache.find(sid); it != full_opaque_cache.end()) {
             return it->second;
         }
-        const auto& st = session.block_interner().get(sid);
+        const auto& st = block_interner.get(sid);
         if (st.is_air() ||
             detect_fluid_kind(st) != FluidKind::None ||
             is_block_hidden_by_filter(st, options)) {
@@ -697,7 +684,7 @@ io::Result<MeshResult> mesh_world_box(
         for (int dz = -r; dz <= r; ++dz) {
             for (int dx = -r; dx <= r; ++dx) {
                 const auto bid = get_biome_fast(wx + dx, wy, wz + dz);
-                const auto& bname = session.biome_interner().get(bid);
+                const auto& bname = biome_interner.get(bid);
                 const auto bc = biomes.get_colors(bname);
                 const assets::RgbColor c = (kind == TintKind::Foliage)
                     ? bc.foliage
@@ -719,10 +706,104 @@ io::Result<MeshResult> mesh_world_box(
         };
     };
 
-    // Optional Cave Culling: 6-neighbor BFS through non-opaque cells starting from sky/open air
+    // Fast Surface-Only mode for giant multi-hundred/multi-thousand chunk areas
     const std::size_t box_w = static_cast<std::size_t>(x1 - x0 + 1);
     const std::size_t box_h = static_cast<std::size_t>(y1 - y0 + 1);
     const std::size_t box_l = static_cast<std::size_t>(z1 - z0 + 1);
+
+    std::vector<std::int32_t> surface_top_any;
+    std::vector<std::int32_t> surface_top_opaque;
+    const std::size_t surf_stride_x = box_w + 2;
+    const std::size_t surf_stride_z = box_l + 2;
+
+    if (options.surface_only) {
+        const std::int32_t kNoBlock = y0 - 1;
+        surface_top_any.assign(surf_stride_x * surf_stride_z, kNoBlock);
+        surface_top_opaque.assign(surf_stride_x * surf_stride_z, kNoBlock);
+
+        for (std::size_t gz = 0; gz < surf_stride_z; ++gz) {
+            const std::int32_t wz = z0 - 1 + static_cast<std::int32_t>(gz);
+            const std::int32_t cz = world::block_to_chunk(wz);
+            const int lz = world::block_local_in_section(wz);
+            for (std::size_t gx = 0; gx < surf_stride_x; ++gx) {
+                const std::int32_t wx = x0 - 1 + static_cast<std::int32_t>(gx);
+                const std::int32_t cx = world::block_to_chunk(wx);
+                const int lx = world::block_local_in_section(wx);
+                auto cit = chunk_cache.find(world::ChunkPos{cx, cz});
+                if (cit == chunk_cache.end() || cit->second == nullptr) {
+                    continue;
+                }
+                const world::ChunkData& ch = *cit->second;
+                std::int32_t top_any = kNoBlock;
+                std::int32_t top_op = kNoBlock;
+
+                for (auto sit = ch.sections.rbegin(); sit != ch.sections.rend(); ++sit) {
+                    const auto& sec = sit->second;
+                    if (!sec || !sec->has_block_states()) {
+                        continue;
+                    }
+                    const std::int32_t base_y = static_cast<std::int32_t>(sit->first) * 16;
+                    if (base_y > y1 || base_y + 15 < y0) {
+                        continue;
+                    }
+                    if (sec->is_uniform_blocks()) {
+                        const auto only = sec->block_palette().empty()
+                            ? world::kAirStateId
+                            : sec->block_palette()[0];
+                        if (only == world::kAirStateId) {
+                            continue;
+                        }
+                        const auto& st = block_interner.get(only);
+                        if (st.is_air() || is_invisible_technical_block(st.id) ||
+                            is_block_hidden_by_filter(st, options)) {
+                            continue;
+                        }
+                        const std::int32_t top_in_sec = std::min(y1, base_y + 15);
+                        if (top_any < top_in_sec) {
+                            top_any = top_in_sec;
+                        }
+                        if (is_full_opaque_occluder(only)) {
+                            top_op = top_in_sec;
+                            break;
+                        }
+                        continue;
+                    }
+                    const int ly_hi = std::min<int>(15, static_cast<int>(y1 - base_y));
+                    const int ly_lo = std::max<int>(0, static_cast<int>(y0 - base_y));
+                    bool hit_opaque = false;
+                    for (int ly = ly_hi; ly >= ly_lo; --ly) {
+                        const auto sid = sec->get_block(lx, ly, lz);
+                        if (sid == world::kAirStateId) {
+                            continue;
+                        }
+                        const auto& st = block_interner.get(sid);
+                        if (st.is_air() || is_invisible_technical_block(st.id) ||
+                            is_block_hidden_by_filter(st, options)) {
+                            continue;
+                        }
+                        const std::int32_t wy = base_y + ly;
+                        if (top_any < wy) {
+                            top_any = wy;
+                        }
+                        if (is_full_opaque_occluder(sid)) {
+                            top_op = wy;
+                            hit_opaque = true;
+                            break;
+                        }
+                    }
+                    if (hit_opaque) {
+                        break;
+                    }
+                }
+                const std::size_t idx = gz * surf_stride_x + gx;
+                surface_top_any[idx] = top_any;
+                surface_top_opaque[idx] = (top_op >= y0) ? top_op : top_any;
+            }
+        }
+    }
+
+    // Optional Cave Culling: 6-neighbor BFS through non-opaque cells starting from sky/open air
+    const bool use_cave_cull = options.cull_caves && !options.surface_only;
     std::vector<std::uint8_t> cave_reachable;
     std::vector<std::uint8_t> cave_solid;
 
@@ -730,7 +811,7 @@ io::Result<MeshResult> mesh_world_box(
         return (ly * box_l + lz) * box_w + lx;
     };
 
-    if (options.cull_caves) {
+    if (use_cave_cull) {
         const std::size_t total_cells = box_w * box_h * box_l;
         cave_solid.assign(total_cells, 0);
         cave_reachable.assign(total_cells, 0);
@@ -794,21 +875,43 @@ io::Result<MeshResult> mesh_world_box(
     const bool has_water_tex = textures.load_texture("minecraft:block/water_still").ok();
     const bool has_lava_tex = textures.load_texture("minecraft:block/lava_still").ok();
 
-    for (std::int32_t wy = y0; wy <= y1; ++wy) {
-        for (std::int32_t wz = z0; wz <= z1; ++wz) {
-            for (std::int32_t wx = x0; wx <= x1; ++wx) {
+    for (std::int32_t wz = z0; wz <= z1; ++wz) {
+        const std::size_t gz = static_cast<std::size_t>(wz - z0 + 1);
+        for (std::int32_t wx = x0; wx <= x1; ++wx) {
+            std::int32_t col_y0 = y0;
+            std::int32_t col_y1 = y1;
+            if (options.surface_only) {
+                const std::size_t gx = static_cast<std::size_t>(wx - x0 + 1);
+                const std::int32_t top_any = surface_top_any[gz * surf_stride_x + gx];
+                if (top_any < y0) {
+                    continue;
+                }
+                std::int32_t min_op = surface_top_opaque[gz * surf_stride_x + gx];
+                const std::int32_t n_w = surface_top_opaque[gz * surf_stride_x + (gx - 1)];
+                const std::int32_t n_e = surface_top_opaque[gz * surf_stride_x + (gx + 1)];
+                const std::int32_t n_n = surface_top_opaque[(gz - 1) * surf_stride_x + gx];
+                const std::int32_t n_s = surface_top_opaque[(gz + 1) * surf_stride_x + gx];
+                if (n_w >= y0) min_op = std::min(min_op, n_w);
+                if (n_e >= y0) min_op = std::min(min_op, n_e);
+                if (n_n >= y0) min_op = std::min(min_op, n_n);
+                if (n_s >= y0) min_op = std::min(min_op, n_s);
+                const std::int32_t margin = std::max(1, options.surface_margin_below);
+                col_y0 = std::max(y0, min_op - margin);
+                col_y1 = std::min(y1, top_any);
+            }
+            for (std::int32_t wy = col_y0; wy <= col_y1; ++wy) {
                 ++result.stats.blocks_visited;
                 const auto sid = get_block_fast(wx, wy, wz);
                 if (sid == world::kAirStateId) {
                     continue;
                 }
-                const auto& st = session.block_interner().get(sid);
+                const auto& st = block_interner.get(sid);
                 if (st.is_air() || is_block_hidden_by_filter(st, options)) {
                     continue;
                 }
                 ++result.stats.non_air_blocks;
 
-                if (options.cull_caves) {
+                if (use_cave_cull) {
                     const auto clx = static_cast<std::size_t>(wx - x0);
                     const auto cly = static_cast<std::size_t>(wy - y0);
                     const auto clz = static_cast<std::size_t>(wz - z0);
@@ -842,7 +945,7 @@ io::Result<MeshResult> mesh_world_box(
                 if (options.include_fluids && fluid != FluidKind::None) {
                     const auto above_sid = get_block_fast(wx, wy + 1, wz);
                     const bool same_above = (above_sid != world::kAirStateId) &&
-                        (detect_fluid_kind(session.block_interner().get(above_sid)) == fluid);
+                        (detect_fluid_kind(block_interner.get(above_sid)) == fluid);
                     const float top_y = same_above ? 1.0f : (14.0f * kInv16);
                     const std::string raw_ftex = (fluid == FluidKind::Water)
                         ? "minecraft:block/water_still"
@@ -873,7 +976,7 @@ io::Result<MeshResult> mesh_world_box(
                         const auto off = direction_offset(dir);
                         const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
                         if (options.face_culling && n_sid != world::kAirStateId) {
-                            if (detect_fluid_kind(session.block_interner().get(n_sid)) == fluid ||
+                            if (detect_fluid_kind(block_interner.get(n_sid)) == fluid ||
                                 is_full_opaque_occluder(n_sid)) {
                                 ++result.stats.faces_culled;
                                 continue;
@@ -1049,6 +1152,43 @@ io::Result<MeshResult> mesh_world_box(
     }
 
     return result;
+}
+
+io::Result<MeshResult> mesh_world_box(
+    world::WorldSession& session,
+    assets::ModelResolver& models,
+    assets::TextureRegistry& textures,
+    assets::BiomeColorRegistry& biomes,
+    world::BlockPos min_pos,
+    world::BlockPos max_pos,
+    const MeshOptions& options) {
+    const std::int32_t x0 = std::min(min_pos.x, max_pos.x);
+    const std::int32_t x1 = std::max(min_pos.x, max_pos.x);
+    const std::int32_t z0 = std::min(min_pos.z, max_pos.z);
+    const std::int32_t z1 = std::max(min_pos.z, max_pos.z);
+
+    const int border = std::max(1, options.biome_blend_radius);
+    const std::int32_t cx_min = world::block_to_chunk(x0 - border);
+    const std::int32_t cx_max = world::block_to_chunk(x1 + border);
+    const std::int32_t cz_min = world::block_to_chunk(z0 - border);
+    const std::int32_t cz_max = world::block_to_chunk(z1 + border);
+
+    ChunkGridSnapshot snapshot{};
+    snapshot.block_interner = &session.block_interner();
+    snapshot.biome_interner = &session.biome_interner();
+    for (std::int32_t cz = cz_min; cz <= cz_max; ++cz) {
+        for (std::int32_t cx = cx_min; cx <= cx_max; ++cx) {
+            auto c_res = session.get_chunk(world::ChunkPos{cx, cz});
+            if (!c_res) {
+                return c_res.error();
+            }
+            if (c_res.value() != nullptr) {
+                snapshot.chunks.emplace(world::ChunkPos{cx, cz}, c_res.value());
+            }
+        }
+    }
+
+    return mesh_snapshot_box(snapshot, models, textures, biomes, min_pos, max_pos, options);
 }
 
 } // namespace mmep::mesher
