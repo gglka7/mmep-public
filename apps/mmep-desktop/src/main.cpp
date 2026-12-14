@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
         state.set_viewport_mode(*launch.initial_view);
     }
 
-    mmep::desktop::init_desktop_style(ui_scale, state.accent);
+    mmep::desktop::init_desktop_style(ui_scale, state.theme, state.accent, state.ui_rounding);
     state.fonts = mmep::desktop::load_desktop_fonts(io, 15.0f);
 
     if (!launch.vanilla_jar.empty()) {
@@ -227,6 +227,7 @@ int main(int argc, char** argv) {
             state.viewport_dragging_rmb ||
             state.viewport_dragging_mmb ||
             state.viewport_brush_dragging ||
+            state.dragging_selection_face >= 0 ||
             state.map_2d_view.dragging_pan ||
             state.map_2d_view.dragging_select;
 
@@ -394,7 +395,7 @@ int main(int argc, char** argv) {
                 shot_cam.fit_box_ortho(state.loaded_3d_min, state.loaded_3d_max, aspect, 1.06);
             }
 
-            const auto ui_colors = mmep::desktop::make_ui_colors(state.accent);
+            const auto ui_colors = mmep::desktop::make_ui_colors(state.theme, state.accent);
             mmep::render::RenderFrameParams shot_params{};
             shot_params.camera = &shot_cam;
             shot_params.selection_min = state.loaded_3d_min;
@@ -495,9 +496,9 @@ int main(int argc, char** argv) {
             }
 
             // 1. Оффскрин 3D-рендер мира и оверлеев в color_texture() ДО swapchain-пасса ImGui
-            if (state.viewport_mode != mmep::desktop::ViewportMode::Map2D) {
+            if (state.active_doc_idx >= 0 && state.viewport_mode != mmep::desktop::ViewportMode::Map2D) {
                 const auto [sel_lo, sel_hi] = state.normalized_selection();
-                const auto ui_colors = mmep::desktop::make_ui_colors(state.accent);
+                const auto ui_colors = mmep::desktop::make_ui_colors(state.theme, state.accent);
                 mmep::render::RenderFrameParams frame_params{};
                 frame_params.camera = &state.camera;
                 frame_params.selection_min = sel_lo;
@@ -505,6 +506,12 @@ int main(int argc, char** argv) {
                 frame_params.cursor_block = state.cursor_block;
                 frame_params.show_grid = state.viewport_show_grid;
                 frame_params.show_selection_box = state.viewport_show_selection_box;
+                frame_params.show_selection_handles =
+                    (state.editor_tool == mmep::desktop::EditorTool::SelectBox);
+                frame_params.highlighted_selection_face =
+                    (state.dragging_selection_face >= 0)
+                        ? state.dragging_selection_face
+                        : state.hovered_selection_face;
                 frame_params.show_cursor_box = state.viewport_show_cursor_box;
                 const float view_blocks = static_cast<float>(std::max(16, state.stream_radius_chunks * 16));
                 frame_params.fog_start = std::max(280.0f, view_blocks * 0.90f);

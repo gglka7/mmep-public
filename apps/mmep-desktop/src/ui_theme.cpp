@@ -7,6 +7,7 @@
 
 #include <spdlog/spdlog.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -43,171 +44,228 @@ ImFont* try_load_first_font(
 
 } // namespace
 
-std::string_view accent_preset_name(AccentPreset preset) noexcept {
-    switch (preset) {
-        case AccentPreset::AmberCopper: return "Янтарь (#D9822B)";
-        case AccentPreset::EmeraldTeal: return "Изумруд (#2AB59A)";
-        case AccentPreset::SteelBlue:   return "Сталь (#4E8CC7)";
+std::string_view theme_preset_name(ThemePreset theme) noexcept {
+    switch (theme) {
+        case ThemePreset::BlenderDark:  return "Blender Dark (нейтральная)";
+        case ThemePreset::DarkSlate:    return "Тёмный графит";
+        case ThemePreset::WarmCharcoal: return "Тёплый антрацит";
     }
-    return "Янтарь (#D9822B)";
+    return "Blender Dark (нейтральная)";
 }
 
-UiColors make_ui_colors(AccentPreset preset) noexcept {
+std::string_view accent_preset_name(AccentPreset preset) noexcept {
+    switch (preset) {
+        case AccentPreset::BlenderBlue: return "Blender Синий (#4772B3)";
+        case AccentPreset::AmberCopper: return "Янтарь (#D48535)";
+        case AccentPreset::EmeraldTeal: return "Изумруд (#2FA68E)";
+    }
+    return "Blender Синий (#4772B3)";
+}
+
+UiColors make_ui_colors(ThemePreset theme, AccentPreset preset) noexcept {
     UiColors c{};
-    c.bg_canvas        = rgba_hex(0x16181C);
-    c.bg_panel         = rgba_hex(0x1F2228);
-    c.bg_panel_alt     = rgba_hex(0x1A1D22);
-    c.bg_control       = rgba_hex(0x262A32);
-    c.bg_control_hover = rgba_hex(0x313641);
-    c.bg_header        = rgba_hex(0x23272F);
-    c.border           = rgba_hex(0x2A2E37);
-    c.border_strong    = rgba_hex(0x3D4350);
-    c.text_primary     = rgba_hex(0xE4E7EC);
-    c.text_muted       = rgba_hex(0x9299A6);
-    c.status_ok        = rgba_hex(0x4EA86E);
-    c.status_warn      = rgba_hex(0xD99B2B);
-    c.status_err       = rgba_hex(0xD15353);
+
+    switch (theme) {
+        case ThemePreset::BlenderDark:
+            // Спокойная нейтральная студийная палитра в духе Blender 4.x (без кислотных обводок)
+            c.bg_chrome        = rgba_hex(0x1D1D1D);
+            c.bg_canvas        = rgba_hex(0x232323);
+            c.bg_panel         = rgba_hex(0x303030);
+            c.bg_panel_alt     = rgba_hex(0x282828);
+            c.bg_subpanel      = rgba_hex(0x383838);
+            c.bg_control       = rgba_hex(0x474747);
+            c.bg_control_hover = rgba_hex(0x555555);
+            c.bg_header        = rgba_hex(0x2B2B2B);
+            c.border           = rgba_hex(0x1F1F1F);
+            c.border_strong    = rgba_hex(0x4A4A4A);
+            c.text_primary     = rgba_hex(0xE6E6E6);
+            c.text_muted       = rgba_hex(0x9E9E9E);
+            break;
+
+        case ThemePreset::DarkSlate:
+            c.bg_chrome        = rgba_hex(0x181B20);
+            c.bg_canvas        = rgba_hex(0x1C2026);
+            c.bg_panel         = rgba_hex(0x262B33);
+            c.bg_panel_alt     = rgba_hex(0x20242B);
+            c.bg_subpanel      = rgba_hex(0x2E343E);
+            c.bg_control       = rgba_hex(0x3B424F);
+            c.bg_control_hover = rgba_hex(0x485160);
+            c.bg_header        = rgba_hex(0x22272F);
+            c.border           = rgba_hex(0x171A1F);
+            c.border_strong    = rgba_hex(0x434B59);
+            c.text_primary     = rgba_hex(0xE5E8EE);
+            c.text_muted       = rgba_hex(0x98A0AE);
+            break;
+
+        case ThemePreset::WarmCharcoal:
+            c.bg_chrome        = rgba_hex(0x1E1C1B);
+            c.bg_canvas        = rgba_hex(0x242220);
+            c.bg_panel         = rgba_hex(0x322F2C);
+            c.bg_panel_alt     = rgba_hex(0x2A2825);
+            c.bg_subpanel      = rgba_hex(0x3B3734);
+            c.bg_control       = rgba_hex(0x4A4541);
+            c.bg_control_hover = rgba_hex(0x59534E);
+            c.bg_header        = rgba_hex(0x2D2A27);
+            c.border           = rgba_hex(0x1E1C1A);
+            c.border_strong    = rgba_hex(0x524C47);
+            c.text_primary     = rgba_hex(0xEAE6E1);
+            c.text_muted       = rgba_hex(0xA49E96);
+            break;
+    }
+
+    c.status_ok   = rgba_hex(0x55B274);
+    c.status_warn = rgba_hex(0xDFA23A);
+    c.status_err  = rgba_hex(0xD95C5C);
 
     switch (preset) {
+        case AccentPreset::BlenderBlue:
+            c.accent        = rgba_hex(0x4772B3);
+            c.accent_hover  = rgba_hex(0x5886CC);
+            c.accent_active = rgba_hex(0x3B619A);
+            c.accent_subtle = rgba_hex(0x4772B3, 0.28f);
+            break;
         case AccentPreset::AmberCopper:
-            c.accent        = rgba_hex(0xD9822B);
-            c.accent_hover  = rgba_hex(0xE6933E);
-            c.accent_active = rgba_hex(0xBC6B1C);
-            c.accent_subtle = rgba_hex(0xD9822B, 0.24f);
+            c.accent        = rgba_hex(0xD48535);
+            c.accent_hover  = rgba_hex(0xE29648);
+            c.accent_active = rgba_hex(0xB86F26);
+            c.accent_subtle = rgba_hex(0xD48535, 0.26f);
             break;
         case AccentPreset::EmeraldTeal:
-            c.accent        = rgba_hex(0x2AB59A);
-            c.accent_hover  = rgba_hex(0x38C8AC);
-            c.accent_active = rgba_hex(0x20957E);
-            c.accent_subtle = rgba_hex(0x2AB59A, 0.24f);
-            break;
-        case AccentPreset::SteelBlue:
-            c.accent        = rgba_hex(0x4E8CC7);
-            c.accent_hover  = rgba_hex(0x619DD6);
-            c.accent_active = rgba_hex(0x3D75AB);
-            c.accent_subtle = rgba_hex(0x4E8CC7, 0.24f);
+            c.accent        = rgba_hex(0x2FA68E);
+            c.accent_hover  = rgba_hex(0x3DB9A0);
+            c.accent_active = rgba_hex(0x248B76);
+            c.accent_subtle = rgba_hex(0x2FA68E, 0.26f);
             break;
     }
 
     return c;
 }
 
-void init_desktop_style(float ui_scale, AccentPreset preset) {
+void init_desktop_style(
+    float ui_scale,
+    ThemePreset theme,
+    AccentPreset preset,
+    float rounding) {
     ImGuiStyle& style = ImGui::GetStyle();
     style = ImGuiStyle();
 
-    // Компактная десктопная геометрия без "веб-карточек" и больших скруглений
-    style.WindowPadding     = ImVec2(8.0f, 6.0f);
-    style.FramePadding      = ImVec2(6.0f, 3.0f);
-    style.CellPadding       = ImVec2(5.0f, 3.0f);
-    style.ItemSpacing       = ImVec2(6.0f, 4.0f);
-    style.ItemInnerSpacing  = ImVec2(4.0f, 4.0f);
+    // Мягкая нативная десктопная геометрия в стиле Blender 4.x (без острых углов и без лишних рамок на каждой кнопке)
+    style.WindowPadding     = ImVec2(8.0f, 7.0f);
+    style.FramePadding      = ImVec2(8.0f, 4.0f);
+    style.CellPadding       = ImVec2(6.0f, 4.0f);
+    style.ItemSpacing       = ImVec2(6.0f, 5.0f);
+    style.ItemInnerSpacing  = ImVec2(5.0f, 4.0f);
     style.IndentSpacing     = 14.0f;
-    style.ScrollbarSize     = 12.0f;
-    style.GrabMinSize       = 9.0f;
+    style.ScrollbarSize     = 11.0f;
+    style.GrabMinSize       = 10.0f;
 
     style.WindowBorderSize     = 1.0f;
     style.ChildBorderSize      = 1.0f;
     style.PopupBorderSize      = 1.0f;
-    style.FrameBorderSize      = 1.0f;
+    style.FrameBorderSize      = 0.0f; // Спокойный тональный контраст Blender вместо резкой обводки на каждом контроле
     style.TabBorderSize        = 0.0f;
     style.TabBarBorderSize     = 1.0f;
     style.DockingSeparatorSize = 2.0f;
-
-    style.WindowRounding    = 0.0f;
-    style.ChildRounding     = 2.0f;
-    style.FrameRounding     = 2.0f;
-    style.PopupRounding     = 3.0f;
-    style.ScrollbarRounding = 2.0f;
-    style.GrabRounding      = 2.0f;
-    style.TabRounding       = 2.0f;
 
     style.WindowTitleAlign         = ImVec2(0.0f, 0.5f);
     style.WindowMenuButtonPosition = ImGuiDir_None;
     style.SeparatorTextBorderSize  = 1.0f;
     style.SeparatorTextAlign       = ImVec2(0.0f, 0.5f);
-    style.SeparatorTextPadding     = ImVec2(6.0f, 2.0f);
+    style.SeparatorTextPadding     = ImVec2(6.0f, 3.0f);
 
-    apply_desktop_colors(preset);
+    apply_desktop_theme(theme, preset, rounding);
 
     style.ScaleAllSizes(ui_scale);
     style.FontScaleDpi = ui_scale;
 }
 
-void apply_desktop_colors(AccentPreset preset) {
-    const UiColors c = make_ui_colors(preset);
-    ImVec4* col = ImGui::GetStyle().Colors;
+void apply_desktop_theme(
+    ThemePreset theme,
+    AccentPreset preset,
+    float rounding) {
+    const float r = std::clamp(rounding, 0.0f, 8.0f);
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding    = 0.0f;
+    style.ChildRounding     = r;
+    style.FrameRounding     = r;
+    style.PopupRounding     = std::min(8.0f, r + 1.0f);
+    style.ScrollbarRounding = std::max(4.0f, r + 2.0f);
+    style.GrabRounding      = r;
+    style.TabRounding       = r;
 
-    col[ImGuiCol_Text]                 = c.text_primary;
-    col[ImGuiCol_TextDisabled]         = c.text_muted;
-    col[ImGuiCol_WindowBg]             = c.bg_panel;
-    col[ImGuiCol_ChildBg]              = c.bg_panel_alt;
-    col[ImGuiCol_PopupBg]              = rgba_hex(0x1B1E24, 0.98f);
-    col[ImGuiCol_Border]               = c.border;
-    col[ImGuiCol_BorderShadow]         = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+    const UiColors c = make_ui_colors(theme, preset);
+    ImVec4* col = style.Colors;
 
-    col[ImGuiCol_FrameBg]              = c.bg_control;
-    col[ImGuiCol_FrameBgHovered]       = c.bg_control_hover;
-    col[ImGuiCol_FrameBgActive]        = rgba_hex(0x363C49);
+    col[ImGuiCol_Text]                  = c.text_primary;
+    col[ImGuiCol_TextDisabled]          = c.text_muted;
+    col[ImGuiCol_WindowBg]              = c.bg_panel;
+    col[ImGuiCol_ChildBg]               = c.bg_panel_alt;
+    col[ImGuiCol_PopupBg]               = ImVec4(c.bg_header.x, c.bg_header.y, c.bg_header.z, 0.98f);
+    col[ImGuiCol_Border]                = c.border;
+    col[ImGuiCol_BorderShadow]          = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    col[ImGuiCol_TitleBg]              = c.bg_canvas;
-    col[ImGuiCol_TitleBgActive]        = c.bg_header;
-    col[ImGuiCol_TitleBgCollapsed]     = c.bg_canvas;
-    col[ImGuiCol_MenuBarBg]            = c.bg_canvas;
+    col[ImGuiCol_FrameBg]               = c.bg_panel_alt;
+    col[ImGuiCol_FrameBgHovered]        = c.bg_subpanel;
+    col[ImGuiCol_FrameBgActive]         = c.bg_control;
 
-    col[ImGuiCol_ScrollbarBg]          = c.bg_panel_alt;
-    col[ImGuiCol_ScrollbarGrab]        = rgba_hex(0x383E4A);
-    col[ImGuiCol_ScrollbarGrabHovered] = rgba_hex(0x495162);
-    col[ImGuiCol_ScrollbarGrabActive]  = c.accent;
+    col[ImGuiCol_TitleBg]               = c.bg_chrome;
+    col[ImGuiCol_TitleBgActive]         = c.bg_header;
+    col[ImGuiCol_TitleBgCollapsed]      = c.bg_chrome;
+    col[ImGuiCol_MenuBarBg]             = c.bg_chrome;
 
-    col[ImGuiCol_CheckMark]            = c.accent;
-    col[ImGuiCol_SliderGrab]           = c.accent;
-    col[ImGuiCol_SliderGrabActive]     = c.accent_hover;
+    col[ImGuiCol_ScrollbarBg]           = ImVec4(c.bg_panel_alt.x, c.bg_panel_alt.y, c.bg_panel_alt.z, 0.65f);
+    col[ImGuiCol_ScrollbarGrab]         = c.bg_control;
+    col[ImGuiCol_ScrollbarGrabHovered]  = c.bg_control_hover;
+    col[ImGuiCol_ScrollbarGrabActive]   = c.accent;
 
-    col[ImGuiCol_Button]               = c.bg_control;
-    col[ImGuiCol_ButtonHovered]        = c.bg_control_hover;
-    col[ImGuiCol_ButtonActive]         = c.accent_active;
+    col[ImGuiCol_CheckMark]             = c.accent_hover;
+    col[ImGuiCol_SliderGrab]            = c.accent;
+    col[ImGuiCol_SliderGrabActive]      = c.accent_hover;
 
-    col[ImGuiCol_Header]               = rgba_hex(0x282D36);
-    col[ImGuiCol_HeaderHovered]        = c.accent_subtle;
-    col[ImGuiCol_HeaderActive]         = rgba_hex(0x323846);
+    col[ImGuiCol_Button]                = c.bg_control;
+    col[ImGuiCol_ButtonHovered]         = c.bg_control_hover;
+    col[ImGuiCol_ButtonActive]          = c.accent_active;
 
-    col[ImGuiCol_Separator]            = c.border;
-    col[ImGuiCol_SeparatorHovered]     = c.accent;
-    col[ImGuiCol_SeparatorActive]      = c.accent_hover;
+    col[ImGuiCol_Header]                = c.bg_subpanel;
+    col[ImGuiCol_HeaderHovered]         = c.bg_control_hover;
+    col[ImGuiCol_HeaderActive]          = c.accent;
 
-    col[ImGuiCol_ResizeGrip]           = rgba_hex(0x383E4A, 0.50f);
-    col[ImGuiCol_ResizeGripHovered]    = c.accent;
-    col[ImGuiCol_ResizeGripActive]     = c.accent_hover;
+    col[ImGuiCol_Separator]             = c.border;
+    col[ImGuiCol_SeparatorHovered]      = c.accent;
+    col[ImGuiCol_SeparatorActive]       = c.accent_hover;
 
-    col[ImGuiCol_Tab]                  = c.bg_canvas;
-    col[ImGuiCol_TabHovered]           = c.bg_control_hover;
-    col[ImGuiCol_TabSelected]          = c.bg_panel;
-    col[ImGuiCol_TabSelectedOverline]  = c.accent;
-    col[ImGuiCol_TabDimmed]            = c.bg_canvas;
-    col[ImGuiCol_TabDimmedSelected]    = c.bg_panel;
+    col[ImGuiCol_ResizeGrip]            = ImVec4(c.border_strong.x, c.border_strong.y, c.border_strong.z, 0.45f);
+    col[ImGuiCol_ResizeGripHovered]     = c.accent;
+    col[ImGuiCol_ResizeGripActive]      = c.accent_hover;
+
+    col[ImGuiCol_Tab]                   = c.bg_chrome;
+    col[ImGuiCol_TabHovered]            = c.bg_subpanel;
+    col[ImGuiCol_TabSelected]           = c.bg_panel;
+    col[ImGuiCol_TabSelectedOverline]   = c.accent;
+    col[ImGuiCol_TabDimmed]             = c.bg_chrome;
+    col[ImGuiCol_TabDimmedSelected]     = c.bg_panel;
     col[ImGuiCol_TabDimmedSelectedOverline] = c.border_strong;
 
-    col[ImGuiCol_DockingPreview]       = c.accent_subtle;
-    col[ImGuiCol_DockingEmptyBg]       = c.bg_canvas;
+    col[ImGuiCol_DockingPreview]        = c.accent_subtle;
+    col[ImGuiCol_DockingEmptyBg]        = c.bg_canvas;
 
-    col[ImGuiCol_PlotLines]            = c.accent;
-    col[ImGuiCol_PlotLinesHovered]     = c.accent_hover;
-    col[ImGuiCol_PlotHistogram]        = c.accent;
-    col[ImGuiCol_PlotHistogramHovered] = c.accent_hover;
+    col[ImGuiCol_PlotLines]             = c.accent;
+    col[ImGuiCol_PlotLinesHovered]      = c.accent_hover;
+    col[ImGuiCol_PlotHistogram]         = c.accent;
+    col[ImGuiCol_PlotHistogramHovered]  = c.accent_hover;
 
-    col[ImGuiCol_TableHeaderBg]        = c.bg_header;
-    col[ImGuiCol_TableBorderStrong]    = c.border_strong;
-    col[ImGuiCol_TableBorderLight]     = c.border;
-    col[ImGuiCol_TableRowBg]           = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-    col[ImGuiCol_TableRowBgAlt]        = rgba_hex(0xFFFFFF, 0.025f);
+    col[ImGuiCol_TableHeaderBg]         = c.bg_header;
+    col[ImGuiCol_TableBorderStrong]     = c.border_strong;
+    col[ImGuiCol_TableBorderLight]      = c.border;
+    col[ImGuiCol_TableRowBg]            = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
+    col[ImGuiCol_TableRowBgAlt]         = rgba_hex(0xFFFFFF, 0.025f);
 
-    col[ImGuiCol_TextSelectedBg]       = c.accent_subtle;
-    col[ImGuiCol_DragDropTarget]       = c.accent;
-    col[ImGuiCol_NavCursor]            = c.accent;
+    col[ImGuiCol_TextSelectedBg]        = c.accent_subtle;
+    col[ImGuiCol_DragDropTarget]        = c.accent;
+    col[ImGuiCol_NavCursor]             = c.accent;
     col[ImGuiCol_NavWindowingHighlight] = c.accent;
-    col[ImGuiCol_NavWindowingDimBg]    = rgba_hex(0x000000, 0.45f);
-    col[ImGuiCol_ModalWindowDimBg]     = rgba_hex(0x0A0B0E, 0.62f);
+    col[ImGuiCol_NavWindowingDimBg]     = rgba_hex(0x000000, 0.45f);
+    col[ImGuiCol_ModalWindowDimBg]      = rgba_hex(0x0A0A0A, 0.58f);
 }
 
 UiFonts load_desktop_fonts(ImGuiIO& io, float base_size_px) {
@@ -240,6 +298,11 @@ UiFonts load_desktop_fonts(ImGuiIO& io, float base_size_px) {
     fonts.regular = try_load_first_font(io, sans_candidates, base_size_px, "UI sans");
     if (fonts.regular == nullptr) {
         fonts.regular = io.Fonts->AddFontDefault();
+    }
+
+    fonts.heading = try_load_first_font(io, sans_candidates, base_size_px * 1.45f, "UI heading");
+    if (fonts.heading == nullptr) {
+        fonts.heading = fonts.regular;
     }
 
     fonts.mono = try_load_first_font(io, mono_candidates, base_size_px - 1.0f, "UI mono");

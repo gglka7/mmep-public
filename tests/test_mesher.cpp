@@ -315,3 +315,55 @@ TEST_CASE("WorldMesher Cave Culling strips isolated sealed underground caves", "
     // Without cave culling, the 6 inner faces of the sealed pocket are emitted; with cave culling they disappear!
     REQUIRE(m_culled.value().stats.faces_emitted < m_all.value().stats.faces_emitted);
 }
+
+TEST_CASE("WorldMesher culls missing-model solid cubes and supports block visibility filters", "[mesher][fallback][filter]") {
+    using namespace mmep::assets;
+    using namespace mmep::world;
+    using namespace mmep::mesher;
+
+    // Empty AssetVfs (no client.jar loaded)
+    AssetVfs empty_vfs;
+    ModelResolver models(empty_vfs);
+    TextureRegistry textures(empty_vfs);
+    BiomeColorRegistry biomes(empty_vfs);
+
+    TempMeshWorld tmp("fallback_cull");
+    BlockStateInterner b_int;
+    BiomeInterner bm_int;
+    ChunkData c;
+    c.pos = ChunkPos{0, 0};
+    c.data_version = 4189;
+    const auto stone = b_int.intern_simple("minecraft:stone");
+    const auto flower = b_int.intern_simple("minecraft:poppy");
+    for (int y = 0; y < 2; ++y) {
+        for (int z = 0; z < 2; ++z) {
+            for (int x = 0; x < 2; ++x) {
+                c.set_block(x, y, z, stone);
+            }
+        }
+    }
+    c.set_block(0, 2, 0, flower);
+    write_single_chunk_world(tmp.dir, c, b_int, bm_int);
+
+    WorldSessionOptions ro;
+    ro.read_only = true;
+    auto ws = WorldSession::open(tmp.dir, "minecraft:overworld", ro);
+    REQUIRE(ws.ok());
+
+    MeshOptions opts;
+    opts.face_culling = true;
+    opts.colorize_missing_blocks = true;
+    auto m_res = mesh_world_box(*ws.value(), models, textures, biomes, BlockPos{0, 0, 0}, BlockPos{1, 2, 1}, opts);
+    REQUIRE(m_res.ok());
+
+    // 2x2x2 solid stone cube MUST cull all 24 internal faces even without client.jar!
+    REQUIRE(m_res.value().stats.faces_culled >= 24);
+    REQUIRE(m_res.value().texture_ids.size() == 1);
+    REQUIRE(m_res.value().texture_ids[0] == "mmep:solid_fallback");
+
+    // Block filter: hiding stone leaves only the poppy
+    opts.hide_stone_and_deepslate = true;
+    auto m_filtered = mesh_world_box(*ws.value(), models, textures, biomes, BlockPos{0, 0, 0}, BlockPos{1, 2, 1}, opts);
+    REQUIRE(m_filtered.ok());
+    REQUIRE(m_filtered.value().stats.non_air_blocks == 1);
+}

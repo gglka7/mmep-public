@@ -98,6 +98,10 @@ public:
     [[nodiscard]] std::size_t loaded_chunk_count() const noexcept { return chunks_.size(); }
     [[nodiscard]] std::size_t dirty_chunk_count() const noexcept;
     [[nodiscard]] std::size_t cached_memory_bytes() const noexcept { return cached_bytes_; }
+    [[nodiscard]] std::uint64_t edit_revision() const noexcept { return edit_revision_; }
+    [[nodiscard]] const std::vector<ChunkPos>& last_undo_redo_chunks() const noexcept {
+        return last_undo_redo_chunks_;
+    }
 
     // Block / biome queries
     [[nodiscard]] io::Result<RuntimeStateId> get_block(BlockPos pos);
@@ -181,6 +185,8 @@ private:
     std::optional<TransactionRecord> active_tx_;
     std::deque<TransactionRecord> undo_stack_;
     std::deque<TransactionRecord> redo_stack_;
+    std::uint64_t edit_revision_ = 0;
+    std::vector<ChunkPos> last_undo_redo_chunks_;
 };
 
 } // namespace mmep::world

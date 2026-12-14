@@ -465,6 +465,7 @@ io::Result<bool> WorldSession::set_block(BlockPos pos, RuntimeStateId state) {
     record_chunk_before_mutation(cpos, *chunk);
     chunk->set_block(lx, pos.y, lz, state);
     chunk->remove_block_entity_at(pos);
+    ++edit_revision_;
 
     if (auto_tx) {
         commit_transaction();
@@ -507,6 +508,7 @@ io::Result<bool> WorldSession::set_biome(BlockPos pos, BiomeId biome) {
 
     record_chunk_before_mutation(cpos, *chunk);
     chunk->set_biome(lx, pos.y, lz, biome);
+    ++edit_revision_;
 
     if (auto_tx) {
         commit_transaction();
@@ -577,6 +579,9 @@ io::Result<EditStats> WorldSession::fill_box(
     }
 
     stats.chunks_touched = touched.size();
+    if (stats.blocks_changed > 0) {
+        ++edit_revision_;
+    }
     if (auto_tx) {
         commit_transaction();
     }
@@ -650,6 +655,9 @@ io::Result<EditStats> WorldSession::replace_box(
     }
 
     stats.chunks_touched = touched.size();
+    if (stats.blocks_changed > 0) {
+        ++edit_revision_;
+    }
     if (auto_tx) {
         commit_transaction();
     }
@@ -667,6 +675,8 @@ io::Result<bool> WorldSession::undo() {
     TransactionRecord tx = std::move(undo_stack_.back());
     undo_stack_.pop_back();
 
+    last_undo_redo_chunks_.clear();
+    last_undo_redo_chunks_.reserve(tx.before.size());
     for (const auto& [cpos, before_snap] : tx.before) {
         auto chunk_res = get_chunk(cpos);
         if (!chunk_res || chunk_res.value() == nullptr) {
@@ -677,8 +687,10 @@ io::Result<bool> WorldSession::undo() {
         if (auto it = chunks_.find(cpos); it != chunks_.end()) {
             update_cached_bytes(it->second);
         }
+        last_undo_redo_chunks_.push_back(cpos);
     }
 
+    ++edit_revision_;
     redo_stack_.push_back(std::move(tx));
     return true;
 }
@@ -694,6 +706,8 @@ io::Result<bool> WorldSession::redo() {
     TransactionRecord tx = std::move(redo_stack_.back());
     redo_stack_.pop_back();
 
+    last_undo_redo_chunks_.clear();
+    last_undo_redo_chunks_.reserve(tx.after.size());
     for (const auto& [cpos, after_snap] : tx.after) {
         auto chunk_res = get_chunk(cpos);
         if (!chunk_res || chunk_res.value() == nullptr) {
@@ -704,8 +718,10 @@ io::Result<bool> WorldSession::redo() {
         if (auto it = chunks_.find(cpos); it != chunks_.end()) {
             update_cached_bytes(it->second);
         }
+        last_undo_redo_chunks_.push_back(cpos);
     }
 
+    ++edit_revision_;
     undo_stack_.push_back(std::move(tx));
     return true;
 }
@@ -1017,6 +1033,9 @@ io::Result<std::size_t> WorldSession::restore_autosave_snapshot(
 
     undo_stack_.clear();
     redo_stack_.clear();
+    if (restored > 0) {
+        ++edit_revision_;
+    }
     return restored;
 }
 

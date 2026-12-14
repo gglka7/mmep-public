@@ -50,6 +50,27 @@ std::vector<std::uint8_t> make_fallback_checkerboard_16x16() {
     return pixels;
 }
 
+// Нейтральный светлый воксельный тайл с деликатной 1px-фаской и лёгким пиксельным зерном
+// для чистого цветного 3D-предпросмотра, когда client.jar не подключён.
+std::vector<std::uint8_t> make_solid_fallback_tile_16x16() {
+    std::vector<std::uint8_t> pixels(16ULL * 16ULL * 4ULL, 255);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const bool border = (x == 0 || y == 0 || x == 15 || y == 15);
+            const unsigned noise = (static_cast<unsigned>(x * 37 + y * 91 + (x ^ y) * 17) & 7U);
+            const std::uint8_t shade = border
+                ? static_cast<std::uint8_t>(228U + (noise / 2U))
+                : static_cast<std::uint8_t>(244U + noise);
+            const std::size_t idx = (static_cast<std::size_t>(y) * 16ULL + static_cast<std::size_t>(x)) * 4ULL;
+            pixels[idx + 0] = shade;
+            pixels[idx + 1] = shade;
+            pixels[idx + 2] = shade;
+            pixels[idx + 3] = 255;
+        }
+    }
+    return pixels;
+}
+
 bool try_pack_shelves(
     const std::vector<TileSource>& sorted_tiles,
     int atlas_w,
@@ -139,6 +160,7 @@ io::Result<PackedTextureAtlas> build_texture_atlas_for_ids(
     int gutter_px) {
     const int safe_gutter = std::clamp(gutter_px, 0, 4);
     const std::vector<std::uint8_t> fallback_checker = make_fallback_checkerboard_16x16();
+    const std::vector<std::uint8_t> solid_fallback = make_solid_fallback_tile_16x16();
     std::vector<std::shared_ptr<const assets::DecodedTexture>> loaded_refs;
     loaded_refs.reserve(texture_ids.size());
 
@@ -150,6 +172,10 @@ io::Result<PackedTextureAtlas> build_texture_atlas_for_ids(
         tiles.push_back(TileSource{0, 16, 16, fallback_checker.data()});
     } else {
         for (std::size_t i = 0; i < texture_ids.size(); ++i) {
+            if (texture_ids[i] == "mmep:solid_fallback") {
+                tiles.push_back(TileSource{i, 16, 16, solid_fallback.data()});
+                continue;
+            }
             auto tex_res = textures.load_texture(texture_ids[i]);
             if (tex_res && tex_res.value() != nullptr &&
                 tex_res.value()->frame_width > 0 &&
@@ -423,7 +449,8 @@ DynamicTextureAtlas::DynamicTextureAtlas(int width, int height, int gutter_px)
     : width_(std::clamp(width, 256, 8192)),
       height_(std::clamp(height, 256, 8192)),
       gutter_px_(std::clamp(gutter_px, 0, 4)),
-      fallback_checker_(make_fallback_checkerboard_16x16()) {
+      fallback_checker_(make_fallback_checkerboard_16x16()),
+      solid_fallback_tile_(make_solid_fallback_tile_16x16()) {
     reset();
 }
 
@@ -435,8 +462,9 @@ void DynamicTextureAtlas::reset() {
     dirty_y_max_ = 0;
     rgba_.assign(static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) * 4ULL, 0);
 
-    // Слот 0 всегда занят fallback checkerboard 16x16
+    // Слот 0 — fallback checkerboard 16x16; слот 1 — чистый светлый воксельный тайл для режима без client.jar
     fallback_uv_ = allocate_and_blit(16, 16, fallback_checker_.data());
+    solid_fallback_uv_ = allocate_and_blit(16, 16, solid_fallback_tile_.data());
 }
 
 void DynamicTextureAtlas::mark_dirty_rows(int y0, int y1) noexcept {
@@ -517,6 +545,11 @@ AtlasUvRect DynamicTextureAtlas::ensure_texture(
     assets::TextureRegistry& textures) {
     if (auto it = uv_by_id_.find(texture_id); it != uv_by_id_.end()) {
         return it->second;
+    }
+
+    if (texture_id == "mmep:solid_fallback") {
+        uv_by_id_.emplace(texture_id, solid_fallback_uv_);
+        return solid_fallback_uv_;
     }
 
     AtlasUvRect rect = fallback_uv_;

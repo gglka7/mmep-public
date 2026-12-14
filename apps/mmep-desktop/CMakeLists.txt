@@ -3,6 +3,7 @@
 
 include(FetchContent)
 find_package(glm CONFIG REQUIRED)
+find_package(nlohmann_json CONFIG REQUIRED)
 
 FetchContent_Declare(
     dear_imgui
@@ -36,6 +37,10 @@ add_executable(mmep-desktop
     src/main.cpp
     src/app_logging.hpp
     src/app_logging.cpp
+    src/app_settings.hpp
+    src/app_settings.cpp
+    src/block_catalog.hpp
+    src/block_catalog.cpp
     src/ui_theme.hpp
     src/ui_theme.cpp
     src/app_state.hpp
@@ -62,6 +67,7 @@ target_link_libraries(mmep-desktop
         mmep-imgui
         SDL3::SDL3-static
         glm::glm
+        nlohmann_json::nlohmann_json
         spdlog::spdlog
 )
 
