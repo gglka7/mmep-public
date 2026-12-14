@@ -16,6 +16,9 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
 void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state);
 
 // Правая док-панель: контекстный инспектор и инструменты для активного режима.
-void draw_right_inspector_panel(SDL_Window* window, AppState& state);
+void draw_right_inspector_panel(
+    SDL_Window* window,
+    AppState& state,
+    const mmep::render::VoxelRenderer& renderer);
 
 } // namespace mmep::desktop

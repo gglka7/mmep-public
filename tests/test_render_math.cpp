@@ -514,3 +514,61 @@ TEST_CASE("DynamicTextureAtlas keeps UVs immutable and reports minimal dirty row
     REQUIRE(uv_stone_after.dv == Approx(uv_stone_before.dv));
     REQUIRE(atlas.texture_count() == 2);
 }
+
+TEST_CASE("PackedChunkMesh computes exact world-space geometry bounds for tight ortho framing", "[render][atlas][camera]") {
+    using namespace mmep::assets;
+    using namespace mmep::mesher;
+    using namespace mmep::render;
+
+    AssetVfs vfs;
+    TextureRegistry textures(vfs);
+    DynamicTextureAtlas atlas(256, 256, 1);
+
+    // Чанк с геометрией в блоках X=[100..115], Y=[64..79], Z=[-32..-17]
+    MeshResult m{};
+    m.origin = {96, 60, -32};
+    m.texture_ids = {"mmep:solid_fallback"};
+    MeshBatch batch{};
+    batch.texture_index = 0;
+    batch.bucket = AlphaClass::Opaque;
+    batch.vertices = {
+        {{4.0f, 4.0f, 0.0f},   {0, 1, 0}, {0, 0}, {255, 255, 255, 255}},
+        {{20.0f, 4.0f, 0.0f},  {0, 1, 0}, {1, 0}, {255, 255, 255, 255}},
+        {{20.0f, 20.0f, 16.0f},{0, 1, 0}, {1, 1}, {255, 255, 255, 255}},
+    };
+    batch.indices = {0, 1, 2};
+    m.batches.push_back(std::move(batch));
+
+    const auto packed = atlas.pack_chunk_mesh({6, -2}, m, textures);
+    REQUIRE(packed.has_bounds);
+    REQUIRE(packed.bounds_min == mmep::world::BlockPos{100, 64, -32});
+    REQUIRE(packed.bounds_max == mmep::world::BlockPos{115, 79, -17});
+
+    // Пустой чанк не должен загрязнять границы сцены
+    MeshResult empty_mesh{};
+    empty_mesh.origin = {-4096, -64, -4096};
+    const auto packed_empty = atlas.pack_chunk_mesh({-256, -256}, empty_mesh, textures);
+    REQUIRE_FALSE(packed_empty.has_bounds);
+    REQUIRE(packed_empty.total_triangles == 0);
+
+    // Авто-кадрирование по реальным границам должно плотно заполнять кадр (~1/1.04 = 96.15%)
+    Camera cam;
+    cam.set_mode(CameraMode::IsometricOrtho);
+    cam.fit_box_ortho(packed.bounds_min, packed.bounds_max, 16.0f / 9.0f, 1.04);
+    const glm::mat4 vp = cam.view_projection_relative(16.0f / 9.0f);
+    const glm::dvec3 ref = cam.reference_origin();
+    float max_ndc = 0.0f;
+    for (int ix = 0; ix < 2; ++ix) {
+        for (int iy = 0; iy < 2; ++iy) {
+            for (int iz = 0; iz < 2; ++iz) {
+                const glm::dvec3 corner(
+                    static_cast<double>(ix == 0 ? packed.bounds_min.x : packed.bounds_max.x + 1),
+                    static_cast<double>(iy == 0 ? packed.bounds_min.y : packed.bounds_max.y + 1),
+                    static_cast<double>(iz == 0 ? packed.bounds_min.z : packed.bounds_max.z + 1));
+                const glm::vec4 clip = vp * glm::vec4(glm::vec3(corner - ref), 1.0f);
+                max_ndc = std::max(max_ndc, std::max(std::fabs(clip.x), std::fabs(clip.y)));
+            }
+        }
+    }
+    REQUIRE(max_ndc == Approx(1.0f / 1.04f).margin(1e-3f));
+}

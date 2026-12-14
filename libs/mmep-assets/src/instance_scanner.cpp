@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <sstream>
 
 namespace mmep::assets {
@@ -268,11 +269,14 @@ io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::pa
 
         // Check Prism shared libraries cache for vanilla client jar
         if (inst.minecraft_version) {
-            const auto shared_jar = instance_dir.parent_path().parent_path() /
-                "libraries" / "com" / "mojang" / "minecraft" /
-                *inst.minecraft_version / ("minecraft-" + *inst.minecraft_version + "-client.jar");
+            const auto shared_dir = instance_dir.parent_path().parent_path() /
+                "libraries" / "com" / "mojang" / "minecraft" / *inst.minecraft_version;
+            const auto shared_jar = shared_dir / ("minecraft-" + *inst.minecraft_version + "-client.jar");
+            const auto alt_jar = shared_dir / (*inst.minecraft_version + ".jar");
             if (std::filesystem::is_regular_file(shared_jar, ec)) {
                 inst.vanilla_client_jar = shared_jar;
+            } else if (std::filesystem::is_regular_file(alt_jar, ec)) {
+                inst.vanilla_client_jar = alt_jar;
             }
         }
     } else if (std::filesystem::is_regular_file(instance_dir / "profile.json", ec)) {
@@ -300,10 +304,20 @@ io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::pa
 
 std::vector<DiscoveredInstance> discover_local_instances() {
     std::vector<DiscoveredInstance> out;
+    std::set<std::filesystem::path> seen_roots;
     std::error_code ec;
+
+    auto mark_seen = [&](const std::filesystem::path& dir) -> bool {
+        std::error_code can_ec;
+        const auto norm = std::filesystem::weakly_canonical(dir, can_ec);
+        return seen_roots.insert(can_ec ? dir : norm).second;
+    };
 
     auto try_scan_single = [&](const std::filesystem::path& dir, LauncherKind fallback_kind) {
         if (!std::filesystem::is_directory(dir, ec) || ec) {
+            return;
+        }
+        if (!mark_seen(dir)) {
             return;
         }
         if (auto res = scan_instance_directory(dir)) {
@@ -322,6 +336,9 @@ std::vector<DiscoveredInstance> discover_local_instances() {
             if (!entry.is_directory()) {
                 continue;
             }
+            if (!mark_seen(entry.path())) {
+                continue;
+            }
             if (auto res = scan_instance_directory(entry.path())) {
                 res.value().launcher = kind;
                 out.push_back(std::move(res.value()));
@@ -333,15 +350,26 @@ std::vector<DiscoveredInstance> discover_local_instances() {
     if (auto appdata = get_env_path("APPDATA")) {
         try_scan_single(*appdata / ".minecraft", LauncherKind::OfficialMinecraft);
         try_scan_children(*appdata / "PrismLauncher" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(*appdata / "PolyMC" / "instances", LauncherKind::PrismLauncher);
         try_scan_children(*appdata / "ModrinthApp" / "profiles", LauncherKind::ModrinthApp);
     }
 #else
     if (auto home = get_env_path("HOME")) {
         try_scan_single(*home / ".minecraft", LauncherKind::OfficialMinecraft);
         try_scan_children(*home / ".local" / "share" / "PrismLauncher" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(
+            *home / ".var" / "app" / "org.prismlauncher.PrismLauncher" / "data" / "PrismLauncher" / "instances",
+            LauncherKind::PrismLauncher);
+        try_scan_children(*home / ".local" / "share" / "PolyMC" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(
+            *home / ".var" / "app" / "org.polymc.PolyMC" / "data" / "PolyMC" / "instances",
+            LauncherKind::PrismLauncher);
         try_scan_children(*home / ".local" / "share" / "multimc" / "instances", LauncherKind::MultiMC);
         try_scan_children(*home / ".config" / "ModrinthApp" / "profiles", LauncherKind::ModrinthApp);
         try_scan_children(*home / ".local" / "share" / "ModrinthApp" / "profiles", LauncherKind::ModrinthApp);
+        try_scan_children(
+            *home / ".var" / "app" / "com.modrinth.ModrinthApp" / "data" / "ModrinthApp" / "profiles",
+            LauncherKind::ModrinthApp);
     }
 #endif
 

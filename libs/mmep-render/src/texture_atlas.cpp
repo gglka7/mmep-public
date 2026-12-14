@@ -272,7 +272,10 @@ void remap_batches_into_buckets(
     GpuBucketMesh& out_opaque,
     GpuBucketMesh& out_cutout,
     GpuBucketMesh& out_translucent,
-    std::size_t& out_total_triangles) {
+    std::size_t& out_total_triangles,
+    bool& out_has_bounds,
+    world::BlockPos& out_bounds_min,
+    world::BlockPos& out_bounds_max) {
     std::size_t v_counts[3] = {0, 0, 0};
     std::size_t i_counts[3] = {0, 0, 0};
     for (const auto& batch : mesh.batches) {
@@ -288,6 +291,14 @@ void remap_batches_into_buckets(
     out_cutout.indices.reserve(i_counts[1]);
     out_translucent.vertices.reserve(v_counts[2]);
     out_translucent.indices.reserve(i_counts[2]);
+
+    bool any_vertex = false;
+    float min_x = 0.0f;
+    float min_y = 0.0f;
+    float min_z = 0.0f;
+    float max_x = 0.0f;
+    float max_y = 0.0f;
+    float max_z = 0.0f;
 
     const AtlasUvRect fallback_rect{};
     for (const auto& batch : mesh.batches) {
@@ -309,6 +320,19 @@ void remap_batches_into_buckets(
         const std::uint32_t base_vertex = static_cast<std::uint32_t>(target->vertices.size());
 
         for (const auto& v : batch.vertices) {
+            if (!any_vertex) {
+                min_x = max_x = v.pos[0];
+                min_y = max_y = v.pos[1];
+                min_z = max_z = v.pos[2];
+                any_vertex = true;
+            } else {
+                min_x = std::min(min_x, v.pos[0]);
+                min_y = std::min(min_y, v.pos[1]);
+                min_z = std::min(min_z, v.pos[2]);
+                max_x = std::max(max_x, v.pos[0]);
+                max_y = std::max(max_y, v.pos[1]);
+                max_z = std::max(max_z, v.pos[2]);
+            }
             GpuVoxelVertex gv{};
             gv.pos[0] = v.pos[0];
             gv.pos[1] = v.pos[1];
@@ -334,6 +358,30 @@ void remap_batches_into_buckets(
         (out_opaque.indices.size() +
          out_cutout.indices.size() +
          out_translucent.indices.size()) / 3;
+
+    if (any_vertex && out_total_triangles > 0) {
+        const int lx0 = static_cast<int>(std::floor(min_x + 1e-4f));
+        const int ly0 = static_cast<int>(std::floor(min_y + 1e-4f));
+        const int lz0 = static_cast<int>(std::floor(min_z + 1e-4f));
+        const int lx1 = std::max(lx0, static_cast<int>(std::ceil(max_x - 1e-4f)) - 1);
+        const int ly1 = std::max(ly0, static_cast<int>(std::ceil(max_y - 1e-4f)) - 1);
+        const int lz1 = std::max(lz0, static_cast<int>(std::ceil(max_z - 1e-4f)) - 1);
+        out_has_bounds = true;
+        out_bounds_min = world::BlockPos{
+            mesh.origin.x + lx0,
+            mesh.origin.y + ly0,
+            mesh.origin.z + lz0,
+        };
+        out_bounds_max = world::BlockPos{
+            mesh.origin.x + lx1,
+            mesh.origin.y + ly1,
+            mesh.origin.z + lz1,
+        };
+    } else {
+        out_has_bounds = false;
+        out_bounds_min = mesh.origin;
+        out_bounds_max = mesh.origin;
+    }
 }
 
 } // namespace
@@ -356,7 +404,10 @@ io::Result<PackedVoxelScene> pack_mesh_for_gpu(
         scene.opaque,
         scene.cutout,
         scene.translucent,
-        scene.total_triangles);
+        scene.total_triangles,
+        scene.has_bounds,
+        scene.bounds_min,
+        scene.bounds_max);
     return scene;
 }
 
@@ -410,7 +461,10 @@ io::Result<PackedChunkedScene> pack_chunk_meshes_for_gpu(
             chunk_out.opaque,
             chunk_out.cutout,
             chunk_out.translucent,
-            chunk_out.total_triangles);
+            chunk_out.total_triangles,
+            chunk_out.has_bounds,
+            chunk_out.bounds_min,
+            chunk_out.bounds_max);
         scene.total_triangles += chunk_out.total_triangles;
         scene.chunks.push_back(std::move(chunk_out));
     }
@@ -441,7 +495,10 @@ std::optional<PackedChunkMesh> remap_chunk_mesh_with_atlas(
         chunk_out.opaque,
         chunk_out.cutout,
         chunk_out.translucent,
-        chunk_out.total_triangles);
+        chunk_out.total_triangles,
+        chunk_out.has_bounds,
+        chunk_out.bounds_min,
+        chunk_out.bounds_max);
     return chunk_out;
 }
 
@@ -586,7 +643,10 @@ PackedChunkMesh DynamicTextureAtlas::pack_chunk_mesh(
         out.opaque,
         out.cutout,
         out.translucent,
-        out.total_triangles);
+        out.total_triangles,
+        out.has_bounds,
+        out.bounds_min,
+        out.bounds_max);
     return out;
 }
 
