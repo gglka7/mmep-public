@@ -308,6 +308,10 @@ void draw_mods_tab_prism(SDL_Window* window, AppState& state, const UiColors& co
         if (draw_icon_button(UiIcon::Stop, "Выключить все", colors, false, ImVec2(-1.0f, 26.0f))) {
             state.set_all_mods_enabled(false);
         }
+        if (draw_icon_button(UiIcon::Trash, "Очистить список", colors, false, ImVec2(-1.0f, 26.0f),
+                             ImGui::ColorConvertFloat4ToU32(colors.status_warn))) {
+            state.clear_all_mods();
+        }
         ImGui::EndDisabled();
 
         ImGui::Spacing();
@@ -838,9 +842,12 @@ void draw_mods_manager_modal(SDL_Window* window, AppState& state, const UiColors
     ImGui::Separator();
     ImGui::Spacing();
 
-    ImGui::TextDisabled(
-        "Локальные .jar/.zip подключаются напрямую в Asset VFS без проверки хэшей. Активных файлов VFS: %zu.",
-        state.vfs_indexed_files);
+    if (ImGui::Checkbox("Запоминать моды и паки при перезапуске", &state.settings.remember_mods_on_startup)) {
+        state.save_settings();
+    }
+    ImGui::SameLine(0.0f, 16.0f);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("Файлов в VFS: %zu", state.vfs_indexed_files);
     const float close_w = 110.0f;
     ImGui::SameLine();
     ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 12.0f, ImGui::GetWindowWidth() - close_w - 14.0f));

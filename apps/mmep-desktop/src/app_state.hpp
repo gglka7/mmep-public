@@ -132,10 +132,16 @@ enum class HdScreenshotCameraMode {
     CurrentView  = 2, // Текущий ракурс 3D-камеры вьюпорта
 };
 
+enum class HdScreenshotTargetBounds {
+    LoadedScene  = 0, // Вся загруженная 3D-сцена (по точным границам геометрии)
+    SelectionBox = 1, // Только выделенная область (Selection Box)
+};
+
 struct HdScreenshotConfig {
     std::uint32_t width = 3840;
     std::uint32_t height = 2160;
     HdScreenshotCameraMode camera_mode = HdScreenshotCameraMode::IndevAutoFit;
+    HdScreenshotTargetBounds target_bounds = HdScreenshotTargetBounds::LoadedScene;
     int ind_quarter_turn = 0; // 0..3 (поворот Indev на 90°)
     bool transparent_bg = true;
     bool include_grid = false;
@@ -359,6 +365,10 @@ public:
     bool show_save_confirm_modal = false;
     bool show_autosave_restore_modal = false;
     bool show_recovery_browser_modal = false;
+    bool show_unsaved_close_tab_modal = false;
+    bool show_unsaved_exit_modal = false;
+    bool force_exit_confirmed = false;
+    int pending_close_doc_idx = -1;
     bool show_preferences_modal = false;
     int preferences_tab = 0;
     bool show_mods_manager_modal = false;
@@ -440,8 +450,14 @@ public:
 
     // Загруженные границы 3D-сцены, спиральный стриминг и инкрементальные обновления чанков
     bool has_loaded_3d_scene = false;
+    bool has_loaded_3d_bounds = false;
     mmep::world::BlockPos loaded_3d_min{0, 0, 0};
     mmep::world::BlockPos loaded_3d_max{0, 0, 0};
+    bool active_scene_surface_only = false;
+    bool active_scene_clip_xz = false;
+    bool active_scene_whole_world = false;
+    mmep::world::BlockPos active_scene_clip_lo{0, 0, 0};
+    mmep::world::BlockPos active_scene_clip_hi{0, 0, 0};
     std::unordered_map<std::string, mmep::render::AtlasUvRect> active_atlas_uvs;
     std::vector<mmep::render::PackedChunkMesh> pending_chunk_updates;
     std::set<mmep::world::ChunkPos> loaded_3d_chunks;
@@ -532,8 +548,14 @@ public:
         bool reuse_active_tab = false);
     bool switch_dimension(int dimension_index);
     void activate_doc_tab(int doc_index);
+    void request_close_doc_tab(int doc_index);
+    void save_doc_tab_and_close(int doc_index);
     void close_doc_tab(int doc_index);
     void close_world();
+    [[nodiscard]] std::size_t doc_dirty_chunk_count(int doc_index) const noexcept;
+    [[nodiscard]] std::size_t total_dirty_chunk_count() const noexcept;
+    [[nodiscard]] bool has_any_unsaved_docs() const noexcept;
+    bool save_all_unsaved_docs();
     [[nodiscard]] bool has_vanilla_client_loaded() const noexcept;
     void apply_settings_to_runtime();
     void save_settings();
@@ -546,6 +568,7 @@ public:
     void add_resource_pack_source(const std::filesystem::path& path);
     void set_mod_enabled(std::size_t idx, bool enabled);
     void set_all_mods_enabled(bool enabled);
+    void clear_all_mods();
     void move_mod(std::size_t idx, int delta);
     void set_resource_pack_enabled(std::size_t idx, bool enabled);
     void move_resource_pack(std::size_t idx, int delta);
@@ -572,6 +595,10 @@ public:
     void apply_active_brush_at(mmep::world::BlockPos center, bool erase_mode);
     void end_brush_stroke();
     void remesh_dirty_bounds(mmep::world::BlockPos dirty_lo, mmep::world::BlockPos dirty_hi);
+    void remesh_chunks_incremental(const std::vector<mmep::world::ChunkPos>& dirty_chunks);
+    [[nodiscard]] std::pair<mmep::world::BlockPos, mmep::world::BlockPos> resolve_hd_screenshot_bounds(
+        const mmep::render::VoxelRenderer& renderer) const noexcept;
+    void preview_hd_screenshot_camera(const mmep::render::VoxelRenderer& renderer);
     void execute_fill_selection();
     void execute_clear_selection();
     void execute_replace_selection();
@@ -634,6 +661,8 @@ private:
     void stash_active_doc();
     void restore_doc_to_active(int doc_index);
     void clear_active_world_fields();
+    void persist_asset_stack_if_enabled();
+    void refresh_views_after_vfs_change();
     void rebuild_vfs_block_index();
     void reset_editor_asset_caches();
     void ensure_editor_asset_caches();
@@ -645,7 +674,8 @@ private:
         mmep::world::BlockPos clip_hi,
         bool clip_xz_to_box,
         bool reset_scene,
-        mmep::world::ChunkPos center_chunk);
+        mmep::world::ChunkPos center_chunk,
+        bool force_surface_only = false);
     void join_worker_if_needed();
     void cancel_and_join_worker();
     void join_map_worker_if_needed();

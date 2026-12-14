@@ -18,6 +18,11 @@ struct RecentWorldEntry {
     std::int64_t last_opened_unix = 0;
 };
 
+struct SavedSourceEntry {
+    std::string path;
+    bool enabled = true;
+};
+
 struct UserSettings {
     // 1. Интерфейс
     ThemePreset theme = ThemePreset::BlenderDark;
@@ -48,9 +53,14 @@ struct UserSettings {
     bool autosave_write_directly = false;
     std::string autosave_custom_dir;
     std::string default_vanilla_client_jar;
+    bool remember_mods_on_startup = true;
 
     // Недавние миры для стартового экрана
     std::vector<RecentWorldEntry> recent_worlds;
+
+    // Сохранённый стек локальных модов и ресурспаков (восстанавливается при запуске)
+    std::vector<SavedSourceEntry> saved_mods;
+    std::vector<SavedSourceEntry> saved_resource_packs;
 };
 
 [[nodiscard]] std::filesystem::path resolve_settings_file_path();

@@ -255,7 +255,7 @@ void draw_autocad_document_tab_bar(
         ImGui::EndDisabled();
 
         if (tab_to_close >= 0) {
-            state.close_doc_tab(tab_to_close);
+            state.request_close_doc_tab(tab_to_close);
         } else if (tab_to_activate >= 0) {
             state.activate_doc_tab(tab_to_activate);
         }
@@ -679,21 +679,16 @@ void draw_bottom_status_bar(
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 3.0f));
 
     if (ImGui::Begin("##MMEP_BottomStatusBar", nullptr, flags)) {
-        if (const StatusEntry* latest = state.latest_status(); latest != nullptr) {
-            ImGui::TextColored(severity_color(colors, latest->severity), "%s", latest->text.c_str());
-            if (ImGui::IsItemClicked()) {
-                state.show_log_panel = !state.show_log_panel;
-            }
-        } else {
-            ImGui::TextDisabled("Готово");
-        }
-
         const auto st = renderer.scene_stats();
         const double vram_mb = static_cast<double>(st.gpu_geometry_bytes) / (1024.0 * 1024.0);
         const double cache_mb = (state.session != nullptr)
             ? (static_cast<double>(state.session->cached_memory_bytes()) / (1024.0 * 1024.0))
             : 0.0;
         const double rss_mb = static_cast<double>(state.cached_rss_bytes) / (1024.0 * 1024.0);
+        const std::size_t dirty_cnt =
+            (state.session != nullptr && !state.session->is_read_only())
+                ? state.session->dirty_chunk_count()
+                : 0;
 
         char right_buf[220];
         if (!state.last_autosave_label.empty()) {
@@ -717,13 +712,64 @@ void draw_bottom_status_bar(
                 rss_mb);
         }
 
+        char dirty_badge[48] = {};
+        float dirty_badge_w = 0.0f;
+        if (dirty_cnt > 0) {
+            std::snprintf(dirty_badge, sizeof(dirty_badge), "Не сохр.: %zu ч.", dirty_cnt);
+            dirty_badge_w = ImGui::CalcTextSize(dirty_badge).x + 22.0f;
+        }
+
         const ImGuiStyle& style = ImGui::GetStyle();
         if (state.fonts.mono != nullptr) {
             ImGui::PushFont(state.fonts.mono);
         }
         const float right_text_w = ImGui::CalcTextSize(right_buf).x + style.WindowPadding.x;
+        if (state.fonts.mono != nullptr) {
+            ImGui::PopFont();
+        }
+
+        const float right_total_w = right_text_w + (dirty_badge_w > 0.0f ? (dirty_badge_w + 10.0f) : 0.0f);
+        const float right_start_x = std::max(140.0f, width - right_total_w);
+
+        // Левый текст статуса обрезаем строго до правой телеметрии, чтобы исключить наложение
+        const ImVec2 win_pos = ImGui::GetWindowPos();
+        ImGui::PushClipRect(
+            ImVec2(win_pos.x, win_pos.y),
+            ImVec2(win_pos.x + std::max(80.0f, right_start_x - 10.0f), win_pos.y + height),
+            true);
+        if (const StatusEntry* latest = state.latest_status(); latest != nullptr) {
+            ImGui::TextColored(severity_color(colors, latest->severity), "%s", latest->text.c_str());
+            if (ImGui::IsItemClicked()) {
+                state.show_log_panel = !state.show_log_panel;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s\n(Клик — открыть журнал событий)", latest->text.c_str());
+            }
+        } else {
+            ImGui::TextDisabled("Готово");
+        }
+        ImGui::PopClipRect();
+
         ImGui::SameLine();
-        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 12.0f, width - right_text_w));
+        ImGui::SetCursorPosX(right_start_x);
+
+        if (dirty_cnt > 0) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.42f, 0.30f, 0.10f, 0.90f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.55f, 0.39f, 0.14f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Text, colors.status_warn);
+            if (ImGui::SmallButton(dirty_badge)) {
+                state.show_save_confirm_modal = true;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Кликните, чтобы сохранить %zu изменённых чанков (Ctrl+S)", dirty_cnt);
+            }
+            ImGui::PopStyleColor(3);
+            ImGui::SameLine(0.0f, 10.0f);
+        }
+
+        if (state.fonts.mono != nullptr) {
+            ImGui::PushFont(state.fonts.mono);
+        }
         ImGui::TextDisabled("%s", right_buf);
         if (state.fonts.mono != nullptr) {
             ImGui::PopFont();
@@ -976,6 +1022,10 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 pref_row("Папка автосохранений", "Пусто = стандартная системная папка состояния.", [&]() {
                     input_text_std("##PrefAutosaveDir", state.settings.autosave_custom_dir);
                 });
+                pref_row("Запоминать моды при перезапуске",
+                         "Автоматически восстанавливать список подключённых локальных модов и ресурспаков при запуске.", [&]() {
+                    ImGui::Checkbox("Включено##PrefRemMods", &state.settings.remember_mods_on_startup);
+                });
                 ImGui::EndTable();
             }
             ImGui::Spacing();
@@ -1029,9 +1079,13 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
     if (draw_icon_button(UiIcon::Refresh, "Сбросить по умолчанию", colors, false, ImVec2(205.0f, 0.0f))) {
         const auto kept_recents = state.settings.recent_worlds;
         const auto kept_jar = state.settings.default_vanilla_client_jar;
+        const auto kept_mods = state.settings.saved_mods;
+        const auto kept_rps = state.settings.saved_resource_packs;
         state.settings = UserSettings{};
         state.settings.recent_worlds = kept_recents;
         state.settings.default_vanilla_client_jar = kept_jar;
+        state.settings.saved_mods = kept_mods;
+        state.settings.saved_resource_packs = kept_rps;
         state.apply_settings_to_runtime();
         apply_desktop_theme(state.theme, state.accent, state.ui_rounding);
         state.save_settings();
@@ -1179,7 +1233,7 @@ void handle_global_shortcuts(SDL_Window* window, AppState& state) {
         } else if (ImGui::IsKeyPressed(ImGuiKey_M, false)) {
             state.show_mods_manager_modal = true;
         } else if (ImGui::IsKeyPressed(ImGuiKey_W, false) && state.active_doc_idx >= 0) {
-            state.close_doc_tab(state.active_doc_idx);
+            state.request_close_doc_tab(state.active_doc_idx);
         } else if (ImGui::IsKeyPressed(ImGuiKey_Z, false)) {
             if (io.KeyShift) {
                 state.perform_redo();
@@ -1407,7 +1461,7 @@ bool draw_desktop_ui(
                 ImGui::EndMenu();
             }
             if (ImGui::MenuItem("Закрыть вкладку карты", "Ctrl+W", false, state.active_doc_idx >= 0 && !non_stream_busy)) {
-                state.close_doc_tab(state.active_doc_idx);
+                state.request_close_doc_tab(state.active_doc_idx);
             }
             ImGui::Separator();
 
@@ -1430,7 +1484,11 @@ bool draw_desktop_ui(
             ImGui::Separator();
 
             if (ImGui::MenuItem("Выход", "Alt+F4")) {
-                keep_running = false;
+                if (state.has_any_unsaved_docs()) {
+                    state.show_unsaved_exit_modal = true;
+                } else {
+                    keep_running = false;
+                }
             }
             ImGui::EndMenu();
         }
@@ -1575,7 +1633,7 @@ bool draw_desktop_ui(
         }
         draw_center_viewport(window, state, renderer, colors, dt_seconds);
         if (state.show_right_panel) {
-            draw_right_inspector_panel(window, state);
+            draw_right_inspector_panel(window, state, renderer);
         }
     }
 
@@ -1668,6 +1726,99 @@ bool draw_desktop_ui(
                 ImGui::CloseCurrentPopup();
             }
         } else {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    if (state.show_unsaved_close_tab_modal) {
+        ImGui::OpenPopup("Несохранённые изменения во вкладке");
+        state.show_unsaved_close_tab_modal = false;
+    }
+    if (ImGui::BeginPopupModal(
+            "Несохранённые изменения во вкладке",
+            nullptr,
+            ImGuiWindowFlags_AlwaysAutoResize)) {
+        const int idx = state.pending_close_doc_idx;
+        if (idx >= 0 && idx < static_cast<int>(state.open_docs.size())) {
+            const auto& doc = *state.open_docs[static_cast<std::size_t>(idx)];
+            const std::size_t dirty = state.doc_dirty_chunk_count(idx);
+            ImGui::TextColored(
+                colors.status_warn,
+                "Во вкладке «%s» есть несохранённые правки (%zu ч.).",
+                doc.display_name.c_str(),
+                dirty);
+            ImGui::TextDisabled("При закрытии без сохранения правки останутся в авто-снимке восстановления (quit).");
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            if (draw_icon_button(UiIcon::Save, "Сохранить и закрыть", colors, true, ImVec2(185.0f, 0.0f))) {
+                state.save_doc_tab_and_close(idx);
+                state.pending_close_doc_idx = -1;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Закрыть без сохранения", ImVec2(185.0f, 0.0f))) {
+                state.close_doc_tab(idx);
+                state.pending_close_doc_idx = -1;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Отмена", ImVec2(95.0f, 0.0f))) {
+                state.pending_close_doc_idx = -1;
+                ImGui::CloseCurrentPopup();
+            }
+        } else {
+            state.pending_close_doc_idx = -1;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
+    if (state.show_unsaved_exit_modal) {
+        ImGui::OpenPopup("Несохранённые изменения при выходе");
+        state.show_unsaved_exit_modal = false;
+    }
+    if (ImGui::BeginPopupModal(
+            "Несохранённые изменения при выходе",
+            nullptr,
+            ImGuiWindowFlags_AlwaysAutoResize)) {
+        const std::size_t total_dirty = state.total_dirty_chunk_count();
+        ImGui::TextColored(
+            colors.status_warn,
+            "Есть несохранённые правки (%zu чанков).",
+            total_dirty);
+        for (int i = 0; i < static_cast<int>(state.open_docs.size()); ++i) {
+            const std::size_t d = state.doc_dirty_chunk_count(i);
+            if (d > 0) {
+                ImGui::BulletText(
+                    "%s — %zu ч.",
+                    state.open_docs[static_cast<std::size_t>(i)]->display_name.c_str(),
+                    d);
+            }
+        }
+        ImGui::Spacing();
+        ImGui::TextDisabled("При выходе без сохранения будет создан quit-снимок для «Файл → Восстановить».");
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        if (draw_icon_button(UiIcon::Save, "Сохранить всё и выйти", colors, true, ImVec2(195.0f, 0.0f))) {
+            if (state.save_all_unsaved_docs()) {
+                state.force_exit_confirmed = true;
+                keep_running = false;
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Выйти без сохранения", ImVec2(175.0f, 0.0f))) {
+            state.force_exit_confirmed = true;
+            keep_running = false;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Отмена", ImVec2(95.0f, 0.0f))) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
