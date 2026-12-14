@@ -3,6 +3,7 @@
 
 #include "ui_panels.hpp"
 
+#include "ui_icons.hpp"
 #include "ui_theme.hpp"
 
 #include "mmep/io/path_utf8.hpp"
@@ -205,11 +206,9 @@ void draw_modrinth_browser_tab(SDL_Window* window, AppState& state, const UiColo
         state.modrinth.sort = static_cast<mmep::net::ModrinthSortIndex>(sort_idx);
     }
 
-    if (ImGui::SmallButton("Установить локальный .mrpack...")) {
+    if (draw_icon_small_button(UiIcon::InstanceBox, "Установить локальный .mrpack...", colors)) {
         open_native_dialog(window, state, DialogAction::ImportMrpackFile);
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("SHA-512 проверка");
 
     ImGui::EndDisabled();
 
@@ -356,25 +355,14 @@ void draw_modrinth_browser_tab(SDL_Window* window, AppState& state, const UiColo
                     ImGui::PushFont(state.fonts.mono);
                 }
                 ImGui::TextDisabled("Файл: %s (%.1f КиБ)", pf->filename.c_str(), kb);
-                if (!pf->sha512.empty()) {
-                    ImGui::TextColored(
-                        colors.status_ok,
-                        "SHA-512: %.16s...",
-                        pf->sha512.c_str());
-                }
                 if (state.fonts.mono != nullptr) {
                     ImGui::PopFont();
                 }
 
                 ImGui::BeginDisabled(busy);
-                ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.97f, 0.98f, 1.0f, 1.0f));
-                if (ImGui::Button("Скачать (SHA-512) и подключить в VFS", ImVec2(-1.0f, 0.0f))) {
+                if (draw_icon_button(UiIcon::DownloadCloud, "Скачать и подключить", colors, true, ImVec2(-1.0f, 0.0f))) {
                     state.start_modrinth_download_and_mount(state.modrinth.selected_version_idx);
                 }
-                ImGui::PopStyleColor(4);
                 ImGui::EndDisabled();
             }
         } else if (state.modrinth.versions_project_id == pid) {
@@ -394,15 +382,20 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
         ImGui::Separator();
     }
 
-    // 1. Выбор инструмента + живая 1-строчная подсказка управления
-    ImGui::SeparatorText("Инструмент");
-    constexpr EditorTool kTools[] = {
-        EditorTool::SelectBox,
-        EditorTool::Eyedropper,
-        EditorTool::BrushCube,
-        EditorTool::BrushSphere,
-        EditorTool::BrushSmooth,
-        EditorTool::BrushBiome,
+    // 1. Выбор инструмента с векторными иконками + понятная подсказка
+    ImGui::SeparatorText("Инструмент (также слева во вьюпорте)");
+    struct ToolDef {
+        EditorTool tool;
+        UiIcon icon;
+        const char* label;
+    };
+    static constexpr ToolDef kTools[] = {
+        {EditorTool::SelectBox,   UiIcon::SelectBox,   "Выделение"},
+        {EditorTool::Eyedropper,  UiIcon::Eyedropper,  "Пипетка"},
+        {EditorTool::BrushCube,   UiIcon::BrushCube,   "Кисть: Куб"},
+        {EditorTool::BrushSphere, UiIcon::BrushSphere, "Кисть: Сфера"},
+        {EditorTool::BrushSmooth, UiIcon::BrushSmooth, "Сглаживание"},
+        {EditorTool::BrushBiome,  UiIcon::BrushBiome,  "Кисть: Биом"},
     };
 
     if (ImGui::BeginTable("##ToolGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
@@ -411,17 +404,9 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
                 ImGui::TableNextRow();
             }
             ImGui::TableSetColumnIndex(i % 2);
-            const bool active = (state.editor_tool == kTools[i]);
-            if (active) {
-                ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.97f, 0.98f, 1.0f, 1.0f));
-            }
-            if (ImGui::Button(editor_tool_label(kTools[i]).data(), ImVec2(-1.0f, 0.0f))) {
-                state.editor_tool = kTools[i];
-            }
-            if (active) {
-                ImGui::PopStyleColor(3);
+            const bool active = (state.editor_tool == kTools[i].tool);
+            if (draw_icon_button(kTools[i].icon, kTools[i].label, colors, active, ImVec2(-1.0f, 0.0f))) {
+                state.editor_tool = kTools[i].tool;
             }
         }
         ImGui::EndTable();
@@ -450,7 +435,17 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
     if (is_brush) {
         ImGui::Spacing();
         ImGui::SeparatorText("Параметры кисти");
-        ImGui::SliderInt("Радиус ([ / ])", &state.brush_radius, 1, 32);
+        ImGui::SliderInt("Радиус ([ / ])", &state.brush_radius, 1, 64);
+        if (state.editor_tool == EditorTool::BrushCube || state.editor_tool == EditorTool::BrushSphere) {
+            if (draw_icon_button(
+                    UiIcon::Eraser,
+                    state.brush_eraser_mode ? "Режим: ЛАСТИК (стирает в воздух)" : "Режим: Рисование (нажми для ластика)",
+                    colors,
+                    state.brush_eraser_mode,
+                    ImVec2(-1.0f, 0.0f))) {
+                state.brush_eraser_mode = !state.brush_eraser_mode;
+            }
+        }
         if (state.editor_tool == EditorTool::BrushSmooth) {
             ImGui::SliderInt("Проходы сглаж.", &state.smooth_iterations, 1, 4);
         }
@@ -631,31 +626,96 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
         }
     }
 
-    // 4. Операции с выделением (аккордеон)
+    // 4. Многопоточные массовые операции с выделением (БЕЗ лимита 16M блоков!)
     ImGui::Spacing();
-    if (ImGui::CollapsingHeader("Операции с выделением", ImGuiTreeNodeFlags_DefaultOpen)) {
-        const bool can_edit = (state.session != nullptr && !state.session->is_read_only() && !busy);
-        ImGui::BeginDisabled(!can_edit);
-        if (ImGui::Button("Заполнить (Fill)", ImVec2(ImGui::GetContentRegionAvail().x * 0.56f, 0.0f))) {
-            state.execute_fill_selection();
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Очистить (Air)", ImVec2(-1.0f, 0.0f))) {
-            const std::string saved_id = state.active_block_id;
-            const auto saved_props = state.active_block_props;
-            state.active_block_id = "minecraft:air";
-            state.active_block_props.clear();
-            state.execute_fill_selection();
-            state.active_block_id = saved_id;
-            state.active_block_props = saved_props;
+    if (ImGui::CollapsingHeader("Массовые операции с выделением (Многопоток)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        const auto [lo, hi] = state.normalized_selection();
+        const auto sw = static_cast<std::int64_t>(hi.x) - lo.x + 1;
+        const auto sh = static_cast<std::int64_t>(hi.y) - lo.y + 1;
+        const auto sl = static_cast<std::int64_t>(hi.z) - lo.z + 1;
+        ImGui::TextDisabled("Область: %lld×%lld×%lld (%lld бл.) | Потоков: %u",
+                            static_cast<long long>(sw),
+                            static_cast<long long>(sh),
+                            static_cast<long long>(sl),
+                            static_cast<long long>(sw * sh * sl),
+                            state.resolved_worker_thread_count());
+
+        const bool bulk_running = state.is_bulk_edit_running();
+        if (bulk_running) {
+            std::size_t p_done = 0;
+            std::size_t p_tot = 0;
+            std::string p_stage;
+            {
+                std::lock_guard lock(state.job.mutex);
+                p_done = state.job.progress_done;
+                p_tot = state.job.progress_total;
+                p_stage = state.job.stage;
+            }
+            ImGui::TextColored(colors.accent, "%s", p_stage.c_str());
+            const float frac = (p_tot > 0) ? (static_cast<float>(p_done) / static_cast<float>(p_tot)) : 0.0f;
+            ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f));
+            if (draw_icon_button(UiIcon::Stop, "Отменить операцию (Esc)", colors, true, ImVec2(-1.0f, 0.0f))) {
+                state.cancel_background_job();
+            }
+            ImGui::Spacing();
         }
 
-        ImGui::TextDisabled("Заменить (From ID):");
-        ImGui::SetNextItemWidth(-1.0f);
+        const bool non_stream_busy = busy && !state.is_streaming_3d_running();
+        const bool can_edit = (state.session != nullptr && !state.session->is_read_only() && !non_stream_busy);
+        ImGui::BeginDisabled(!can_edit);
+
+        const float half_btn = std::max(80.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f);
+        if (draw_icon_button(UiIcon::FillBucket, "Заполнить", colors, true, ImVec2(half_btn, 0.0f))) {
+            state.execute_fill_selection();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Заполнить всю выделенную область выбранным блоком в многопоточном режиме (без лимита размера)");
+        }
+        ImGui::SameLine(0.0f, 6.0f);
+        if (draw_icon_button(UiIcon::Eraser, "Очистить (Air)", colors, false, ImVec2(-1.0f, 0.0f))) {
+            state.execute_clear_selection();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Удалить все блоки в выделении (заполнить воздухом) в многопоточном режиме — работает на любых объёмах");
+        }
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("Заменить блок (что → выбранный выше):");
+        const float pick_w = 96.0f;
+        ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - pick_w - 6.0f));
         input_text_string("##ReplaceFromBlockId", state.replace_target_block_id);
-        if (ImGui::Button("Заменить в выделении (Replace)", ImVec2(-1.0f, 0.0f))) {
+        ImGui::SameLine();
+        if (draw_icon_button(UiIcon::Eyedropper, "Курсор", colors, false, ImVec2(pick_w, 0.0f))) {
+            if (state.session != nullptr) {
+                if (auto b = state.session->get_block(state.cursor_block); b.ok()) {
+                    state.replace_target_block_id = state.session->block_interner().get(b.value()).id;
+                }
+            }
+        }
+        ImGui::Checkbox("Игнорировать BlockState-свойства (повороты, snowy...)", &state.replace_match_any_state);
+        if (draw_icon_button(UiIcon::ReplaceSwap, "Заменить в выделении", colors, false, ImVec2(-1.0f, 0.0f))) {
             state.execute_replace_selection();
         }
+
+        ImGui::Spacing();
+        if (draw_icon_button(UiIcon::BrushBiome, "Задать биом всей области", colors, false, ImVec2(-1.0f, 0.0f))) {
+            state.execute_set_biome_selection();
+        }
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("Быстрая очистка области (1 клик):");
+        if (draw_icon_small_button(UiIcon::DrainWater, "Осушить", colors)) {
+            state.execute_quick_clean_selection(0);
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (draw_icon_small_button(UiIcon::LeafOff, "Убрать траву/листву", colors)) {
+            state.execute_quick_clean_selection(1);
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (draw_icon_small_button(UiIcon::Eraser, "Снег", colors)) {
+            state.execute_quick_clean_selection(2);
+        }
+
         ImGui::EndDisabled();
     }
 
@@ -710,6 +770,10 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     ImGui::BeginDisabled(non_stream_busy);
 
     ImGui::SeparatorText("Быстрые переключатели");
+    ImGui::Checkbox("Только поверхность (для больших областей)", &state.mesh_options.surface_only);
+    if (state.mesh_options.surface_only) {
+        ImGui::SliderInt("Глубина обрывов (блоков)", &state.mesh_options.surface_margin_below, 2, 24);
+    }
     ImGui::Checkbox("Показывать жидкости (вода / лава)", &state.mesh_options.include_fluids);
     ImGui::Checkbox("Скрыть растения, цветы и листву", &state.mesh_options.hide_plants);
     ImGui::Checkbox("Скрыть камень, сланец и породу (X-Ray)", &state.mesh_options.hide_stone_and_deepslate);
@@ -794,6 +858,8 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     ImGui::EndDisabled();
 
     if (ImGui::Button("Сбросить все фильтры", ImVec2(-1.0f, 0.0f))) {
+        state.mesh_options.surface_only = false;
+        state.stream_surface_only_override = false;
         state.mesh_options.include_fluids = true;
         state.mesh_options.hide_plants = false;
         state.mesh_options.hide_stone_and_deepslate = false;
@@ -1269,65 +1335,89 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                 "Ресурсы (%zu)##LeftResTab",
                 state.asset_profile.mods.size() + state.asset_profile.resource_packs.size());
             if (ImGui::BeginTabItem(res_tab_label, nullptr, tab_flags(1))) {
-                ImGui::BeginDisabled(busy);
+                ImGui::BeginDisabled(non_stream_busy);
+
+                // Крупная кнопка полного Менеджера модов в стиле Prism Launcher
+                if (draw_icon_button(UiIcon::ModPuzzle, "Менеджер модов и ресурсов...", colors, true, ImVec2(-1.0f, 30.0f))) {
+                    state.mods_manager_tab = 0;
+                    state.show_mods_manager_modal = true;
+                }
+                ImGui::Spacing();
 
                 // 1. Vanilla client.jar
                 ImGui::SeparatorText("1. Текстуры Minecraft (client.jar)");
                 if (state.asset_profile.vanilla_client_jar.empty()) {
-                    ImGui::TextColored(colors.status_warn, "Не выбран (блоки будут в заглушке)");
+                    ImGui::TextColored(colors.status_warn, "Не выбран (цветной 3D-режим)");
                 } else {
                     ImGui::TextColored(
                         colors.status_ok,
                         "%s",
                         mmep::io::path_to_utf8(state.asset_profile.vanilla_client_jar.filename()).c_str());
                 }
-                if (ImGui::Button("Выбрать client.jar...", ImVec2(-1.0f, 0.0f))) {
+                if (draw_icon_button(UiIcon::JavaJar, "Выбрать client.jar...", colors, false, ImVec2(-1.0f, 0.0f))) {
                     open_native_dialog(window, state, DialogAction::SelectVanillaJar);
                 }
                 ImGui::TextDisabled("В VFS файлов: %zu | Блоков: %zu",
                                     state.vfs_indexed_files,
                                     state.vfs_block_ids.size());
 
-                // 2. Моды
+                // 2. Моды (свободная локальная загрузка, без проверок хэшей!)
                 ImGui::Spacing();
-                ImGui::SeparatorText("2. Моды (Fabric / Forge / NeoForge)");
-                if (ImGui::SmallButton("+ JAR")) {
+                ImGui::SeparatorText("2. Моды (локально и Modrinth)");
+                if (draw_icon_small_button(UiIcon::Plus, "Файлы", colors)) {
                     open_native_dialog(window, state, DialogAction::AddModFile);
                 }
                 ImGui::SameLine(0.0f, 4.0f);
-                if (ImGui::SmallButton("+ Папка")) {
+                if (draw_icon_small_button(UiIcon::Folder, "Папка", colors)) {
                     open_native_dialog(window, state, DialogAction::AddModsFolder);
                 }
                 ImGui::SameLine(0.0f, 4.0f);
-                if (ImGui::SmallButton("+ .mrpack")) {
-                    open_native_dialog(window, state, DialogAction::ImportMrpackFile);
-                }
-                ImGui::SameLine(0.0f, 4.0f);
-                if (ImGui::SmallButton("Modrinth ->")) {
-                    state.left_panel_tab_request = 2;
+                if (draw_icon_small_button(UiIcon::DownloadCloud, "Modrinth", colors)) {
+                    state.mods_manager_tab = 3;
+                    state.show_mods_manager_modal = true;
                 }
 
                 int remove_mod_idx = -1;
-                if (ImGui::BeginChild("##VfsModsList", ImVec2(0.0f, 170.0f), ImGuiChildFlags_Borders)) {
+                if (ImGui::BeginChild("##VfsModsList", ImVec2(0.0f, 175.0f), ImGuiChildFlags_Borders)) {
                     if (state.asset_profile.mods.empty()) {
                         ImGui::TextDisabled("Моды не добавлены.");
+                        ImGui::TextDisabled("Нажмите «+ Файлы» или «Менеджер модов» выше.");
                     } else {
                         for (std::size_t i = 0; i < state.asset_profile.mods.size(); ++i) {
                             const auto& mod = state.asset_profile.mods[i];
+                            const ModFileMetadata& meta = state.mod_meta_cache.get(mod.path);
                             ImGui::PushID(static_cast<int>(i));
                             bool enabled = mod.enabled;
                             if (ImGui::Checkbox("##ModEn", &enabled)) {
                                 state.set_mod_enabled(i, enabled);
                             }
                             ImGui::SameLine(0.0f, 4.0f);
+                            const ImVec2 ip = ImGui::GetCursorScreenPos();
+                            draw_ui_icon(
+                                ImGui::GetWindowDrawList(),
+                                ImVec2(ip.x, ip.y + 3.0f),
+                                13.0f,
+                                UiIcon::ModPuzzle,
+                                enabled ? ImGui::ColorConvertFloat4ToU32(colors.accent)
+                                        : ImGui::ColorConvertFloat4ToU32(colors.text_muted));
+                            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 17.0f);
+                            const std::string& label = meta.display_name.empty() ? mod.display_name : meta.display_name;
+                            if (!enabled) {
+                                ImGui::TextDisabled("%s", label.c_str());
+                            } else {
+                                ImGui::TextUnformatted(label.c_str());
+                            }
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("%s (%s %s)\nФайл: %s",
+                                                  label.c_str(),
+                                                  meta.loader.c_str(),
+                                                  meta.version.c_str(),
+                                                  mod.display_name.c_str());
+                            }
+                            ImGui::SameLine();
+                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
                             if (ImGui::SmallButton("x")) {
                                 remove_mod_idx = static_cast<int>(i);
-                            }
-                            ImGui::SameLine(0.0f, 6.0f);
-                            if (!enabled) {
-                                ImGui::TextDisabled("%s", mod.display_name.c_str());
-                            } else {
-                                ImGui::TextUnformatted(mod.display_name.c_str());
                             }
                             ImGui::PopID();
                         }

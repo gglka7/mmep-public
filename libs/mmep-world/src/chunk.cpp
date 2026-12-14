@@ -144,6 +144,373 @@ bool ChunkData::remove_block_entity_at(BlockPos target) {
     return false;
 }
 
+ChunkData::LocalEditResult ChunkData::fill_local_box(
+    int lx0,
+    int lx1,
+    std::int32_t y0,
+    std::int32_t y1,
+    int lz0,
+    int lz1,
+    RuntimeStateId state) {
+    LocalEditResult res{};
+    lx0 = std::clamp(lx0, 0, 15);
+    lx1 = std::clamp(lx1, 0, 15);
+    lz0 = std::clamp(lz0, 0, 15);
+    lz1 = std::clamp(lz1, 0, 15);
+    if (lx0 > lx1 || lz0 > lz1 || y0 > y1) {
+        return res;
+    }
+
+    const std::int32_t sy_min = std::clamp(block_to_section_y(y0), -128, 127);
+    const std::int32_t sy_max = std::clamp(block_to_section_y(y1), -128, 127);
+    const bool full_xz = (lx0 == 0 && lx1 == 15 && lz0 == 0 && lz1 == 15);
+
+    for (std::int32_t sy = sy_min; sy <= sy_max; ++sy) {
+        const std::int32_t sec_base_y = sy * 16;
+        const int ly0 = std::max<int>(0, static_cast<int>(y0 - sec_base_y));
+        const int ly1 = std::min<int>(15, static_cast<int>(y1 - sec_base_y));
+        if (ly0 > ly1) {
+            continue;
+        }
+        const bool full_sec = full_xz && (ly0 == 0 && ly1 == 15);
+        const auto sy8 = static_cast<std::int8_t>(sy);
+
+        auto it = sections.find(sy8);
+        if (it == sections.end() || !it->second) {
+            if (state == kAirStateId) {
+                continue;
+            }
+            auto sec = std::make_shared<ChunkSection>();
+            sec->fill_biomes(kDefaultBiomeId, default_biome_resolution);
+            if (full_sec) {
+                sec->fill_blocks(state);
+                res.blocks_changed += ChunkSection::kBlockCount;
+            } else {
+                for (int ly = ly0; ly <= ly1; ++ly) {
+                    for (int lz = lz0; lz <= lz1; ++lz) {
+                        for (int lx = lx0; lx <= lx1; ++lx) {
+                            sec->set_block(lx, ly, lz, state);
+                            ++res.blocks_changed;
+                        }
+                    }
+                }
+            }
+            sections[sy8] = std::move(sec);
+            dirty = true;
+            continue;
+        }
+
+        const ChunkSection& cur = *it->second;
+        if (cur.is_uniform_blocks()) {
+            const RuntimeStateId only = cur.block_palette().empty() ? kAirStateId : cur.block_palette()[0];
+            if (only == state) {
+                continue;
+            }
+        }
+
+        if (full_sec) {
+            std::size_t changed_here = 0;
+            if (cur.is_uniform_blocks()) {
+                changed_here = ChunkSection::kBlockCount;
+            } else {
+                for (int ly = 0; ly < 16; ++ly) {
+                    for (int lz = 0; lz < 16; ++lz) {
+                        for (int lx = 0; lx < 16; ++lx) {
+                            if (cur.get_block(lx, ly, lz) != state) {
+                                ++changed_here;
+                            }
+                        }
+                    }
+                }
+            }
+            if (changed_here > 0) {
+                auto mut = cur.clone_mutable();
+                mut->fill_blocks(state);
+                sections[sy8] = std::move(mut);
+                res.blocks_changed += changed_here;
+                dirty = true;
+            }
+            continue;
+        }
+
+        std::shared_ptr<ChunkSection> mut;
+        for (int ly = ly0; ly <= ly1; ++ly) {
+            for (int lz = lz0; lz <= lz1; ++lz) {
+                for (int lx = lx0; lx <= lx1; ++lx) {
+                    if (cur.get_block(lx, ly, lz) == state) {
+                        continue;
+                    }
+                    if (!mut) {
+                        mut = cur.clone_mutable();
+                    }
+                    mut->set_block(lx, ly, lz, state);
+                    ++res.blocks_changed;
+                }
+            }
+        }
+        if (mut) {
+            sections[sy8] = std::move(mut);
+            dirty = true;
+        }
+    }
+
+    if (res.blocks_changed > 0 && !block_entities.empty()) {
+        const std::int32_t wx0 = pos.x * 16 + lx0;
+        const std::int32_t wx1 = pos.x * 16 + lx1;
+        const std::int32_t wz0 = pos.z * 16 + lz0;
+        const std::int32_t wz1 = pos.z * 16 + lz1;
+        const std::size_t before_be = block_entities.size();
+        std::erase_if(block_entities, [&](const RawBlockEntity& be) {
+            return be.pos.x >= wx0 && be.pos.x <= wx1 &&
+                   be.pos.y >= y0 && be.pos.y <= y1 &&
+                   be.pos.z >= wz0 && be.pos.z <= wz1;
+        });
+        res.block_entities_removed = before_be - block_entities.size();
+    }
+    return res;
+}
+
+ChunkData::LocalEditResult ChunkData::replace_local_box(
+    int lx0,
+    int lx1,
+    std::int32_t y0,
+    std::int32_t y1,
+    int lz0,
+    int lz1,
+    const std::function<bool(RuntimeStateId)>& match_pred,
+    RuntimeStateId to_state) {
+    LocalEditResult res{};
+    lx0 = std::clamp(lx0, 0, 15);
+    lx1 = std::clamp(lx1, 0, 15);
+    lz0 = std::clamp(lz0, 0, 15);
+    lz1 = std::clamp(lz1, 0, 15);
+    if (lx0 > lx1 || lz0 > lz1 || y0 > y1 || !match_pred) {
+        return res;
+    }
+
+    const bool air_matches = (to_state != kAirStateId) && match_pred(kAirStateId);
+    const std::int32_t sy_min = std::clamp(block_to_section_y(y0), -128, 127);
+    const std::int32_t sy_max = std::clamp(block_to_section_y(y1), -128, 127);
+    const bool full_xz = (lx0 == 0 && lx1 == 15 && lz0 == 0 && lz1 == 15);
+
+    std::vector<BlockPos> removed_be_positions;
+
+    for (std::int32_t sy = sy_min; sy <= sy_max; ++sy) {
+        const std::int32_t sec_base_y = sy * 16;
+        const int ly0 = std::max<int>(0, static_cast<int>(y0 - sec_base_y));
+        const int ly1 = std::min<int>(15, static_cast<int>(y1 - sec_base_y));
+        if (ly0 > ly1) {
+            continue;
+        }
+        const bool full_sec = full_xz && (ly0 == 0 && ly1 == 15);
+        const auto sy8 = static_cast<std::int8_t>(sy);
+
+        auto it = sections.find(sy8);
+        if (it == sections.end() || !it->second) {
+            if (!air_matches) {
+                continue;
+            }
+            auto sec = std::make_shared<ChunkSection>();
+            sec->fill_biomes(kDefaultBiomeId, default_biome_resolution);
+            if (full_sec) {
+                sec->fill_blocks(to_state);
+                res.blocks_changed += ChunkSection::kBlockCount;
+            } else {
+                for (int ly = ly0; ly <= ly1; ++ly) {
+                    for (int lz = lz0; lz <= lz1; ++lz) {
+                        for (int lx = lx0; lx <= lx1; ++lx) {
+                            sec->set_block(lx, ly, lz, to_state);
+                            ++res.blocks_changed;
+                        }
+                    }
+                }
+            }
+            sections[sy8] = std::move(sec);
+            dirty = true;
+            continue;
+        }
+
+        const ChunkSection& cur = *it->second;
+        // O(palette_size) pre-check: skip entire 4096-block section immediately if no state in palette matches!
+        const auto& pal = cur.block_palette();
+        bool any_match = false;
+        bool all_match = !pal.empty();
+        for (RuntimeStateId sid : pal) {
+            const bool m = (sid != to_state) && match_pred(sid);
+            if (m) {
+                any_match = true;
+            } else if (sid != to_state) {
+                all_match = false;
+            }
+        }
+        if (!any_match) {
+            continue;
+        }
+
+        if (full_sec && cur.is_uniform_blocks()) {
+            auto mut = cur.clone_mutable();
+            mut->fill_blocks(to_state);
+            sections[sy8] = std::move(mut);
+            res.blocks_changed += ChunkSection::kBlockCount;
+            dirty = true;
+            if (!block_entities.empty()) {
+                const std::int32_t wx0 = pos.x * 16;
+                const std::int32_t wz0 = pos.z * 16;
+                const std::size_t before_be = block_entities.size();
+                std::erase_if(block_entities, [&](const RawBlockEntity& be) {
+                    return be.pos.x >= wx0 && be.pos.x <= wx0 + 15 &&
+                           be.pos.y >= sec_base_y && be.pos.y <= sec_base_y + 15 &&
+                           be.pos.z >= wz0 && be.pos.z <= wz0 + 15;
+                });
+                res.block_entities_removed += (before_be - block_entities.size());
+            }
+            continue;
+        }
+
+        if (full_sec && all_match) {
+            std::size_t changed_here = 0;
+            for (int ly = 0; ly < 16; ++ly) {
+                for (int lz = 0; lz < 16; ++lz) {
+                    for (int lx = 0; lx < 16; ++lx) {
+                        if (cur.get_block(lx, ly, lz) != to_state) {
+                            ++changed_here;
+                        }
+                    }
+                }
+            }
+            if (changed_here > 0) {
+                auto mut = cur.clone_mutable();
+                mut->fill_blocks(to_state);
+                sections[sy8] = std::move(mut);
+                res.blocks_changed += changed_here;
+                dirty = true;
+                if (!block_entities.empty()) {
+                    const std::int32_t wx0 = pos.x * 16;
+                    const std::int32_t wz0 = pos.z * 16;
+                    const std::size_t before_be = block_entities.size();
+                    std::erase_if(block_entities, [&](const RawBlockEntity& be) {
+                        return be.pos.x >= wx0 && be.pos.x <= wx0 + 15 &&
+                               be.pos.y >= sec_base_y && be.pos.y <= sec_base_y + 15 &&
+                               be.pos.z >= wz0 && be.pos.z <= wz0 + 15;
+                    });
+                    res.block_entities_removed += (before_be - block_entities.size());
+                }
+            }
+            continue;
+        }
+
+        std::shared_ptr<ChunkSection> mut;
+        const bool track_be = !block_entities.empty();
+        for (int ly = ly0; ly <= ly1; ++ly) {
+            const std::int32_t wy = sec_base_y + ly;
+            for (int lz = lz0; lz <= lz1; ++lz) {
+                for (int lx = lx0; lx <= lx1; ++lx) {
+                    const RuntimeStateId old_sid = cur.get_block(lx, ly, lz);
+                    if (old_sid == to_state || !match_pred(old_sid)) {
+                        continue;
+                    }
+                    if (!mut) {
+                        mut = cur.clone_mutable();
+                    }
+                    mut->set_block(lx, ly, lz, to_state);
+                    ++res.blocks_changed;
+                    if (track_be) {
+                        removed_be_positions.push_back(BlockPos{pos.x * 16 + lx, wy, pos.z * 16 + lz});
+                    }
+                }
+            }
+        }
+        if (mut) {
+            sections[sy8] = std::move(mut);
+            dirty = true;
+        }
+    }
+
+    if (!removed_be_positions.empty() && !block_entities.empty()) {
+        std::sort(removed_be_positions.begin(), removed_be_positions.end());
+        const std::size_t before_be = block_entities.size();
+        std::erase_if(block_entities, [&](const RawBlockEntity& be) {
+            return std::binary_search(removed_be_positions.begin(), removed_be_positions.end(), be.pos);
+        });
+        res.block_entities_removed += (before_be - block_entities.size());
+    }
+    return res;
+}
+
+std::size_t ChunkData::fill_biome_local_box(
+    int lx0,
+    int lx1,
+    std::int32_t y0,
+    std::int32_t y1,
+    int lz0,
+    int lz1,
+    BiomeId biome) {
+    lx0 = std::clamp(lx0, 0, 15);
+    lx1 = std::clamp(lx1, 0, 15);
+    lz0 = std::clamp(lz0, 0, 15);
+    lz1 = std::clamp(lz1, 0, 15);
+    if (lx0 > lx1 || lz0 > lz1 || y0 > y1) {
+        return 0;
+    }
+
+    const std::int32_t sy_min = std::clamp(block_to_section_y(y0), -128, 127);
+    const std::int32_t sy_max = std::clamp(block_to_section_y(y1), -128, 127);
+    const bool full_xz = (lx0 == 0 && lx1 == 15 && lz0 == 0 && lz1 == 15);
+    std::size_t changed = 0;
+
+    for (std::int32_t sy = sy_min; sy <= sy_max; ++sy) {
+        const std::int32_t sec_base_y = sy * 16;
+        const int ly0 = std::max<int>(0, static_cast<int>(y0 - sec_base_y));
+        const int ly1 = std::min<int>(15, static_cast<int>(y1 - sec_base_y));
+        if (ly0 > ly1) {
+            continue;
+        }
+        const bool full_sec = full_xz && (ly0 == 0 && ly1 == 15);
+        const auto sy8 = static_cast<std::int8_t>(sy);
+
+        auto it = sections.find(sy8);
+        if (it == sections.end() || !it->second) {
+            continue;
+        }
+
+        const ChunkSection& cur = *it->second;
+        if (cur.biome_palette().size() == 1 && cur.biome_palette()[0] == biome) {
+            continue;
+        }
+
+        if (full_sec) {
+            auto mut = cur.clone_mutable();
+            mut->fill_biomes(biome, cur.biome_resolution());
+            sections[sy8] = std::move(mut);
+            changed += ChunkSection::kBlockCount;
+            dirty = true;
+            continue;
+        }
+
+        std::shared_ptr<ChunkSection> mut;
+        const int step = (cur.biome_resolution() == BiomeResolution::Grid4x4x4) ? 4 : 1;
+        for (int ly = ly0; ly <= ly1; ly += step) {
+            for (int lz = lz0; lz <= lz1; lz += step) {
+                for (int lx = lx0; lx <= lx1; lx += step) {
+                    if (cur.get_biome(lx, ly, lz) == biome) {
+                        continue;
+                    }
+                    if (!mut) {
+                        mut = cur.clone_mutable();
+                    }
+                    mut->set_biome(lx, ly, lz, biome);
+                    changed += static_cast<std::size_t>(step * step * step);
+                }
+            }
+        }
+        if (mut) {
+            sections[sy8] = std::move(mut);
+            dirty = true;
+        }
+    }
+    return changed;
+}
+
 std::size_t ChunkData::approximate_memory_bytes() const noexcept {
     std::size_t total = sizeof(ChunkData);
     for (const auto& [sy, sec] : sections) { (void)sy; if (sec) total += sec->approximate_memory_bytes(); }

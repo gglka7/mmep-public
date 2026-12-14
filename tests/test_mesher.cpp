@@ -367,3 +367,62 @@ TEST_CASE("WorldMesher culls missing-model solid cubes and supports block visibi
     REQUIRE(m_filtered.ok());
     REQUIRE(m_filtered.value().stats.non_air_blocks == 1);
 }
+
+TEST_CASE("WorldMesher surface_only mode skips deep underground caves while preserving top terrain", "[mesher][surface]") {
+    using namespace mmep::assets;
+    using namespace mmep::world;
+    using namespace mmep::mesher;
+
+    AssetVfs empty_vfs;
+    ModelResolver models(empty_vfs);
+    TextureRegistry textures(empty_vfs);
+    BiomeColorRegistry biomes(empty_vfs);
+
+    TempMeshWorld tmp("surface_only");
+    BlockStateInterner b_int;
+    BiomeInterner bm_int;
+    ChunkData c;
+    c.pos = ChunkPos{0, 0};
+    c.data_version = 4189;
+    const auto stone = b_int.intern_simple("minecraft:stone");
+    const auto grass = b_int.intern_simple("minecraft:grass_block");
+
+    // Solid ground at Y=0..63 with a large underground cavern at Y=10..20 and grass surface at Y=64
+    for (int y = 0; y <= 63; ++y) {
+        for (int z = 0; z < 8; ++z) {
+            for (int x = 0; x < 8; ++x) {
+                if (y >= 10 && y <= 20 && x >= 1 && x <= 6 && z >= 1 && z <= 6) {
+                    continue; // deep underground cave
+                }
+                c.set_block(x, y, z, stone);
+            }
+        }
+    }
+    for (int z = 0; z < 8; ++z) {
+        for (int x = 0; x < 8; ++x) {
+            c.set_block(x, 64, z, grass);
+        }
+    }
+    write_single_chunk_world(tmp.dir, c, b_int, bm_int);
+
+    WorldSessionOptions ro;
+    ro.read_only = true;
+    auto ws = WorldSession::open(tmp.dir, "minecraft:overworld", ro);
+    REQUIRE(ws.ok());
+
+    MeshOptions full_opts;
+    full_opts.surface_only = false;
+    auto m_full = mesh_world_box(*ws.value(), models, textures, biomes, BlockPos{0, 0, 0}, BlockPos{7, 64, 7}, full_opts);
+    REQUIRE(m_full.ok());
+
+    MeshOptions surf_opts;
+    surf_opts.surface_only = true;
+    surf_opts.surface_margin_below = 4;
+    auto m_surf = mesh_world_box(*ws.value(), models, textures, biomes, BlockPos{0, 0, 0}, BlockPos{7, 64, 7}, surf_opts);
+    REQUIRE(m_surf.ok());
+
+    // Surface mode visits drastically fewer blocks and strips deep underground cave faces!
+    REQUIRE(m_surf.value().stats.blocks_visited < m_full.value().stats.blocks_visited / 5);
+    REQUIRE(m_surf.value().stats.faces_emitted > 64); // All 64 top grass faces + sides preserved
+    REQUIRE(m_surf.value().stats.faces_emitted < m_full.value().stats.faces_emitted);
+}

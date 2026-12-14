@@ -350,3 +350,72 @@ TEST_CASE("Crash-recovery autosave snapshot writes and restores dirty chunks wit
     REQUIRE(after_clear.ok());
     REQUIRE_FALSE(after_clear.value().has_value());
 }
+
+TEST_CASE("Multithreaded bulk Fill, predicate Replace, and Biome operations work across many chunks with Undo", "[world][parallel]") {
+    using namespace mmep::world;
+    TempWorldGuard tmp("parallel_bulk");
+
+    const auto region_dir = tmp.dir / "region";
+    std::filesystem::create_directories(region_dir);
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed_chunks;
+    std::vector<ChunkPos> existing;
+    for (int cz = 0; cz < 4; ++cz) {
+        for (int cx = 0; cx < 4; ++cx) {
+            seed_chunks[{cx, cz}] = make_test_chunk_payload(cx, cz, 4189, kChunkCompZlib, false);
+            existing.push_back(ChunkPos{cx, cz});
+        }
+    }
+    REQUIRE(write_region_chunks_atomic(region_dir / "r.0.0.mca", RegionPos{0, 0}, seed_chunks).ok());
+
+    auto ws_res = WorldSession::open(tmp.dir, "minecraft:overworld", WorldSessionOptions{});
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+
+    const auto stone = ws.block_interner().intern_simple("minecraft:stone");
+    const auto gold = ws.block_interner().intern_simple("minecraft:gold_block");
+    const auto jungle = ws.biome_interner().intern("minecraft:jungle");
+
+    // 1. Parallel Fill across all 16 chunks (64x32x64 = 131072 blocks)
+    std::size_t progress_calls = 0;
+    BulkEditOptions opts{};
+    opts.thread_count = 4;
+    opts.existing_chunks_filter = &existing;
+    opts.on_progress = [&](std::size_t, std::size_t, std::size_t) { ++progress_calls; };
+
+    auto fill_res = ws.fill_box_parallel(BlockPos{0, 48, 0}, BlockPos{63, 79, 63}, stone, opts);
+    REQUIRE(fill_res.ok());
+    REQUIRE(fill_res.value().chunks_touched == 16);
+    REQUIRE(fill_res.value().blocks_changed > 60000);
+    REQUIRE(progress_calls >= 1);
+    REQUIRE(ws.get_block(BlockPos{50, 70, 50}).value() == stone);
+
+    // 2. Parallel predicate Replace (stone -> gold_block)
+    auto rep_res = ws.replace_matching_box_parallel(
+        BlockPos{0, 64, 0},
+        BlockPos{63, 79, 63},
+        [stone](RuntimeStateId sid) { return sid == stone; },
+        gold,
+        opts);
+    REQUIRE(rep_res.ok());
+    REQUIRE(rep_res.value().chunks_touched == 16);
+    REQUIRE(ws.get_block(BlockPos{50, 70, 50}).value() == gold);
+    REQUIRE(ws.get_block(BlockPos{50, 50, 50}).value() == stone);
+
+    // 3. Parallel Clear to Air across full 16-chunk box
+    auto clr_res = ws.fill_box_parallel(BlockPos{0, 48, 0}, BlockPos{63, 79, 63}, kAirStateId, opts);
+    REQUIRE(clr_res.ok());
+    REQUIRE(clr_res.value().chunks_touched == 16);
+    REQUIRE(ws.get_block(BlockPos{50, 70, 50}).value() == kAirStateId);
+
+    // Undo restores gold_block and stone cleanly!
+    REQUIRE(ws.undo().ok());
+    REQUIRE(ws.get_block(BlockPos{50, 70, 50}).value() == gold);
+    REQUIRE(ws.get_block(BlockPos{50, 50, 50}).value() == stone);
+
+    // 4. Parallel Biome Fill
+    auto bio_res = ws.set_biome_box_parallel(BlockPos{0, 48, 0}, BlockPos{63, 79, 63}, jungle, opts);
+    REQUIRE(bio_res.ok());
+    REQUIRE(bio_res.value().chunks_touched == 16);
+    REQUIRE(ws.get_biome(BlockPos{50, 70, 50}).value() == jungle);
+}

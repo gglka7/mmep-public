@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "ui_viewport.hpp"
+#include "ui_icons.hpp"
 #include "ui_panels.hpp"
 
 #include <glm/glm.hpp>
@@ -38,26 +39,15 @@ bool draw_viewport_toggle_chip(const char* label, bool active, const UiColors& c
 }
 
 void draw_view_mode_segment(
+    UiIcon icon,
     const char* label,
     ViewportMode target,
     AppState& state,
     const UiColors& colors) {
     const bool active = (state.viewport_mode == target);
-    if (active) {
-        ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.99f, 1.0f, 1.0f));
-    } else {
-        ImGui::PushStyleColor(ImGuiCol_Button, colors.bg_subpanel);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.bg_control_hover);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.bg_control);
-        ImGui::PushStyleColor(ImGuiCol_Text, colors.text_primary);
-    }
-    if (ImGui::Button(label)) {
+    if (draw_icon_small_button(icon, label, colors, active)) {
         state.set_viewport_mode(target);
     }
-    ImGui::PopStyleColor(4);
 }
 
 void draw_orientation_triad(ImDrawList* dl, ImVec2 center, const mmep::render::Camera& cam) {
@@ -740,11 +730,11 @@ void handle_viewport_3d_editing(
     // Горячие клавиши радиуса кисти [ / ]
     if (!io.WantTextInput && !io.KeyCtrl && (viewport_focused || canvas_hovered)) {
         if (ImGui::IsKeyPressed(ImGuiKey_LeftBracket, true)) {
-            state.brush_radius = std::clamp(state.brush_radius - 1, 1, 32);
+            state.brush_radius = std::clamp(state.brush_radius - 1, 1, 64);
             state.camera_interaction_active = true;
         }
         if (ImGui::IsKeyPressed(ImGuiKey_RightBracket, true)) {
-            state.brush_radius = std::clamp(state.brush_radius + 1, 1, 32);
+            state.brush_radius = std::clamp(state.brush_radius + 1, 1, 64);
             state.camera_interaction_active = true;
         }
     }
@@ -816,6 +806,7 @@ void handle_viewport_3d_editing(
          state.editor_tool == EditorTool::BrushSmooth ||
          state.editor_tool == EditorTool::BrushBiome);
 
+    const bool erase_brush = io.KeyShift || state.brush_eraser_mode;
     mmep::world::BlockPos action_center = hit->block;
     if (state.editor_tool == EditorTool::SelectBox) {
         if (io.KeyAlt && io.KeyShift) {
@@ -836,19 +827,19 @@ void handle_viewport_3d_editing(
         ghost.center = hit->block;
         ghost.color = {0.35f, 0.80f, 0.96f, 0.95f};
     } else if (state.editor_tool == EditorTool::BrushCube) {
-        action_center = (state.mask_only_air && !io.KeyShift) ? hit->adjacent : hit->block;
+        action_center = (state.mask_only_air && !erase_brush) ? hit->adjacent : hit->block;
         ghost.kind = mmep::render::GhostPreviewKind::CubeBrush;
         ghost.center = action_center;
         ghost.radius = state.brush_radius;
-        ghost.color = io.KeyShift
+        ghost.color = erase_brush
             ? std::array<float, 4>{0.92f, 0.34f, 0.34f, 0.95f}
             : std::array<float, 4>{0.34f, 0.86f, 0.62f, 0.95f};
     } else if (state.editor_tool == EditorTool::BrushSphere) {
-        action_center = (state.mask_only_air && !io.KeyShift) ? hit->adjacent : hit->block;
+        action_center = (state.mask_only_air && !erase_brush) ? hit->adjacent : hit->block;
         ghost.kind = mmep::render::GhostPreviewKind::SphereBrush;
         ghost.center = action_center;
         ghost.radius = state.brush_radius;
-        ghost.color = io.KeyShift
+        ghost.color = erase_brush
             ? std::array<float, 4>{0.92f, 0.34f, 0.34f, 0.95f}
             : std::array<float, 4>{0.34f, 0.86f, 0.62f, 0.95f};
     } else if (state.editor_tool == EditorTool::BrushSmooth) {
@@ -906,7 +897,7 @@ void handle_viewport_3d_editing(
         } else if (is_brush_tool) {
             state.viewport_brush_dragging = true;
             state.begin_brush_stroke();
-            state.apply_active_brush_at(action_center, io.KeyShift);
+            state.apply_active_brush_at(action_center, erase_brush);
             state.last_brush_stamp_pos = action_center;
         }
     } else if (state.viewport_brush_dragging && is_brush_tool && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
@@ -919,7 +910,7 @@ void handle_viewport_3d_editing(
             far_enough = (dx * dx + dy * dy + dz * dz) >= (min_step * min_step);
         }
         if (far_enough) {
-            state.apply_active_brush_at(action_center, io.KeyShift);
+            state.apply_active_brush_at(action_center, erase_brush);
             state.last_brush_stamp_pos = action_center;
             state.camera_interaction_active = true;
         }
@@ -1481,14 +1472,14 @@ void draw_center_viewport(
             const bool streaming = state.is_streaming_3d_running();
             const bool non_stream_busy = state.is_job_running() && !streaming;
 
-            // Сегментированный переключатель вида в шапке вьюпорта (как Blender Shading/View bar)
-            draw_view_mode_segment("2D Карта", ViewportMode::Map2D, state, colors);
+            // Сегментированный переключатель вида в шапке вьюпорта с векторными иконками
+            draw_view_mode_segment(UiIcon::Map2D, "2D", ViewportMode::Map2D, state, colors);
             ImGui::SameLine(0.0f, 2.0f);
-            draw_view_mode_segment("3D", ViewportMode::Perspective3D, state, colors);
+            draw_view_mode_segment(UiIcon::Cube3D, "3D", ViewportMode::Perspective3D, state, colors);
             ImGui::SameLine(0.0f, 2.0f);
-            draw_view_mode_segment("Орто", ViewportMode::TopDownOrtho3D, state, colors);
+            draw_view_mode_segment(UiIcon::OrthoTop, "Орто", ViewportMode::TopDownOrtho3D, state, colors);
             ImGui::SameLine(0.0f, 2.0f);
-            draw_view_mode_segment("2.5D", ViewportMode::IsometricIndev, state, colors);
+            draw_view_mode_segment(UiIcon::Isometric, "2.5D", ViewportMode::IsometricIndev, state, colors);
 
             ImGui::SameLine(0.0f, 8.0f);
             ImGui::TextDisabled("|");
@@ -1551,15 +1542,15 @@ void draw_center_viewport(
                     state.map_2d_view.show_camera_marker = !state.map_2d_view.show_camera_marker;
                 }
             } else {
-                // 3D / Орто / 2.5D: управление спиральной прогрузкой от камеры и лимитами памяти
-                static constexpr int kRadiusOptions[] = {4, 6, 8, 10, 12, 16, 24, 32, 48};
+                // 3D / Орто / 2.5D: многопоточная прогрузка больших областей, режим поверхности и лимиты
+                static constexpr int kRadiusOptions[] = {8, 12, 16, 24, 32, 48, 64, 96, 128};
                 char rad_label[24];
-                std::snprintf(rad_label, sizeof(rad_label), "R: %d ч.", state.stream_radius_chunks);
-                ImGui::SetNextItemWidth(76.0f);
+                std::snprintf(rad_label, sizeof(rad_label), "R:%d", state.stream_radius_chunks);
+                ImGui::SetNextItemWidth(66.0f);
                 if (ImGui::BeginCombo("##StreamRadiusCombo", rad_label)) {
                     for (int r : kRadiusOptions) {
-                        char item[32];
-                        std::snprintf(item, sizeof(item), "Радиус %d чанков", r);
+                        char item[48];
+                        std::snprintf(item, sizeof(item), "Радиус %d ч. (%dx%d бл.)", r, r * 32, r * 32);
                         const bool sel = (state.stream_radius_chunks == r);
                         if (ImGui::Selectable(item, sel)) {
                             state.stream_radius_chunks = r;
@@ -1571,32 +1562,43 @@ void draw_center_viewport(
                     ImGui::EndCombo();
                 }
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Радиус спиральной 3D-прогрузки вокруг камеры/центра");
+                    ImGui::SetTooltip("Радиус многопоточной 3D-прогрузки вокруг камеры (до 128 чанков)");
                 }
 
                 ImGui::SameLine();
                 const bool can_stream = (state.session != nullptr && !non_stream_busy);
                 ImGui::BeginDisabled(!can_stream);
-                ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.97f, 0.98f, 1.0f, 1.0f));
-                if (ImGui::Button("Вокруг камеры")) {
+                if (draw_icon_small_button(UiIcon::Refresh, "Вокруг", colors, true)) {
                     state.start_viewport_mesh_around_camera(false);
                 }
-                ImGui::PopStyleColor(4);
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Постепенно прогрузить чанки спиралью от текущей позиции камеры");
+                    ImGui::SetTooltip("Многопоточно прогрузить чанки спиралью вокруг камеры");
                 }
 
                 ImGui::SameLine();
-                if (ImGui::Button("Выделение")) {
+                if (draw_icon_small_button(UiIcon::SelectBox, "Выдел.", colors)) {
                     state.start_viewport_mesh_job();
                 }
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Прогрузить существующие чанки внутри области выделения");
+                    ImGui::SetTooltip("Прогрузить всю выделенную область в 3D (большие области авто-оптимизируются)");
+                }
+
+                ImGui::SameLine();
+                if (draw_icon_small_button(UiIcon::World, "Весь мир", colors)) {
+                    state.start_viewport_mesh_whole_world_surface();
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Загрузить до 4096 чанков мира целиком в быстром режиме поверхности");
                 }
                 ImGui::EndDisabled();
+
+                ImGui::SameLine();
+                if (draw_viewport_toggle_chip("Поверхн.", state.stream_surface_only_override, colors)) {
+                    state.stream_surface_only_override = !state.stream_surface_only_override;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Режим больших областей: строит только поверхность и обрывы (в 5-10x быстрее и экономичнее VRAM)");
+                }
 
                 ImGui::SameLine();
                 if (draw_viewport_toggle_chip("Авто", state.stream_auto_follow_camera, colors)) {
@@ -1611,25 +1613,32 @@ void draw_center_viewport(
                     ImGui::OpenPopup("##StreamLimitsPopup");
                 }
                 if (ImGui::BeginPopup("##StreamLimitsPopup")) {
-                    ImGui::TextDisabled("Защита памяти 3D-прогрузки");
+                    ImGui::TextDisabled("Многопоточность и память 3D-прогрузки (%u пот.)",
+                                        state.resolved_worker_thread_count());
                     ImGui::Separator();
+                    ImGui::Checkbox("Режим «Только поверхность» (большие области)", &state.stream_surface_only_override);
                     ImGui::Checkbox("Авто-скрытие пещер (>64 чанков)", &state.stream_cull_caves_auto);
-                    if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Уменьшает расход RAM/VRAM в 4-6 раз на больших территориях");
-                    }
                     int max_vram = static_cast<int>(state.stream_max_gpu_mb);
-                    if (ImGui::SliderInt("Лимит VRAM геометрии (МиБ)", &max_vram, 128, 1024)) {
+                    if (ImGui::SliderInt("Лимит VRAM геометрии (МиБ)", &max_vram, 256, 6144)) {
                         state.stream_max_gpu_mb = static_cast<std::size_t>(max_vram);
+                        state.settings.max_gpu_vram_mb = max_vram;
                     }
                     const std::uint64_t safe_mb = state.safe_rss_budget_bytes / (1024ULL * 1024ULL);
                     if (safe_mb > 0) {
-                        ImGui::TextDisabled("Авто-потолок RAM процесса: %llu МиБ",
-                                            static_cast<unsigned long long>(safe_mb));
+                        ImGui::TextDisabled("Мягкий потолок RAM: %llu МиБ (%d%% ОЗУ)",
+                                            static_cast<unsigned long long>(safe_mb),
+                                            state.settings.ram_budget_percent);
+                    }
+                    if (ImGui::SmallButton("Все настройки производительности (Ctrl+,)...")) {
+                        state.preferences_tab = 2;
+                        state.show_preferences_modal = true;
+                        ImGui::CloseCurrentPopup();
                     }
                     ImGui::EndPopup();
                 }
 
-                if (streaming) {
+                const bool cancellable_job = streaming || state.is_bulk_edit_running();
+                if (cancellable_job) {
                     std::size_t p_done = 0;
                     std::size_t p_tot = 0;
                     {
@@ -1919,9 +1928,17 @@ void draw_center_viewport(
                         ImGui::ColorConvertFloat4ToU32(colors.bg_canvas));
                 }
 
+                // 2a. Вертикальная T-панель инструментов слева во вьюпорте (в стиле Blender!)
+                const bool show_tpanel = (canvas_size.x > 260.0f && canvas_size.y > 260.0f);
+                const ImVec2 tpanel_min(canvas_pos.x + 10.0f, canvas_pos.y + 10.0f);
+                const ImVec2 tpanel_max(canvas_pos.x + 54.0f, canvas_pos.y + 286.0f);
+                const bool over_tpanel = show_tpanel &&
+                    io.MousePos.x >= tpanel_min.x && io.MousePos.x <= tpanel_max.x &&
+                    io.MousePos.y >= tpanel_min.y && io.MousePos.y <= tpanel_max.y;
+
                 handle_viewport_camera_input(
                     state,
-                    canvas_hovered,
+                    canvas_hovered && !over_tpanel,
                     viewport_focused,
                     canvas_size.y,
                     dt_seconds);
@@ -1931,8 +1948,69 @@ void draw_center_viewport(
                     colors,
                     canvas_pos,
                     canvas_size,
-                    canvas_hovered,
+                    canvas_hovered && !over_tpanel,
                     viewport_focused);
+
+                if (show_tpanel) {
+                    ImGui::SetCursorScreenPos(tpanel_min);
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.11f, 0.11f, 0.12f, 0.88f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(5.0f, 5.0f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 4.0f));
+                    if (ImGui::BeginChild(
+                            "##ViewportTPanelTools",
+                            ImVec2(44.0f, 0.0f),
+                            ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                        constexpr float kToolBtnSz = 32.0f;
+                        if (draw_icon_tool_button(
+                                UiIcon::SelectBox, "t_sel",
+                                "Выделение (Box)\nТяните ЛКМ за грань рамки, чтобы расширить/сузить область",
+                                kToolBtnSz, state.editor_tool == EditorTool::SelectBox, colors)) {
+                            state.editor_tool = EditorTool::SelectBox;
+                        }
+                        if (draw_icon_tool_button(
+                                UiIcon::Eyedropper, "t_eye",
+                                "Пипетка (I)\nВзять блок, свойства и биом под курсором",
+                                kToolBtnSz, state.editor_tool == EditorTool::Eyedropper, colors)) {
+                            state.editor_tool = EditorTool::Eyedropper;
+                        }
+                        if (draw_icon_tool_button(
+                                UiIcon::BrushCube, "t_cube",
+                                "Кисть: Куб\nЛКМ — рисовать | [ / ] — радиус",
+                                kToolBtnSz, state.editor_tool == EditorTool::BrushCube, colors)) {
+                            state.editor_tool = EditorTool::BrushCube;
+                        }
+                        if (draw_icon_tool_button(
+                                UiIcon::BrushSphere, "t_sph",
+                                "Кисть: Сфера\nЛКМ — рисовать | [ / ] — радиус",
+                                kToolBtnSz, state.editor_tool == EditorTool::BrushSphere, colors)) {
+                            state.editor_tool = EditorTool::BrushSphere;
+                        }
+                        if (draw_icon_tool_button(
+                                UiIcon::BrushSmooth, "t_sm",
+                                "Сглаживание рельефа\nЛКМ — мягко выровнять ландшафт",
+                                kToolBtnSz, state.editor_tool == EditorTool::BrushSmooth, colors)) {
+                            state.editor_tool = EditorTool::BrushSmooth;
+                        }
+                        if (draw_icon_tool_button(
+                                UiIcon::BrushBiome, "t_bio",
+                                "Кисть: Биом\nЛКМ — перекрасить биом",
+                                kToolBtnSz, state.editor_tool == EditorTool::BrushBiome, colors)) {
+                            state.editor_tool = EditorTool::BrushBiome;
+                        }
+                        ImGui::Separator();
+                        if (draw_icon_tool_button(
+                                UiIcon::Eraser, "t_era",
+                                "Режим Ластика для кисти\nВкл = кисть стирает блоки в воздух без зажатия Shift",
+                                kToolBtnSz, state.brush_eraser_mode, colors,
+                                ImGui::ColorConvertFloat4ToU32(colors.status_err))) {
+                            state.brush_eraser_mode = !state.brush_eraser_mode;
+                        }
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar(2);
+                    ImGui::PopStyleColor();
+                }
 
                 // Вращающийся 3D-триэдр мировых осей X / Y / Z
                 if (canvas_size.x > 120.0f && canvas_size.y > 120.0f) {
@@ -1942,12 +2020,12 @@ void draw_center_viewport(
                         state.camera);
                 }
 
-                // 3. Компактный клик-сквозной HUD телеметрии (верхний левый угол 3D-полотна)
+                // 3. Компактный клик-сквозной HUD телеметрии (справа от T-панели)
                 const auto scene_stats = renderer.scene_stats();
                 const bool is_ortho = state.camera.is_ortho();
                 const glm::dvec3 ref_pt = is_ortho ? state.camera.iso_target() : state.camera.position();
 
-                ImGui::SetCursorScreenPos(ImVec2(canvas_pos.x + 10.0f, canvas_pos.y + 10.0f));
+                ImGui::SetCursorScreenPos(ImVec2(canvas_pos.x + (show_tpanel ? 62.0f : 10.0f), canvas_pos.y + 10.0f));
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.09f, 0.10f, 0.12f, 0.80f));
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
                 if (ImGui::BeginChild(
