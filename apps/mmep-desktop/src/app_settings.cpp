@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#include "app_settings.hpp"
+
+#include "mmep/io/path_utf8.hpp"
+
+#include <SDL3/SDL.h>
+#include <nlohmann/json.hpp>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <set>
+
+namespace mmep::desktop {
+namespace {
+
+std::string read_env_str(const char* name) {
+#ifdef _MSC_VER
+    char* buf = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
+        std::string val(buf);
+        std::free(buf);
+        return val;
+    }
+    return {};
+#else
+    const char* v = std::getenv(name);
+    return (v != nullptr) ? std::string(v) : std::string{};
+#endif
+}
+
+} // namespace
+
+std::filesystem::path resolve_settings_file_path() {
+    if (const std::string custom = read_env_str("MMEP_SETTINGS_FILE"); !custom.empty()) {
+        return mmep::io::path_from_utf8(custom);
+    }
+    if (const char* base = SDL_GetBasePath(); base != nullptr && base[0] != '\0') {
+        std::error_code ec;
+        const std::filesystem::path exe_dir = mmep::io::path_from_utf8(base);
+        if (std::filesystem::exists(exe_dir / "portable.mode", ec)) {
+            return exe_dir / "settings.json";
+        }
+    }
+#ifdef _WIN32
+    if (const std::string appdata = read_env_str("APPDATA"); !appdata.empty()) {
+        return mmep::io::path_from_utf8(appdata) / "mmep" / "settings.json";
+    }
+#else
+    if (const std::string xdg = read_env_str("XDG_CONFIG_HOME"); !xdg.empty()) {
+        return mmep::io::path_from_utf8(xdg) / "mmep" / "settings.json";
+    }
+    if (const std::string home = read_env_str("HOME"); !home.empty()) {
+        return mmep::io::path_from_utf8(home) / ".config" / "mmep" / "settings.json";
+    }
+#endif
+    return std::filesystem::temp_directory_path() / "mmep-settings.json";
+}
+
+UserSettings load_user_settings() {
+    UserSettings s{};
+    const auto path = resolve_settings_file_path();
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return s;
+    }
+
+    try {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            return s;
+        }
+        nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
+        if (!j.is_object()) {
+            return s;
+        }
+
+        if (j.contains("theme") && j["theme"].is_number_integer()) {
+            s.theme = static_cast<ThemePreset>(std::clamp(j["theme"].get<int>(), 0, 2));
+        }
+        if (j.contains("accent") && j["accent"].is_number_integer()) {
+            s.accent = static_cast<AccentPreset>(std::clamp(j["accent"].get<int>(), 0, 2));
+        }
+        if (j.contains("ui_rounding") && j["ui_rounding"].is_number()) {
+            s.ui_rounding = std::clamp(j["ui_rounding"].get<float>(), 0.0f, 8.0f);
+        }
+
+        if (j.contains("default_camera_speed") && j["default_camera_speed"].is_number()) {
+            s.default_camera_speed = std::clamp(j["default_camera_speed"].get<float>(), 1.0f, 2000.0f);
+        }
+        if (j.contains("mouse_sensitivity") && j["mouse_sensitivity"].is_number()) {
+            s.mouse_sensitivity = std::clamp(j["mouse_sensitivity"].get<float>(), 0.05f, 1.0f);
+        }
+        if (j.contains("invert_mouse_y") && j["invert_mouse_y"].is_boolean()) {
+            s.invert_mouse_y = j["invert_mouse_y"].get<bool>();
+        }
+        if (j.contains("swap_qe_vertical") && j["swap_qe_vertical"].is_boolean()) {
+            s.swap_qe_vertical = j["swap_qe_vertical"].get<bool>();
+        }
+        if (j.contains("walk_speed") && j["walk_speed"].is_number()) {
+            s.walk_speed = std::clamp(j["walk_speed"].get<float>(), 2.0f, 20.0f);
+        }
+
+        if (j.contains("default_stream_radius") && j["default_stream_radius"].is_number_integer()) {
+            s.default_stream_radius = std::clamp(j["default_stream_radius"].get<int>(), 2, 48);
+        }
+        if (j.contains("max_gpu_vram_mb") && j["max_gpu_vram_mb"].is_number_integer()) {
+            s.max_gpu_vram_mb = std::clamp(j["max_gpu_vram_mb"].get<int>(), 128, 2048);
+        }
+        if (j.contains("world_cache_mb") && j["world_cache_mb"].is_number_integer()) {
+            s.world_cache_mb = std::clamp(j["world_cache_mb"].get<int>(), 128, 2048);
+        }
+        if (j.contains("auto_cull_caves") && j["auto_cull_caves"].is_boolean()) {
+            s.auto_cull_caves = j["auto_cull_caves"].get<bool>();
+        }
+        if (j.contains("colorize_without_client_jar") && j["colorize_without_client_jar"].is_boolean()) {
+            s.colorize_without_client_jar = j["colorize_without_client_jar"].get<bool>();
+        }
+
+        if (j.contains("autosave_enabled") && j["autosave_enabled"].is_boolean()) {
+            s.autosave_enabled = j["autosave_enabled"].get<bool>();
+        }
+        if (j.contains("autosave_interval_min") && j["autosave_interval_min"].is_number_integer()) {
+            s.autosave_interval_min = std::clamp(j["autosave_interval_min"].get<int>(), 1, 60);
+        }
+        if (j.contains("autosave_max_versions") && j["autosave_max_versions"].is_number_integer()) {
+            s.autosave_max_versions = std::clamp(j["autosave_max_versions"].get<int>(), 1, 20);
+        }
+        if (j.contains("autosave_write_directly") && j["autosave_write_directly"].is_boolean()) {
+            s.autosave_write_directly = j["autosave_write_directly"].get<bool>();
+        }
+        if (j.contains("autosave_custom_dir") && j["autosave_custom_dir"].is_string()) {
+            s.autosave_custom_dir = j["autosave_custom_dir"].get<std::string>();
+        }
+        if (j.contains("default_vanilla_client_jar") && j["default_vanilla_client_jar"].is_string()) {
+            s.default_vanilla_client_jar = j["default_vanilla_client_jar"].get<std::string>();
+        }
+
+        if (j.contains("recent_worlds") && j["recent_worlds"].is_array()) {
+            for (const auto& item : j["recent_worlds"]) {
+                if (!item.is_object() || !item.contains("path") || !item["path"].is_string()) {
+                    continue;
+                }
+                RecentWorldEntry e{};
+                e.path = item["path"].get<std::string>();
+                e.name = item.value("name", std::string{});
+                e.last_opened_unix = item.value("last_opened_unix", std::int64_t{0});
+                if (!e.path.empty()) {
+                    s.recent_worlds.push_back(std::move(e));
+                }
+                if (s.recent_worlds.size() >= 12) {
+                    break;
+                }
+            }
+        }
+    } catch (...) {
+        spdlog::warn("Failed reading settings file {}, using defaults", mmep::io::path_to_utf8(path));
+    }
+
+    return s;
+}
+
+bool save_user_settings(const UserSettings& s) {
+    const auto path = resolve_settings_file_path();
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+
+    nlohmann::json j = nlohmann::json::object();
+    j["format_version"] = 1;
+    j["theme"] = static_cast<int>(s.theme);
+    j["accent"] = static_cast<int>(s.accent);
+    j["ui_rounding"] = s.ui_rounding;
+
+    j["default_camera_speed"] = s.default_camera_speed;
+    j["mouse_sensitivity"] = s.mouse_sensitivity;
+    j["invert_mouse_y"] = s.invert_mouse_y;
+    j["swap_qe_vertical"] = s.swap_qe_vertical;
+    j["walk_speed"] = s.walk_speed;
+
+    j["default_stream_radius"] = s.default_stream_radius;
+    j["max_gpu_vram_mb"] = s.max_gpu_vram_mb;
+    j["world_cache_mb"] = s.world_cache_mb;
+    j["auto_cull_caves"] = s.auto_cull_caves;
+    j["colorize_without_client_jar"] = s.colorize_without_client_jar;
+
+    j["autosave_enabled"] = s.autosave_enabled;
+    j["autosave_interval_min"] = s.autosave_interval_min;
+    j["autosave_max_versions"] = s.autosave_max_versions;
+    j["autosave_write_directly"] = s.autosave_write_directly;
+    j["autosave_custom_dir"] = s.autosave_custom_dir;
+    j["default_vanilla_client_jar"] = s.default_vanilla_client_jar;
+
+    nlohmann::json recents = nlohmann::json::array();
+    for (const auto& r : s.recent_worlds) {
+        recents.push_back({
+            {"name", r.name},
+            {"path", r.path},
+            {"last_opened_unix", r.last_opened_unix},
+        });
+    }
+    j["recent_worlds"] = std::move(recents);
+
+    std::filesystem::path tmp = path;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return false;
+        }
+        const std::string dumped = j.dump(2);
+        out.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
+        out.flush();
+        if (!out) {
+            out.close();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
+void record_recent_world(UserSettings& settings, const std::filesystem::path& world_dir) {
+    std::error_code ec;
+    const auto norm = std::filesystem::weakly_canonical(world_dir, ec);
+    const std::string utf8 = mmep::io::path_to_utf8(ec ? world_dir : norm);
+    if (utf8.empty()) {
+        return;
+    }
+    std::string name = mmep::io::path_to_utf8(world_dir.filename());
+    if (name.empty()) {
+        name = utf8;
+    }
+    const std::int64_t now_unix = static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+
+    settings.recent_worlds.erase(
+        std::remove_if(
+            settings.recent_worlds.begin(),
+            settings.recent_worlds.end(),
+            [&](const RecentWorldEntry& e) { return e.path == utf8; }),
+        settings.recent_worlds.end());
+
+    settings.recent_worlds.insert(
+        settings.recent_worlds.begin(),
+        RecentWorldEntry{std::move(name), utf8, now_unix});
+    if (settings.recent_worlds.size() > 12) {
+        settings.recent_worlds.resize(12);
+    }
+    (void)save_user_settings(settings);
+}
+
+std::vector<std::filesystem::path> discover_local_client_jars() {
+    std::vector<std::filesystem::path> roots;
+#ifdef _WIN32
+    if (const std::string appdata = read_env_str("APPDATA"); !appdata.empty()) {
+        const auto ad = mmep::io::path_from_utf8(appdata);
+        roots.push_back(ad / ".minecraft" / "versions");
+        roots.push_back(ad / "PrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+    }
+#else
+    if (const std::string home = read_env_str("HOME"); !home.empty()) {
+        const auto h = mmep::io::path_from_utf8(home);
+        roots.push_back(h / ".minecraft" / "versions");
+        roots.push_back(h / ".local" / "share" / "PrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(h / ".var" / "app" / "org.prismlauncher.PrismLauncher" / "data" / "PrismLauncher" /
+                        "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(h / ".local" / "share" / "multimc" / "libraries" / "com" / "mojang" / "minecraft");
+    }
+#endif
+
+    std::set<std::filesystem::path> unique;
+    std::vector<std::filesystem::path> found;
+    std::error_code ec;
+
+    for (const auto& root : roots) {
+        if (!std::filesystem::is_directory(root, ec) || ec) {
+            continue;
+        }
+        for (const auto& sub : std::filesystem::directory_iterator(root, ec)) {
+            if (ec) {
+                break;
+            }
+            if (!sub.is_directory(ec) || ec) {
+                continue;
+            }
+            for (const auto& f : std::filesystem::directory_iterator(sub.path(), ec)) {
+                if (ec) {
+                    break;
+                }
+                if (!f.is_regular_file(ec) || ec) {
+                    continue;
+                }
+                const auto fname = mmep::io::path_to_utf8(f.path().filename());
+                if (!fname.ends_with(".jar")) {
+                    continue;
+                }
+                const auto fsize = f.file_size(ec);
+                // Настоящий client.jar всегда >= 10 МиБ (отсекаем мелкие вспомогательные jar)
+                if (!ec && fsize >= 10ULL * 1024ULL * 1024ULL) {
+                    const auto norm = std::filesystem::weakly_canonical(f.path(), ec);
+                    const auto& p = ec ? f.path() : norm;
+                    if (unique.insert(p).second) {
+                        found.push_back(p);
+                    }
+                }
+            }
+        }
+    }
+
+    std::sort(found.begin(), found.end(), std::greater<>());
+    return found;
+}
+
+} // namespace mmep::desktop

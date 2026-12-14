@@ -3,29 +3,39 @@
 
 #pragma once
 
-#include <imgui.h>
-
+#include <string>
 #include <string_view>
+
+#include <imgui.h>
 
 namespace mmep::desktop {
 
-enum class AccentPreset {
-    AmberCopper = 0, // #D9822B - теплый инженерный акцент
-    EmeraldTeal = 1, // #2AB59A - холодный технический акцент
-    SteelBlue   = 2, // #4E8CC7 - сдержанный CAD-акцент
+enum class ThemePreset {
+    BlenderDark  = 0, // Нейтральный тёмно-серый Blender 4.x (по умолчанию)
+    DarkSlate    = 1, // Глубокий графитово-сланцевый
+    WarmCharcoal = 2, // Тёплый угольный
 };
 
+enum class AccentPreset {
+    BlenderBlue = 0, // #4772B3 — спокойный фирменный синий Blender
+    AmberCopper = 1, // #D48535 — тёплый инженерный янтарь
+    EmeraldTeal = 2, // #2FA68E — сдержанный изумруд
+};
+
+[[nodiscard]] std::string_view theme_preset_name(ThemePreset theme) noexcept;
 [[nodiscard]] std::string_view accent_preset_name(AccentPreset preset) noexcept;
 
 struct UiColors {
-    ImVec4 bg_canvas;
-    ImVec4 bg_panel;
-    ImVec4 bg_panel_alt;
-    ImVec4 bg_control;
-    ImVec4 bg_control_hover;
-    ImVec4 bg_header;
-    ImVec4 border;
-    ImVec4 border_strong;
+    ImVec4 bg_chrome;        // Верхняя полоса, меню, неактивные вкладки
+    ImVec4 bg_canvas;        // Фон 3D/2D полотна и нижней строки состояния
+    ImVec4 bg_panel;         // Основной фон редакторов / доков
+    ImVec4 bg_panel_alt;     // Утопленные списки и подразделы
+    ImVec4 bg_subpanel;      // Выделенные блоки свойств (Blender sub-panel)
+    ImVec4 bg_control;       // Кнопки, поля ввода, слайдеры
+    ImVec4 bg_control_hover; // Наведение
+    ImVec4 bg_header;        // Заголовки секций и активная шапка
+    ImVec4 border;           // Мягкий разделитель панелей
+    ImVec4 border_strong;    // Контрастный разделитель
     ImVec4 text_primary;
     ImVec4 text_muted;
     ImVec4 accent;
@@ -40,19 +50,22 @@ struct UiColors {
 struct UiFonts {
     ImFont* regular = nullptr;
     ImFont* mono = nullptr;
+    ImFont* heading = nullptr;
 };
 
-// Возвращает активную палитру цветов для выбранного акцента.
-[[nodiscard]] UiColors make_ui_colors(AccentPreset preset) noexcept;
+[[nodiscard]] UiColors make_ui_colors(ThemePreset theme, AccentPreset preset) noexcept;
 
-// Инициализирует нативную десктопную геометрию (плотные отступы, 1px границы, 2px скругления)
-// и масштабирует размеры под HiDPI (вызывать один раз при создании ImGui-контекста).
-void init_desktop_style(float ui_scale, AccentPreset preset);
+void init_desktop_style(
+    float ui_scale,
+    ThemePreset theme,
+    AccentPreset preset,
+    float rounding = 4.0f);
 
-// Применяет только цветовую палитру (безопасно вызывать в рантайме при смене акцента).
-void apply_desktop_colors(AccentPreset preset);
+void apply_desktop_theme(
+    ThemePreset theme,
+    AccentPreset preset,
+    float rounding = 4.0f);
 
-// Загружает системные шрифты с поддержкой кириллицы (основной UI и моноширинный для цифр/координат).
 [[nodiscard]] UiFonts load_desktop_fonts(ImGuiIO& io, float base_size_px);
 
 } // namespace mmep::desktop

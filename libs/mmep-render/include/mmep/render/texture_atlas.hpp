@@ -160,7 +160,9 @@ private:
     std::vector<Shelf> shelves_;
     std::vector<std::uint8_t> rgba_;
     std::vector<std::uint8_t> fallback_checker_;
+    std::vector<std::uint8_t> solid_fallback_tile_;
     AtlasUvRect fallback_uv_{};
+    AtlasUvRect solid_fallback_uv_{};
     std::unordered_map<std::string, AtlasUvRect> uv_by_id_;
 
     int dirty_y_min_ = 0;

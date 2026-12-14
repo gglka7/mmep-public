@@ -27,6 +27,7 @@ struct BlockState {
     bool compact_string_form = false;
 
     [[nodiscard]] std::string canonical_key() const;
+    [[nodiscard]] std::string display_key() const;
     [[nodiscard]] bool is_air() const noexcept;
 };
 
