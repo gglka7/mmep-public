@@ -7,7 +7,7 @@
 
 namespace mmep::world {
 
-std::string BlockState::canonical_key() const {
+std::string BlockState::display_key() const {
     std::string key = id;
     if (!properties.empty()) {
         key.push_back('[');
@@ -21,6 +21,11 @@ std::string BlockState::canonical_key() const {
         }
         key.push_back(']');
     }
+    return key;
+}
+
+std::string BlockState::canonical_key() const {
+    std::string key = display_key();
     if (compact_string_form) key.append("#c");
     return key;
 }

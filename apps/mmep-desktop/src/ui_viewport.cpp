@@ -22,23 +22,42 @@ namespace {
 
 bool draw_viewport_toggle_chip(const char* label, bool active, const UiColors& colors) {
     if (active) {
-        ImGui::PushStyleColor(ImGuiCol_Button, colors.accent_subtle);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_subtle);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent);
-        ImGui::PushStyleColor(ImGuiCol_Border, colors.accent);
-        ImGui::PushStyleColor(ImGuiCol_Text, colors.text_primary);
+        ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.97f, 0.98f, 1.0f, 1.0f));
     } else {
         ImGui::PushStyleColor(ImGuiCol_Button, colors.bg_control);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.bg_control_hover);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.bg_header);
-        ImGui::PushStyleColor(ImGuiCol_Border, colors.border);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.bg_subpanel);
         ImGui::PushStyleColor(ImGuiCol_Text, colors.text_muted);
     }
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
     const bool clicked = ImGui::Button(label);
-    ImGui::PopStyleVar();
-    ImGui::PopStyleColor(5);
+    ImGui::PopStyleColor(4);
     return clicked;
+}
+
+void draw_view_mode_segment(
+    const char* label,
+    ViewportMode target,
+    AppState& state,
+    const UiColors& colors) {
+    const bool active = (state.viewport_mode == target);
+    if (active) {
+        ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.99f, 1.0f, 1.0f));
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_Button, colors.bg_subpanel);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.bg_control_hover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.bg_control);
+        ImGui::PushStyleColor(ImGuiCol_Text, colors.text_primary);
+    }
+    if (ImGui::Button(label)) {
+        state.set_viewport_mode(target);
+    }
+    ImGui::PopStyleColor(4);
 }
 
 void draw_orientation_triad(ImDrawList* dl, ImVec2 center, const mmep::render::Camera& cam) {
@@ -178,12 +197,13 @@ bool is_fluid_world_block(mmep::world::WorldSession& session, std::int32_t x, st
 constexpr double kWalkEyeHeight = 1.62;
 constexpr double kWalkRadius = 0.28;
 constexpr double kWalkHeight = 1.80;
+constexpr double kWalkSkin = 0.0005;
 
 bool aabb_collides_world(mmep::world::WorldSession& session, const glm::dvec3& feet) {
     const auto x0 = static_cast<std::int32_t>(std::floor(feet.x - kWalkRadius));
     const auto x1 = static_cast<std::int32_t>(std::floor(feet.x + kWalkRadius));
-    const auto y0 = static_cast<std::int32_t>(std::floor(feet.y + 0.01));
-    const auto y1 = static_cast<std::int32_t>(std::floor(feet.y + kWalkHeight - 0.01));
+    const auto y0 = static_cast<std::int32_t>(std::floor(feet.y + kWalkSkin));
+    const auto y1 = static_cast<std::int32_t>(std::floor(feet.y + kWalkHeight - kWalkSkin));
     const auto z0 = static_cast<std::int32_t>(std::floor(feet.z - kWalkRadius));
     const auto z1 = static_cast<std::int32_t>(std::floor(feet.z + kWalkRadius));
 
@@ -197,6 +217,10 @@ bool aabb_collides_world(mmep::world::WorldSession& session, const glm::dvec3& f
         }
     }
     return false;
+}
+
+bool has_ground_support(mmep::world::WorldSession& session, const glm::dvec3& feet) {
+    return aabb_collides_world(session, glm::dvec3(feet.x, feet.y - 0.02, feet.z));
 }
 
 void step_camera_walk_physics(
@@ -214,10 +238,12 @@ void step_camera_walk_physics(
     auto& session = *state.session;
 
     const double total_dt = std::clamp(static_cast<double>(dt_seconds), 0.001, 0.05);
-    const int substeps = (total_dt > 0.02) ? 2 : 1;
+    const int substeps = (total_dt > 0.018) ? 2 : 1;
     const double dt = total_dt / static_cast<double>(substeps);
 
-    glm::dvec3 feet = state.camera.position() - glm::dvec3(0.0, kWalkEyeHeight, 0.0);
+    // Восстанавливаем точную физическую позицию стоп без визуального смещения плавного подъёма
+    glm::dvec3 feet = state.camera.position() -
+                      glm::dvec3(0.0, kWalkEyeHeight + state.camera_smooth_step_y, 0.0);
 
     // Если игрок включил физику внутри твёрдого блока — мягко поднимаем его до 4 блоков вверх
     if (aabb_collides_world(session, feet)) {
@@ -238,13 +264,22 @@ void step_camera_walk_physics(
         wish /= wish_len;
     }
 
-    const double walk_speed = slow ? 2.4 : (sprint ? 10.5 : 5.6);
+    const double base_walk = std::clamp(static_cast<double>(state.settings.walk_speed), 2.0, 20.0);
+    const double walk_speed = slow ? (base_walk * 0.42) : (sprint ? (base_walk * 1.85) : base_walk);
 
     for (int step = 0; step < substeps; ++step) {
         const auto bx = static_cast<std::int32_t>(std::floor(feet.x));
         const auto by_feet = static_cast<std::int32_t>(std::floor(feet.y + 0.25));
         const auto bz = static_cast<std::int32_t>(std::floor(feet.z));
         const bool in_fluid = is_fluid_world_block(session, bx, by_feet, bz);
+
+        // Проверяем реальную опору под ногами (устраняет 1-кадровое дребезжание Y!)
+        if (!in_fluid && state.camera_velocity.y <= 0.0) {
+            state.camera_on_ground = has_ground_support(session, feet);
+            if (state.camera_on_ground) {
+                state.camera_velocity.y = 0.0;
+            }
+        }
 
         const double target_vx = wish.x * (in_fluid ? walk_speed * 0.65 : walk_speed);
         const double target_vz = wish.z * (in_fluid ? walk_speed * 0.65 : walk_speed);
@@ -262,25 +297,27 @@ void step_camera_walk_physics(
                 target_vy = -4.5;
             }
             state.camera_velocity.y += (target_vy - state.camera_velocity.y) * (1.0 - std::exp(-8.0 * dt));
-        } else {
-            if (jump_or_up && state.camera_on_ground) {
-                state.camera_velocity.y = 8.8;
-                state.camera_on_ground = false;
-            }
-            state.camera_velocity.y = std::max(-48.0, state.camera_velocity.y - 26.0 * dt);
+        } else if (jump_or_up && state.camera_on_ground) {
+            state.camera_velocity.y = 8.6;
+            state.camera_on_ground = false;
+        } else if (!state.camera_on_ground) {
+            state.camera_velocity.y = std::max(-48.0, state.camera_velocity.y - 25.0 * dt);
         }
 
-        // Ось X (с авто-подъёмом на 1 блок по ступенькам/склонам)
+        // Ось X (с плавным авто-подъёмом на 1 блок)
         if (std::fabs(state.camera_velocity.x) > 1e-5) {
             const glm::dvec3 try_x(feet.x + state.camera_velocity.x * dt, feet.y, feet.z);
             if (!aabb_collides_world(session, try_x)) {
                 feet.x = try_x.x;
             } else if (state.camera_on_ground || in_fluid) {
-                const glm::dvec3 step_up(try_x.x, std::floor(feet.y) + 1.02, feet.z);
-                const glm::dvec3 head_clear(feet.x, std::floor(feet.y) + 1.02, feet.z);
+                const double lifted_y = std::floor(feet.y + kWalkSkin) + 1.0;
+                const glm::dvec3 step_up(try_x.x, lifted_y, feet.z);
+                const glm::dvec3 head_clear(feet.x, lifted_y, feet.z);
                 if (!aabb_collides_world(session, head_clear) && !aabb_collides_world(session, step_up)) {
+                    const double dy = lifted_y - feet.y;
                     feet.x = step_up.x;
-                    feet.y = std::floor(feet.y) + 1.0;
+                    feet.y = lifted_y;
+                    state.camera_smooth_step_y = std::clamp(state.camera_smooth_step_y - dy, -1.2, 0.5);
                 } else {
                     state.camera_velocity.x = 0.0;
                 }
@@ -289,17 +326,20 @@ void step_camera_walk_physics(
             }
         }
 
-        // Ось Z (с авто-подъёмом на 1 блок)
+        // Ось Z (с плавным авто-подъёмом на 1 блок)
         if (std::fabs(state.camera_velocity.z) > 1e-5) {
             const glm::dvec3 try_z(feet.x, feet.y, feet.z + state.camera_velocity.z * dt);
             if (!aabb_collides_world(session, try_z)) {
                 feet.z = try_z.z;
             } else if (state.camera_on_ground || in_fluid) {
-                const glm::dvec3 step_up(feet.x, std::floor(feet.y) + 1.02, try_z.z);
-                const glm::dvec3 head_clear(feet.x, std::floor(feet.y) + 1.02, feet.z);
+                const double lifted_y = std::floor(feet.y + kWalkSkin) + 1.0;
+                const glm::dvec3 step_up(feet.x, lifted_y, try_z.z);
+                const glm::dvec3 head_clear(feet.x, lifted_y, feet.z);
                 if (!aabb_collides_world(session, head_clear) && !aabb_collides_world(session, step_up)) {
+                    const double dy = lifted_y - feet.y;
                     feet.z = step_up.z;
-                    feet.y = std::floor(feet.y) + 1.0;
+                    feet.y = lifted_y;
+                    state.camera_smooth_step_y = std::clamp(state.camera_smooth_step_y - dy, -1.2, 0.5);
                 } else {
                     state.camera_velocity.z = 0.0;
                 }
@@ -308,35 +348,45 @@ void step_camera_walk_physics(
             }
         }
 
-        // Ось Y (гравитация, приземление и потолок)
-        const double next_y = feet.y + state.camera_velocity.y * dt;
-        const glm::dvec3 try_y(feet.x, next_y, feet.z);
-        if (!aabb_collides_world(session, try_y)) {
-            feet.y = next_y;
-            state.camera_on_ground = false;
-            // Защита от падения в бесконечную пустоту под миром
-            const double floor_guard = static_cast<double>(state.world_bounds_min_y) - 24.0;
-            if (feet.y < floor_guard) {
-                feet.y = floor_guard;
+        // Ось Y (гравитация, чистое приземление без отскока и потолок)
+        if (std::fabs(state.camera_velocity.y) > 1e-6) {
+            const double next_y = feet.y + state.camera_velocity.y * dt;
+            const glm::dvec3 try_y(feet.x, next_y, feet.z);
+            if (!aabb_collides_world(session, try_y)) {
+                feet.y = next_y;
+                state.camera_on_ground = false;
+                const double floor_guard = static_cast<double>(state.world_bounds_min_y) - 24.0;
+                if (feet.y < floor_guard) {
+                    feet.y = floor_guard;
+                    state.camera_velocity.y = 0.0;
+                    state.camera_on_ground = true;
+                }
+            } else if (state.camera_velocity.y < 0.0) {
+                feet.y = std::floor(next_y + kWalkSkin) + 1.0;
                 state.camera_velocity.y = 0.0;
                 state.camera_on_ground = true;
+            } else {
+                state.camera_velocity.y = 0.0;
             }
-        } else if (state.camera_velocity.y < 0.0) {
-            feet.y = std::floor(next_y + 0.01) + 1.0;
-            state.camera_velocity.y = 0.0;
-            state.camera_on_ground = true;
-        } else {
-            state.camera_velocity.y = 0.0;
+        } else if (!in_fluid && !has_ground_support(session, feet)) {
+            state.camera_on_ground = false;
         }
     }
 
-    state.camera.set_position(feet + glm::dvec3(0.0, kWalkEyeHeight, 0.0));
+    // Плавное сглаживание высоты глаз после авто-подъёма на ступеньку (~80 мс)
+    state.camera_smooth_step_y *= std::exp(-18.0 * total_dt);
+    if (std::fabs(state.camera_smooth_step_y) < 1e-4) {
+        state.camera_smooth_step_y = 0.0;
+    }
+
+    state.camera.set_position(feet + glm::dvec3(0.0, kWalkEyeHeight + state.camera_smooth_step_y, 0.0));
 
     const bool still_moving =
         wish_len > 1e-4 ||
         jump_or_up ||
         crouch_or_down ||
         !state.camera_on_ground ||
+        std::fabs(state.camera_smooth_step_y) > 1e-3 ||
         glm::length(state.camera_velocity) > 0.03;
     if (still_moving) {
         state.camera_interaction_active = true;
@@ -378,10 +428,11 @@ void handle_viewport_camera_input(
         state.camera_interaction_active = true;
         if (std::fabs(io.MouseDelta.x) > 0.0f || std::fabs(io.MouseDelta.y) > 0.0f) {
             if (!is_ortho || io.KeyAlt) {
-                constexpr double kMouseSensDegPerPx = 0.22;
+                const double sens = std::clamp(static_cast<double>(state.settings.mouse_sensitivity), 0.05, 1.0);
+                const double y_sign = state.settings.invert_mouse_y ? 1.0 : -1.0;
                 state.camera.look_delta(
-                    static_cast<double>(io.MouseDelta.x) * kMouseSensDegPerPx,
-                    -static_cast<double>(io.MouseDelta.y) * kMouseSensDegPerPx);
+                    static_cast<double>(io.MouseDelta.x) * sens,
+                    static_cast<double>(io.MouseDelta.y) * sens * y_sign);
             } else {
                 state.camera.pan_screen(
                     static_cast<double>(io.MouseDelta.x),
@@ -445,12 +496,13 @@ void handle_viewport_camera_input(
             state.camera_walk_physics = !state.camera_walk_physics;
             state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
             state.camera_on_ground = false;
+            state.camera_smooth_step_y = 0.0;
             state.camera_interaction_active = true;
             state.log_status(
                 StatusSeverity::Info,
                 state.camera_walk_physics
-                    ? "Интерактивная физика ходьбы включена (WASD + Space/Q прыжок, Shift бег, G — выкл)."
-                    : "Свободный полёт камеры включён (WASD + Q вверх / E вниз, Shift ускорение x3).");
+                    ? "Интерактивная физика ходьбы включена (WASD + Space/E прыжок, Shift бег, G — выкл)."
+                    : "Свободный полёт камеры включён (WASD + E вверх / Q вниз, Shift ускорение x3).");
         }
         if (ImGui::IsKeyPressed(ImGuiKey_F, false)) {
             state.focus_camera_on_selection();
@@ -470,13 +522,15 @@ void handle_viewport_camera_input(
             move_right -= 1.0;
         }
 
-        // В 3D-перспективе: Q / Space — вверх (+Y), E / C — вниз (-Y), Shift — ускорение x3!
+        // Как в Blender (Walk/Fly): E / Space — вверх (+Y), Q / C — вниз (-Y); инверсия доступна в Настройках!
         if (!is_ortho) {
-            if (ImGui::IsKeyDown(ImGuiKey_Q) || ImGui::IsKeyDown(ImGuiKey_Space)) {
+            const ImGuiKey key_up = state.settings.swap_qe_vertical ? ImGuiKey_Q : ImGuiKey_E;
+            const ImGuiKey key_dn = state.settings.swap_qe_vertical ? ImGuiKey_E : ImGuiKey_Q;
+            if (ImGui::IsKeyDown(key_up) || ImGui::IsKeyDown(ImGuiKey_Space)) {
                 move_up += 1.0;
                 jump_or_up = true;
             }
-            if (ImGui::IsKeyDown(ImGuiKey_E) || ImGui::IsKeyDown(ImGuiKey_C)) {
+            if (ImGui::IsKeyDown(key_dn) || ImGui::IsKeyDown(ImGuiKey_C)) {
                 move_up -= 1.0;
                 crouch_or_down = true;
             }
@@ -519,6 +573,155 @@ void handle_viewport_camera_input(
     }
 }
 
+struct SelectionFaceHit {
+    int face = -1; // 0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z
+    double t = 0.0;
+    glm::dvec3 point{0.0, 0.0, 0.0};
+};
+
+std::optional<SelectionFaceHit> raycast_selection_box_face(
+    const mmep::render::Ray64& ray,
+    mmep::world::BlockPos lo,
+    mmep::world::BlockPos hi) noexcept {
+    const glm::dvec3 bmin(static_cast<double>(lo.x), static_cast<double>(lo.y), static_cast<double>(lo.z));
+    const glm::dvec3 bmax(
+        static_cast<double>(hi.x + 1),
+        static_cast<double>(hi.y + 1),
+        static_cast<double>(hi.z + 1));
+
+    std::optional<SelectionFaceHit> best;
+    auto test_plane = [&](int face, int axis, double plane_val) {
+        const double dir_a = ray.direction[axis];
+        if (std::fabs(dir_a) < 1e-8) {
+            return;
+        }
+        const double t = (plane_val - ray.origin[axis]) / dir_a;
+        if (t <= 0.05) {
+            return;
+        }
+        const glm::dvec3 pt = ray.origin + ray.direction * t;
+        constexpr double kPad = 0.35;
+        const int a1 = (axis + 1) % 3;
+        const int a2 = (axis + 2) % 3;
+        if (pt[a1] >= bmin[a1] - kPad && pt[a1] <= bmax[a1] + kPad &&
+            pt[a2] >= bmin[a2] - kPad && pt[a2] <= bmax[a2] + kPad) {
+            if (!best.has_value() || t < best->t) {
+                best = SelectionFaceHit{face, t, pt};
+            }
+        }
+    };
+
+    test_plane(0, 0, bmin.x);
+    test_plane(1, 0, bmax.x);
+    test_plane(2, 1, bmin.y);
+    test_plane(3, 1, bmax.y);
+    test_plane(4, 2, bmin.z);
+    test_plane(5, 2, bmax.z);
+    return best;
+}
+
+std::optional<double> closest_param_on_axis_to_ray(
+    const glm::dvec3& axis_origin,
+    const glm::dvec3& axis_dir,
+    const mmep::render::Ray64& ray) noexcept {
+    const glm::dvec3 w0 = axis_origin - ray.origin;
+    const double b = glm::dot(axis_dir, ray.direction);
+    const double d = glm::dot(axis_dir, w0);
+    const double e = glm::dot(ray.direction, w0);
+    const double denom = 1.0 - b * b;
+    if (denom < 1e-5) {
+        return std::nullopt;
+    }
+    return (b * e - d) / denom;
+}
+
+const char* selection_face_label(int face) noexcept {
+    switch (face) {
+        case 0: return "Грань -X (Запад)";
+        case 1: return "Грань +X (Восток)";
+        case 2: return "Грань -Y (Низ)";
+        case 3: return "Грань +Y (Верх)";
+        case 4: return "Грань -Z (Север)";
+        case 5: return "Грань +Z (Юг)";
+        default: return "";
+    }
+}
+
+bool handle_selection_face_drag_3d(
+    AppState& state,
+    const mmep::render::Ray64& ray,
+    bool canvas_hovered) {
+    const ImGuiIO& io = ImGui::GetIO();
+
+    if (state.dragging_selection_face >= 0) {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+            state.editor_tool != EditorTool::SelectBox ||
+            !state.viewport_show_selection_box) {
+            state.dragging_selection_face = -1;
+            return false;
+        }
+        state.camera_interaction_active = true;
+        state.hovered_selection_face = state.dragging_selection_face;
+
+        if (auto cur_t = closest_param_on_axis_to_ray(
+                state.drag_face_axis_origin, state.drag_face_axis_dir, ray)) {
+            const auto delta = static_cast<std::int32_t>(std::llround(*cur_t - state.drag_face_start_t));
+            const auto [lo, hi] = state.normalized_selection();
+            state.selection_min = lo;
+            state.selection_max = hi;
+            switch (state.dragging_selection_face) {
+                case 0: state.selection_min.x = std::min(state.selection_max.x, state.drag_face_start_coord - delta); break;
+                case 1: state.selection_max.x = std::max(state.selection_min.x, state.drag_face_start_coord + delta); break;
+                case 2: state.selection_min.y = std::min(state.selection_max.y, state.drag_face_start_coord - delta); break;
+                case 3: state.selection_max.y = std::max(state.selection_min.y, state.drag_face_start_coord + delta); break;
+                case 4: state.selection_min.z = std::min(state.selection_max.z, state.drag_face_start_coord - delta); break;
+                case 5: state.selection_max.z = std::max(state.selection_min.z, state.drag_face_start_coord + delta); break;
+                default: break;
+            }
+        }
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+        return true;
+    }
+
+    state.hovered_selection_face = -1;
+    if (!canvas_hovered ||
+        state.editor_tool != EditorTool::SelectBox ||
+        !state.viewport_show_selection_box ||
+        io.KeyAlt || io.KeyCtrl || io.KeyShift) {
+        return false;
+    }
+
+    const auto [lo, hi] = state.normalized_selection();
+    const auto face_hit = raycast_selection_box_face(ray, lo, hi);
+    if (!face_hit.has_value()) {
+        return false;
+    }
+
+    state.hovered_selection_face = face_hit->face;
+    ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        state.selection_min = lo;
+        state.selection_max = hi;
+        state.dragging_selection_face = face_hit->face;
+        state.drag_face_axis_origin = face_hit->point;
+        switch (face_hit->face) {
+            case 0: state.drag_face_axis_dir = glm::dvec3(-1.0, 0.0, 0.0); state.drag_face_start_coord = lo.x; break;
+            case 1: state.drag_face_axis_dir = glm::dvec3(1.0, 0.0, 0.0);  state.drag_face_start_coord = hi.x; break;
+            case 2: state.drag_face_axis_dir = glm::dvec3(0.0, -1.0, 0.0); state.drag_face_start_coord = lo.y; break;
+            case 3: state.drag_face_axis_dir = glm::dvec3(0.0, 1.0, 0.0);  state.drag_face_start_coord = hi.y; break;
+            case 4: state.drag_face_axis_dir = glm::dvec3(0.0, 0.0, -1.0); state.drag_face_start_coord = lo.z; break;
+            case 5: state.drag_face_axis_dir = glm::dvec3(0.0, 0.0, 1.0);  state.drag_face_start_coord = hi.z; break;
+            default: break;
+        }
+        state.drag_face_start_t =
+            closest_param_on_axis_to_ray(state.drag_face_axis_origin, state.drag_face_axis_dir, ray).value_or(0.0);
+        state.camera_interaction_active = true;
+        return true;
+    }
+
+    return false;
+}
+
 void handle_viewport_3d_editing(
     AppState& state,
     const UiColors& colors,
@@ -546,7 +749,8 @@ void handle_viewport_3d_editing(
         }
     }
 
-    if (!canvas_hovered ||
+    const bool dragging_face = (state.dragging_selection_face >= 0);
+    if ((!canvas_hovered && !dragging_face) ||
         state.viewport_dragging_rmb ||
         state.viewport_dragging_mmb ||
         state.session == nullptr ||
@@ -557,6 +761,9 @@ void handle_viewport_3d_editing(
             state.hover_block_label.clear();
             state.hover_biome_label.clear();
         }
+        if (dragging_face && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            state.dragging_selection_face = -1;
+        }
         return;
     }
 
@@ -566,6 +773,16 @@ void handle_viewport_3d_editing(
     const float aspect = std::max(0.05f, canvas_size.x / std::max(1.0f, canvas_size.y));
 
     const mmep::render::Ray64 ray = state.camera.screen_ray(ndc_x, ndc_y, aspect);
+
+    // 1a. Интерактивное перетягивание граней рамки выделения (как в Mine-imator)
+    if (handle_selection_face_drag_3d(state, ray, canvas_hovered)) {
+        state.hover_hit_3d.reset();
+        return;
+    }
+    if (!canvas_hovered) {
+        return;
+    }
+
     mmep::render::RaycastOptions ray_opts{};
     ray_opts.max_distance = 16000.0;
     ray_opts.include_fluids = state.mesh_options.include_fluids;
@@ -580,7 +797,7 @@ void handle_viewport_3d_editing(
         return;
     }
 
-    state.hover_block_label = state.session->block_interner().get(hit->state_id).canonical_key();
+    state.hover_block_label = state.session->block_interner().get(hit->state_id).display_key();
     if (auto bio = state.session->get_biome(hit->block)) {
         state.hover_biome_label = state.session->biome_interner().get(bio.value());
     } else {
@@ -794,14 +1011,50 @@ void draw_map_2d_canvas(
         return false;
     };
 
+    // Определяем наведение на края/углы рамки выделения на 2D-карте (для перетягивания, как в Mine-imator)
+    int hover_edge_mask = 0;
+    if (canvas_hovered && !view.dragging_pan && !view.dragging_select) {
+        const auto [s_lo, s_hi] = state.normalized_selection();
+        const ImVec2 r_min = world_to_screen(static_cast<double>(s_lo.x), static_cast<double>(s_lo.z));
+        const ImVec2 r_max = world_to_screen(static_cast<double>(s_hi.x + 1), static_cast<double>(s_hi.z + 1));
+        constexpr float kGrabPx = 8.0f;
+        const bool in_y_span = (io.MousePos.y >= r_min.y - kGrabPx && io.MousePos.y <= r_max.y + kGrabPx);
+        const bool in_x_span = (io.MousePos.x >= r_min.x - kGrabPx && io.MousePos.x <= r_max.x + kGrabPx);
+        if (in_y_span && std::fabs(io.MousePos.x - r_min.x) <= kGrabPx) hover_edge_mask |= 1;
+        if (in_y_span && std::fabs(io.MousePos.x - r_max.x) <= kGrabPx) hover_edge_mask |= 2;
+        if (in_x_span && std::fabs(io.MousePos.y - r_min.y) <= kGrabPx) hover_edge_mask |= 4;
+        if (in_x_span && std::fabs(io.MousePos.y - r_max.y) <= kGrabPx) hover_edge_mask |= 8;
+        // Если рамка очень маленькая, не мешаем новому выделению
+        if ((hover_edge_mask & 3) == 3) hover_edge_mask &= ~3;
+        if ((hover_edge_mask & 12) == 12) hover_edge_mask &= ~12;
+    }
+
+    const int active_edge_mask = view.dragging_select ? view.drag_edge_mask : hover_edge_mask;
+    if (active_edge_mask == 1 || active_edge_mask == 2) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+    } else if (active_edge_mask == 4 || active_edge_mask == 8) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+    } else if (active_edge_mask == (1 | 4) || active_edge_mask == (2 | 8)) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNWSE);
+    } else if (active_edge_mask == (2 | 4) || active_edge_mask == (1 | 8)) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNESW);
+    }
+
     const bool was_dragging_select = view.dragging_select;
     bool map_y_matched = false;
     if (canvas_hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         view.dragging_select = true;
-        view.select_anchor_x = hover_bx;
-        view.select_anchor_z = hover_bz;
+        view.drag_edge_mask = hover_edge_mask;
         ImGui::SetWindowFocus();
-        map_y_matched = apply_map_selection(hover_bx, hover_bz, hover_bx, hover_bz, io.KeyShift);
+        if (hover_edge_mask == 0) {
+            view.select_anchor_x = hover_bx;
+            view.select_anchor_z = hover_bz;
+            map_y_matched = apply_map_selection(hover_bx, hover_bz, hover_bx, hover_bz, io.KeyShift);
+        } else {
+            const auto [s_lo, s_hi] = state.normalized_selection();
+            state.selection_min = s_lo;
+            state.selection_max = s_hi;
+        }
 
         state.cursor_block.x = hover_bx;
         state.cursor_block.z = hover_bz;
@@ -812,9 +1065,19 @@ void draw_map_2d_canvas(
     }
     if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
         view.dragging_select = false;
+        view.drag_edge_mask = 0;
     }
     if (view.dragging_select) {
-        map_y_matched = apply_map_selection(view.select_anchor_x, view.select_anchor_z, hover_bx, hover_bz, io.KeyShift);
+        if (view.drag_edge_mask != 0) {
+            auto [lo, hi] = state.normalized_selection();
+            if ((view.drag_edge_mask & 1) != 0) lo.x = std::min(hi.x, hover_bx);
+            if ((view.drag_edge_mask & 2) != 0) hi.x = std::max(lo.x, hover_bx);
+            if ((view.drag_edge_mask & 4) != 0) lo.z = std::min(hi.z, hover_bz);
+            if ((view.drag_edge_mask & 8) != 0) hi.z = std::max(lo.z, hover_bz);
+            map_y_matched = apply_map_selection(lo.x, lo.z, hi.x, hi.z, io.KeyShift);
+        } else {
+            map_y_matched = apply_map_selection(view.select_anchor_x, view.select_anchor_z, hover_bx, hover_bz, io.KeyShift);
+        }
         state.camera_interaction_active = true;
     } else if (was_dragging_select) {
         // При отпускании рамки: если область не покрыта 2D-картой — дозондируем точные блоки Y напрямую
@@ -1202,10 +1465,10 @@ void draw_center_viewport(
         const float est_canvas_w = std::max(120.0f, total_avail.x);
         const float est_canvas_h = std::max(120.0f, total_avail.y - toolbar_h);
 
-        // 1. Контекстная панель действий текущего вида (режимы переключаются в верхней полосе)
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+        // 1. Единая шапка вьюпорта в стиле Blender (переключатель вида + компактные действия)
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_header);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 4.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(5.0f, 4.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 4.0f));
         if (ImGui::BeginChild(
                 "##ViewportToolbar",
                 ImVec2(0.0f, toolbar_h),
@@ -1218,8 +1481,21 @@ void draw_center_viewport(
             const bool streaming = state.is_streaming_3d_running();
             const bool non_stream_busy = state.is_job_running() && !streaming;
 
+            // Сегментированный переключатель вида в шапке вьюпорта (как Blender Shading/View bar)
+            draw_view_mode_segment("2D Карта", ViewportMode::Map2D, state, colors);
+            ImGui::SameLine(0.0f, 2.0f);
+            draw_view_mode_segment("3D", ViewportMode::Perspective3D, state, colors);
+            ImGui::SameLine(0.0f, 2.0f);
+            draw_view_mode_segment("Орто", ViewportMode::TopDownOrtho3D, state, colors);
+            ImGui::SameLine(0.0f, 2.0f);
+            draw_view_mode_segment("2.5D", ViewportMode::IsometricIndev, state, colors);
+
+            ImGui::SameLine(0.0f, 8.0f);
+            ImGui::TextDisabled("|");
+            ImGui::SameLine(0.0f, 8.0f);
+
             if (is_map2d) {
-                if (ImGui::Button("Фокус (F)")) {
+                if (ImGui::Button("Фокус")) {
                     state.focus_map_2d_on_selection(est_canvas_w, est_canvas_h);
                 }
                 ImGui::SameLine();
@@ -1230,22 +1506,18 @@ void draw_center_viewport(
                 const bool can_refresh_map =
                     (state.session != nullptr && !state.is_map_job_running());
                 ImGui::BeginDisabled(!can_refresh_map);
-                if (ImGui::Button("Обновить 2D")) {
+                if (ImGui::Button("Обновить")) {
                     state.start_map_2d_job();
                 }
                 ImGui::EndDisabled();
 
-                ImGui::SameLine();
+                ImGui::SameLine(0.0f, 8.0f);
                 ImGui::TextDisabled("|");
-                ImGui::SameLine();
+                ImGui::SameLine(0.0f, 8.0f);
 
                 const bool can_3d = (state.session != nullptr && !non_stream_busy);
                 ImGui::BeginDisabled(!can_3d);
-                ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.07f, 0.08f, 1.0f));
-                if (ImGui::Button("Открыть в 3D (вокруг центра)")) {
+                if (ImGui::Button("Открыть 3D здесь")) {
                     const auto cx = static_cast<std::int32_t>(std::floor(state.map_2d_view.center_x));
                     const auto cz = static_cast<std::int32_t>(std::floor(state.map_2d_view.center_z));
                     const std::int32_t surf_hi = state.map_2d_meta.surface_y_range_in_box(
@@ -1258,7 +1530,6 @@ void draw_center_viewport(
                     state.set_viewport_mode(ViewportMode::Perspective3D);
                     state.start_viewport_mesh_around_camera(false);
                 }
-                ImGui::PopStyleColor(4);
                 ImGui::SameLine();
                 if (ImGui::Button("Выделение в 3D")) {
                     state.focus_camera_on_selection();
@@ -1267,10 +1538,7 @@ void draw_center_viewport(
                 }
                 ImGui::EndDisabled();
 
-                ImGui::SameLine();
-                ImGui::TextDisabled("|");
-                ImGui::SameLine();
-
+                ImGui::SameLine(0.0f, 8.0f);
                 if (draw_viewport_toggle_chip("Чанки", state.map_2d_view.show_chunk_grid, colors)) {
                     state.map_2d_view.show_chunk_grid = !state.map_2d_view.show_chunk_grid;
                 }
@@ -1312,7 +1580,7 @@ void draw_center_viewport(
                 ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.07f, 0.08f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.97f, 0.98f, 1.0f, 1.0f));
                 if (ImGui::Button("Вокруг камеры")) {
                     state.start_viewport_mesh_around_camera(false);
                 }
@@ -1441,7 +1709,8 @@ void draw_center_viewport(
                     if (ImGui::IsItemHovered()) {
                         ImGui::SetTooltip(
                             "Интерактивная ходьба с гравитацией и коллизией блоков (клавиша G).\n"
-                            "WASD — шаг, Shift — бег, Space/Q — прыжок, авто-подъём на 1 блок.");
+                            "WASD — шаг, Shift — бег, Space/%s — прыжок, авто-подъём на 1 блок.",
+                            state.settings.swap_qe_vertical ? "Q" : "E");
                     }
                 }
                 ImGui::SameLine();
@@ -1486,6 +1755,39 @@ void draw_center_viewport(
         ImGui::EndChild();
         ImGui::PopStyleVar(2);
         ImGui::PopStyleColor();
+
+        // 1b. Предупреждающая полоса, если client.jar не подключён (понятно объясняет, почему нет текстур!)
+        if (state.session != nullptr && !state.has_vanilla_client_loaded() && !state.dismiss_missing_jar_banner) {
+            const float banner_h = ImGui::GetFrameHeight() + 6.0f;
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.29f, 0.22f, 0.11f, 0.96f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 3.0f));
+            if (ImGui::BeginChild(
+                    "##MissingClientJarBanner",
+                    ImVec2(0.0f, banner_h),
+                    ImGuiChildFlags_None,
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                ImGui::TextColored(
+                    colors.status_warn,
+                    "Не подключён client.jar — в 3D используются упрощённые цвета блоков вместо текстур.");
+                ImGui::SameLine(0.0f, 10.0f);
+                if (!state.discovered_client_jars.empty()) {
+                    if (ImGui::SmallButton("Подключить найденный client.jar")) {
+                        state.set_vanilla_jar(state.discovered_client_jars.front());
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                }
+                if (ImGui::SmallButton("Выбрать client.jar...")) {
+                    open_native_dialog(window, state, DialogAction::SelectVanillaJar);
+                }
+                ImGui::SameLine(0.0f, 8.0f);
+                if (ImGui::SmallButton("Скрыть##HideJarBanner")) {
+                    state.dismiss_missing_jar_banner = true;
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+        }
 
         // 2. Полотно вьюпорта (2D Карта или живой 3D SDL_GPU рендер)
         const ImVec2 canvas_pos = ImGui::GetCursorScreenPos();
@@ -1549,7 +1851,7 @@ void draw_center_viewport(
 
                         ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
                         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
-                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.07f, 0.08f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.99f, 1.0f, 1.0f));
                         if (ImGui::Button("1. Открыть папку мира...", ImVec2(-1.0f, 30.0f))) {
                             open_native_dialog(window, state, DialogAction::OpenWorldFolder);
                         }
@@ -1693,7 +1995,15 @@ void draw_center_viewport(
                         ImGui::TextDisabled("Нажмите «Вокруг камеры» для прогрузки 3D");
                     }
 
-                    if (state.hover_hit_3d.has_value() && !state.hover_block_label.empty()) {
+                    if (state.dragging_selection_face >= 0 || state.hovered_selection_face >= 0) {
+                        const int f = (state.dragging_selection_face >= 0)
+                            ? state.dragging_selection_face
+                            : state.hovered_selection_face;
+                        ImGui::TextColored(
+                            colors.status_ok,
+                            "%s — тяните ЛКМ для изменения размера области",
+                            selection_face_label(f));
+                    } else if (state.hover_hit_3d.has_value() && !state.hover_block_label.empty()) {
                         const auto& hb = state.hover_hit_3d->block;
                         ImGui::TextColored(
                             colors.accent,
@@ -1728,15 +2038,15 @@ void draw_center_viewport(
                     ImGui::TextColored(colors.accent, "Управление вьюпортом");
                     ImGui::Separator();
                     ImGui::TextDisabled("1 / 2 / 3 / 4 или Tab — переключение вида");
-                    ImGui::TextDisabled("WASD + ПКМ — полёт | Q / Space — вверх, E / C — вниз");
+                    ImGui::TextDisabled("WASD + ПКМ — полёт | E / Space — вверх, Q / C — вниз");
                     ImGui::TextDisabled("Shift — ускорение x3 | Alt — плавный режим x0.25");
                     ImGui::TextDisabled("G — интерактивная ходьба (гравитация + коллизия)");
+                    ImGui::TextDisabled("ЛКМ по грани выделения — растянуть/сузить область");
                     ImGui::TextDisabled("ПКМ + Колесо — скорость (до 2000 бл/с)");
                     ImGui::TextDisabled("ПКМ / СКМ — панорама (2D, Орто, 2.5D)");
                     ImGui::TextDisabled("Q / E (в Орто/2.5D) — поворот 90° | F — фокус");
                     ImGui::TextDisabled("Alt+ЛКМ — поставить блок | Del/X — сломать");
-                    ImGui::TextDisabled("I или Shift+СКМ — пипетка блока и биома");
-                    ImGui::TextDisabled("[ / ] — радиус кисти | Esc — стоп прогрузки");
+                    ImGui::TextDisabled("I или Shift+СКМ — пипетка | Ctrl+, — Настройки");
                 }
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
@@ -1814,7 +2124,7 @@ void draw_center_viewport(
                             renderer.target_height());
                     } else {
                         ImGui::TextDisabled(
-                            "WASD + Q(вверх)/E(вниз) + Shift(x3) | G: физика ходьбы | ПКМ+Колесо: скорость | Alt+ЛКМ: блок | I: пипетка | %s (%ux%u)",
+                            "WASD + E(вверх)/Q(вниз) + Shift(x3) | G: ходьба | ЛКМ по грани рамки: размер | Alt+ЛКМ: блок | Ctrl+,: настройки | %s (%ux%u)",
                             state.active_gpu_driver.c_str(),
                             renderer.target_width(),
                             renderer.target_height());

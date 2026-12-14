@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "app_settings.hpp"
+#include "block_catalog.hpp"
 #include "ui_theme.hpp"
 
 #include "mmep/assets/asset_vfs.hpp"
@@ -257,8 +259,42 @@ struct Map2DViewState {
 
     bool dragging_pan = false;
     bool dragging_select = false;
+    int drag_edge_mask = 0; // 0=новая рамка, биты: 1=minX, 2=maxX, 4=minZ, 8=maxZ
     std::int32_t select_anchor_x = 0;
     std::int32_t select_anchor_z = 0;
+};
+
+struct AutosaveVersionEntry {
+    std::filesystem::path dir;
+    std::string kind_label;
+    mmep::world::AutosaveSnapshotInfo info;
+};
+
+struct WorldDocument {
+    std::uint64_t id = 0;
+    std::string display_name;
+    std::filesystem::path world_dir;
+    bool read_only = false;
+    std::unique_ptr<mmep::world::WorldSession> session;
+    std::vector<mmep::world::DimensionInfo> dimensions;
+    int selected_dimension_idx = 0;
+    std::optional<mmep::world::BlockPos> world_spawn;
+    std::vector<mmep::world::ChunkPos> world_existing_chunks;
+    std::int32_t world_bounds_min_y = -64;
+    std::int32_t world_bounds_max_y = 319;
+
+    ViewportMode viewport_mode = ViewportMode::Map2D;
+    mmep::render::Camera camera;
+    Map2DViewState map_2d_view;
+    mmep::world::BlockPos cursor_block{0, 64, 0};
+    mmep::world::BlockPos selection_min{-16, 60, -16};
+    mmep::world::BlockPos selection_max{16, 96, 16};
+
+    std::uint64_t last_autosaved_revision = 0;
+    std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
+    bool autosave_had_dirty_chunks = false;
+    std::string last_autosave_label;
+    std::optional<AutosaveVersionEntry> pending_autosave_recovery;
 };
 
 struct ActiveMap2DMetadata {
@@ -295,8 +331,11 @@ public:
     AppState(const AppState&) = delete;
     AppState& operator=(const AppState&) = delete;
 
-    // Визуальные параметры и режим работы
-    AccentPreset accent = AccentPreset::AmberCopper;
+    // Пользовательские настройки (сохраняются в settings.json) и визуальная тема
+    UserSettings settings{};
+    ThemePreset theme = ThemePreset::BlenderDark;
+    AccentPreset accent = AccentPreset::BlenderBlue;
+    float ui_rounding = 4.0f;
     UiFonts fonts{};
     bool request_layout_reset = true;
     WorkspaceMode mode = WorkspaceMode::WorldAndMods;
@@ -310,24 +349,37 @@ public:
     bool show_about_modal = false;
     bool show_save_confirm_modal = false;
     bool show_autosave_restore_modal = false;
+    bool show_recovery_browser_modal = false;
+    bool show_preferences_modal = false;
+    int preferences_tab = 0;
     bool show_log_panel = false;
     bool show_left_panel = true;
     bool show_right_panel = true;
     bool show_controls_help = false;
+    bool dismiss_missing_jar_banner = false;
     int left_panel_tab_request = -1;  // 0=Мир, 1=Ресурсы, 2=Modrinth
-    int right_panel_tab_request = -1; // 0=Редактор, 1=Экспорт
+    int right_panel_tab_request = -1; // 0=Редактор, 1=Фильтр 3D, 2=Экспорт
     std::filesystem::path active_log_path;
     std::uint64_t cached_rss_bytes = 0;
     std::uint64_t safe_rss_budget_bytes = 0;
 
-    // Автосохранение и восстановление после сбоя
+    // Вкладки открытых карт (как в AutoCAD) + стартовый экран (-1 = Старт)
+    std::vector<std::unique_ptr<WorldDocument>> open_docs;
+    int active_doc_idx = -1;
+    std::uint64_t next_doc_id = 1;
+    std::vector<std::filesystem::path> discovered_client_jars;
+
+    // Автосохранение и восстановление (в стиле Blender: по edit_revision + кольцевые версии)
     bool autosave_enabled = true;
-    int autosave_interval_sec = 120; // 0=Выкл, 60=1 мин, 120=2 мин, 300=5 мин, 600=10 мин
-    bool autosave_write_directly_to_world = false; // false=безопасный теневой снимок, true=прямо в .mca
+    int autosave_interval_sec = 120;
+    int autosave_max_versions = 5;
+    bool autosave_write_directly_to_world = false;
+    std::uint64_t last_autosaved_revision = 0;
     std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
     bool autosave_had_dirty_chunks = false;
     std::string last_autosave_label;
-    std::optional<mmep::world::AutosaveSnapshotInfo> pending_autosave_recovery;
+    std::optional<AutosaveVersionEntry> pending_autosave_recovery;
+    std::vector<AutosaveVersionEntry> recovery_versions;
 
     // Миры и лаунчеры
     std::vector<mmep::assets::DiscoveredInstance> local_instances;
@@ -397,10 +449,20 @@ public:
     mmep::world::BlockPos cursor_block{0, 64, 0};
     mmep::world::BlockPos selection_min{-16, 60, -16};
     mmep::world::BlockPos selection_max{16, 96, 16};
-    float camera_speed = 16.0f;
+    float camera_speed = 24.0f;
     bool camera_walk_physics = false;
     glm::dvec3 camera_velocity{0.0, 0.0, 0.0};
     bool camera_on_ground = false;
+    double camera_smooth_step_y = 0.0;
+
+    // Интерактивное перетягивание граней выделения в 3D (как в Mine-imator)
+    int hovered_selection_face = -1;  // 0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z
+    int dragging_selection_face = -1;
+    glm::dvec3 drag_face_axis_origin{0.0, 0.0, 0.0};
+    glm::dvec3 drag_face_axis_dir{1.0, 0.0, 0.0};
+    double drag_face_start_t = 0.0;
+    std::int32_t drag_face_start_coord = 0;
+
     int brush_radius = 4;
     int smooth_iterations = 1;
     bool mask_only_air = false;
@@ -414,6 +476,8 @@ public:
     std::string active_biome_id = "minecraft:plains";
     std::vector<BlockPropertyDraft> active_block_props;
     std::string block_filter_query;
+    BlockCategory palette_category = BlockCategory::All;
+    std::string scene_filter_exclude_input;
 
     // Настройки экспорта
     ExportFormat export_format = ExportFormat::Glb;
@@ -446,9 +510,15 @@ public:
 
     bool open_world(
         const std::filesystem::path& world_dir,
-        std::string_view preferred_dimension_id = {});
+        std::string_view preferred_dimension_id = {},
+        bool reuse_active_tab = false);
     bool switch_dimension(int dimension_index);
+    void activate_doc_tab(int doc_index);
+    void close_doc_tab(int doc_index);
     void close_world();
+    [[nodiscard]] bool has_vanilla_client_loaded() const noexcept;
+    void apply_settings_to_runtime();
+    void save_settings();
 
     // Управление Asset VFS
     void set_vanilla_jar(const std::filesystem::path& jar_path);
@@ -489,11 +559,18 @@ public:
     void autofit_selection_y_to_blocks();
     [[nodiscard]] std::optional<std::int32_t> probe_surface_y_at(std::int32_t world_x, std::int32_t world_z);
 
-    // Автосохранение и восстановление после сбоя
-    [[nodiscard]] std::filesystem::path current_autosave_snapshot_dir() const;
+    // Автосохранение и восстановление (в стиле Blender)
+    [[nodiscard]] std::filesystem::path current_autosave_world_root() const;
+    [[nodiscard]] std::filesystem::path autosave_world_root_for(
+        const std::filesystem::path& world_dir,
+        std::string_view dim_id) const;
+    [[nodiscard]] std::vector<AutosaveVersionEntry> scan_autosave_versions_for_active() const;
+    void refresh_recovery_versions();
     void tick_autosave();
-    void run_manual_autosave_now();
+    void run_manual_autosave_now(bool quiet = false);
     void flush_emergency_autosave_on_exit();
+    void restore_autosave_from_dir(const std::filesystem::path& snap_dir);
+    void recover_last_session();
     void restore_pending_autosave();
     void discard_pending_autosave();
 
@@ -527,6 +604,9 @@ public:
     void poll_background_job();
 
 private:
+    void stash_active_doc();
+    void restore_doc_to_active(int doc_index);
+    void clear_active_world_fields();
     void rebuild_vfs_block_index();
     void reset_editor_asset_caches();
     void ensure_editor_asset_caches();

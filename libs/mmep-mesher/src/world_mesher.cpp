@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <map>
 #include <queue>
@@ -224,6 +225,259 @@ TintKind classify_block_tint(std::string_view block_id) noexcept {
     return TintKind::Grass;
 }
 
+bool contains_ci_ascii(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty()) {
+        return true;
+    }
+    auto it = std::search(
+        haystack.begin(),
+        haystack.end(),
+        needle.begin(),
+        needle.end(),
+        [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) ==
+                   std::tolower(static_cast<unsigned char>(b));
+        });
+    return it != haystack.end();
+}
+
+bool is_invisible_technical_block(std::string_view id) noexcept {
+    return id == "minecraft:light" ||
+           id == "minecraft:structure_void" ||
+           id == "minecraft:barrier" ||
+           id == "minecraft:moving_piston";
+}
+
+bool is_plant_or_foliage_block(std::string_view id) noexcept {
+    if (id.find("leaves") != std::string_view::npos ||
+        id.find("flower") != std::string_view::npos ||
+        id.find("tulip") != std::string_view::npos ||
+        id.find("sapling") != std::string_view::npos ||
+        id.find("mushroom") != std::string_view::npos ||
+        id.find("fern") != std::string_view::npos ||
+        id.find("vines") != std::string_view::npos ||
+        id.find("coral") != std::string_view::npos) {
+        return true;
+    }
+    return id == "minecraft:grass" ||
+           id == "minecraft:short_grass" ||
+           id == "minecraft:tall_grass" ||
+           id == "minecraft:vine" ||
+           id == "minecraft:lily_pad" ||
+           id == "minecraft:sugar_cane" ||
+           id == "minecraft:dead_bush" ||
+           id == "minecraft:dandelion" ||
+           id == "minecraft:poppy" ||
+           id == "minecraft:blue_orchid" ||
+           id == "minecraft:allium" ||
+           id == "minecraft:azure_bluet" ||
+           id == "minecraft:oxeye_daisy" ||
+           id == "minecraft:cornflower" ||
+           id == "minecraft:lily_of_the_valley" ||
+           id == "minecraft:sunflower" ||
+           id == "minecraft:lilac" ||
+           id == "minecraft:rose_bush" ||
+           id == "minecraft:peony" ||
+           id == "minecraft:seagrass" ||
+           id == "minecraft:tall_seagrass" ||
+           id == "minecraft:kelp" ||
+           id == "minecraft:kelp_plant" ||
+           id == "minecraft:bamboo" ||
+           id == "minecraft:wheat" ||
+           id == "minecraft:carrots" ||
+           id == "minecraft:potatoes" ||
+           id == "minecraft:beetroots" ||
+           id == "minecraft:sweet_berry_bush" ||
+           id == "minecraft:pink_petals" ||
+           id == "minecraft:leaf_litter" ||
+           id == "minecraft:wildflowers";
+}
+
+bool is_known_non_opaque_fallback(std::string_view id) noexcept {
+    if (is_invisible_technical_block(id) || is_plant_or_foliage_block(id)) {
+        return true;
+    }
+    if (id.find("glass") != std::string_view::npos ||
+        id.find("ice") != std::string_view::npos ||
+        id.find("slab") != std::string_view::npos ||
+        id.find("stairs") != std::string_view::npos ||
+        id.find("fence") != std::string_view::npos ||
+        id.find("wall") != std::string_view::npos ||
+        id.find("door") != std::string_view::npos ||
+        id.find("gate") != std::string_view::npos ||
+        id.find("bars") != std::string_view::npos ||
+        id.find("rail") != std::string_view::npos ||
+        id.find("carpet") != std::string_view::npos ||
+        id.find("torch") != std::string_view::npos ||
+        id.find("lantern") != std::string_view::npos ||
+        id.find("sign") != std::string_view::npos ||
+        id.find("banner") != std::string_view::npos ||
+        id.find("button") != std::string_view::npos ||
+        id.find("pressure_plate") != std::string_view::npos ||
+        id.find("bed") != std::string_view::npos ||
+        id.find("chest") != std::string_view::npos ||
+        id.find("candle") != std::string_view::npos ||
+        id.find("chain") != std::string_view::npos ||
+        id.find("anvil") != std::string_view::npos ||
+        id.find("piston") != std::string_view::npos) {
+        return true;
+    }
+    return id == "minecraft:snow" ||
+           id == "minecraft:cobweb" ||
+           id == "minecraft:ladder" ||
+           id == "minecraft:lever" ||
+           id == "minecraft:redstone_wire" ||
+           id == "minecraft:repeater" ||
+           id == "minecraft:comparator" ||
+           id == "minecraft:hopper" ||
+           id == "minecraft:cauldron" ||
+           id == "minecraft:brewing_stand" ||
+           id == "minecraft:enchanting_table" ||
+           id == "minecraft:end_rod" ||
+           id == "minecraft:fire" ||
+           id == "minecraft:soul_fire" ||
+           id == "minecraft:campfire" ||
+           id == "minecraft:soul_campfire" ||
+           id == "minecraft:spawner" ||
+           id == "minecraft:slime_block" ||
+           id == "minecraft:honey_block";
+}
+
+bool is_block_hidden_by_filter(const world::BlockState& st, const MeshOptions& options) noexcept {
+    if (options.hide_plants && is_plant_or_foliage_block(st.id)) {
+        return true;
+    }
+    if (options.hide_stone_and_deepslate &&
+        (st.id == "minecraft:stone" ||
+         st.id == "minecraft:deepslate" ||
+         st.id == "minecraft:andesite" ||
+         st.id == "minecraft:diorite" ||
+         st.id == "minecraft:granite" ||
+         st.id == "minecraft:tuff" ||
+         st.id == "minecraft:netherrack" ||
+         st.id == "minecraft:end_stone")) {
+        return true;
+    }
+    if (!options.excluded_block_ids.empty() && options.excluded_block_ids.contains(st.id)) {
+        return true;
+    }
+    if (!options.only_block_substring.empty() &&
+        !contains_ci_ascii(st.id, options.only_block_substring)) {
+        return true;
+    }
+    return false;
+}
+
+// Чистый процедурный цвет блока для 3D-предпросмотра без client.jar (без кислотных эмокубов)
+std::array<std::uint8_t, 4> procedural_fallback_block_color(
+    const world::BlockState& st,
+    bool& out_use_biome_tint,
+    TintKind& out_tint) noexcept {
+    out_use_biome_tint = false;
+    out_tint = TintKind::Grass;
+    const std::string_view id = st.id;
+
+    if (id == "minecraft:grass_block") {
+        if (auto it = st.properties.find("snowy"); it != st.properties.end() && it->second == "true") {
+            return {236, 242, 246, 255};
+        }
+        out_use_biome_tint = true;
+        out_tint = TintKind::Grass;
+        return {196, 196, 196, 255};
+    }
+    if (id.find("leaves") != std::string_view::npos) {
+        out_use_biome_tint = true;
+        out_tint = classify_block_tint(id);
+        return {172, 172, 172, 255};
+    }
+    if (id == "minecraft:grass" || id == "minecraft:short_grass" ||
+        id == "minecraft:tall_grass" || id == "minecraft:fern" || id == "minecraft:vine") {
+        out_use_biome_tint = true;
+        out_tint = TintKind::Foliage;
+        return {162, 162, 162, 255};
+    }
+    if (id == "minecraft:moss_block" || id == "minecraft:moss_carpet") return {92, 134, 58, 255};
+    if (id.find("snow") != std::string_view::npos || id.find("quartz") != std::string_view::npos ||
+        id.find("white_") != std::string_view::npos || id.find("calcite") != std::string_view::npos) {
+        return {232, 236, 240, 255};
+    }
+    if (id.find("ice") != std::string_view::npos) return {146, 188, 236, 220};
+    if (id.find("glass") != std::string_view::npos) return {198, 220, 238, 175};
+    if (id.find("red_sand") != std::string_view::npos) return {190, 102, 46, 255};
+    if (id.find("sandstone") != std::string_view::npos) return {214, 200, 152, 255};
+    if (id.find("sand") != std::string_view::npos) return {218, 206, 156, 255};
+    if (id.find("dirt") != std::string_view::npos || id.find("mud") != std::string_view::npos ||
+        id.find("podzol") != std::string_view::npos || id.find("farmland") != std::string_view::npos ||
+        id.find("mycelium") != std::string_view::npos) {
+        return {136, 98, 68, 255};
+    }
+    if (id.find("deepslate") != std::string_view::npos || id.find("blackstone") != std::string_view::npos ||
+        id.find("basalt") != std::string_view::npos) {
+        return {78, 80, 88, 255};
+    }
+    if (id.find("bedrock") != std::string_view::npos || id.find("obsidian") != std::string_view::npos) {
+        return {48, 46, 56, 255};
+    }
+    if (id.find("iron_ore") != std::string_view::npos || id.find("raw_iron") != std::string_view::npos) return {176, 154, 134, 255};
+    if (id.find("gold_ore") != std::string_view::npos || id.find("gold_block") != std::string_view::npos) return {228, 192, 68, 255};
+    if (id.find("diamond_") != std::string_view::npos) return {86, 212, 218, 255};
+    if (id.find("emerald_") != std::string_view::npos) return {56, 198, 108, 255};
+    if (id.find("lapis_") != std::string_view::npos) return {54, 96, 192, 255};
+    if (id.find("redstone_") != std::string_view::npos) return {182, 48, 44, 255};
+    if (id.find("copper") != std::string_view::npos) return {184, 114, 86, 255};
+    if (id.find("coal_") != std::string_view::npos) return {64, 64, 68, 255};
+    if (id.find("glowstone") != std::string_view::npos || id.find("shroomlight") != std::string_view::npos ||
+        id.find("lantern") != std::string_view::npos || id.find("torch") != std::string_view::npos) {
+        return {238, 206, 116, 255};
+    }
+    if (id.find("sea_lantern") != std::string_view::npos || id.find("prismarine") != std::string_view::npos) {
+        return {114, 178, 166, 255};
+    }
+    if (id.find("birch") != std::string_view::npos) return {204, 194, 154, 255};
+    if (id.find("spruce") != std::string_view::npos || id.find("dark_oak") != std::string_view::npos) return {102, 74, 48, 255};
+    if (id.find("cherry") != std::string_view::npos) return {224, 156, 178, 255};
+    if (id.find("mangrove") != std::string_view::npos || id.find("crimson") != std::string_view::npos) return {136, 62, 66, 255};
+    if (id.find("warped") != std::string_view::npos) return {54, 134, 130, 255};
+    if (id.find("oak") != std::string_view::npos || id.find("acacia") != std::string_view::npos ||
+        id.find("jungle") != std::string_view::npos || id.find("planks") != std::string_view::npos ||
+        id.find("log") != std::string_view::npos || id.find("wood") != std::string_view::npos ||
+        id.find("bamboo") != std::string_view::npos) {
+        return {154, 122, 82, 255};
+    }
+    if (id.find("brick") != std::string_view::npos || id.find("terracotta") != std::string_view::npos ||
+        id.find("granite") != std::string_view::npos) {
+        return {156, 98, 82, 255};
+    }
+    if (id.find("netherrack") != std::string_view::npos || id.find("nether_brick") != std::string_view::npos) {
+        return {116, 52, 52, 255};
+    }
+    if (id.find("end_stone") != std::string_view::npos) return {214, 212, 164, 255};
+    if (id.find("clay") != std::string_view::npos) return {158, 166, 180, 255};
+    if (id.find("stone") != std::string_view::npos || id.find("andesite") != std::string_view::npos ||
+        id.find("diorite") != std::string_view::npos || id.find("cobble") != std::string_view::npos ||
+        id.find("gravel") != std::string_view::npos || id.find("tuff") != std::string_view::npos) {
+        return {130, 132, 136, 255};
+    }
+    if (id.find("red_") != std::string_view::npos) return {176, 62, 58, 255};
+    if (id.find("blue_") != std::string_view::npos) return {66, 96, 178, 255};
+    if (id.find("green_") != std::string_view::npos) return {86, 134, 64, 255};
+    if (id.find("yellow_") != std::string_view::npos) return {218, 192, 68, 255};
+    if (id.find("black_") != std::string_view::npos) return {46, 48, 54, 255};
+
+    // Детерминированный приглушённый оттенок для модовых / прочих блоков
+    std::uint32_t h = 2166136261U;
+    for (unsigned char c : id) {
+        h ^= c;
+        h *= 16777619U;
+    }
+    return {
+        static_cast<std::uint8_t>(110U + (h & 0x5FU)),
+        static_cast<std::uint8_t>(110U + ((h >> 8) & 0x5FU)),
+        static_cast<std::uint8_t>(110U + ((h >> 16) & 0x5FU)),
+        255,
+    };
+}
+
 struct BatchKey {
     std::uint32_t texture_index = 0;
     assets::AlphaClass bucket = assets::AlphaClass::Opaque;
@@ -399,13 +653,19 @@ io::Result<MeshResult> mesh_world_box(
             return it->second;
         }
         const auto& st = session.block_interner().get(sid);
-        if (st.is_air() || detect_fluid_kind(st) != FluidKind::None) {
+        if (st.is_air() ||
+            detect_fluid_kind(st) != FluidKind::None ||
+            is_block_hidden_by_filter(st, options)) {
             full_opaque_cache.emplace(sid, false);
             return false;
         }
         const auto app = models.resolve(st.id, st.properties, 0);
         bool opaque = app.is_full_opaque_cube;
-        if (opaque && !app.parts.empty()) {
+        if (app.is_missing_fallback) {
+            // КРИТИЧНО: прокси-куб для блоков без client.jar является полным непрозрачным кубом,
+            // иначе подземные блоки (камень/сланец) излучают все 6 граней и взрывают сцену в 75x!
+            opaque = options.emit_missing_cubes && !is_known_non_opaque_fallback(st.id);
+        } else if (opaque && !app.parts.empty()) {
             // Verify the primary block texture is actually Opaque (excludes glass, leaves, ice)
             for (const auto& elem : app.parts.front().model->elements) {
                 for (const auto& f : elem.faces) {
@@ -531,6 +791,8 @@ io::Result<MeshResult> mesh_world_box(
     }
 
     BatchCollector collector(textures, result);
+    const bool has_water_tex = textures.load_texture("minecraft:block/water_still").ok();
+    const bool has_lava_tex = textures.load_texture("minecraft:block/lava_still").ok();
 
     for (std::int32_t wy = y0; wy <= y1; ++wy) {
         for (std::int32_t wz = z0; wz <= z1; ++wz) {
@@ -541,7 +803,7 @@ io::Result<MeshResult> mesh_world_box(
                     continue;
                 }
                 const auto& st = session.block_interner().get(sid);
-                if (st.is_air()) {
+                if (st.is_air() || is_block_hidden_by_filter(st, options)) {
                     continue;
                 }
                 ++result.stats.non_air_blocks;
@@ -582,15 +844,25 @@ io::Result<MeshResult> mesh_world_box(
                     const bool same_above = (above_sid != world::kAirStateId) &&
                         (detect_fluid_kind(session.block_interner().get(above_sid)) == fluid);
                     const float top_y = same_above ? 1.0f : (14.0f * kInv16);
-                    const std::string ftex = (fluid == FluidKind::Water)
+                    const std::string raw_ftex = (fluid == FluidKind::Water)
                         ? "minecraft:block/water_still"
                         : "minecraft:block/lava_still";
+                    const bool has_fluid_tex = (fluid == FluidKind::Water) ? has_water_tex : has_lava_tex;
+                    const std::string ftex =
+                        (has_fluid_tex || !options.colorize_missing_blocks) ? raw_ftex : "mmep:solid_fallback";
                     const assets::AlphaClass fbucket = (fluid == FluidKind::Water)
                         ? assets::AlphaClass::Translucent
                         : assets::AlphaClass::Opaque;
-                    const auto fcolor = (fluid == FluidKind::Water)
+                    auto fcolor = (fluid == FluidKind::Water)
                         ? sample_blended_tint(wx, wy, wz, TintKind::Water)
                         : std::array<std::uint8_t, 4>{255, 255, 255, 255};
+                    if (!has_fluid_tex && options.colorize_missing_blocks) {
+                        if (fluid == FluidKind::Water) {
+                            fcolor[3] = 175;
+                        } else {
+                            fcolor = {232, 108, 36, 255};
+                        }
+                    }
 
                     const Vec3 lo{0.0f, 0.0f, 0.0f};
                     const Vec3 hi{1.0f, top_y, 1.0f};
@@ -625,21 +897,42 @@ io::Result<MeshResult> mesh_world_box(
                 const auto pos_hash = assets::hash_block_position(wx, wy, wz);
                 const auto app = models.resolve(st.id, st.properties, pos_hash);
                 if (app.is_missing_fallback) {
+                    if (is_invisible_technical_block(st.id)) {
+                        continue;
+                    }
                     ++result.stats.missing_model_blocks;
                     ++result.stats.missing_block_counts[st.id];
                     if (!options.emit_missing_cubes) {
                         continue;
                     }
+                    const bool use_colorized = options.colorize_missing_blocks;
+                    bool use_biome = false;
+                    TintKind tk = TintKind::Grass;
+                    std::array<std::uint8_t, 4> col = use_colorized
+                        ? procedural_fallback_block_color(st, use_biome, tk)
+                        : std::array<std::uint8_t, 4>{255, 0, 255, 255};
+                    if (use_colorized && use_biome) {
+                        const auto tint = sample_blended_tint(wx, wy, wz, tk);
+                        col[0] = static_cast<std::uint8_t>((static_cast<unsigned>(col[0]) * tint[0]) / 255U);
+                        col[1] = static_cast<std::uint8_t>((static_cast<unsigned>(col[1]) * tint[1]) / 255U);
+                        col[2] = static_cast<std::uint8_t>((static_cast<unsigned>(col[2]) * tint[2]) / 255U);
+                    }
+                    const std::string fallback_tex = use_colorized ? "mmep:solid_fallback" : "mmep:missing";
+                    const assets::AlphaClass fallback_bucket =
+                        (col[3] < 250) ? assets::AlphaClass::Translucent : assets::AlphaClass::Opaque;
+
                     const Vec3 lo{0.0f, 0.0f, 0.0f};
                     const Vec3 hi{1.0f, 1.0f, 1.0f};
                     const std::array<Vec2, 4> full_uv = {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
                     for (int di = 0; di < 6; ++di) {
                         const auto dir = static_cast<assets::Direction>(di);
                         const auto off = direction_offset(dir);
-                        if (options.face_culling &&
-                            is_full_opaque_occluder(get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz))) {
-                            ++result.stats.faces_culled;
-                            continue;
+                        const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
+                        if (options.face_culling && n_sid != world::kAirStateId) {
+                            if (is_full_opaque_occluder(n_sid) || n_sid == sid) {
+                                ++result.stats.faces_culled;
+                                continue;
+                            }
                         }
                         auto corners = build_face_corners(lo, hi, dir);
                         for (auto& p : corners) {
@@ -648,12 +941,12 @@ io::Result<MeshResult> mesh_world_box(
                             p[2] += bz;
                         }
                         collector.emit_quad(
-                            "mmep:missing",
-                            assets::AlphaClass::Opaque,
+                            fallback_tex,
+                            fallback_bucket,
                             corners,
                             {static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)},
                             full_uv,
-                            {255, 0, 255, 255});
+                            col);
                     }
                     continue;
                 }

@@ -46,6 +46,8 @@ struct RenderFrameParams {
 
     bool show_grid = true;
     bool show_selection_box = true;
+    bool show_selection_handles = false;
+    int highlighted_selection_face = -1; // 0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z
     bool show_cursor_box = true;
     bool enable_fog = true;
     float fog_start = 280.0f;

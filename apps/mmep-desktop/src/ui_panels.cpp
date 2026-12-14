@@ -107,7 +107,7 @@ void draw_selection_bounds_editor(AppState& state) {
 const char* editor_tool_hint(EditorTool tool) noexcept {
     switch (tool) {
         case EditorTool::SelectBox:
-            return "ЛКМ: курсор | Shift/Ctrl+ЛКМ: углы рамки | Alt+ЛКМ: поставить блок | Del/X: сломать";
+            return "ЛКМ по грани рамки: растянуть/сузить область | ЛКМ: курсор | Alt+ЛКМ: поставить блок | Del/X: сломать";
         case EditorTool::BrushCube:
             return "ЛКМ: рисовать кубом | Shift+ЛКМ: стирать (воздух) | [ / ]: радиус кисти";
         case EditorTool::BrushSphere:
@@ -370,7 +370,7 @@ void draw_modrinth_browser_tab(SDL_Window* window, AppState& state, const UiColo
                 ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.07f, 0.08f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.97f, 0.98f, 1.0f, 1.0f));
                 if (ImGui::Button("Скачать (SHA-512) и подключить в VFS", ImVec2(-1.0f, 0.0f))) {
                     state.start_modrinth_download_and_mount(state.modrinth.selected_version_idx);
                 }
@@ -415,7 +415,7 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
             if (active) {
                 ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.09f, 0.11f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.97f, 0.98f, 1.0f, 1.0f));
             }
             if (ImGui::Button(editor_tool_label(kTools[i]).data(), ImVec2(-1.0f, 0.0f))) {
                 state.editor_tool = kTools[i];
@@ -513,79 +513,70 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
         }
     }
 
-    // 3. Активный блок и быстрая палитра
+    // 3. Активный блок и умный категоризированный каталог блоков (как в Mine-imator / Creative)
     if (state.editor_tool != EditorTool::BrushBiome && state.editor_tool != EditorTool::BrushSmooth) {
         ImGui::Spacing();
-        ImGui::SeparatorText("Активный блок");
+        ImGui::SeparatorText("Палитра блоков");
 
         ImGui::SetNextItemWidth(-1.0f);
         input_text_string("##ActiveBlockId", state.active_block_id);
+        const std::string cur_friendly = friendly_block_name(state.active_block_id);
+        ImGui::TextDisabled("Выбран: %s (%s)", cur_friendly.c_str(),
+                            block_category_label(classify_block_category(state.active_block_id)).data());
 
-        // Быстрые кнопки ходовых блоков (без поиска по 1000 строкам)
-        struct QuickBlock {
-            const char* label;
-            const char* id;
-        };
-        static constexpr QuickBlock kQuickBlocks[] = {
-            {"Камень",    "minecraft:stone"},
-            {"Трава",     "minecraft:grass_block"},
-            {"Земля",     "minecraft:dirt"},
-            {"Булыжник",  "minecraft:cobblestone"},
-            {"Доски",     "minecraft:oak_planks"},
-            {"Сланец",    "minecraft:deepslate"},
-            {"Песок",     "minecraft:sand"},
-            {"Стекло",    "minecraft:glass"},
-            {"Вода",      "minecraft:water"},
-            {"Кирпич",    "minecraft:bricks"},
-            {"Свет",      "minecraft:glowstone"},
-            {"Воздух",    "minecraft:air"},
-        };
-        if (ImGui::BeginTable("##QuickBlockGrid", 3, ImGuiTableFlags_SizingStretchSame)) {
-            for (int i = 0; i < 12; ++i) {
-                if (i % 3 == 0) {
-                    ImGui::TableNextRow();
-                }
-                ImGui::TableSetColumnIndex(i % 3);
-                const bool sel = (state.active_block_id == kQuickBlocks[i].id);
-                if (sel) {
-                    ImGui::PushStyleColor(ImGuiCol_Button, colors.accent_subtle);
-                    ImGui::PushStyleColor(ImGuiCol_Border, colors.accent);
-                }
-                if (ImGui::SmallButton((std::string(kQuickBlocks[i].label) + "##qb" + std::to_string(i)).c_str())) {
-                    state.active_block_id = kQuickBlocks[i].id;
-                    state.active_block_props.clear();
+        // Выбор осмысленной категории блоков (Природа, Дерево, Стройка, Стекло и Цвет, Освещение, Растения, Декор, Жидкости, Моды)
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::BeginCombo("##BlockCategoryCombo", block_category_label(state.palette_category).data())) {
+            for (int ci = 0; ci < static_cast<int>(BlockCategory::Count); ++ci) {
+                const auto cat = static_cast<BlockCategory>(ci);
+                const bool sel = (state.palette_category == cat);
+                if (ImGui::Selectable(block_category_label(cat).data(), sel)) {
+                    state.palette_category = cat;
                 }
                 if (sel) {
-                    ImGui::PopStyleColor(2);
+                    ImGui::SetItemDefaultFocus();
                 }
             }
-            ImGui::EndTable();
+            ImGui::EndCombo();
         }
 
+        // Фильтр по названию (русскому или ID блока, включая моды)
         ImGui::SetNextItemWidth(-1.0f);
         input_text_string("##BlockFilter", state.block_filter_query);
         if (state.block_filter_query.empty() && !ImGui::IsItemActive()) {
             const ImVec2 min_r = ImGui::GetItemRectMin();
             ImGui::GetWindowDrawList()->AddText(
-                ImVec2(min_r.x + 6.0f, min_r.y + 3.0f),
+                ImVec2(min_r.x + 8.0f, min_r.y + 4.0f),
                 ImGui::ColorConvertFloat4ToU32(colors.text_muted),
-                "Поиск любого блока (включая моды)...");
+                "Фильтр по названию или ID (напр. фонарь, stone, create:)...");
         }
 
-        if (ImGui::BeginChild("##BlockPaletteList", ImVec2(0.0f, 108.0f), ImGuiChildFlags_Borders)) {
+        if (ImGui::BeginChild("##BlockPaletteList", ImVec2(0.0f, 168.0f), ImGuiChildFlags_Borders)) {
             std::size_t shown = 0;
             for (const auto& block_id : state.vfs_block_ids) {
-                if (!contains_case_insensitive(block_id, state.block_filter_query)) {
+                if (state.palette_category != BlockCategory::All &&
+                    classify_block_category(block_id) != state.palette_category) {
+                    continue;
+                }
+                const std::string label_ru = friendly_block_name(block_id);
+                if (!state.block_filter_query.empty() &&
+                    !contains_case_insensitive(block_id, state.block_filter_query) &&
+                    !contains_case_insensitive(label_ru, state.block_filter_query)) {
                     continue;
                 }
                 const bool selected = (state.active_block_id == block_id);
-                if (ImGui::Selectable(block_id.c_str(), selected)) {
+                const std::string row_text = label_ru + "  [" + block_id + "]##blk_" + block_id;
+                if (ImGui::Selectable(row_text.c_str(), selected)) {
                     state.active_block_id = block_id;
+                    state.active_block_props.clear();
                 }
-                if (++shown >= 200) {
-                    ImGui::TextDisabled("...уточните поиск (показаны первые 200)");
+                if (++shown >= 250) {
+                    ImGui::TextDisabled("...уточните фильтр (показаны первые 250)");
                     break;
                 }
+            }
+            if (shown == 0) {
+                ImGui::TextDisabled("Нет блоков по выбранной категории и фильтру.");
             }
         }
         ImGui::EndChild();
@@ -680,6 +671,7 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
         if (ImGui::Checkbox("Физика ходьбы (гравитация и коллизия, G)", &state.camera_walk_physics)) {
             state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
             state.camera_on_ground = false;
+            state.camera_smooth_step_y = 0.0;
         }
         int cursor_arr[3] = {state.cursor_block.x, state.cursor_block.y, state.cursor_block.z};
         if (ImGui::DragInt3("Курсор (X Y Z)", cursor_arr, 1.0f)) {
@@ -699,7 +691,120 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
                 state.selection_min.y + (hi.y - lo.y),
                 state.selection_min.z + (hi.z - lo.z)};
         }
+        if (ImGui::SmallButton("Настройки камеры и клавиш (Ctrl+,)")) {
+            state.preferences_tab = 1;
+            state.show_preferences_modal = true;
+        }
     }
+}
+
+void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
+    const bool streaming = state.is_streaming_3d_running();
+    const bool non_stream_busy = state.is_job_running() && !streaming;
+
+    ImGui::TextWrapped(
+        "Фильтр видимости блоков влияет на построение 3D-сцены и 3D-экспорт (GLB / OBJ). "
+        "Удобно для скрытия растительности, воды или камня при осмотре построек и руд.");
+    ImGui::Spacing();
+
+    ImGui::BeginDisabled(non_stream_busy);
+
+    ImGui::SeparatorText("Быстрые переключатели");
+    ImGui::Checkbox("Показывать жидкости (вода / лава)", &state.mesh_options.include_fluids);
+    ImGui::Checkbox("Скрыть растения, цветы и листву", &state.mesh_options.hide_plants);
+    ImGui::Checkbox("Скрыть камень, сланец и породу (X-Ray)", &state.mesh_options.hide_stone_and_deepslate);
+    if (ImGui::Checkbox("Цветные блоки без client.jar (вместо эмокубов)", &state.mesh_options.colorize_missing_blocks)) {
+        state.save_settings();
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Показать только совпадающие (подстрока)");
+    ImGui::SetNextItemWidth(-1.0f);
+    input_text_string("##OnlyBlockSubstr", state.mesh_options.only_block_substring);
+    if (state.mesh_options.only_block_substring.empty() && !ImGui::IsItemActive()) {
+        const ImVec2 min_r = ImGui::GetItemRectMin();
+        ImGui::GetWindowDrawList()->AddText(
+            ImVec2(min_r.x + 8.0f, min_r.y + 4.0f),
+            ImGui::ColorConvertFloat4ToU32(colors.text_muted),
+            "Пусто = все блоки (напр. ore, chest, create:)");
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Исключённые блоки (скрыть по ID)");
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 86.0f);
+    input_text_string("##ExcludeBlockInput", state.scene_filter_exclude_input);
+    ImGui::SameLine();
+    if (ImGui::Button("Скрыть##AddExclBtn", ImVec2(-1.0f, 0.0f))) {
+        if (!state.scene_filter_exclude_input.empty()) {
+            std::string id = state.scene_filter_exclude_input;
+            if (id.find(':') == std::string::npos) {
+                id = "minecraft:" + id;
+            }
+            state.mesh_options.excluded_block_ids.insert(std::move(id));
+            state.scene_filter_exclude_input.clear();
+        }
+    }
+    if (ImGui::SmallButton("+ Скрыть активный блок из палитры")) {
+        if (!state.active_block_id.empty()) {
+            state.mesh_options.excluded_block_ids.insert(state.active_block_id);
+        }
+    }
+    if (!state.mesh_options.excluded_block_ids.empty()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Очистить список")) {
+            state.mesh_options.excluded_block_ids.clear();
+        }
+    }
+
+    if (ImGui::BeginChild("##ExcludedBlocksList", ImVec2(0.0f, 130.0f), ImGuiChildFlags_Borders)) {
+        if (state.mesh_options.excluded_block_ids.empty()) {
+            ImGui::TextDisabled("Список исключений пуст.");
+        } else {
+            std::string to_remove;
+            for (const auto& bid : state.mesh_options.excluded_block_ids) {
+                ImGui::PushID(bid.c_str());
+                if (ImGui::SmallButton("x")) {
+                    to_remove = bid;
+                }
+                ImGui::SameLine(0.0f, 6.0f);
+                ImGui::Text("%s  (%s)", friendly_block_name(bid).c_str(), bid.c_str());
+                ImGui::PopID();
+            }
+            if (!to_remove.empty()) {
+                state.mesh_options.excluded_block_ids.erase(to_remove);
+            }
+        }
+    }
+    ImGui::EndChild();
+
+    ImGui::Spacing();
+    const bool can_apply = (state.session != nullptr && !non_stream_busy);
+    ImGui::BeginDisabled(!can_apply);
+    ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.97f, 0.98f, 1.0f, 1.0f));
+    if (ImGui::Button("Применить фильтр к 3D-сцене", ImVec2(-1.0f, 0.0f))) {
+        if (state.viewport_mode == ViewportMode::Map2D) {
+            state.set_viewport_mode(ViewportMode::Perspective3D);
+        }
+        state.start_viewport_mesh_around_camera(false);
+    }
+    ImGui::PopStyleColor(4);
+    ImGui::EndDisabled();
+
+    if (ImGui::Button("Сбросить все фильтры", ImVec2(-1.0f, 0.0f))) {
+        state.mesh_options.include_fluids = true;
+        state.mesh_options.hide_plants = false;
+        state.mesh_options.hide_stone_and_deepslate = false;
+        state.mesh_options.only_block_substring.clear();
+        state.mesh_options.excluded_block_ids.clear();
+        if (state.session != nullptr && state.viewport_mode != ViewportMode::Map2D) {
+            state.start_viewport_mesh_around_camera(false);
+        }
+    }
+
+    ImGui::EndDisabled();
 }
 
 void draw_inspector_export(SDL_Window* window, AppState& state, const UiColors& colors) {
@@ -788,7 +893,7 @@ void draw_inspector_export(SDL_Window* window, AppState& state, const UiColors& 
     ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.09f, 0.11f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.97f, 0.98f, 1.0f, 1.0f));
     if (ImGui::Button("Экспортировать в файл...", ImVec2(-1.0f, 0.0f))) {
         open_native_dialog(window, state, DialogAction::ExportOutputFile);
     }
@@ -960,7 +1065,7 @@ void draw_inspector_export(SDL_Window* window, AppState& state, const UiColors& 
 } // namespace
 
 void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
-    const UiColors colors = make_ui_colors(state.accent);
+    const UiColors colors = make_ui_colors(state.theme, state.accent);
     const bool busy = state.is_job_running();
     const bool non_stream_busy = busy && !state.is_streaming_3d_running();
 
@@ -1335,9 +1440,9 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
 }
 
 void draw_right_inspector_panel(SDL_Window* window, AppState& state) {
-    const UiColors colors = make_ui_colors(state.accent);
+    const UiColors colors = make_ui_colors(state.theme, state.accent);
 
-    if (ImGui::Begin("Инструменты###RightDock", &state.show_right_panel, ImGuiWindowFlags_NoCollapse)) {
+    if (ImGui::Begin("Свойства###RightDock", &state.show_right_panel, ImGuiWindowFlags_NoCollapse)) {
         if (ImGui::BeginTabBar("##RightToolsTabs")) {
             auto tab_flags = [&](int idx) -> ImGuiTabItemFlags {
                 if (state.right_panel_tab_request == idx) {
@@ -1351,7 +1456,23 @@ void draw_right_inspector_panel(SDL_Window* window, AppState& state) {
                 draw_inspector_editor_3d(state, colors);
                 ImGui::EndTabItem();
             }
-            if (ImGui::BeginTabItem("Экспорт и Рендер", nullptr, tab_flags(1))) {
+            const int filter_count =
+                (state.mesh_options.hide_plants ? 1 : 0) +
+                (state.mesh_options.hide_stone_and_deepslate ? 1 : 0) +
+                (!state.mesh_options.include_fluids ? 1 : 0) +
+                (!state.mesh_options.only_block_substring.empty() ? 1 : 0) +
+                static_cast<int>(state.mesh_options.excluded_block_ids.size());
+            char filt_tab[48];
+            if (filter_count > 0) {
+                std::snprintf(filt_tab, sizeof(filt_tab), "Фильтр (%d)##RightFilterTab", filter_count);
+            } else {
+                std::snprintf(filt_tab, sizeof(filt_tab), "Фильтр##RightFilterTab");
+            }
+            if (ImGui::BeginTabItem(filt_tab, nullptr, tab_flags(1))) {
+                draw_inspector_block_filter(state, colors);
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Экспорт", nullptr, tab_flags(2))) {
                 draw_inspector_export(window, state, colors);
                 ImGui::EndTabItem();
             }

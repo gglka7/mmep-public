@@ -1359,6 +1359,87 @@ void VoxelRenderer::render_into_targets(
 
         append_box_edges(depth_lines, lo, hi, float4_to_rgba8(params.accent_color, 1.0f));
         append_box_edges(xray_lines, lo, hi, float4_to_rgba8(params.accent_color, 0.30f));
+
+        // Ручки перетягивания граней выделения (как в Mine-imator / Blender): Red=±X, Green=±Y, Blue=±Z
+        if (params.show_selection_handles || params.highlighted_selection_face >= 0) {
+            const glm::vec3 ctr = (lo + hi) * 0.5f;
+            const glm::vec3 span = hi - lo;
+            const float handle_r = std::clamp(std::min({span.x, span.y, span.z}) * 0.14f, 0.25f, 2.5f);
+
+            auto push_line = [](std::vector<LineVertex>& dst,
+                                const glm::vec3& a,
+                                const glm::vec3& b,
+                                std::array<std::uint8_t, 4> c) {
+                dst.push_back(LineVertex{{a.x, a.y, a.z}, {c[0], c[1], c[2], c[3]}});
+                dst.push_back(LineVertex{{b.x, b.y, b.z}, {c[0], c[1], c[2], c[3]}});
+            };
+
+            const std::array<std::array<std::uint8_t, 4>, 6> face_cols{{
+                {235, 92, 92, 230},   // 0: -X
+                {235, 92, 92, 230},   // 1: +X
+                {96, 208, 120, 230},  // 2: -Y
+                {96, 208, 120, 230},  // 3: +Y
+                {92, 158, 238, 230},  // 4: -Z
+                {92, 158, 238, 230},  // 5: +Z
+            }};
+
+            for (int f = 0; f < 6; ++f) {
+                const bool is_hl = (params.highlighted_selection_face == f);
+                if (!params.show_selection_handles && !is_hl) {
+                    continue;
+                }
+                std::array<glm::vec3, 4> fc{};
+                glm::vec3 fctr = ctr;
+                glm::vec3 u_ax(0.0f);
+                glm::vec3 v_ax(0.0f);
+                if (f == 0 || f == 1) {
+                    const float x = (f == 0) ? lo.x : hi.x;
+                    fctr.x = x;
+                    fc = {glm::vec3(x, lo.y, lo.z), glm::vec3(x, hi.y, lo.z),
+                          glm::vec3(x, hi.y, hi.z), glm::vec3(x, lo.y, hi.z)};
+                    u_ax = glm::vec3(0.0f, handle_r, 0.0f);
+                    v_ax = glm::vec3(0.0f, 0.0f, handle_r);
+                } else if (f == 2 || f == 3) {
+                    const float y = (f == 2) ? lo.y : hi.y;
+                    fctr.y = y;
+                    fc = {glm::vec3(lo.x, y, lo.z), glm::vec3(hi.x, y, lo.z),
+                          glm::vec3(hi.x, y, hi.z), glm::vec3(lo.x, y, hi.z)};
+                    u_ax = glm::vec3(handle_r, 0.0f, 0.0f);
+                    v_ax = glm::vec3(0.0f, 0.0f, handle_r);
+                } else {
+                    const float z = (f == 4) ? lo.z : hi.z;
+                    fctr.z = z;
+                    fc = {glm::vec3(lo.x, lo.y, z), glm::vec3(hi.x, lo.y, z),
+                          glm::vec3(hi.x, hi.y, z), glm::vec3(lo.x, hi.y, z)};
+                    u_ax = glm::vec3(handle_r, 0.0f, 0.0f);
+                    v_ax = glm::vec3(0.0f, handle_r, 0.0f);
+                }
+
+                const auto col = face_cols[static_cast<std::size_t>(f)];
+                const std::array<std::uint8_t, 4> bright{
+                    static_cast<std::uint8_t>(std::min(255, int(col[0]) + 20)),
+                    static_cast<std::uint8_t>(std::min(255, int(col[1]) + 20)),
+                    static_cast<std::uint8_t>(std::min(255, int(col[2]) + 20)),
+                    255};
+
+                // Ромб-ручка в центре каждой грани (видна сквозь геометрию через xray_lines)
+                const auto h_col = is_hl ? bright : col;
+                push_line(xray_lines, fctr + u_ax, fctr + v_ax, h_col);
+                push_line(xray_lines, fctr + v_ax, fctr - u_ax, h_col);
+                push_line(xray_lines, fctr - u_ax, fctr - v_ax, h_col);
+                push_line(xray_lines, fctr - v_ax, fctr + u_ax, h_col);
+
+                if (is_hl) {
+                    // Подсветка контура и диагоналей активной/наведённой грани
+                    for (int k = 0; k < 4; ++k) {
+                        push_line(xray_lines, fc[static_cast<std::size_t>(k)], fc[static_cast<std::size_t>((k + 1) % 4)], bright);
+                    }
+                    const std::array<std::uint8_t, 4> diag_col{bright[0], bright[1], bright[2], 145};
+                    push_line(xray_lines, fc[0], fc[2], diag_col);
+                    push_line(xray_lines, fc[1], fc[3], diag_col);
+                }
+            }
+        }
     }
 
     if (params.show_cursor_box) {
