@@ -350,13 +350,32 @@ void VoxelRenderer::recompute_scene_triangle_stats() noexcept {
     scene_stats_.cutout_triangles = 0;
     scene_stats_.translucent_triangles = 0;
     scene_stats_.gpu_geometry_bytes = 0;
+    scene_stats_.has_geometry_bounds = false;
+    scene_stats_.geometry_min = {0, 0, 0};
+    scene_stats_.geometry_max = {0, 0, 0};
     for (const auto& [cpos, cb] : chunk_buckets_) {
         (void)cpos;
+        const std::size_t chunk_tris =
+            (cb.opaque.index_count + cb.cutout.index_count + cb.translucent.index_count) / 3;
         scene_stats_.opaque_triangles += cb.opaque.index_count / 3;
         scene_stats_.cutout_triangles += cb.cutout.index_count / 3;
         scene_stats_.translucent_triangles += cb.translucent.index_count / 3;
         scene_stats_.gpu_geometry_bytes +=
             cb.opaque.gpu_bytes + cb.cutout.gpu_bytes + cb.translucent.gpu_bytes;
+        if (cb.has_bounds && chunk_tris > 0) {
+            if (!scene_stats_.has_geometry_bounds) {
+                scene_stats_.has_geometry_bounds = true;
+                scene_stats_.geometry_min = cb.bounds_min;
+                scene_stats_.geometry_max = cb.bounds_max;
+            } else {
+                scene_stats_.geometry_min.x = std::min(scene_stats_.geometry_min.x, cb.bounds_min.x);
+                scene_stats_.geometry_min.y = std::min(scene_stats_.geometry_min.y, cb.bounds_min.y);
+                scene_stats_.geometry_min.z = std::min(scene_stats_.geometry_min.z, cb.bounds_min.z);
+                scene_stats_.geometry_max.x = std::max(scene_stats_.geometry_max.x, cb.bounds_max.x);
+                scene_stats_.geometry_max.y = std::max(scene_stats_.geometry_max.y, cb.bounds_max.y);
+                scene_stats_.geometry_max.z = std::max(scene_stats_.geometry_max.z, cb.bounds_max.z);
+            }
+        }
     }
 }
 
@@ -571,6 +590,9 @@ io::Result<bool> VoxelRenderer::upload_scene(const PackedVoxelScene& scene) {
     atlas_texture_ = new_atlas;
     ChunkGpuBuckets single{};
     single.origin = scene.origin;
+    single.has_bounds = scene.has_bounds;
+    single.bounds_min = scene.bounds_min;
+    single.bounds_max = scene.bounds_max;
     single.opaque = new_opaque;
     single.cutout = new_cutout;
     single.translucent = new_translucent;
@@ -653,6 +675,9 @@ io::Result<bool> VoxelRenderer::upload_chunked_scene(const PackedChunkedScene& s
     for (const auto& cm : scene.chunks) {
         ChunkGpuBuckets gpu_chunk{};
         gpu_chunk.origin = cm.origin;
+        gpu_chunk.has_bounds = cm.has_bounds;
+        gpu_chunk.bounds_min = cm.bounds_min;
+        gpu_chunk.bounds_max = cm.bounds_max;
         ok = upload_bucket(cmd, copy_pass, cm.opaque, gpu_chunk.opaque, temp_transfers) &&
              upload_bucket(cmd, copy_pass, cm.cutout, gpu_chunk.cutout, temp_transfers) &&
              upload_bucket(cmd, copy_pass, cm.translucent, gpu_chunk.translucent, temp_transfers);
@@ -715,6 +740,9 @@ io::Result<bool> VoxelRenderer::update_chunks(const std::vector<PackedChunkMesh>
     for (const auto& cm : updated_chunks) {
         ChunkGpuBuckets gpu_chunk{};
         gpu_chunk.origin = cm.origin;
+        gpu_chunk.has_bounds = cm.has_bounds;
+        gpu_chunk.bounds_min = cm.bounds_min;
+        gpu_chunk.bounds_max = cm.bounds_max;
         ok = upload_bucket(cmd, copy_pass, cm.opaque, gpu_chunk.opaque, temp_transfers) &&
              upload_bucket(cmd, copy_pass, cm.cutout, gpu_chunk.cutout, temp_transfers) &&
              upload_bucket(cmd, copy_pass, cm.translucent, gpu_chunk.translucent, temp_transfers);

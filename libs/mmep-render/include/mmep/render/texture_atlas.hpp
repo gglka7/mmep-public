@@ -53,6 +53,9 @@ struct PackedTextureAtlas {
 // Готовая CPU-сцена для заливки в SDL_GPU (единый меш).
 struct PackedVoxelScene {
     world::BlockPos origin{0, 0, 0};
+    bool has_bounds = false;
+    world::BlockPos bounds_min{0, 0, 0};
+    world::BlockPos bounds_max{0, 0, 0};
     PackedTextureAtlas atlas;
     GpuBucketMesh opaque;
     GpuBucketMesh cutout;
@@ -64,6 +67,9 @@ struct PackedVoxelScene {
 struct PackedChunkMesh {
     world::ChunkPos chunk_pos{0, 0};
     world::BlockPos origin{0, 0, 0};
+    bool has_bounds = false;
+    world::BlockPos bounds_min{0, 0, 0};
+    world::BlockPos bounds_max{0, 0, 0};
     GpuBucketMesh opaque;
     GpuBucketMesh cutout;
     GpuBucketMesh translucent;

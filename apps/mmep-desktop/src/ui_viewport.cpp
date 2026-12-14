@@ -745,6 +745,7 @@ void handle_viewport_3d_editing(
         state.viewport_dragging_mmb ||
         state.session == nullptr ||
         !state.has_loaded_3d_scene ||
+        !state.has_loaded_3d_bounds ||
         state.is_job_running()) {
         if (!canvas_hovered) {
             state.hover_hit_3d.reset();
@@ -1588,7 +1589,7 @@ void draw_center_viewport(
                     state.start_viewport_mesh_whole_world_surface();
                 }
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Загрузить до 4096 чанков мира целиком в быстром режиме поверхности");
+                    ImGui::SetTooltip("Загрузить до 8192 чанков мира целиком в быстром режиме поверхности");
                 }
                 ImGui::EndDisabled();
 

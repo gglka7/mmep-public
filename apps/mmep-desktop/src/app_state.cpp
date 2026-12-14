@@ -809,14 +809,53 @@ AppState::AppState()
     discovered_client_jars = discover_local_client_jars();
     refresh_local_instances();
 
-    // Автоматически восстанавливаем сохранённый пользователем client.jar (если файл ещё на месте)
+    // Автоматически восстанавливаем сохранённый client.jar и (при включённой опции) стек модов/ресурспаков
+    bool need_initial_vfs = false;
     if (!settings.default_vanilla_client_jar.empty()) {
         std::error_code ec;
         const auto jar_p = mmep::io::path_from_utf8(settings.default_vanilla_client_jar);
         if (std::filesystem::is_regular_file(jar_p, ec) && !ec) {
             asset_profile.vanilla_client_jar = jar_p;
-            rebuild_vfs();
+            need_initial_vfs = true;
         }
+    }
+    if (settings.remember_mods_on_startup) {
+        std::error_code ec;
+        for (const auto& entry : settings.saved_mods) {
+            const auto p = mmep::io::path_from_utf8(entry.path);
+            if (p.empty() || !std::filesystem::exists(p, ec) || ec) {
+                continue;
+            }
+            const std::string filename = mmep::io::path_to_utf8(p.filename());
+            mmep::assets::SourceDescriptor desc{};
+            desc.id = make_unique_source_id(asset_profile.mods, "mod", filename);
+            desc.display_name = filename;
+            desc.layer = mmep::assets::SourceLayer::Mod;
+            desc.path = p;
+            desc.enabled = entry.enabled;
+            desc.order_in_layer = static_cast<int>(asset_profile.mods.size());
+            asset_profile.mods.push_back(std::move(desc));
+            need_initial_vfs = true;
+        }
+        for (const auto& entry : settings.saved_resource_packs) {
+            const auto p = mmep::io::path_from_utf8(entry.path);
+            if (p.empty() || !std::filesystem::exists(p, ec) || ec) {
+                continue;
+            }
+            const std::string filename = mmep::io::path_to_utf8(p.filename());
+            mmep::assets::SourceDescriptor desc{};
+            desc.id = make_unique_source_id(asset_profile.resource_packs, "rp", filename);
+            desc.display_name = filename;
+            desc.layer = mmep::assets::SourceLayer::ResourcePack;
+            desc.path = p;
+            desc.enabled = entry.enabled;
+            desc.order_in_layer = static_cast<int>(asset_profile.resource_packs.size());
+            asset_profile.resource_packs.push_back(std::move(desc));
+            need_initial_vfs = true;
+        }
+    }
+    if (need_initial_vfs) {
+        rebuild_vfs();
     }
 
     focus_camera_on_selection();
@@ -877,7 +916,42 @@ void AppState::save_settings() {
     settings.autosave_interval_min = std::max(1, autosave_interval_sec / 60);
     settings.autosave_max_versions = autosave_max_versions;
     settings.autosave_write_directly = autosave_write_directly_to_world;
+    settings.saved_mods.clear();
+    settings.saved_resource_packs.clear();
+    if (settings.remember_mods_on_startup) {
+        settings.saved_mods.reserve(asset_profile.mods.size());
+        for (const auto& m : asset_profile.mods) {
+            settings.saved_mods.push_back(SavedSourceEntry{mmep::io::path_to_utf8(m.path), m.enabled});
+        }
+        settings.saved_resource_packs.reserve(asset_profile.resource_packs.size());
+        for (const auto& rp : asset_profile.resource_packs) {
+            settings.saved_resource_packs.push_back(SavedSourceEntry{mmep::io::path_to_utf8(rp.path), rp.enabled});
+        }
+    }
     (void)save_user_settings(settings);
+}
+
+void AppState::persist_asset_stack_if_enabled() {
+    if (!settings.remember_mods_on_startup) {
+        return;
+    }
+    save_settings();
+}
+
+void AppState::refresh_views_after_vfs_change() {
+    if (session == nullptr || world_existing_chunks.empty()) {
+        return;
+    }
+    start_map_2d_job();
+    if (viewport_mode != ViewportMode::Map2D && has_loaded_3d_scene) {
+        if (active_scene_whole_world) {
+            start_viewport_mesh_whole_world_surface();
+        } else if (active_scene_clip_xz) {
+            start_viewport_mesh_job_for_bounds(active_scene_clip_lo, active_scene_clip_hi);
+        } else {
+            start_viewport_mesh_around_camera(false);
+        }
+    }
 }
 
 AppState::~AppState() {
@@ -945,7 +1019,9 @@ void AppState::scan_and_add_instance(const std::filesystem::path& dir) {
 }
 
 void AppState::apply_instance_assets(const mmep::assets::DiscoveredInstance& inst) {
-    if (is_job_running()) {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
         log_status(StatusSeverity::Warning, "Дождитесь завершения текущего экспорта перед сменой VFS.");
         return;
     }
@@ -955,9 +1031,13 @@ void AppState::apply_instance_assets(const mmep::assets::DiscoveredInstance& ins
     if (asset_profile.vanilla_client_jar.empty() && !prev_vanilla_jar.empty()) {
         asset_profile.vanilla_client_jar = prev_vanilla_jar;
     }
+    if (!asset_profile.vanilla_client_jar.empty()) {
+        settings.default_vanilla_client_jar = mmep::io::path_to_utf8(asset_profile.vanilla_client_jar);
+    }
     if (session != nullptr) {
         asset_profile.target_pack_format = infer_pack_format(session->world_data_version());
     }
+    persist_asset_stack_if_enabled();
     rebuild_vfs();
     log_status(
         StatusSeverity::Success,
@@ -984,6 +1064,10 @@ void AppState::clear_active_world_fields() {
         job.progress_total = 0;
     }
     has_loaded_3d_scene = false;
+    has_loaded_3d_bounds = false;
+    active_scene_surface_only = false;
+    active_scene_clip_xz = false;
+    active_scene_whole_world = false;
     streaming_scene_initialized = false;
     has_stream_center = false;
     loaded_3d_chunks.clear();
@@ -1093,6 +1177,128 @@ void AppState::activate_doc_tab(int doc_index) {
     cancel_and_join_map_worker();
     stash_active_doc();
     restore_doc_to_active(doc_index);
+}
+
+std::size_t AppState::doc_dirty_chunk_count(int doc_index) const noexcept {
+    if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
+        return 0;
+    }
+    const mmep::world::WorldSession* s =
+        (doc_index == active_doc_idx)
+            ? session.get()
+            : open_docs[static_cast<std::size_t>(doc_index)]->session.get();
+    if (s == nullptr || s->is_read_only()) {
+        return 0;
+    }
+    return s->dirty_chunk_count();
+}
+
+std::size_t AppState::total_dirty_chunk_count() const noexcept {
+    std::size_t total = 0;
+    for (int i = 0; i < static_cast<int>(open_docs.size()); ++i) {
+        total += doc_dirty_chunk_count(i);
+    }
+    return total;
+}
+
+bool AppState::has_any_unsaved_docs() const noexcept {
+    return total_dirty_chunk_count() > 0;
+}
+
+void AppState::request_close_doc_tab(int doc_index) {
+    if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
+        return;
+    }
+    if (doc_dirty_chunk_count(doc_index) > 0) {
+        pending_close_doc_idx = doc_index;
+        show_unsaved_close_tab_modal = true;
+        return;
+    }
+    close_doc_tab(doc_index);
+}
+
+void AppState::save_doc_tab_and_close(int doc_index) {
+    if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
+        return;
+    }
+    if (doc_index == active_doc_idx) {
+        if (is_streaming_3d_running()) {
+            cancel_and_join_worker();
+        } else if (is_job_running()) {
+            log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед сохранением.");
+            return;
+        }
+        save_world_changes();
+        if (session != nullptr && session->dirty_chunk_count() > 0) {
+            return;
+        }
+        close_doc_tab(doc_index);
+        return;
+    }
+
+    auto& doc = *open_docs[static_cast<std::size_t>(doc_index)];
+    if (doc.session != nullptr && !doc.session->is_read_only() && doc.session->dirty_chunk_count() > 0) {
+        auto res = doc.session->save_dirty_chunks();
+        if (!res) {
+            log_status(
+                StatusSeverity::Error,
+                "Ошибка сохранения мира \"" + doc.display_name + "\": " + res.error().message);
+            return;
+        }
+        const auto root = autosave_world_root_for(doc.world_dir, doc.session->dimension().id);
+        if (!root.empty()) {
+            mmep::world::clear_autosave_snapshot(root);
+        }
+        doc.pending_autosave_recovery.reset();
+        doc.autosave_had_dirty_chunks = false;
+        doc.last_autosaved_revision = doc.session->edit_revision();
+        log_status(
+            StatusSeverity::Success,
+            "Мир \"" + doc.display_name + "\" сохранён (" +
+                std::to_string(res.value().chunks_written) + " ч.).");
+    }
+    close_doc_tab(doc_index);
+}
+
+bool AppState::save_all_unsaved_docs() {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед сохранением.");
+        return false;
+    }
+    bool all_ok = true;
+    for (int i = 0; i < static_cast<int>(open_docs.size()); ++i) {
+        if (doc_dirty_chunk_count(i) == 0) {
+            continue;
+        }
+        if (i == active_doc_idx) {
+            save_world_changes();
+            if (session != nullptr && session->dirty_chunk_count() > 0) {
+                all_ok = false;
+            }
+        } else {
+            auto& doc = *open_docs[static_cast<std::size_t>(i)];
+            if (doc.session != nullptr && !doc.session->is_read_only()) {
+                auto res = doc.session->save_dirty_chunks();
+                if (!res) {
+                    log_status(
+                        StatusSeverity::Error,
+                        "Ошибка сохранения \"" + doc.display_name + "\": " + res.error().message);
+                    all_ok = false;
+                } else {
+                    const auto root = autosave_world_root_for(doc.world_dir, doc.session->dimension().id);
+                    if (!root.empty()) {
+                        mmep::world::clear_autosave_snapshot(root);
+                    }
+                    doc.pending_autosave_recovery.reset();
+                    doc.autosave_had_dirty_chunks = false;
+                    doc.last_autosaved_revision = doc.session->edit_revision();
+                }
+            }
+        }
+    }
+    return all_ok;
 }
 
 void AppState::close_doc_tab(int doc_index) {
@@ -1274,6 +1480,10 @@ bool AppState::open_world(
         job.progress_total = 0;
     }
     has_loaded_3d_scene = false;
+    has_loaded_3d_bounds = false;
+    active_scene_surface_only = false;
+    active_scene_clip_xz = false;
+    active_scene_whole_world = false;
     streaming_scene_initialized = false;
     has_stream_center = false;
     loaded_3d_chunks.clear();
@@ -1467,7 +1677,7 @@ bool AppState::switch_dimension(int dimension_index) {
 
 void AppState::close_world() {
     if (active_doc_idx >= 0) {
-        close_doc_tab(active_doc_idx);
+        request_close_doc_tab(active_doc_idx);
     }
 }
 
@@ -1486,9 +1696,6 @@ void AppState::set_vanilla_jar(const std::filesystem::path& jar_path) {
     log_status(
         StatusSeverity::Success,
         "Подключен client.jar: " + mmep::io::path_to_utf8(jar_path.filename()));
-    if (session != nullptr && viewport_mode != ViewportMode::Map2D && has_loaded_3d_scene) {
-        start_viewport_mesh_around_camera(false);
-    }
 }
 
 void AppState::add_mod_source(const std::filesystem::path& path) {
@@ -1540,6 +1747,7 @@ void AppState::add_mod_sources_batch(const std::vector<std::filesystem::path>& p
         return;
     }
 
+    persist_asset_stack_if_enabled();
     rebuild_vfs();
     if (added == 1) {
         log_status(StatusSeverity::Success, "Добавлен мод: " + last_name);
@@ -1563,10 +1771,27 @@ void AppState::set_all_mods_enabled(bool enabled) {
     for (auto& m : asset_profile.mods) {
         m.enabled = enabled;
     }
+    persist_asset_stack_if_enabled();
     rebuild_vfs();
     log_status(
         StatusSeverity::Info,
         enabled ? "Все моды включены." : "Все моды отключены.");
+}
+
+void AppState::clear_all_mods() {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    if (asset_profile.mods.empty()) {
+        return;
+    }
+    asset_profile.mods.clear();
+    selected_mod_idx = -1;
+    persist_asset_stack_if_enabled();
+    rebuild_vfs();
+    log_status(StatusSeverity::Info, "Список локальных модов очищен.");
 }
 
 void AppState::move_mod(std::size_t idx, int delta) {
@@ -1586,6 +1811,7 @@ void AppState::move_mod(std::size_t idx, int delta) {
     if (selected_mod_idx == static_cast<int>(idx)) {
         selected_mod_idx = target;
     }
+    persist_asset_stack_if_enabled();
     rebuild_vfs();
 }
 
@@ -1602,20 +1828,53 @@ void AppState::add_mods_from_directory(const std::filesystem::path& dir_path) {
         return;
     }
 
-    std::vector<std::filesystem::path> files;
-    for (const auto& entry : std::filesystem::directory_iterator(dir_path, ec)) {
-        if (ec) {
-            break;
+    auto collect_mod_files = [](const std::filesystem::path& scan_dir) {
+        std::vector<std::filesystem::path> found;
+        std::error_code scan_ec;
+        if (!std::filesystem::is_directory(scan_dir, scan_ec) || scan_ec) {
+            return found;
         }
-        if (!entry.is_regular_file(ec) || ec) {
-            continue;
+        for (const auto& entry : std::filesystem::directory_iterator(scan_dir, scan_ec)) {
+            if (scan_ec) {
+                break;
+            }
+            if (!entry.is_regular_file(scan_ec) || scan_ec) {
+                continue;
+            }
+            const std::string lower = to_lower_ascii(mmep::io::path_to_utf8(entry.path().filename()));
+            if (lower.ends_with(".jar") || lower.ends_with(".zip") || lower.ends_with(".jar.disabled")) {
+                found.push_back(entry.path());
+            }
         }
-        const std::string lower = to_lower_ascii(mmep::io::path_to_utf8(entry.path().filename()));
-        if (lower.ends_with(".jar") || lower.ends_with(".zip") || lower.ends_with(".jar.disabled")) {
-            files.push_back(entry.path());
+        std::sort(found.begin(), found.end());
+        return found;
+    };
+
+    std::filesystem::path effective_dir = dir_path;
+    std::vector<std::filesystem::path> files = collect_mod_files(dir_path);
+    if (files.empty()) {
+        const std::array<std::filesystem::path, 3> candidates = {
+            dir_path / "mods",
+            dir_path / "minecraft" / "mods",
+            dir_path / ".minecraft" / "mods",
+        };
+        for (const auto& cand : candidates) {
+            auto sub_files = collect_mod_files(cand);
+            if (!sub_files.empty()) {
+                effective_dir = cand;
+                files = std::move(sub_files);
+                break;
+            }
         }
     }
-    std::sort(files.begin(), files.end());
+
+    if (files.empty()) {
+        log_status(
+            StatusSeverity::Warning,
+            "В папке «" + mmep::io::path_to_utf8(dir_path.filename()) +
+                "» (и подпапках mods/) не найдено файлов .jar / .zip.");
+        return;
+    }
 
     std::size_t added = 0;
     for (const auto& file_path : files) {
@@ -1641,10 +1900,22 @@ void AppState::add_mods_from_directory(const std::filesystem::path& dir_path) {
         ++added;
     }
 
+    if (added == 0) {
+        log_status(
+            StatusSeverity::Info,
+            "Все найденные моды (" + std::to_string(files.size()) + ") уже присутствуют в списке.");
+        return;
+    }
+
+    persist_asset_stack_if_enabled();
     rebuild_vfs();
+    const std::string sub_hint =
+        (effective_dir != dir_path)
+            ? (" (из подпапки " + mmep::io::path_to_utf8(effective_dir.filename()) + "/)")
+            : "";
     log_status(
         StatusSeverity::Success,
-        "Добавлено модов из папки: " + std::to_string(added) +
+        "Добавлено модов из папки" + sub_hint + ": " + std::to_string(added) +
             " (всего в стеке: " + std::to_string(asset_profile.mods.size()) + ")");
 }
 
@@ -1665,6 +1936,7 @@ void AppState::add_resource_pack_source(const std::filesystem::path& path) {
 
     // Вставляем в начало списка (наивысший приоритет, как в Minecraft)
     asset_profile.resource_packs.insert(asset_profile.resource_packs.begin(), std::move(desc));
+    persist_asset_stack_if_enabled();
     rebuild_vfs();
     log_status(StatusSeverity::Success, "Добавлен ресурспак: " + filename);
 }
@@ -1680,13 +1952,12 @@ void AppState::set_mod_enabled(std::size_t idx, bool enabled) {
     }
     cancel_and_join_map_worker();
     asset_profile.mods[idx].enabled = enabled;
+    persist_asset_stack_if_enabled();
     if (vfs != nullptr && vfs->set_source_enabled(asset_profile.mods[idx].id, enabled)) {
         vfs_indexed_files = vfs->indexed_file_count();
         reset_editor_asset_caches();
         rebuild_vfs_block_index();
-        if (session != nullptr && !world_existing_chunks.empty()) {
-            start_map_2d_job();
-        }
+        refresh_views_after_vfs_change();
     } else {
         rebuild_vfs();
     }
@@ -1703,20 +1974,24 @@ void AppState::set_resource_pack_enabled(std::size_t idx, bool enabled) {
     }
     cancel_and_join_map_worker();
     asset_profile.resource_packs[idx].enabled = enabled;
+    persist_asset_stack_if_enabled();
     if (vfs != nullptr && vfs->set_source_enabled(asset_profile.resource_packs[idx].id, enabled)) {
         vfs_indexed_files = vfs->indexed_file_count();
         reset_editor_asset_caches();
         rebuild_vfs_block_index();
-        if (session != nullptr && !world_existing_chunks.empty()) {
-            start_map_2d_job();
-        }
+        refresh_views_after_vfs_change();
     } else {
         rebuild_vfs();
     }
 }
 
 void AppState::move_resource_pack(std::size_t idx, int delta) {
-    if (is_job_running() || idx >= asset_profile.resource_packs.size()) {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running() || idx >= asset_profile.resource_packs.size()) {
+        return;
+    }
+    if (idx >= asset_profile.resource_packs.size()) {
         return;
     }
     const int target = static_cast<int>(idx) + delta;
@@ -1726,23 +2001,42 @@ void AppState::move_resource_pack(std::size_t idx, int delta) {
     std::swap(
         asset_profile.resource_packs[idx],
         asset_profile.resource_packs[static_cast<std::size_t>(target)]);
+    persist_asset_stack_if_enabled();
     rebuild_vfs();
 }
 
 void AppState::remove_mod(std::size_t idx) {
-    if (is_job_running() || idx >= asset_profile.mods.size()) {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running() || idx >= asset_profile.mods.size()) {
+        return;
+    }
+    if (idx >= asset_profile.mods.size()) {
         return;
     }
     asset_profile.mods.erase(asset_profile.mods.begin() + static_cast<std::ptrdiff_t>(idx));
+    if (selected_mod_idx >= static_cast<int>(asset_profile.mods.size())) {
+        selected_mod_idx = static_cast<int>(asset_profile.mods.size()) - 1;
+    }
+    persist_asset_stack_if_enabled();
     rebuild_vfs();
 }
 
 void AppState::remove_resource_pack(std::size_t idx) {
-    if (is_job_running() || idx >= asset_profile.resource_packs.size()) {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running() || idx >= asset_profile.resource_packs.size()) {
+        return;
+    }
+    if (idx >= asset_profile.resource_packs.size()) {
         return;
     }
     asset_profile.resource_packs.erase(
         asset_profile.resource_packs.begin() + static_cast<std::ptrdiff_t>(idx));
+    if (selected_rp_idx >= static_cast<int>(asset_profile.resource_packs.size())) {
+        selected_rp_idx = static_cast<int>(asset_profile.resource_packs.size()) - 1;
+    }
+    persist_asset_stack_if_enabled();
     rebuild_vfs();
 }
 
@@ -1779,9 +2073,7 @@ void AppState::rebuild_vfs() {
     reset_editor_asset_caches();
     rebuild_vfs_block_index();
 
-    if (session != nullptr && !world_existing_chunks.empty()) {
-        start_map_2d_job();
-    }
+    refresh_views_after_vfs_change();
 }
 
 void AppState::reset_editor_asset_caches() {
@@ -1909,6 +2201,10 @@ void AppState::load_asset_profile(const std::filesystem::path& json_path) {
     }
 
     asset_profile = std::move(parsed.value());
+    if (!asset_profile.vanilla_client_jar.empty()) {
+        settings.default_vanilla_client_jar = mmep::io::path_to_utf8(asset_profile.vanilla_client_jar);
+    }
+    persist_asset_stack_if_enabled();
     rebuild_vfs();
     log_status(
         StatusSeverity::Success,
@@ -2179,33 +2475,141 @@ void AppState::remesh_dirty_bounds(mmep::world::BlockPos dirty_lo, mmep::world::
     // Расширяем загруженный диапазон Y, если правки вышли выше/ниже текущего потолка сцены
     const std::int32_t edit_min_y = std::min(dirty_lo.y, dirty_hi.y);
     const std::int32_t edit_max_y = std::max(dirty_lo.y, dirty_hi.y);
-    loaded_3d_min.y = std::min(loaded_3d_min.y, edit_min_y);
-    loaded_3d_max.y = std::max(loaded_3d_max.y, edit_max_y);
+    if (has_loaded_3d_bounds) {
+        loaded_3d_min.y = std::min(loaded_3d_min.y, edit_min_y);
+        loaded_3d_max.y = std::max(loaded_3d_max.y, edit_max_y);
+    }
     world_bounds_min_y = std::min(world_bounds_min_y, edit_min_y);
     world_bounds_max_y = std::max(world_bounds_max_y, edit_max_y);
 
-    // Расширяем на +-1 по XZ, чтобы обновить face-culling на границах соседних чанков
-    const std::int32_t x0 = std::max(loaded_3d_min.x, std::min(dirty_lo.x, dirty_hi.x) - 1);
-    const std::int32_t x1 = std::min(loaded_3d_max.x, std::max(dirty_lo.x, dirty_hi.x) + 1);
-    const std::int32_t z0 = std::max(loaded_3d_min.z, std::min(dirty_lo.z, dirty_hi.z) - 1);
-    const std::int32_t z1 = std::min(loaded_3d_max.z, std::max(dirty_lo.z, dirty_hi.z) + 1);
-    if (x0 > x1 || z0 > z1) {
+    const std::int32_t cx0 = mmep::world::block_to_chunk(std::min(dirty_lo.x, dirty_hi.x));
+    const std::int32_t cx1 = mmep::world::block_to_chunk(std::max(dirty_lo.x, dirty_hi.x));
+    const std::int32_t cz0 = mmep::world::block_to_chunk(std::min(dirty_lo.z, dirty_hi.z));
+    const std::int32_t cz1 = mmep::world::block_to_chunk(std::max(dirty_lo.z, dirty_hi.z));
+
+    std::vector<mmep::world::ChunkPos> dirty_chunks;
+    if (!loaded_3d_chunks.empty()) {
+        // Если диапазон правок большой — фильтруем по уже загруженным чанкам O(|loaded|) без перебора пустоты
+        const std::int64_t rect_area =
+            static_cast<std::int64_t>(cx1 - cx0 + 1) * static_cast<std::int64_t>(cz1 - cz0 + 1);
+        if (rect_area <= 0) {
+            return;
+        }
+        if (static_cast<std::size_t>(rect_area) > loaded_3d_chunks.size()) {
+            for (const auto& c : loaded_3d_chunks) {
+                if (c.x >= cx0 - 1 && c.x <= cx1 + 1 && c.z >= cz0 - 1 && c.z <= cz1 + 1) {
+                    dirty_chunks.push_back(c);
+                }
+            }
+        } else {
+            dirty_chunks.reserve(static_cast<std::size_t>(rect_area));
+            for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+                for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+                    dirty_chunks.push_back(mmep::world::ChunkPos{cx, cz});
+                }
+            }
+        }
+    } else {
+        const std::int32_t x0 = std::max(loaded_3d_min.x, std::min(dirty_lo.x, dirty_hi.x));
+        const std::int32_t x1 = std::min(loaded_3d_max.x, std::max(dirty_lo.x, dirty_hi.x));
+        const std::int32_t z0 = std::max(loaded_3d_min.z, std::min(dirty_lo.z, dirty_hi.z));
+        const std::int32_t z1 = std::min(loaded_3d_max.z, std::max(dirty_lo.z, dirty_hi.z));
+        if (x0 > x1 || z0 > z1) {
+            return;
+        }
+        const std::int32_t lcx0 = mmep::world::block_to_chunk(x0);
+        const std::int32_t lcx1 = mmep::world::block_to_chunk(x1);
+        const std::int32_t lcz0 = mmep::world::block_to_chunk(z0);
+        const std::int32_t lcz1 = mmep::world::block_to_chunk(z1);
+        for (std::int32_t cz = lcz0; cz <= lcz1; ++cz) {
+            for (std::int32_t cx = lcx0; cx <= lcx1; ++cx) {
+                dirty_chunks.push_back(mmep::world::ChunkPos{cx, cz});
+            }
+        }
+    }
+
+    remesh_chunks_incremental(dirty_chunks);
+}
+
+void AppState::remesh_chunks_incremental(const std::vector<mmep::world::ChunkPos>& dirty_chunks) {
+    if (!has_loaded_3d_scene || session == nullptr || vfs == nullptr || is_job_running() ||
+        dirty_chunks.empty()) {
         return;
     }
 
-    const std::int32_t cx0 = mmep::world::block_to_chunk(x0);
-    const std::int32_t cx1 = mmep::world::block_to_chunk(x1);
-    const std::int32_t cz0 = mmep::world::block_to_chunk(z0);
-    const std::int32_t cz1 = mmep::world::block_to_chunk(z1);
+    // Собираем только реально загруженные чанки (сами затронутые + 1 кольцо соседей для face-culling)
+    std::set<mmep::world::ChunkPos> target_set;
+    if (!loaded_3d_chunks.empty()) {
+        for (const auto& c : dirty_chunks) {
+            for (int dz = -1; dz <= 1; ++dz) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const mmep::world::ChunkPos np{c.x + dx, c.z + dz};
+                    if (loaded_3d_chunks.contains(np)) {
+                        target_set.insert(np);
+                    }
+                }
+            }
+        }
+    } else {
+        const std::int32_t min_cx = mmep::world::block_to_chunk(loaded_3d_min.x);
+        const std::int32_t max_cx = mmep::world::block_to_chunk(loaded_3d_max.x);
+        const std::int32_t min_cz = mmep::world::block_to_chunk(loaded_3d_min.z);
+        const std::int32_t max_cz = mmep::world::block_to_chunk(loaded_3d_max.z);
+        for (const auto& c : dirty_chunks) {
+            for (int dz = -1; dz <= 1; ++dz) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const mmep::world::ChunkPos np{c.x + dx, c.z + dz};
+                    if (np.x >= min_cx && np.x <= max_cx && np.z >= min_cz && np.z <= max_cz) {
+                        target_set.insert(np);
+                    }
+                }
+            }
+        }
+    }
 
-    const std::size_t chunk_count =
-        static_cast<std::size_t>(cx1 - cx0 + 1) * static_cast<std::size_t>(cz1 - cz0 + 1);
-    if (chunk_count == 0) {
+    if (target_set.empty()) {
         return;
     }
 
-    // Для крупных правок (> 12 чанков) запускаем фоновый пере-мешинг затронутых чанков
-    if (chunk_count > 12 || (!streaming_scene_initialized && active_atlas_uvs.empty())) {
+    std::vector<mmep::world::ChunkPos> targets(target_set.begin(), target_set.end());
+
+    // Для крупных инкрементальных правок (> 16 чанков) обновляем ТОЛЬКО затронутые чанки в многопотоке
+    // без сброса всей 3D-сцены и без пересборки остальных тысяч чанков!
+    if (streaming_scene_initialized && streaming_atlas_ != nullptr && targets.size() > 16) {
+        const double ref_x = camera.is_ortho() ? camera.iso_target().x : camera.position().x;
+        const double ref_z = camera.is_ortho() ? camera.iso_target().z : camera.position().z;
+        const mmep::world::ChunkPos center_chunk{
+            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_x))),
+            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_z))),
+        };
+        std::sort(targets.begin(), targets.end(), [&](const auto& a, const auto& b) {
+            const std::int64_t da =
+                static_cast<std::int64_t>(a.x - center_chunk.x) * (a.x - center_chunk.x) +
+                static_cast<std::int64_t>(a.z - center_chunk.z) * (a.z - center_chunk.z);
+            const std::int64_t db =
+                static_cast<std::int64_t>(b.x - center_chunk.x) * (b.x - center_chunk.x) +
+                static_cast<std::int64_t>(b.z - center_chunk.z) * (b.z - center_chunk.z);
+            return (da != db) ? (da < db) : (a < b);
+        });
+        const mmep::world::BlockPos clip_lo = active_scene_clip_xz
+            ? active_scene_clip_lo
+            : mmep::world::BlockPos{loaded_3d_min.x, world_bounds_min_y, loaded_3d_min.z};
+        const mmep::world::BlockPos clip_hi = active_scene_clip_xz
+            ? active_scene_clip_hi
+            : mmep::world::BlockPos{loaded_3d_max.x, world_bounds_max_y, loaded_3d_max.z};
+        start_streaming_3d_chunks(
+            std::move(targets),
+            {},
+            clip_lo,
+            clip_hi,
+            active_scene_clip_xz,
+            false,
+            center_chunk,
+            active_scene_surface_only);
+        return;
+    }
+
+    if (!streaming_scene_initialized && active_atlas_uvs.empty()) {
         start_viewport_mesh_job_for_bounds(loaded_3d_min, loaded_3d_max);
         return;
     }
@@ -2215,45 +2619,63 @@ void AppState::remesh_dirty_bounds(mmep::world::BlockPos dirty_lo, mmep::world::
         return;
     }
 
+    const bool is_nether = (session->dimension().id == "minecraft:the_nether");
     mmep::mesher::MeshOptions v_opts = mesh_options;
+    v_opts.surface_only = active_scene_surface_only;
     v_opts.cull_caves = false;
     v_opts.center_xz_origin = false;
 
     std::vector<mmep::render::PackedChunkMesh> updates;
-    updates.reserve(chunk_count);
+    updates.reserve(targets.size());
     bool needs_atlas_rebuild = false;
 
-    for (std::int32_t cz = cz0; cz <= cz1 && !needs_atlas_rebuild; ++cz) {
-        for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
-            const mmep::world::BlockPos c_lo{
-                std::max(loaded_3d_min.x, cx * 16),
-                loaded_3d_min.y,
-                std::max(loaded_3d_min.z, cz * 16),
+    for (const auto& cpos : targets) {
+        mmep::world::BlockPos c_lo{};
+        mmep::world::BlockPos c_hi{};
+        if (active_scene_clip_xz) {
+            c_lo = mmep::world::BlockPos{
+                std::max(active_scene_clip_lo.x, cpos.x * 16),
+                active_scene_clip_lo.y,
+                std::max(active_scene_clip_lo.z, cpos.z * 16),
             };
-            const mmep::world::BlockPos c_hi{
-                std::min(loaded_3d_max.x, cx * 16 + 15),
-                loaded_3d_max.y,
-                std::min(loaded_3d_max.z, cz * 16 + 15),
+            c_hi = mmep::world::BlockPos{
+                std::min(active_scene_clip_hi.x, cpos.x * 16 + 15),
+                active_scene_clip_hi.y,
+                std::min(active_scene_clip_hi.z, cpos.z * 16 + 15),
             };
-
-            auto mesh_res = mmep::mesher::mesh_world_box(
-                *session, *editor_models_, *editor_textures_, *editor_biomes_, c_lo, c_hi, v_opts);
-            if (!mesh_res) {
+        } else {
+            std::int32_t c_min_y = std::numeric_limits<std::int32_t>::max();
+            std::int32_t c_max_y = std::numeric_limits<std::int32_t>::min();
+            if (!probe_chunk_non_air_y(*session, cpos, is_nether, c_min_y, c_max_y)) {
+                // Чанк полностью очищен до воздуха — отправляем пустой PackedChunkMesh, чтобы очистить GPU-буфер
+                mmep::render::PackedChunkMesh empty_chunk{};
+                empty_chunk.chunk_pos = cpos;
+                empty_chunk.origin = {cpos.x * 16, 0, cpos.z * 16};
+                empty_chunk.has_bounds = false;
+                updates.push_back(std::move(empty_chunk));
                 continue;
             }
+            c_lo = mmep::world::BlockPos{cpos.x * 16, c_min_y, cpos.z * 16};
+            c_hi = mmep::world::BlockPos{cpos.x * 16 + 15, c_max_y, cpos.z * 16 + 15};
+        }
 
-            if (streaming_scene_initialized && streaming_atlas_ != nullptr) {
-                updates.push_back(streaming_atlas_->pack_chunk_mesh(
-                    mmep::world::ChunkPos{cx, cz}, mesh_res.value(), *editor_textures_));
-            } else {
-                auto remapped = mmep::render::remap_chunk_mesh_with_atlas(
-                    mmep::world::ChunkPos{cx, cz}, mesh_res.value(), active_atlas_uvs);
-                if (!remapped.has_value()) {
-                    needs_atlas_rebuild = true;
-                    break;
-                }
-                updates.push_back(std::move(*remapped));
+        auto mesh_res = mmep::mesher::mesh_world_box(
+            *session, *editor_models_, *editor_textures_, *editor_biomes_, c_lo, c_hi, v_opts);
+        if (!mesh_res) {
+            continue;
+        }
+
+        if (streaming_scene_initialized && streaming_atlas_ != nullptr) {
+            updates.push_back(streaming_atlas_->pack_chunk_mesh(
+                cpos, mesh_res.value(), *editor_textures_));
+        } else {
+            auto remapped = mmep::render::remap_chunk_mesh_with_atlas(
+                cpos, mesh_res.value(), active_atlas_uvs);
+            if (!remapped.has_value()) {
+                needs_atlas_rebuild = true;
+                break;
             }
+            updates.push_back(std::move(*remapped));
         }
     }
 
@@ -2267,8 +2689,6 @@ void AppState::remesh_dirty_bounds(mmep::world::BlockPos dirty_lo, mmep::world::
         patch.reset_scene = false;
         patch.atlas_w = streaming_atlas_->width();
         patch.atlas_h = streaming_atlas_->height();
-        patch.bounds_min = loaded_3d_min;
-        patch.bounds_max = loaded_3d_max;
         patch.atlas_texture_count = streaming_atlas_->texture_count();
         const auto dirty = streaming_atlas_->take_dirty_rows();
         if (dirty.valid()) {
@@ -2291,6 +2711,47 @@ void AppState::remesh_dirty_bounds(mmep::world::BlockPos dirty_lo, mmep::world::
 
     for (auto& u : updates) {
         pending_chunk_updates.push_back(std::move(u));
+    }
+}
+
+std::pair<mmep::world::BlockPos, mmep::world::BlockPos> AppState::resolve_hd_screenshot_bounds(
+    const mmep::render::VoxelRenderer& renderer) const noexcept {
+    if (hd_screenshot.target_bounds == HdScreenshotTargetBounds::SelectionBox) {
+        return normalized_selection();
+    }
+    const auto stats = renderer.scene_stats();
+    if (stats.has_geometry_bounds) {
+        return {stats.geometry_min, stats.geometry_max};
+    }
+    if (has_loaded_3d_bounds) {
+        return {loaded_3d_min, loaded_3d_max};
+    }
+    return normalized_selection();
+}
+
+void AppState::preview_hd_screenshot_camera(const mmep::render::VoxelRenderer& renderer) {
+    if (hd_screenshot.camera_mode == HdScreenshotCameraMode::CurrentView) {
+        if (viewport_mode == ViewportMode::Map2D) {
+            set_viewport_mode(ViewportMode::Perspective3D);
+        }
+        return;
+    }
+    const auto [lo, hi] = resolve_hd_screenshot_bounds(renderer);
+    const std::uint32_t w = std::clamp<std::uint32_t>(hd_screenshot.width, 64U, 8192U);
+    const std::uint32_t h = std::clamp<std::uint32_t>(hd_screenshot.height, 64U, 8192U);
+    const float aspect = static_cast<float>(w) / static_cast<float>(h);
+
+    if (hd_screenshot.camera_mode == HdScreenshotCameraMode::IndevAutoFit) {
+        set_viewport_mode(ViewportMode::IsometricIndev);
+        camera.snap_to_indev_isometric();
+        if (hd_screenshot.ind_quarter_turn != 0) {
+            camera.rotate_iso_90(hd_screenshot.ind_quarter_turn);
+        }
+        camera.fit_box_ortho(lo, hi, aspect, 1.04);
+    } else if (hd_screenshot.camera_mode == HdScreenshotCameraMode::TopDownOrtho) {
+        set_viewport_mode(ViewportMode::TopDownOrtho3D);
+        camera.set_top_down_yaw_deg(static_cast<double>(hd_screenshot.ind_quarter_turn) * 90.0);
+        camera.fit_box_ortho(lo, hi, aspect, 1.03);
     }
 }
 
@@ -2793,20 +3254,8 @@ void AppState::perform_undo() {
     if (has_loaded_3d_scene) {
         const auto& touched = session->last_undo_redo_chunks();
         if (!touched.empty()) {
-            std::int32_t min_cx = touched.front().x;
-            std::int32_t max_cx = touched.front().x;
-            std::int32_t min_cz = touched.front().z;
-            std::int32_t max_cz = touched.front().z;
-            for (const auto& c : touched) {
-                min_cx = std::min(min_cx, c.x);
-                max_cx = std::max(max_cx, c.x);
-                min_cz = std::min(min_cz, c.z);
-                max_cz = std::max(max_cz, c.z);
-            }
-            remesh_dirty_bounds(
-                mmep::world::BlockPos{min_cx * 16, loaded_3d_min.y, min_cz * 16},
-                mmep::world::BlockPos{max_cx * 16 + 15, loaded_3d_max.y, max_cz * 16 + 15});
-        } else {
+            remesh_chunks_incremental(touched);
+        } else if (has_loaded_3d_bounds) {
             remesh_dirty_bounds(loaded_3d_min, loaded_3d_max);
         }
     }
@@ -2825,20 +3274,8 @@ void AppState::perform_redo() {
     if (has_loaded_3d_scene) {
         const auto& touched = session->last_undo_redo_chunks();
         if (!touched.empty()) {
-            std::int32_t min_cx = touched.front().x;
-            std::int32_t max_cx = touched.front().x;
-            std::int32_t min_cz = touched.front().z;
-            std::int32_t max_cz = touched.front().z;
-            for (const auto& c : touched) {
-                min_cx = std::min(min_cx, c.x);
-                max_cx = std::max(max_cx, c.x);
-                min_cz = std::min(min_cz, c.z);
-                max_cz = std::max(max_cz, c.z);
-            }
-            remesh_dirty_bounds(
-                mmep::world::BlockPos{min_cx * 16, loaded_3d_min.y, min_cz * 16},
-                mmep::world::BlockPos{max_cx * 16 + 15, loaded_3d_max.y, max_cz * 16 + 15});
-        } else {
+            remesh_chunks_incremental(touched);
+        } else if (has_loaded_3d_bounds) {
             remesh_dirty_bounds(loaded_3d_min, loaded_3d_max);
         }
     }
@@ -3532,6 +3969,7 @@ void AppState::poll_background_job() {
         vfs_changed = true;
     }
     if (vfs_changed && !is_job_running()) {
+        persist_asset_stack_if_enabled();
         rebuild_vfs();
     }
 
@@ -3653,17 +4091,31 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
         return a < b;
     });
 
+    std::int32_t min_cx = targets.empty() ? center_chunk.x : targets.front().x;
+    std::int32_t max_cx = min_cx;
+    std::int32_t min_cz = targets.empty() ? center_chunk.z : targets.front().z;
+    std::int32_t max_cz = min_cz;
+    for (const auto& c : targets) {
+        min_cx = std::min(min_cx, c.x);
+        max_cx = std::max(max_cx, c.x);
+        min_cz = std::min(min_cz, c.z);
+        max_cz = std::max(max_cz, c.z);
+    }
+
     const mmep::world::BlockPos clip_lo{
-        (center_chunk.x - radius) * 16,
+        min_cx * 16,
         world_bounds_min_y,
-        (center_chunk.z - radius) * 16,
+        min_cz * 16,
     };
     const mmep::world::BlockPos clip_hi{
-        (center_chunk.x + radius) * 16 + 15,
+        max_cx * 16 + 15,
         world_bounds_max_y,
-        (center_chunk.z + radius) * 16 + 15,
+        max_cz * 16 + 15,
     };
 
+    if (!can_incremental) {
+        active_scene_whole_world = false;
+    }
     start_streaming_3d_chunks(
         std::move(targets),
         std::move(evict),
@@ -3671,7 +4123,8 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
         clip_hi,
         false,
         !can_incremental,
-        center_chunk);
+        center_chunk,
+        false);
 }
 
 void AppState::start_viewport_mesh_whole_world_surface() {
@@ -3705,21 +4158,32 @@ void AppState::start_viewport_mesh_whole_world_surface() {
             static_cast<std::int64_t>(b.z - center_chunk.z) * (b.z - center_chunk.z);
         return (da != db) ? (da < db) : (a < b);
     });
-    if (targets.size() > 4096) {
-        targets.resize(4096);
+    if (targets.size() > 8192) {
+        targets.resize(8192);
     }
 
-    stream_surface_only_override = true;
+    std::int32_t min_cx = targets.front().x;
+    std::int32_t max_cx = targets.front().x;
+    std::int32_t min_cz = targets.front().z;
+    std::int32_t max_cz = targets.front().z;
+    for (const auto& c : targets) {
+        min_cx = std::min(min_cx, c.x);
+        max_cx = std::max(max_cx, c.x);
+        min_cz = std::min(min_cz, c.z);
+        max_cz = std::max(max_cz, c.z);
+    }
+
     const mmep::world::BlockPos clip_lo{
-        targets.front().x * 16 - 4096,
+        min_cx * 16,
         world_bounds_min_y,
-        targets.front().z * 16 - 4096,
+        min_cz * 16,
     };
     const mmep::world::BlockPos clip_hi{
-        targets.front().x * 16 + 4096,
+        max_cx * 16 + 15,
         world_bounds_max_y,
-        targets.front().z * 16 + 4096,
+        max_cz * 16 + 15,
     };
+    active_scene_whole_world = true;
     start_streaming_3d_chunks(
         std::move(targets),
         {},
@@ -3727,7 +4191,8 @@ void AppState::start_viewport_mesh_whole_world_surface() {
         clip_hi,
         false,
         true,
-        center_chunk);
+        center_chunk,
+        true);
 }
 
 void AppState::maybe_trigger_auto_camera_stream() {
@@ -3839,6 +4304,7 @@ void AppState::start_viewport_mesh_job_for_bounds(
         return a < b;
     });
 
+    active_scene_whole_world = false;
     start_streaming_3d_chunks(
         std::move(targets),
         {},
@@ -3846,7 +4312,8 @@ void AppState::start_viewport_mesh_job_for_bounds(
         hi,
         true,
         true,
-        center_chunk);
+        center_chunk,
+        false);
 }
 
 void AppState::start_streaming_3d_chunks(
@@ -3856,7 +4323,8 @@ void AppState::start_streaming_3d_chunks(
     mmep::world::BlockPos clip_hi,
     bool clip_xz_to_box,
     bool reset_scene,
-    mmep::world::ChunkPos center_chunk) {
+    mmep::world::ChunkPos center_chunk,
+    bool force_surface_only) {
     if (is_streaming_3d_running()) {
         cancel_and_join_worker();
     } else {
@@ -3871,6 +4339,7 @@ void AppState::start_streaming_3d_chunks(
     if (reset_scene) {
         streaming_atlas_->reset();
         loaded_3d_chunks.clear();
+        has_loaded_3d_bounds = false;
         streaming_scene_initialized = false;
     }
 
@@ -3879,7 +4348,15 @@ void AppState::start_streaming_3d_chunks(
     const bool auto_surface =
         (settings.auto_surface_threshold_chunks > 0 &&
          total_targets > static_cast<std::size_t>(settings.auto_surface_threshold_chunks));
-    m_opts.surface_only = stream_surface_only_override || mesh_options.surface_only || auto_surface;
+    m_opts.surface_only =
+        force_surface_only || stream_surface_only_override || mesh_options.surface_only ||
+        (reset_scene ? auto_surface : active_scene_surface_only);
+    if (reset_scene) {
+        active_scene_surface_only = m_opts.surface_only;
+        active_scene_clip_xz = clip_xz_to_box;
+        active_scene_clip_lo = clip_lo;
+        active_scene_clip_hi = clip_hi;
+    }
     // Для небольших участков (<= 64 чанков) отключаем cull_caves, чтобы видеть интерьеры/пещеры при правках.
     // Для крупных сцен без surface_only включаем cull_caves (экономия 4-6x RAM/VRAM!).
     m_opts.cull_caves = !m_opts.surface_only && (stream_cull_caves_auto && total_targets > 64);
@@ -4089,6 +4566,14 @@ void AppState::start_streaming_3d_chunks(
                     std::int32_t c_min_y = std::numeric_limits<std::int32_t>::max();
                     std::int32_t c_max_y = std::numeric_limits<std::int32_t>::min();
                     if (!probe_chunk_non_air_y(*session_ptr, cpos, is_nether, c_min_y, c_max_y)) {
+                        if (!reset_scene) {
+                            // При инкрементальном обновлении очищаем старый GPU-буфер полностью стёртого чанка
+                            mmep::render::PackedChunkMesh empty_chunk{};
+                            empty_chunk.chunk_pos = cpos;
+                            empty_chunk.origin = {cpos.x * 16, 0, cpos.z * 16};
+                            empty_chunk.has_bounds = false;
+                            batch_chunks.push_back(std::move(empty_chunk));
+                        }
                         ++done_chunks;
                         continue;
                     }
@@ -4308,11 +4793,7 @@ bool AppState::has_pending_stream_batches() const {
 void AppState::apply_stream_batch_metadata(const Stream3DBatch& batch) {
     if (batch.reset_scene) {
         loaded_3d_chunks.clear();
-        loaded_3d_min = batch.bounds_min;
-        loaded_3d_max = batch.bounds_max;
-    } else if (batch.has_y_bounds) {
-        loaded_3d_min.y = std::min(loaded_3d_min.y, batch.bounds_min.y);
-        loaded_3d_max.y = std::max(loaded_3d_max.y, batch.bounds_max.y);
+        has_loaded_3d_bounds = false;
     }
     if (batch.has_y_bounds) {
         world_bounds_min_y = std::min(world_bounds_min_y, batch.bounds_min.y);
@@ -4323,11 +4804,19 @@ void AppState::apply_stream_batch_metadata(const Stream3DBatch& batch) {
     }
     for (const auto& c : batch.chunks) {
         loaded_3d_chunks.insert(c.chunk_pos);
-        if (!batch.reset_scene) {
-            loaded_3d_min.x = std::min(loaded_3d_min.x, c.chunk_pos.x * 16);
-            loaded_3d_min.z = std::min(loaded_3d_min.z, c.chunk_pos.z * 16);
-            loaded_3d_max.x = std::max(loaded_3d_max.x, c.chunk_pos.x * 16 + 15);
-            loaded_3d_max.z = std::max(loaded_3d_max.z, c.chunk_pos.z * 16 + 15);
+        if (c.has_bounds) {
+            if (!has_loaded_3d_bounds) {
+                has_loaded_3d_bounds = true;
+                loaded_3d_min = c.bounds_min;
+                loaded_3d_max = c.bounds_max;
+            } else {
+                loaded_3d_min.x = std::min(loaded_3d_min.x, c.bounds_min.x);
+                loaded_3d_min.y = std::min(loaded_3d_min.y, c.bounds_min.y);
+                loaded_3d_min.z = std::min(loaded_3d_min.z, c.bounds_min.z);
+                loaded_3d_max.x = std::max(loaded_3d_max.x, c.bounds_max.x);
+                loaded_3d_max.y = std::max(loaded_3d_max.y, c.bounds_max.y);
+                loaded_3d_max.z = std::max(loaded_3d_max.z, c.bounds_max.z);
+            }
         }
     }
     if (!loaded_3d_chunks.empty() || batch.reset_scene) {
@@ -4343,8 +4832,28 @@ std::vector<mmep::render::PackedChunkMesh> AppState::take_pending_chunk_updates(
 
 void AppState::set_active_3d_scene_metadata(const mmep::render::PackedChunkedScene& scene) {
     has_loaded_3d_scene = true;
+    has_loaded_3d_bounds = false;
     loaded_3d_min = scene.bounds_min;
     loaded_3d_max = scene.bounds_max;
+    for (const auto& c : scene.chunks) {
+        if (c.has_bounds) {
+            if (!has_loaded_3d_bounds) {
+                has_loaded_3d_bounds = true;
+                loaded_3d_min = c.bounds_min;
+                loaded_3d_max = c.bounds_max;
+            } else {
+                loaded_3d_min.x = std::min(loaded_3d_min.x, c.bounds_min.x);
+                loaded_3d_min.y = std::min(loaded_3d_min.y, c.bounds_min.y);
+                loaded_3d_min.z = std::min(loaded_3d_min.z, c.bounds_min.z);
+                loaded_3d_max.x = std::max(loaded_3d_max.x, c.bounds_max.x);
+                loaded_3d_max.y = std::max(loaded_3d_max.y, c.bounds_max.y);
+                loaded_3d_max.z = std::max(loaded_3d_max.z, c.bounds_max.z);
+            }
+        }
+    }
+    if (!has_loaded_3d_bounds) {
+        has_loaded_3d_bounds = true;
+    }
     active_atlas_uvs = scene.atlas.uv_by_id;
 }
 

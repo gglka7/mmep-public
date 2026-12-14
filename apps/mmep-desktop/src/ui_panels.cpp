@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -96,11 +97,63 @@ void draw_selection_bounds_editor(AppState& state) {
     }
 
     ImGui::BeginDisabled(state.session == nullptr || state.is_job_running());
-    if (ImGui::SmallButton("Авто Y (по блокам)")) {
+    if (ImGui::SmallButton("Авто Y")) {
         state.autofit_selection_y_to_blocks();
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Точно выставить высоту Y по самому низкому и самому высокому невоздушному блоку в области");
+        ImGui::SetTooltip("Выставить высоту Y по самому низкому и самому высокому невоздушному блоку в области");
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ImGui::SmallButton("Вокруг камеры")) {
+        const double cx = (state.viewport_mode == ViewportMode::Map2D)
+            ? state.map_2d_view.center_x
+            : (state.camera.is_ortho() ? state.camera.iso_target().x : state.camera.position().x);
+        const double cz = (state.viewport_mode == ViewportMode::Map2D)
+            ? state.map_2d_view.center_z
+            : (state.camera.is_ortho() ? state.camera.iso_target().z : state.camera.position().z);
+        const auto bx = static_cast<std::int32_t>(std::floor(cx));
+        const auto bz = static_cast<std::int32_t>(std::floor(cz));
+        state.selection_min = mmep::world::BlockPos{bx - 32, state.world_bounds_min_y, bz - 32};
+        state.selection_max = mmep::world::BlockPos{bx + 31, state.world_bounds_max_y, bz + 31};
+        state.autofit_selection_y_to_blocks();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Выделить область 64×64 блоков вокруг камеры / центра карты и подобрать высоту Y");
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ImGui::SmallButton("+16")) {
+        state.selection_min.x = lo.x - 16;
+        state.selection_min.y = lo.y;
+        state.selection_min.z = lo.z - 16;
+        state.selection_max.x = hi.x + 16;
+        state.selection_max.y = hi.y;
+        state.selection_max.z = hi.z + 16;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Расширить область выделения на 16 блоков (1 чанк) по X и Z");
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ImGui::SmallButton("-16")) {
+        const std::int32_t nx0 = (hi.x - lo.x > 32) ? (lo.x + 16) : lo.x;
+        const std::int32_t nx1 = (hi.x - lo.x > 32) ? (hi.x - 16) : hi.x;
+        const std::int32_t nz0 = (hi.z - lo.z > 32) ? (lo.z + 16) : lo.z;
+        const std::int32_t nz1 = (hi.z - lo.z > 32) ? (hi.z - 16) : hi.z;
+        state.selection_min = mmep::world::BlockPos{nx0, lo.y, nz0};
+        state.selection_max = mmep::world::BlockPos{nx1, hi.y, nz1};
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Сузить область выделения на 16 блоков по X и Z");
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ImGui::SmallButton("Фокус")) {
+        if (state.viewport_mode == ViewportMode::Map2D) {
+            state.focus_map_2d_on_selection();
+        } else {
+            state.focus_camera_on_selection();
+        }
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Навести камеру на выделенную область (F)");
     }
     ImGui::EndDisabled();
 }
@@ -873,7 +926,11 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     ImGui::EndDisabled();
 }
 
-void draw_inspector_export(SDL_Window* window, AppState& state, const UiColors& colors) {
+void draw_inspector_export(
+    SDL_Window* window,
+    AppState& state,
+    const mmep::render::VoxelRenderer& renderer,
+    const UiColors& colors) {
     const bool busy = state.is_job_running();
 
     ImGui::SeparatorText("Пресет и Формат");
@@ -1023,8 +1080,45 @@ void draw_inspector_export(SDL_Window* window, AppState& state, const UiColors& 
             ImGui::EndCombo();
         }
 
-        if (state.hd_screenshot.camera_mode == HdScreenshotCameraMode::IndevAutoFit) {
-            ImGui::TextDisabled("Ракурс Indev:");
+        if (state.hd_screenshot.camera_mode != HdScreenshotCameraMode::CurrentView) {
+            static constexpr const char* kBoundsLabels[] = {
+                "Кадрировать: Вся загруженная 3D-сцена",
+                "Кадрировать: Область выделения (Box)",
+            };
+            const int bnd_idx = static_cast<int>(state.hd_screenshot.target_bounds);
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::BeginCombo("##HdBoundsCombo", kBoundsLabels[std::clamp(bnd_idx, 0, 1)])) {
+                for (int i = 0; i < 2; ++i) {
+                    const bool sel = (bnd_idx == i);
+                    if (ImGui::Selectable(kBoundsLabels[i], sel)) {
+                        state.hd_screenshot.target_bounds = static_cast<HdScreenshotTargetBounds>(i);
+                    }
+                    if (sel) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
+
+            const auto [shot_lo, shot_hi] = state.resolve_hd_screenshot_bounds(renderer);
+            const auto sw = static_cast<std::int64_t>(shot_hi.x) - shot_lo.x + 1;
+            const auto sh = static_cast<std::int64_t>(shot_hi.y) - shot_lo.y + 1;
+            const auto sl = static_cast<std::int64_t>(shot_hi.z) - shot_lo.z + 1;
+            if (state.fonts.mono != nullptr) {
+                ImGui::PushFont(state.fonts.mono);
+            }
+            ImGui::TextDisabled(
+                "Охват: %lldx%lldx%lld бл. (Y:%d..%d)",
+                static_cast<long long>(sw),
+                static_cast<long long>(sh),
+                static_cast<long long>(sl),
+                shot_lo.y,
+                shot_hi.y);
+            if (state.fonts.mono != nullptr) {
+                ImGui::PopFont();
+            }
+
+            ImGui::TextDisabled("Поворот:");
             static constexpr const char* kTurnLabels[4] = {"ЮВ", "ЮЗ", "СЗ", "СВ"};
             for (int t = 0; t < 4; ++t) {
                 ImGui::SameLine(0.0f, 4.0f);
@@ -1044,7 +1138,15 @@ void draw_inspector_export(SDL_Window* window, AppState& state, const UiColors& 
 
         ImGui::Checkbox("Прозрачный фон PNG (Alpha=0)", &state.hd_screenshot.transparent_bg);
         ImGui::BeginDisabled(!can_run);
-        if (ImGui::Button("Сохранить HD-скриншот (.png)...", ImVec2(-1.0f, 0.0f))) {
+        if (state.hd_screenshot.camera_mode != HdScreenshotCameraMode::CurrentView) {
+            if (draw_icon_button(UiIcon::Camera, "Показать ракурс во вьюпорте", colors, false, ImVec2(-1.0f, 0.0f))) {
+                state.preview_hd_screenshot_camera(renderer);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Навести 3D-вьюпорт точно так же, как будет откадрирован HD-скриншот");
+            }
+        }
+        if (draw_icon_button(UiIcon::ExportOut, "Сохранить HD-скриншот (.png)...", colors, true, ImVec2(-1.0f, 0.0f))) {
             open_native_dialog(window, state, DialogAction::ExportIndevPng);
         }
         ImGui::EndDisabled();
@@ -1529,7 +1631,10 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
     ImGui::End();
 }
 
-void draw_right_inspector_panel(SDL_Window* window, AppState& state) {
+void draw_right_inspector_panel(
+    SDL_Window* window,
+    AppState& state,
+    const mmep::render::VoxelRenderer& renderer) {
     const UiColors colors = make_ui_colors(state.theme, state.accent);
 
     if (ImGui::Begin("Свойства###RightDock", &state.show_right_panel, ImGuiWindowFlags_NoCollapse)) {
@@ -1563,7 +1668,7 @@ void draw_right_inspector_panel(SDL_Window* window, AppState& state) {
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Экспорт", nullptr, tab_flags(2))) {
-                draw_inspector_export(window, state, colors);
+                draw_inspector_export(window, state, renderer, colors);
                 ImGui::EndTabItem();
             }
 

@@ -41,6 +41,7 @@ struct LaunchOptions {
     std::uint32_t png_height = 2160;
     bool png_opaque = false;
     bool read_only = false;
+    bool whole_world = false;
 };
 
 LaunchOptions parse_launch_options(int argc, char** argv) {
@@ -66,6 +67,8 @@ LaunchOptions parse_launch_options(int argc, char** argv) {
             opts.initial_view = mmep::desktop::ViewportMode::IsometricIndev;
         } else if (arg == "--read-only") {
             opts.read_only = true;
+        } else if (arg == "--whole-world") {
+            opts.whole_world = true;
         } else if (arg == "--png-opaque") {
             opts.png_opaque = true;
         } else if (arg.starts_with("--world=")) {
@@ -190,12 +193,17 @@ int main(int argc, char** argv) {
     }
     if (!launch.world_dir.empty() && state.open_world(launch.world_dir)) {
         state.request_clear_gpu_scene = false;
-        state.start_viewport_mesh_job();
+        if (launch.whole_world) {
+            state.start_viewport_mesh_whole_world_surface();
+        } else {
+            state.start_viewport_mesh_job();
+        }
         if (!launch.export_indev_png.empty()) {
             state.hd_screenshot.width = launch.png_width;
             state.hd_screenshot.height = launch.png_height;
             state.hd_screenshot.transparent_bg = !launch.png_opaque;
             state.hd_screenshot.camera_mode = mmep::desktop::HdScreenshotCameraMode::IndevAutoFit;
+            state.hd_screenshot.target_bounds = mmep::desktop::HdScreenshotTargetBounds::LoadedScene;
             state.hd_screenshot.pending_output_path = launch.export_indev_png;
             state.hd_screenshot.exit_after_export = true;
         }
@@ -233,15 +241,26 @@ int main(int argc, char** argv) {
             state.map_2d_view.dragging_pan ||
             state.map_2d_view.dragging_select;
 
+        auto handle_close_event = [&]() {
+            if (state.has_any_unsaved_docs() &&
+                !state.force_exit_confirmed &&
+                !state.hd_screenshot.exit_after_export) {
+                state.show_unsaved_exit_modal = true;
+                active_frames_remaining = std::max(active_frames_remaining, 6);
+            } else {
+                running = false;
+            }
+        };
+
         if (!keep_awake) {
             if (SDL_WaitEventTimeout(&event, 100)) {
                 ImGui_ImplSDL3_ProcessEvent(&event);
                 if (event.type == SDL_EVENT_QUIT ||
                     (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                      event.window.windowID == SDL_GetWindowID(window))) {
-                    running = false;
+                    handle_close_event();
                 }
-                active_frames_remaining = 4;
+                active_frames_remaining = std::max(active_frames_remaining, 4);
             }
         }
         while (SDL_PollEvent(&event)) {
@@ -249,9 +268,9 @@ int main(int argc, char** argv) {
             if (event.type == SDL_EVENT_QUIT ||
                 (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                  event.window.windowID == SDL_GetWindowID(window))) {
-                running = false;
+                handle_close_event();
             }
-            active_frames_remaining = 4;
+            active_frames_remaining = std::max(active_frames_remaining, 4);
         }
         if (!running) {
             break;
@@ -328,6 +347,12 @@ int main(int argc, char** argv) {
                 }
             }
             state.apply_stream_batch_metadata(batch);
+            const auto gstats = voxel_renderer.scene_stats();
+            if (gstats.has_geometry_bounds) {
+                state.has_loaded_3d_bounds = true;
+                state.loaded_3d_min = gstats.geometry_min;
+                state.loaded_3d_max = gstats.geometry_max;
+            }
             active_frames_remaining = std::max(active_frames_remaining, 2);
         }
 
@@ -383,6 +408,7 @@ int main(int argc, char** argv) {
             const std::uint32_t h = std::clamp<std::uint32_t>(state.hd_screenshot.height, 64U, 8192U);
             const float aspect = static_cast<float>(w) / static_cast<float>(h);
 
+            const auto [shot_lo, shot_hi] = state.resolve_hd_screenshot_bounds(voxel_renderer);
             mmep::render::Camera shot_cam = state.camera;
             if (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::IndevAutoFit) {
                 shot_cam.set_mode(mmep::render::CameraMode::IsometricOrtho);
@@ -390,18 +416,34 @@ int main(int argc, char** argv) {
                 if (state.hd_screenshot.ind_quarter_turn != 0) {
                     shot_cam.rotate_iso_90(state.hd_screenshot.ind_quarter_turn);
                 }
-                shot_cam.fit_box_ortho(state.loaded_3d_min, state.loaded_3d_max, aspect, 1.08);
+                shot_cam.fit_box_ortho(shot_lo, shot_hi, aspect, 1.04);
             } else if (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::TopDownOrtho) {
                 shot_cam.set_mode(mmep::render::CameraMode::TopDownOrtho);
-                shot_cam.set_top_down_yaw_deg(0.0);
-                shot_cam.fit_box_ortho(state.loaded_3d_min, state.loaded_3d_max, aspect, 1.06);
+                shot_cam.set_top_down_yaw_deg(static_cast<double>(state.hd_screenshot.ind_quarter_turn) * 90.0);
+                shot_cam.fit_box_ortho(shot_lo, shot_hi, aspect, 1.03);
             }
+
+            spdlog::info(
+                "HD PNG кадрирование: {}x{}, режим={}, бокс=[({},{},{})..({},{},{})] ({}x{}x{} бл.), ortho_h={:.1f}",
+                w,
+                h,
+                static_cast<int>(state.hd_screenshot.camera_mode),
+                shot_lo.x,
+                shot_lo.y,
+                shot_lo.z,
+                shot_hi.x,
+                shot_hi.y,
+                shot_hi.z,
+                shot_hi.x - shot_lo.x + 1,
+                shot_hi.y - shot_lo.y + 1,
+                shot_hi.z - shot_lo.z + 1,
+                shot_cam.ortho_height());
 
             const auto ui_colors = mmep::desktop::make_ui_colors(state.theme, state.accent);
             mmep::render::RenderFrameParams shot_params{};
             shot_params.camera = &shot_cam;
-            shot_params.selection_min = state.loaded_3d_min;
-            shot_params.selection_max = state.loaded_3d_max;
+            shot_params.selection_min = shot_lo;
+            shot_params.selection_max = shot_hi;
             shot_params.show_grid = state.hd_screenshot.include_grid;
             shot_params.show_selection_box = false;
             shot_params.show_cursor_box = false;
@@ -493,6 +535,13 @@ int main(int argc, char** argv) {
                     state.log_status(
                         mmep::desktop::StatusSeverity::Error,
                         "Ошибка обновления 3D-чанков на GPU: " + upd_res.error().message);
+                } else {
+                    const auto gstats = voxel_renderer.scene_stats();
+                    if (gstats.has_geometry_bounds) {
+                        state.has_loaded_3d_bounds = true;
+                        state.loaded_3d_min = gstats.geometry_min;
+                        state.loaded_3d_max = gstats.geometry_max;
+                    }
                 }
                 active_frames_remaining = std::max(active_frames_remaining, 2);
             }

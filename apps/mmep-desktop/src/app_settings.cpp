@@ -149,6 +149,9 @@ UserSettings load_user_settings() {
         if (j.contains("default_vanilla_client_jar") && j["default_vanilla_client_jar"].is_string()) {
             s.default_vanilla_client_jar = j["default_vanilla_client_jar"].get<std::string>();
         }
+        if (j.contains("remember_mods_on_startup") && j["remember_mods_on_startup"].is_boolean()) {
+            s.remember_mods_on_startup = j["remember_mods_on_startup"].get<bool>();
+        }
 
         if (j.contains("recent_worlds") && j["recent_worlds"].is_array()) {
             for (const auto& item : j["recent_worlds"]) {
@@ -167,6 +170,28 @@ UserSettings load_user_settings() {
                 }
             }
         }
+
+        auto load_sources = [&](const char* key, std::vector<SavedSourceEntry>& dst, std::size_t max_count) {
+            if (!j.contains(key) || !j[key].is_array()) {
+                return;
+            }
+            for (const auto& item : j[key]) {
+                if (!item.is_object() || !item.contains("path") || !item["path"].is_string()) {
+                    continue;
+                }
+                SavedSourceEntry entry{};
+                entry.path = item["path"].get<std::string>();
+                entry.enabled = item.value("enabled", true);
+                if (!entry.path.empty()) {
+                    dst.push_back(std::move(entry));
+                }
+                if (dst.size() >= max_count) {
+                    break;
+                }
+            }
+        };
+        load_sources("saved_mods", s.saved_mods, 512);
+        load_sources("saved_resource_packs", s.saved_resource_packs, 128);
     } catch (...) {
         spdlog::warn("Failed reading settings file {}, using defaults", mmep::io::path_to_utf8(path));
     }
@@ -208,6 +233,7 @@ bool save_user_settings(const UserSettings& s) {
     j["autosave_write_directly"] = s.autosave_write_directly;
     j["autosave_custom_dir"] = s.autosave_custom_dir;
     j["default_vanilla_client_jar"] = s.default_vanilla_client_jar;
+    j["remember_mods_on_startup"] = s.remember_mods_on_startup;
 
     nlohmann::json recents = nlohmann::json::array();
     for (const auto& r : s.recent_worlds) {
@@ -218,6 +244,19 @@ bool save_user_settings(const UserSettings& s) {
         });
     }
     j["recent_worlds"] = std::move(recents);
+
+    auto encode_sources = [](const std::vector<SavedSourceEntry>& src) {
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& e : src) {
+            arr.push_back({
+                {"path", e.path},
+                {"enabled", e.enabled},
+            });
+        }
+        return arr;
+    };
+    j["saved_mods"] = encode_sources(s.saved_mods);
+    j["saved_resource_packs"] = encode_sources(s.saved_resource_packs);
 
     std::filesystem::path tmp = path;
     tmp += ".tmp";
@@ -282,6 +321,8 @@ std::vector<std::filesystem::path> discover_local_client_jars() {
         const auto ad = mmep::io::path_from_utf8(appdata);
         roots.push_back(ad / ".minecraft" / "versions");
         roots.push_back(ad / "PrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(ad / "PolyMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(ad / "ModrinthApp" / "meta" / "versions");
     }
 #else
     if (const std::string home = read_env_str("HOME"); !home.empty()) {
@@ -290,7 +331,14 @@ std::vector<std::filesystem::path> discover_local_client_jars() {
         roots.push_back(h / ".local" / "share" / "PrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
         roots.push_back(h / ".var" / "app" / "org.prismlauncher.PrismLauncher" / "data" / "PrismLauncher" /
                         "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(h / ".local" / "share" / "PolyMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(h / ".var" / "app" / "org.polymc.PolyMC" / "data" / "PolyMC" /
+                        "libraries" / "com" / "mojang" / "minecraft");
         roots.push_back(h / ".local" / "share" / "multimc" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(h / ".config" / "ModrinthApp" / "meta" / "versions");
+        roots.push_back(h / ".local" / "share" / "ModrinthApp" / "meta" / "versions");
+        roots.push_back(h / ".var" / "app" / "com.modrinth.ModrinthApp" / "data" / "ModrinthApp" /
+                        "meta" / "versions");
     }
 #endif
 

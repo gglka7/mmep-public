@@ -62,6 +62,9 @@ struct RenderFrameParams {
 struct UploadedSceneStats {
     bool has_scene = false;
     world::BlockPos origin{0, 0, 0};
+    bool has_geometry_bounds = false;
+    world::BlockPos geometry_min{0, 0, 0};
+    world::BlockPos geometry_max{0, 0, 0};
     int atlas_width = 0;
     int atlas_height = 0;
     std::size_t texture_count = 0;
@@ -146,6 +149,9 @@ private:
 
     struct ChunkGpuBuckets {
         world::BlockPos origin{0, 0, 0};
+        bool has_bounds = false;
+        world::BlockPos bounds_min{0, 0, 0};
+        world::BlockPos bounds_max{0, 0, 0};
         GpuBucketBuffers opaque{};
         GpuBucketBuffers cutout{};
         GpuBucketBuffers translucent{};
