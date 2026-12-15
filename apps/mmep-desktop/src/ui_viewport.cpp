@@ -855,15 +855,38 @@ void handle_viewport_3d_editing(
         ghost.center = action_center;
         ghost.radius = state.brush_radius;
         ghost.color = {0.32f, 0.88f, 0.76f, 0.95f};
+    } else if (state.editor_tool == EditorTool::PasteStamp) {
+        if (state.clipboard.has_value() && !state.clipboard->empty()) {
+            const auto target = io.KeyShift ? hit->block : hit->adjacent;
+            ghost.kind = mmep::render::GhostPreviewKind::ClipboardBox;
+            ghost.center = state.resolve_clipboard_paste_anchor(target);
+            ghost.box_size = glm::ivec3(
+                state.clipboard->width,
+                state.clipboard->height,
+                state.clipboard->length);
+            ghost.orientation_turns = state.clipboard_rotation_turns;
+            ghost.color = {0.96f, 0.74f, 0.24f, 0.96f};
+        } else {
+            ghost.kind = mmep::render::GhostPreviewKind::BlockBox;
+            ghost.center = hit->adjacent;
+            ghost.color = {0.90f, 0.55f, 0.20f, 0.85f};
+        }
     }
 
-    // 3. Быстрая пипетка (Shift+СКМ или клавиша I) и удаление блока (Delete / X)
+    // 3. Быстрая пипетка (Shift+СКМ или клавиша I), поворот штампа (R / Shift+R) и удаление блока (Delete / X)
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle) && io.KeyShift) {
         state.pick_eyedropper_at(hit->block);
         state.camera_interaction_active = true;
         return;
     }
     if (!io.WantTextInput && !io.KeyCtrl) {
+        if (state.editor_tool == EditorTool::PasteStamp &&
+            state.clipboard.has_value() &&
+            ImGui::IsKeyPressed(ImGuiKey_R, false)) {
+            state.rotate_clipboard_90(io.KeyShift ? -1 : +1);
+            state.camera_interaction_active = true;
+            return;
+        }
         if (ImGui::IsKeyPressed(ImGuiKey_I, false)) {
             state.pick_eyedropper_at(hit->block);
             state.camera_interaction_active = true;
@@ -876,7 +899,7 @@ void handle_viewport_3d_editing(
         }
     }
 
-    // 4. Действие по ЛКМ (выбор/углы/блок, пипетка или мазок 3D-кисти)
+    // 4. Действие по ЛКМ (выбор/углы/блок, пипетка, штамп или мазок 3D-кисти)
     if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         state.camera_interaction_active = true;
         if (state.editor_tool == EditorTool::SelectBox) {
@@ -895,6 +918,10 @@ void handle_viewport_3d_editing(
             }
         } else if (state.editor_tool == EditorTool::Eyedropper) {
             state.pick_eyedropper_at(hit->block);
+        } else if (state.editor_tool == EditorTool::PasteStamp) {
+            const auto target = io.KeyShift ? hit->block : hit->adjacent;
+            state.cursor_block = target;
+            state.paste_clipboard_at(target);
         } else if (is_brush_tool) {
             state.viewport_brush_dragging = true;
             state.begin_brush_stroke();
@@ -1789,6 +1816,14 @@ void draw_center_viewport(
                 if (ImGui::SmallButton("Выбрать client.jar...")) {
                     open_native_dialog(window, state, DialogAction::SelectVanillaJar);
                 }
+                ImGui::SameLine(0.0f, 4.0f);
+                if (ImGui::SmallButton("Скачать с Mojang...")) {
+                    state.mods_manager_tab = 2;
+                    state.show_mods_manager_modal = true;
+                    if (state.mojang.all_versions.empty() && !state.is_mojang_job_running()) {
+                        state.start_mojang_fetch_manifest();
+                    }
+                }
                 ImGui::SameLine(0.0f, 8.0f);
                 if (ImGui::SmallButton("Скрыть##HideJarBanner")) {
                     state.dismiss_missing_jar_banner = true;
@@ -1932,7 +1967,7 @@ void draw_center_viewport(
                 // 2a. Вертикальная T-панель инструментов слева во вьюпорте (в стиле Blender!)
                 const bool show_tpanel = (canvas_size.x > 260.0f && canvas_size.y > 260.0f);
                 const ImVec2 tpanel_min(canvas_pos.x + 10.0f, canvas_pos.y + 10.0f);
-                const ImVec2 tpanel_max(canvas_pos.x + 54.0f, canvas_pos.y + 286.0f);
+                const ImVec2 tpanel_max(canvas_pos.x + 54.0f, canvas_pos.y + 324.0f);
                 const bool over_tpanel = show_tpanel &&
                     io.MousePos.x >= tpanel_min.x && io.MousePos.x <= tpanel_max.x &&
                     io.MousePos.y >= tpanel_min.y && io.MousePos.y <= tpanel_max.y;
@@ -1998,6 +2033,15 @@ void draw_center_viewport(
                                 "Кисть: Биом\nЛКМ — перекрасить биом",
                                 kToolBtnSz, state.editor_tool == EditorTool::BrushBiome, colors)) {
                             state.editor_tool = EditorTool::BrushBiome;
+                        }
+                        if (draw_icon_tool_button(
+                                UiIcon::PasteStamp, "t_stamp",
+                                "Штамп вставки (Ctrl+V)\nЛКМ — вставить буфер/.schem | R / Shift+R — поворот 90°",
+                                kToolBtnSz, state.editor_tool == EditorTool::PasteStamp, colors,
+                                state.clipboard.has_value()
+                                    ? ImGui::ColorConvertFloat4ToU32(ImVec4(0.96f, 0.74f, 0.24f, 1.0f))
+                                    : 0)) {
+                            state.editor_tool = EditorTool::PasteStamp;
                         }
                         ImGui::Separator();
                         if (draw_icon_tool_button(
@@ -2125,6 +2169,7 @@ void draw_center_viewport(
                     ImGui::TextDisabled("ПКМ / СКМ — панорама (2D, Орто, 2.5D)");
                     ImGui::TextDisabled("Q / E (в Орто/2.5D) — поворот 90° | F — фокус");
                     ImGui::TextDisabled("Alt+ЛКМ — поставить блок | Del/X — сломать");
+                    ImGui::TextDisabled("Ctrl+C/X/V — копировать / вырезать / штамп | R — поворот 90°");
                     ImGui::TextDisabled("I или Shift+СКМ — пипетка | Ctrl+, — Настройки");
                 }
                 ImGui::EndChild();
@@ -2179,6 +2224,12 @@ void draw_center_viewport(
                         ImGui::TextDisabled(
                             "ЛКМ: выделить область (+Shift: по чанкам) | ПКМ/СКМ: панорама | Колесо: зум к курсору | F: фокус | Tab: режим | %s",
                             state.active_gpu_driver.c_str());
+                    } else if (state.editor_tool == EditorTool::PasteStamp) {
+                        ImGui::TextDisabled(
+                            "ЛКМ: вставить штамп (+Shift: на 1 блок ниже) | R / Shift+R: поворот 90° | Ctrl+C/X/V | ПКМ: камера | %s (%ux%u)",
+                            state.active_gpu_driver.c_str(),
+                            renderer.target_width(),
+                            renderer.target_height());
                     } else if (state.editor_tool == EditorTool::BrushCube ||
                                state.editor_tool == EditorTool::BrushSphere ||
                                state.editor_tool == EditorTool::BrushSmooth ||

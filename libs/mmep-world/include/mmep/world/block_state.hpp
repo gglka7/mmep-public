@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #pragma once
+#include "mmep/io/result.hpp"
 #include "mmep/nbt/tag.hpp"
 #include <cstdint>
 #include <deque>
@@ -30,6 +31,10 @@ struct BlockState {
     [[nodiscard]] std::string display_key() const;
     [[nodiscard]] bool is_air() const noexcept;
 };
+
+// Normalizes whitespace/case, prepends "minecraft:" if no namespace is present,
+// and validates strict Minecraft ResourceLocation syntax ([a-z0-9_.-]+:[a-z0-9_./-]+).
+[[nodiscard]] io::Result<std::string> normalize_and_validate_resource_id(std::string_view raw);
 
 class BlockStateInterner {
 public:

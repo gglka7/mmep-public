@@ -33,6 +33,7 @@ struct LaunchOptions {
     mmep::desktop::GpuBackendPreference gpu_pref = mmep::desktop::GpuBackendPreference::Auto;
     std::optional<mmep::desktop::ViewportMode> initial_view;
     std::filesystem::path world_dir;
+    std::string dimension_id;
     std::filesystem::path vanilla_jar;
     std::filesystem::path mods_dir;
     std::filesystem::path export_indev_png;
@@ -73,6 +74,8 @@ LaunchOptions parse_launch_options(int argc, char** argv) {
             opts.png_opaque = true;
         } else if (arg.starts_with("--world=")) {
             opts.world_dir = mmep::io::path_from_utf8(arg.substr(8));
+        } else if (arg.starts_with("--dimension=")) {
+            opts.dimension_id = std::string(arg.substr(12));
         } else if (arg.starts_with("--vanilla-jar=")) {
             opts.vanilla_jar = mmep::io::path_from_utf8(arg.substr(14));
         } else if (arg.starts_with("--mods-dir=")) {
@@ -191,7 +194,7 @@ int main(int argc, char** argv) {
     if (!launch.mods_dir.empty()) {
         state.add_mods_from_directory(launch.mods_dir);
     }
-    if (!launch.world_dir.empty() && state.open_world(launch.world_dir)) {
+    if (!launch.world_dir.empty() && state.open_world(launch.world_dir, launch.dimension_id)) {
         state.request_clear_gpu_scene = false;
         if (launch.whole_world) {
             state.start_viewport_mesh_whole_world_surface();

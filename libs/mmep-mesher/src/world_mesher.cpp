@@ -718,6 +718,9 @@ io::Result<MeshResult> mesh_snapshot_box(
 
     if (options.surface_only) {
         const std::int32_t kNoBlock = y0 - 1;
+        const std::int32_t scan_y_hi = options.surface_skip_nether_ceiling
+            ? std::min<std::int32_t>(y1, 126)
+            : y1;
         surface_top_any.assign(surf_stride_x * surf_stride_z, kNoBlock);
         surface_top_opaque.assign(surf_stride_x * surf_stride_z, kNoBlock);
 
@@ -736,6 +739,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                 const world::ChunkData& ch = *cit->second;
                 std::int32_t top_any = kNoBlock;
                 std::int32_t top_op = kNoBlock;
+                bool passed_ceiling = !options.surface_skip_nether_ceiling;
 
                 for (auto sit = ch.sections.rbegin(); sit != ch.sections.rend(); ++sit) {
                     const auto& sec = sit->second;
@@ -743,22 +747,26 @@ io::Result<MeshResult> mesh_snapshot_box(
                         continue;
                     }
                     const std::int32_t base_y = static_cast<std::int32_t>(sit->first) * 16;
-                    if (base_y > y1 || base_y + 15 < y0) {
+                    if (base_y > scan_y_hi || base_y + 15 < y0) {
                         continue;
                     }
                     if (sec->is_uniform_blocks()) {
                         const auto only = sec->block_palette().empty()
                             ? world::kAirStateId
                             : sec->block_palette()[0];
-                        if (only == world::kAirStateId) {
+                        const bool is_empty =
+                            (only == world::kAirStateId) ||
+                            block_interner.get(only).is_air() ||
+                            is_invisible_technical_block(block_interner.get(only).id) ||
+                            is_block_hidden_by_filter(block_interner.get(only), options);
+                        if (is_empty) {
+                            passed_ceiling = true;
                             continue;
                         }
-                        const auto& st = block_interner.get(only);
-                        if (st.is_air() || is_invisible_technical_block(st.id) ||
-                            is_block_hidden_by_filter(st, options)) {
+                        if (!passed_ceiling) {
                             continue;
                         }
-                        const std::int32_t top_in_sec = std::min(y1, base_y + 15);
+                        const std::int32_t top_in_sec = std::min(scan_y_hi, base_y + 15);
                         if (top_any < top_in_sec) {
                             top_any = top_in_sec;
                         }
@@ -768,17 +776,21 @@ io::Result<MeshResult> mesh_snapshot_box(
                         }
                         continue;
                     }
-                    const int ly_hi = std::min<int>(15, static_cast<int>(y1 - base_y));
+                    const int ly_hi = std::min<int>(15, static_cast<int>(scan_y_hi - base_y));
                     const int ly_lo = std::max<int>(0, static_cast<int>(y0 - base_y));
                     bool hit_opaque = false;
                     for (int ly = ly_hi; ly >= ly_lo; --ly) {
                         const auto sid = sec->get_block(lx, ly, lz);
-                        if (sid == world::kAirStateId) {
+                        const bool is_empty =
+                            (sid == world::kAirStateId) ||
+                            block_interner.get(sid).is_air() ||
+                            is_invisible_technical_block(block_interner.get(sid).id) ||
+                            is_block_hidden_by_filter(block_interner.get(sid), options);
+                        if (is_empty) {
+                            passed_ceiling = true;
                             continue;
                         }
-                        const auto& st = block_interner.get(sid);
-                        if (st.is_air() || is_invisible_technical_block(st.id) ||
-                            is_block_hidden_by_filter(st, options)) {
+                        if (!passed_ceiling) {
                             continue;
                         }
                         const std::int32_t wy = base_y + ly;
@@ -883,21 +895,38 @@ io::Result<MeshResult> mesh_snapshot_box(
             if (options.surface_only) {
                 const std::size_t gx = static_cast<std::size_t>(wx - x0 + 1);
                 const std::int32_t top_any = surface_top_any[gz * surf_stride_x + gx];
-                if (top_any < y0) {
-                    continue;
-                }
-                std::int32_t min_op = surface_top_opaque[gz * surf_stride_x + gx];
                 const std::int32_t n_w = surface_top_opaque[gz * surf_stride_x + (gx - 1)];
                 const std::int32_t n_e = surface_top_opaque[gz * surf_stride_x + (gx + 1)];
                 const std::int32_t n_n = surface_top_opaque[(gz - 1) * surf_stride_x + gx];
                 const std::int32_t n_s = surface_top_opaque[(gz + 1) * surf_stride_x + gx];
-                if (n_w >= y0) min_op = std::min(min_op, n_w);
-                if (n_e >= y0) min_op = std::min(min_op, n_e);
-                if (n_n >= y0) min_op = std::min(min_op, n_n);
-                if (n_s >= y0) min_op = std::min(min_op, n_s);
                 const std::int32_t margin = std::max(1, options.surface_margin_below);
-                col_y0 = std::max(y0, min_op - margin);
-                col_y1 = std::min(y1, top_any);
+                if (top_any < y0) {
+                    if (!options.surface_skip_nether_ceiling) {
+                        continue;
+                    }
+                    // В Незере колонка сплошной стены рядом с пещерой: рендерим её на высоту проёма
+                    std::int32_t min_n = y1;
+                    bool has_open_neighbor = false;
+                    for (const std::int32_t nh : {n_w, n_e, n_n, n_s}) {
+                        if (nh >= y0) {
+                            min_n = std::min(min_n, nh);
+                            has_open_neighbor = true;
+                        }
+                    }
+                    if (!has_open_neighbor) {
+                        continue;
+                    }
+                    col_y0 = std::max(y0, min_n - margin);
+                    col_y1 = std::min<std::int32_t>(y1, 122);
+                } else {
+                    std::int32_t min_op = surface_top_opaque[gz * surf_stride_x + gx];
+                    if (n_w >= y0) min_op = std::min(min_op, n_w);
+                    if (n_e >= y0) min_op = std::min(min_op, n_e);
+                    if (n_n >= y0) min_op = std::min(min_op, n_n);
+                    if (n_s >= y0) min_op = std::min(min_op, n_s);
+                    col_y0 = std::max(y0, min_op - margin);
+                    col_y1 = std::min(y1, top_any);
+                }
             }
             for (std::int32_t wy = col_y0; wy <= col_y1; ++wy) {
                 ++result.stats.blocks_visited;

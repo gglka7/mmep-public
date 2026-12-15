@@ -22,16 +22,19 @@
 namespace mmep::render {
 
 enum class GhostPreviewKind : std::uint8_t {
-    None        = 0,
-    BlockBox    = 1, // Одиночный блок (постановка/удаление)
-    CubeBrush   = 2, // Кубическая кисть (центр + радиус)
-    SphereBrush = 3, // Сферическая кисть / Сглаживание / Биом (3 ортогональных круга)
+    None         = 0,
+    BlockBox     = 1, // Одиночный блок (постановка/удаление)
+    CubeBrush    = 2, // Кубическая кисть (центр + радиус)
+    SphereBrush  = 3, // Сферическая кисть / Сглаживание / Биом (3 ортогональных круга)
+    ClipboardBox = 4, // Штамп вставки буфера / .schem (бокс WxHxL + стрелка ориентации)
 };
 
 struct GhostPreviewParams {
     GhostPreviewKind kind = GhostPreviewKind::None;
     world::BlockPos center{0, 0, 0};
     int radius = 0;
+    glm::ivec3 box_size{1, 1, 1};
+    int orientation_turns = 0; // 0=North(-Z), 1=East(+X), 2=South(+Z), 3=West(-X)
     bool has_hit_face = false;
     world::BlockPos hit_block{0, 0, 0};
     glm::ivec3 hit_normal{0, 1, 0};

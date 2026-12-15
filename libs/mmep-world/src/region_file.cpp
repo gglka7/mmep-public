@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/world/region_file.hpp"
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/compression.hpp"
 #include "mmep/io/hash.hpp"
 #include <array>
@@ -49,26 +50,7 @@ io::Result<std::vector<std::uint8_t>> compress_chunk_bytes(std::uint8_t base_com
 }
 
 io::Result<bool> write_file_atomic(const std::filesystem::path& target, std::span<const std::uint8_t> data) {
-    std::error_code ec;
-    if (target.has_parent_path()) {
-        std::filesystem::create_directories(target.parent_path(), ec);
-        if (ec) return io::make_error("Failed creating dirs: " + ec.message());
-    }
-    auto tmp = target;
-    tmp += ".mmep.tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) return io::make_error("Cannot open temp file: " + tmp.string());
-        if (!data.empty()) out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-        out.flush();
-        if (!out) return io::make_error("Write failed: " + tmp.string());
-    }
-    std::filesystem::rename(tmp, target, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return io::make_error("Atomic rename failed: " + ec.message());
-    }
-    return true;
+    return io::write_file_atomic_durable(target, data);
 }
 
 } // namespace

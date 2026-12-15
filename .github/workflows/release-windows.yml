@@ -147,11 +147,17 @@ jobs:
             }
           }
 
-          # Copy license and attribution files
+          # Copy license, attribution, and Blender addon files
           foreach ($doc in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "README.md")) {
             if (Test-Path $doc) {
               Copy-Item -Path $doc -Destination $stageDir
             }
+          }
+          if (Test-Path "tools\blender\mmep_blender_import.py") {
+            $blenderDir = Join-Path $stageDir "blender"
+            New-Item -ItemType Directory -Force -Path $blenderDir | Out-Null
+            Copy-Item -Path "tools\blender\mmep_blender_import.py" -Destination $blenderDir
+            Copy-Item -Path "tools\blender\README.md" -Destination $blenderDir -ErrorAction SilentlyContinue
           }
 
           @"

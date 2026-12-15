@@ -34,6 +34,68 @@ bool BlockState::is_air() const noexcept {
     return id == "minecraft:air" || id == "minecraft:cave_air" || id == "minecraft:void_air";
 }
 
+io::Result<std::string> normalize_and_validate_resource_id(std::string_view raw) {
+    while (!raw.empty() &&
+           (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n')) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() &&
+           (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n')) {
+        raw.remove_suffix(1);
+    }
+    if (raw.empty()) {
+        return io::make_error("Empty resource ID");
+    }
+
+    std::string lowered;
+    lowered.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c >= 'A' && c <= 'Z') {
+            lowered.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else {
+            lowered.push_back(static_cast<char>(c));
+        }
+    }
+
+    const auto colon = lowered.find(':');
+    std::string ns;
+    std::string path;
+    if (colon == std::string::npos) {
+        ns = "minecraft";
+        path = std::move(lowered);
+    } else {
+        if (lowered.find(':', colon + 1) != std::string::npos) {
+            return io::make_error("Invalid resource ID (multiple ':' characters): " + lowered);
+        }
+        ns = lowered.substr(0, colon);
+        path = lowered.substr(colon + 1);
+    }
+
+    if (ns.empty() || path.empty()) {
+        return io::make_error("Invalid resource ID (empty namespace or path): " + std::string(raw));
+    }
+
+    auto valid_ns_char = [](unsigned char c) noexcept {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+    };
+    auto valid_path_char = [&](unsigned char c) noexcept {
+        return valid_ns_char(c) || c == '/';
+    };
+
+    for (unsigned char c : ns) {
+        if (!valid_ns_char(c)) {
+            return io::make_error("Invalid character in namespace of resource ID: " + std::string(raw));
+        }
+    }
+    for (unsigned char c : path) {
+        if (!valid_path_char(c)) {
+            return io::make_error("Invalid character in path of resource ID: " + std::string(raw));
+        }
+    }
+
+    return ns + ":" + path;
+}
+
 BlockStateInterner::BlockStateInterner() {
     BlockState air;
     air.id = "minecraft:air";
