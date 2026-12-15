@@ -9,6 +9,7 @@
 #include "mmep/export/obj_exporter.hpp"
 #include "mmep/export/png_encode.hpp"
 #include "mmep/export/schem_exporter.hpp"
+#include "mmep/export/schem_importer.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/zip_archive.hpp"
 #include "mmep/mesher/world_mesher.hpp"
@@ -229,4 +230,106 @@ TEST_CASE("Exporters generate valid OBJ/MTL, GLB (NEAREST + COLOR_0), and Sponge
     REQUIRE(be0 != nullptr);
     REQUIRE(*be0->get_string("Id") == "minecraft:chest");
     REQUIRE(*be0->get("Pos")->as_int_array() == mmep::nbt::IntArray{0, 0, 0}); // Relative to (1,64,1)!
+
+    // 6. Round-trip import of the exported Sponge .schem v2 into VoxelClipboard
+    auto imp_v2 = import_schem_file(schem_path);
+    REQUIRE(imp_v2.ok());
+    REQUIRE(imp_v2.value().schem_version == 2);
+    REQUIRE(imp_v2.value().clipboard.width == 4);
+    REQUIRE(imp_v2.value().clipboard.height == 1);
+    REQUIRE(imp_v2.value().clipboard.length == 1);
+    REQUIRE(imp_v2.value().clipboard.data_version == 3465);
+    REQUIRE(imp_v2.value().clipboard.block_at(0, 0, 0).id == "minecraft:stone");
+    REQUIRE(imp_v2.value().clipboard.block_at(1, 0, 0).id == "minecraft:oak_leaves");
+    REQUIRE(imp_v2.value().clipboard.block_at(2, 0, 0).id == "minecraft:glass");
+    REQUIRE(imp_v2.value().clipboard.block_at(3, 0, 0).is_air()); // vanilla_only skipped modded wall
+    REQUIRE(imp_v2.value().clipboard.block_entities.size() == 1);
+    REQUIRE(imp_v2.value().clipboard.block_entities[0].id == "minecraft:chest");
+    REQUIRE(*imp_v2.value().clipboard.block_entities[0].data.get_string("CustomName") == "ExportedChest");
+}
+
+TEST_CASE("Sponge .schem v3 importer decodes nested Blocks, Biomes, BlockEntities, and rejects corrupt varints", "[export][schem]") {
+    using namespace mmep::nbt;
+    using namespace mmep::exporter;
+
+    // Construct a spec-compliant Sponge Schematic v3 payload wrapped under outer "" -> "Schematic"
+    NbtCompound bpal;
+    bpal.set("minecraft:air", NbtTag(static_cast<std::int32_t>(0)));
+    bpal.set("minecraft:oak_stairs[facing=south,half=top]", NbtTag(static_cast<std::int32_t>(1)));
+
+    NbtCompound be_data;
+    be_data.set("CustomName", NbtTag(std::string("V3Barrel")));
+    NbtCompound be_entry;
+    be_entry.set("Id", NbtTag(std::string("minecraft:barrel")));
+    be_entry.set("Pos", NbtTag(IntArray{1, 0, 0}));
+    be_entry.set("Data", NbtTag(std::move(be_data)));
+    NbtList be_list;
+    be_list.element_type = TagType::Compound;
+    be_list.items.push_back(NbtTag(std::move(be_entry)));
+
+    NbtCompound blocks;
+    blocks.set("Palette", NbtTag(std::move(bpal)));
+    blocks.set("Data", NbtTag(ByteArray{0, 1})); // 2x1x1: air at (0,0,0), stairs at (1,0,0)
+    blocks.set("BlockEntities", NbtTag(std::move(be_list)));
+
+    NbtCompound biome_pal;
+    biome_pal.set("minecraft:cherry_grove", NbtTag(static_cast<std::int32_t>(0)));
+    NbtCompound biomes;
+    biomes.set("Palette", NbtTag(std::move(biome_pal)));
+    biomes.set("Data", NbtTag(ByteArray{0, 0}));
+
+    NbtCompound meta;
+    meta.set("Name", NbtTag(std::string("SpongeV3Sample")));
+    meta.set("Author", NbtTag(std::string("Tester")));
+
+    NbtCompound schem;
+    schem.set("Version", NbtTag(static_cast<std::int32_t>(3)));
+    schem.set("DataVersion", NbtTag(static_cast<std::int32_t>(4189)));
+    schem.set("Width", NbtTag(static_cast<std::int16_t>(2)));
+    schem.set("Height", NbtTag(static_cast<std::int16_t>(1)));
+    schem.set("Length", NbtTag(static_cast<std::int16_t>(1)));
+    schem.set("Metadata", NbtTag(std::move(meta)));
+    schem.set("Blocks", NbtTag(std::move(blocks)));
+    schem.set("Biomes", NbtTag(std::move(biomes)));
+
+    NbtCompound outer;
+    outer.set("Schematic", NbtTag(std::move(schem)));
+
+    WriteOptions wopt;
+    wopt.compression = CompressionKind::Gzip;
+    auto wire = serialize_nbt(NamedTag{"", NbtTag(std::move(outer))}, wopt);
+    REQUIRE(wire.ok());
+
+    auto imp = import_schem_bytes(wire.value());
+    REQUIRE(imp.ok());
+    REQUIRE(imp.value().schem_version == 3);
+    REQUIRE(imp.value().author == "Tester");
+    const auto& clip = imp.value().clipboard;
+    REQUIRE(clip.name == "SpongeV3Sample");
+    REQUIRE(clip.width == 2);
+    REQUIRE(clip.height == 1);
+    REQUIRE(clip.length == 1);
+    REQUIRE(clip.block_at(0, 0, 0).is_air());
+    REQUIRE(clip.block_at(1, 0, 0).id == "minecraft:oak_stairs");
+    REQUIRE(clip.block_at(1, 0, 0).properties.at("facing") == "south");
+    REQUIRE(clip.block_at(1, 0, 0).properties.at("half") == "top");
+    REQUIRE(clip.block_entities.size() == 1);
+    REQUIRE(clip.block_entities[0].id == "minecraft:barrel");
+    REQUIRE(*clip.block_entities[0].data.get_string("CustomName") == "V3Barrel");
+    REQUIRE(clip.biomes.size() == 2);
+    REQUIRE(clip.biome_palette[clip.biomes[1]] == "minecraft:cherry_grove");
+
+    // Corrupt truncated varint stream must return an error cleanly
+    NbtCompound bad_pal;
+    bad_pal.set("minecraft:stone", NbtTag(static_cast<std::int32_t>(0)));
+    NbtCompound bad_root;
+    bad_root.set("Version", NbtTag(static_cast<std::int32_t>(2)));
+    bad_root.set("Width", NbtTag(static_cast<std::int16_t>(2)));
+    bad_root.set("Height", NbtTag(static_cast<std::int16_t>(1)));
+    bad_root.set("Length", NbtTag(static_cast<std::int16_t>(1)));
+    bad_root.set("Palette", NbtTag(std::move(bad_pal)));
+    bad_root.set("BlockData", NbtTag(ByteArray{static_cast<std::int8_t>(0x80)})); // Unterminated varint!
+    auto bad_wire = serialize_nbt(NamedTag{"Schematic", NbtTag(std::move(bad_root))});
+    REQUIRE(bad_wire.ok());
+    REQUIRE_FALSE(import_schem_bytes(bad_wire.value()).ok());
 }

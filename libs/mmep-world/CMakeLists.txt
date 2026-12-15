@@ -5,6 +5,7 @@ add_library(mmep-world STATIC
     src/palette_codec.cpp
     src/block_state.cpp
     src/brush_ops.cpp
+    src/clipboard.cpp
     src/chunk_section.cpp
     src/chunk.cpp
     src/region_file.cpp

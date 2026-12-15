@@ -479,6 +479,14 @@ void draw_start_home_workspace(
                     if (ImGui::Button("Указать client.jar вручную...")) {
                         open_native_dialog(window, state, DialogAction::SelectVanillaJar);
                     }
+                    ImGui::SameLine();
+                    if (draw_icon_button(UiIcon::DownloadCloud, "Скачать с Mojang...", colors, true)) {
+                        state.mods_manager_tab = 2;
+                        state.show_mods_manager_modal = true;
+                        if (state.mojang.all_versions.empty() && !state.is_mojang_job_running()) {
+                            state.start_mojang_fetch_manifest();
+                        }
+                    }
                 }
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
@@ -1242,6 +1250,24 @@ void handle_global_shortcuts(SDL_Window* window, AppState& state) {
             }
         } else if (ImGui::IsKeyPressed(ImGuiKey_Y, false)) {
             state.perform_redo();
+        } else if (ImGui::IsKeyPressed(ImGuiKey_C, false) && state.active_doc_idx >= 0) {
+            state.copy_selection_to_clipboard();
+        } else if (ImGui::IsKeyPressed(ImGuiKey_X, false) && state.active_doc_idx >= 0) {
+            state.cut_selection_to_clipboard();
+        } else if (ImGui::IsKeyPressed(ImGuiKey_V, false) && state.active_doc_idx >= 0) {
+            if (state.clipboard.has_value() && !state.clipboard->empty()) {
+                state.editor_tool = EditorTool::PasteStamp;
+                if (state.viewport_mode == ViewportMode::Map2D) {
+                    state.set_viewport_mode(ViewportMode::Perspective3D);
+                }
+                state.log_status(
+                    StatusSeverity::Info,
+                    "Активен инструмент «Штамп вставки» (ЛКМ в 3D — вставить, R — поворот 90°).");
+            } else {
+                state.log_status(
+                    StatusSeverity::Warning,
+                    "Буфер обмена пуст. Сначала выделите область и нажмите Ctrl+C или загрузите .schem.");
+            }
         } else if (ImGui::IsKeyPressed(ImGuiKey_O, false)) {
             open_native_dialog(window, state, DialogAction::OpenWorldFolder);
         } else if (ImGui::IsKeyPressed(ImGuiKey_S, false)) {
@@ -1290,7 +1316,8 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
         {"Wavefront OBJ", "obj"},
     };
     static const SDL_DialogFileFilter kSchemFilters[] = {
-        {"Sponge Schematic v2", "schem"},
+        {"Sponge Schematic (.schem)", "schem"},
+        {"Все файлы", "*"},
     };
     static const SDL_DialogFileFilter kPngFilters[] = {
         {"PNG Image (HD Render)", "png"},
@@ -1341,6 +1368,10 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
 
         case DialogAction::ImportMrpackFile:
             SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kMrpackFilters, 2, nullptr, false);
+            break;
+
+        case DialogAction::ImportSchemFile:
+            SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kSchemFilters, 2, nullptr, false);
             break;
 
         case DialogAction::None:
@@ -1396,6 +1427,9 @@ void process_pending_dialogs(AppState& state) {
                 break;
             case DialogAction::ImportMrpackFile:
                 state.start_mrpack_install_and_mount(ev.path);
+                break;
+            case DialogAction::ImportSchemFile:
+                state.import_schem_to_clipboard(ev.path);
                 break;
             case DialogAction::None:
                 break;
@@ -1475,6 +1509,9 @@ bool draw_desktop_ui(
                                 !non_stream_busy && !state.is_modrinth_job_running())) {
                 open_native_dialog(window, state, DialogAction::ImportMrpackFile);
             }
+            if (ImGui::MenuItem("Импортировать схематику (.schem)...", nullptr, false, !non_stream_busy)) {
+                open_native_dialog(window, state, DialogAction::ImportSchemFile);
+            }
             ImGui::Separator();
 
             const bool can_hd_png = (state.session != nullptr && !busy);
@@ -1496,11 +1533,33 @@ bool draw_desktop_ui(
         if (ImGui::BeginMenu("Правка")) {
             const bool can_undo = (state.session != nullptr && !busy && state.session->can_undo());
             const bool can_redo = (state.session != nullptr && !busy && state.session->can_redo());
+            const bool has_world = (state.session != nullptr && !non_stream_busy);
+            const bool can_edit_world = (has_world && !state.session->is_read_only());
+            const bool has_clip = (state.clipboard.has_value() && !state.clipboard->empty());
             if (ImGui::MenuItem("Отменить", "Ctrl+Z", false, can_undo)) {
                 state.perform_undo();
             }
             if (ImGui::MenuItem("Повторить", "Ctrl+Y", false, can_redo)) {
                 state.perform_redo();
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Копировать выделение", "Ctrl+C", false, has_world)) {
+                state.copy_selection_to_clipboard();
+            }
+            if (ImGui::MenuItem("Вырезать выделение", "Ctrl+X", false, can_edit_world)) {
+                state.cut_selection_to_clipboard();
+            }
+            if (ImGui::MenuItem("Штамп вставки", "Ctrl+V", state.editor_tool == EditorTool::PasteStamp, has_world && has_clip)) {
+                state.editor_tool = EditorTool::PasteStamp;
+                if (state.viewport_mode == ViewportMode::Map2D) {
+                    state.set_viewport_mode(ViewportMode::Perspective3D);
+                }
+            }
+            if (ImGui::MenuItem("Повернуть штамп +90°", "R", false, has_clip)) {
+                state.rotate_clipboard_90(+1);
+            }
+            if (ImGui::MenuItem("Импортировать схематику (.schem)...", nullptr, false, !non_stream_busy)) {
+                open_native_dialog(window, state, DialogAction::ImportSchemFile);
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Настройки...", "Ctrl+,")) {

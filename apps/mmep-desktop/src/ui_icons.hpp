@@ -53,6 +53,10 @@ enum class UiIcon {
     LogTerminal,
     DrainWater,
     LeafOff,
+    PasteStamp,
+    Copy,
+    Cut,
+    RotateCw,
 };
 
 // Отрисовка чёткой векторной иконки в квадрате [pos .. pos + (size, size)]

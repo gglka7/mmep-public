@@ -119,10 +119,19 @@ std::string make_unique_source_id(
 }
 
 std::string normalize_block_id(std::string_view raw) {
+    // Allow pasting full blockstate syntax like "oak_stairs[facing=north]" and strip to ID part
+    if (const auto br = raw.find('['); br != std::string_view::npos) {
+        raw = raw.substr(0, br);
+    }
+    auto res = mmep::world::normalize_and_validate_resource_id(raw);
+    if (res.ok()) {
+        return res.value();
+    }
     std::string trimmed;
-    for (char ch : raw) {
+    for (unsigned char ch : raw) {
         if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n') {
-            trimmed.push_back(ch);
+            trimmed.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a')
+                                                       : static_cast<char>(ch));
         }
     }
     if (trimmed.empty()) {
@@ -132,6 +141,23 @@ std::string normalize_block_id(std::string_view raw) {
         return "minecraft:" + trimmed;
     }
     return trimmed;
+}
+
+std::pair<mmep::world::BlockPos, mmep::world::BlockPos> clamp_box_to_session_y(
+    const mmep::world::WorldSession& session,
+    mmep::world::BlockPos lo,
+    mmep::world::BlockPos hi,
+    bool* was_clamped = nullptr) noexcept {
+    const std::int32_t min_y = session.min_valid_y();
+    const std::int32_t max_y = session.max_valid_y();
+    const std::int32_t clamped_lo_y = std::clamp(lo.y, min_y, max_y);
+    const std::int32_t clamped_hi_y = std::clamp(hi.y, min_y, max_y);
+    if (was_clamped != nullptr) {
+        *was_clamped = (clamped_lo_y != lo.y || clamped_hi_y != hi.y);
+    }
+    lo.y = clamped_lo_y;
+    hi.y = clamped_hi_y;
+    return {lo, hi};
 }
 
 std::vector<std::string> default_fallback_block_ids() {
@@ -749,6 +775,7 @@ std::string_view editor_tool_label(EditorTool tool) noexcept {
         case EditorTool::BrushSmooth: return "Кисть: Сглаживание";
         case EditorTool::BrushBiome:  return "Кисть: Биом";
         case EditorTool::Eyedropper:  return "Пипетка";
+        case EditorTool::PasteStamp:  return "Штамп вставки";
     }
     return "Выделение (Box)";
 }
@@ -894,8 +921,12 @@ void AppState::apply_settings_to_runtime() {
 
     const std::size_t cache_bytes =
         static_cast<std::size_t>(std::clamp(settings.world_cache_mb, 256, 8192)) * 1024ULL * 1024ULL;
+    const std::size_t undo_bytes = (safe_rss_budget_bytes > 0)
+        ? std::clamp<std::size_t>(safe_rss_budget_bytes / 5ULL, 128ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL)
+        : (512ULL * 1024ULL * 1024ULL);
     if (session != nullptr && !is_job_running()) {
         session->set_max_cache_bytes(cache_bytes);
+        session->set_max_undo_bytes(undo_bytes);
     }
 
     autosave_enabled = settings.autosave_enabled;
@@ -959,6 +990,9 @@ AppState::~AppState() {
     cancel_and_join_worker();
     if (modrinth_worker_thread_.joinable()) {
         modrinth_worker_thread_.join();
+    }
+    if (mojang_worker_thread_.joinable()) {
+        mojang_worker_thread_.join();
     }
 }
 
@@ -1071,6 +1105,8 @@ void AppState::clear_active_world_fields() {
     streaming_scene_initialized = false;
     has_stream_center = false;
     loaded_3d_chunks.clear();
+    queued_incremental_remesh_.clear();
+    map_2d_dirty_needs_refresh = false;
     active_atlas_uvs.clear();
     pending_chunk_updates.clear();
     streaming_atlas_.reset();
@@ -1432,6 +1468,9 @@ bool AppState::open_world(
     opts.create_region_backup_on_save = true;
     opts.max_cache_bytes =
         static_cast<std::size_t>(std::clamp(settings.world_cache_mb, 256, 8192)) * 1024ULL * 1024ULL;
+    opts.max_undo_bytes = (safe_rss_budget_bytes > 0)
+        ? std::clamp<std::size_t>(safe_rss_budget_bytes / 5ULL, 128ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL)
+        : (512ULL * 1024ULL * 1024ULL);
 
     auto opened = mmep::world::WorldSession::open(
         world_dir,
@@ -1487,6 +1526,8 @@ bool AppState::open_world(
     streaming_scene_initialized = false;
     has_stream_center = false;
     loaded_3d_chunks.clear();
+    queued_incremental_remesh_.clear();
+    map_2d_dirty_needs_refresh = false;
     active_atlas_uvs.clear();
     pending_chunk_updates.clear();
     streaming_atlas_.reset();
@@ -2227,7 +2268,16 @@ std::pair<mmep::world::BlockPos, mmep::world::BlockPos> AppState::normalized_sel
 
 mmep::world::BlockState AppState::build_active_block_state() const {
     mmep::world::BlockState state{};
-    state.id = normalize_block_id(active_block_id);
+    if (active_block_id.find('[') != std::string::npos) {
+        if (auto parsed = mmep::world::parse_blockstate_string(active_block_id); parsed.ok()) {
+            state = std::move(parsed.value());
+            state.id = normalize_block_id(state.id);
+        } else {
+            state.id = normalize_block_id(active_block_id);
+        }
+    } else {
+        state.id = normalize_block_id(active_block_id);
+    }
     for (const auto& prop : active_block_props) {
         if (!prop.key.empty() && !prop.value.empty()) {
             state.properties[prop.key] = prop.value;
@@ -2371,6 +2421,17 @@ void AppState::place_single_block_at(mmep::world::BlockPos pos) {
         return;
     }
     const mmep::world::BlockState st = build_active_block_state();
+    if (auto v = mmep::world::normalize_and_validate_resource_id(st.id); !v) {
+        log_status(StatusSeverity::Error, "Некорректный ID блока «" + active_block_id + "»: " + v.error().message);
+        return;
+    }
+    if (pos.y < session->min_valid_y() || pos.y > session->max_valid_y()) {
+        log_status(
+            StatusSeverity::Warning,
+            "Координата Y=" + std::to_string(pos.y) + " вне диапазона измерения (" +
+                std::to_string(session->min_valid_y()) + ".." + std::to_string(session->max_valid_y()) + ").");
+        return;
+    }
     const mmep::world::RuntimeStateId sid = session->block_interner().intern(st);
     auto res = session->set_block(pos, sid);
     if (!res) {
@@ -2433,7 +2494,12 @@ void AppState::apply_active_brush_at(mmep::world::BlockPos center, bool erase_mo
             fill_id = mmep::world::kAirStateId;
             effective_mask.only_air = false; // Стирание работает по невоздушным блокам
         } else {
-            fill_id = session->block_interner().intern(build_active_block_state());
+            const mmep::world::BlockState st = build_active_block_state();
+            if (auto v = mmep::world::normalize_and_validate_resource_id(st.id); !v) {
+                log_status(StatusSeverity::Error, "Некорректный ID блока для кисти: " + v.error().message);
+                return;
+            }
+            fill_id = session->block_interner().intern(st);
         }
         res = mmep::world::apply_shape_brush(*session, center, shape, brush_radius, fill_id, effective_mask);
     } else if (editor_tool == EditorTool::BrushSmooth) {
@@ -2455,7 +2521,7 @@ void AppState::apply_active_brush_at(mmep::world::BlockPos center, bool erase_mo
     }
     if (res.value().has_dirty_bounds && res.value().stats.blocks_changed > 0) {
         cursor_block = center;
-        remesh_dirty_bounds(res.value().dirty_min, res.value().dirty_max);
+        remesh_dirty_bounds(res.value().dirty_min, res.value().dirty_max, true);
     }
 }
 
@@ -2465,10 +2531,22 @@ void AppState::end_brush_stroke() {
     }
     viewport_brush_dragging = false;
     last_brush_stamp_pos.reset();
+    if (!queued_incremental_remesh_.empty() && !is_job_running()) {
+        std::vector<mmep::world::ChunkPos> pending(
+            queued_incremental_remesh_.begin(), queued_incremental_remesh_.end());
+        queued_incremental_remesh_.clear();
+        remesh_chunks_incremental(pending, true);
+    }
 }
 
-void AppState::remesh_dirty_bounds(mmep::world::BlockPos dirty_lo, mmep::world::BlockPos dirty_hi) {
-    if (!has_loaded_3d_scene || session == nullptr || vfs == nullptr || is_job_running()) {
+void AppState::remesh_dirty_bounds(
+    mmep::world::BlockPos dirty_lo,
+    mmep::world::BlockPos dirty_hi,
+    bool quiet_log) {
+    if (!has_loaded_3d_scene || session == nullptr || vfs == nullptr) {
+        return;
+    }
+    if (is_job_running() && !is_streaming_3d_running()) {
         return;
     }
 
@@ -2528,12 +2606,25 @@ void AppState::remesh_dirty_bounds(mmep::world::BlockPos dirty_lo, mmep::world::
         }
     }
 
-    remesh_chunks_incremental(dirty_chunks);
+    remesh_chunks_incremental(dirty_chunks, quiet_log);
 }
 
-void AppState::remesh_chunks_incremental(const std::vector<mmep::world::ChunkPos>& dirty_chunks) {
-    if (!has_loaded_3d_scene || session == nullptr || vfs == nullptr || is_job_running() ||
-        dirty_chunks.empty()) {
+void AppState::remesh_chunks_incremental(
+    const std::vector<mmep::world::ChunkPos>& dirty_chunks,
+    bool quiet_log) {
+    if (!has_loaded_3d_scene || session == nullptr || vfs == nullptr || dirty_chunks.empty()) {
+        return;
+    }
+
+    // Coalescing при зажатой кисти: если 3D-воркер ещё обрабатывает предыдущий мазок,
+    // накапливаем грязные чанки в очереди и отдадим их одним батчем без прерывания потока!
+    if (is_streaming_3d_running()) {
+        for (const auto& c : dirty_chunks) {
+            queued_incremental_remesh_.insert(c);
+        }
+        return;
+    }
+    if (is_job_running()) {
         return;
     }
 
@@ -2605,7 +2696,8 @@ void AppState::remesh_chunks_incremental(const std::vector<mmep::world::ChunkPos
             active_scene_clip_xz,
             false,
             center_chunk,
-            active_scene_surface_only);
+            active_scene_surface_only,
+            quiet_log);
         return;
     }
 
@@ -2622,6 +2714,10 @@ void AppState::remesh_chunks_incremental(const std::vector<mmep::world::ChunkPos
     const bool is_nether = (session->dimension().id == "minecraft:the_nether");
     mmep::mesher::MeshOptions v_opts = mesh_options;
     v_opts.surface_only = active_scene_surface_only;
+    v_opts.surface_skip_nether_ceiling = is_nether;
+    if (is_nether && v_opts.surface_only) {
+        v_opts.surface_margin_below = std::max(v_opts.surface_margin_below, 6);
+    }
     v_opts.cull_caves = false;
     v_opts.center_xz_origin = false;
 
@@ -2773,10 +2869,35 @@ void AppState::execute_fill_selection() {
         }
     }
 
-    const auto [lo, hi] = normalized_selection();
+    const auto [raw_lo, raw_hi] = normalized_selection();
+    bool y_clamped = false;
+    const auto [lo, hi] = clamp_box_to_session_y(*session, raw_lo, raw_hi, &y_clamped);
+    if (lo.y > hi.y) {
+        log_status(StatusSeverity::Warning, "Выделение полностью вне диапазона высот измерения.");
+        return;
+    }
+    if (y_clamped) {
+        log_status(
+            StatusSeverity::Info,
+            "Диапазон Y автоматически адаптирован к высоте измерения (" +
+                std::to_string(lo.y) + ".." + std::to_string(hi.y) + ").");
+    }
+
     const mmep::world::BlockState state = build_active_block_state();
+    if (auto v = mmep::world::normalize_and_validate_resource_id(state.id); !v) {
+        log_status(StatusSeverity::Error, "Некорректный ID блока «" + active_block_id + "»: " + v.error().message);
+        return;
+    }
     const std::string display_key = state.display_key();
     const mmep::world::RuntimeStateId state_id = session->block_interner().intern(state);
+
+    // Перед крупной операцией (> 128 чанков) создаём страховочный авто-снимок, если есть правки
+    const std::int64_t sel_chunks_est =
+        static_cast<std::int64_t>(mmep::world::block_to_chunk(hi.x) - mmep::world::block_to_chunk(lo.x) + 1) *
+        static_cast<std::int64_t>(mmep::world::block_to_chunk(hi.z) - mmep::world::block_to_chunk(lo.z) + 1);
+    if (autosave_enabled && sel_chunks_est > 128 && session->dirty_chunk_count() > 0) {
+        run_manual_autosave_now(true);
+    }
 
     const unsigned int threads = resolved_worker_thread_count();
     mmep::world::WorldSession* session_ptr = session.get();
@@ -2827,12 +2948,17 @@ void AppState::execute_fill_selection() {
             job.completion_message = "Заполнение отменено пользователем (изменения откачены).";
         } else {
             const auto& st = res.value();
-            job.completion_severity = StatusSeverity::Success;
+            job.completion_severity = (st.chunks_skipped_errors > 0 && st.blocks_changed == 0)
+                ? StatusSeverity::Warning
+                : StatusSeverity::Success;
             job.completion_message =
                 "Заполнение (" + display_key + ") за " + std::to_string(ms) + " мс (" +
                 std::to_string(threads) + " пот.): изменено " +
                 std::to_string(st.blocks_changed) + " бл. в " +
-                std::to_string(st.chunks_touched) + " ч.";
+                std::to_string(st.chunks_touched) + " ч." +
+                (st.chunks_skipped_errors > 0
+                     ? (" [пропущено битых ч.: " + std::to_string(st.chunks_skipped_errors) + "]")
+                     : "");
             if (st.blocks_changed > 0) {
                 job.post_edit_remesh_needed = true;
                 job.post_edit_refresh_map = true;
@@ -2867,7 +2993,25 @@ void AppState::execute_clear_selection() {
         }
     }
 
-    const auto [lo, hi] = normalized_selection();
+    const auto [raw_lo, raw_hi] = normalized_selection();
+    bool y_clamped = false;
+    const auto [lo, hi] = clamp_box_to_session_y(*session, raw_lo, raw_hi, &y_clamped);
+    if (lo.y > hi.y) {
+        log_status(StatusSeverity::Warning, "Выделение полностью вне диапазона высот измерения.");
+        return;
+    }
+    if (y_clamped) {
+        log_status(
+            StatusSeverity::Info,
+            "Диапазон Y автоматически адаптирован к высоте измерения (" +
+                std::to_string(lo.y) + ".." + std::to_string(hi.y) + ").");
+    }
+    const std::int64_t sel_chunks_est =
+        static_cast<std::int64_t>(mmep::world::block_to_chunk(hi.x) - mmep::world::block_to_chunk(lo.x) + 1) *
+        static_cast<std::int64_t>(mmep::world::block_to_chunk(hi.z) - mmep::world::block_to_chunk(lo.z) + 1);
+    if (autosave_enabled && sel_chunks_est > 128 && session->dirty_chunk_count() > 0) {
+        run_manual_autosave_now(true);
+    }
     const unsigned int threads = resolved_worker_thread_count();
     mmep::world::WorldSession* session_ptr = session.get();
     const std::vector<mmep::world::ChunkPos> existing_copy = world_existing_chunks;
@@ -2916,12 +3060,17 @@ void AppState::execute_clear_selection() {
             job.completion_message = "Очистка отменена пользователем (изменения откачены).";
         } else {
             const auto& st = res.value();
-            job.completion_severity = StatusSeverity::Success;
+            job.completion_severity = (st.chunks_skipped_errors > 0 && st.blocks_changed == 0)
+                ? StatusSeverity::Warning
+                : StatusSeverity::Success;
             job.completion_message =
                 "Очистка области за " + std::to_string(ms) + " мс (" +
                 std::to_string(threads) + " пот.): удалено " +
                 std::to_string(st.blocks_changed) + " бл. в " +
-                std::to_string(st.chunks_touched) + " ч.";
+                std::to_string(st.chunks_touched) + " ч." +
+                (st.chunks_skipped_errors > 0
+                     ? (" [пропущено битых ч.: " + std::to_string(st.chunks_skipped_errors) + "]")
+                     : "");
             if (st.blocks_changed > 0) {
                 job.post_edit_remesh_needed = true;
                 job.post_edit_refresh_map = true;
@@ -2956,10 +3105,19 @@ void AppState::execute_replace_selection() {
         }
     }
 
-    const auto [lo, hi] = normalized_selection();
+    const auto [raw_lo, raw_hi] = normalized_selection();
+    const auto [lo, hi] = clamp_box_to_session_y(*session, raw_lo, raw_hi);
     const std::string from_id_str = normalize_block_id(replace_target_block_id);
+    if (auto vf = mmep::world::normalize_and_validate_resource_id(from_id_str); !vf) {
+        log_status(StatusSeverity::Error, "Некорректный ID исходного блока: " + vf.error().message);
+        return;
+    }
     const mmep::world::RuntimeStateId exact_from_id = session->block_interner().intern_simple(from_id_str);
     const mmep::world::BlockState to_state = build_active_block_state();
+    if (auto vt = mmep::world::normalize_and_validate_resource_id(to_state.id); !vt) {
+        log_status(StatusSeverity::Error, "Некорректный ID целевого блока: " + vt.error().message);
+        return;
+    }
     const std::string to_key = to_state.display_key();
     const mmep::world::RuntimeStateId to_id = session->block_interner().intern(to_state);
     const bool match_any_props = replace_match_any_state;
@@ -3022,12 +3180,17 @@ void AppState::execute_replace_selection() {
                 job.completion_message = "Замена отменена пользователем (изменения откачены).";
             } else {
                 const auto& st = res.value();
-                job.completion_severity = StatusSeverity::Success;
+                job.completion_severity = (st.chunks_skipped_errors > 0 && st.blocks_changed == 0)
+                    ? StatusSeverity::Warning
+                    : StatusSeverity::Success;
                 job.completion_message =
                     "Замена (" + from_id_str + " -> " + to_key + ") за " + std::to_string(ms) +
                     " мс (" + std::to_string(threads) + " пот.): изменено " +
                     std::to_string(st.blocks_changed) + " бл. в " +
-                    std::to_string(st.chunks_touched) + " ч.";
+                    std::to_string(st.chunks_touched) + " ч." +
+                    (st.chunks_skipped_errors > 0
+                         ? (" [пропущено битых ч.: " + std::to_string(st.chunks_skipped_errors) + "]")
+                         : "");
                 if (st.blocks_changed > 0) {
                     job.post_edit_remesh_needed = true;
                     job.post_edit_refresh_map = true;
@@ -3112,10 +3275,15 @@ void AppState::execute_set_biome_selection() {
             job.completion_message = "Назначение биома отменено пользователем.";
         } else {
             const auto& st = res.value();
-            job.completion_severity = StatusSeverity::Success;
+            job.completion_severity = (st.chunks_skipped_errors > 0 && st.blocks_changed == 0)
+                ? StatusSeverity::Warning
+                : StatusSeverity::Success;
             job.completion_message =
                 "Биом (" + biome_str + ") задан за " + std::to_string(ms) + " мс: чанков " +
-                std::to_string(st.chunks_touched);
+                std::to_string(st.chunks_touched) +
+                (st.chunks_skipped_errors > 0
+                     ? (" [пропущено битых ч.: " + std::to_string(st.chunks_skipped_errors) + "]")
+                     : "");
             if (st.blocks_changed > 0) {
                 job.post_edit_remesh_needed = true;
                 job.post_edit_refresh_map = true;
@@ -3150,7 +3318,25 @@ void AppState::execute_quick_clean_selection(int preset) {
         }
     }
 
-    const auto [lo, hi] = normalized_selection();
+    const auto [raw_lo, raw_hi] = normalized_selection();
+    bool y_clamped = false;
+    const auto [lo, hi] = clamp_box_to_session_y(*session, raw_lo, raw_hi, &y_clamped);
+    if (lo.y > hi.y) {
+        log_status(StatusSeverity::Warning, "Выделение полностью вне диапазона высот измерения.");
+        return;
+    }
+    if (y_clamped) {
+        log_status(
+            StatusSeverity::Info,
+            "Диапазон Y автоматически адаптирован к высоте измерения (" +
+                std::to_string(lo.y) + ".." + std::to_string(hi.y) + ").");
+    }
+    const std::int64_t sel_chunks_est =
+        static_cast<std::int64_t>(mmep::world::block_to_chunk(hi.x) - mmep::world::block_to_chunk(lo.x) + 1) *
+        static_cast<std::int64_t>(mmep::world::block_to_chunk(hi.z) - mmep::world::block_to_chunk(lo.z) + 1);
+    if (autosave_enabled && sel_chunks_est > 128 && session->dirty_chunk_count() > 0) {
+        run_manual_autosave_now(true);
+    }
     const unsigned int threads = resolved_worker_thread_count();
     mmep::world::WorldSession* session_ptr = session.get();
     const std::vector<mmep::world::ChunkPos> existing_copy = world_existing_chunks;
@@ -3220,11 +3406,16 @@ void AppState::execute_quick_clean_selection(int preset) {
             job.completion_message = label + " отменено пользователем.";
         } else {
             const auto& st = res.value();
-            job.completion_severity = StatusSeverity::Success;
+            job.completion_severity = (st.chunks_skipped_errors > 0 && st.blocks_changed == 0)
+                ? StatusSeverity::Warning
+                : StatusSeverity::Success;
             job.completion_message =
                 label + " за " + std::to_string(ms) + " мс: удалено " +
                 std::to_string(st.blocks_changed) + " бл. в " +
-                std::to_string(st.chunks_touched) + " ч.";
+                std::to_string(st.chunks_touched) + " ч." +
+                (st.chunks_skipped_errors > 0
+                     ? (" [пропущено битых ч.: " + std::to_string(st.chunks_skipped_errors) + "]")
+                     : "");
             if (st.blocks_changed > 0) {
                 job.post_edit_remesh_needed = true;
                 job.post_edit_refresh_map = true;
@@ -3638,11 +3829,12 @@ void AppState::restore_autosave_from_dir(const std::filesystem::path& snap_dir) 
         "Восстановлено из автосохранения: " + std::to_string(res.value()) +
             " чанков. Нажмите «Сохранить» (Ctrl+S), чтобы записать их в мир.");
 
-    if (!world_existing_chunks.empty()) {
-        start_map_2d_job();
-    }
     if (viewport_mode != ViewportMode::Map2D || has_loaded_3d_scene) {
+        map_2d_dirty_needs_refresh = true;
         start_viewport_mesh_around_camera(false);
+    } else if (!world_existing_chunks.empty()) {
+        map_2d_dirty_needs_refresh = false;
+        start_map_2d_job();
     }
 }
 
@@ -3828,6 +4020,7 @@ void AppState::poll_background_job() {
     join_worker_if_needed();
     join_map_worker_if_needed();
     join_modrinth_worker_if_needed();
+    join_mojang_worker_if_needed();
 
     bool has_notice = false;
     StatusSeverity severity = StatusSeverity::Info;
@@ -3860,7 +4053,28 @@ void AppState::poll_background_job() {
         if (has_loaded_3d_scene) {
             remesh_dirty_bounds(post_lo, post_hi);
         }
-        if (need_post_map && viewport_mode == ViewportMode::Map2D && !is_job_running()) {
+        if (need_post_map) {
+            if (viewport_mode == ViewportMode::Map2D && !is_job_running()) {
+                map_2d_dirty_needs_refresh = false;
+                start_map_2d_job();
+            } else {
+                map_2d_dirty_needs_refresh = true;
+            }
+        }
+    }
+
+    // Дренаж накопленных мазков кисти (coalescing) и отложенного обновления 2D-карты при переключении в 2D
+    if (!is_job_running() && session != nullptr) {
+        if (!queued_incremental_remesh_.empty() && has_loaded_3d_scene) {
+            std::vector<mmep::world::ChunkPos> pending(
+                queued_incremental_remesh_.begin(), queued_incremental_remesh_.end());
+            queued_incremental_remesh_.clear();
+            remesh_chunks_incremental(pending, true);
+        } else if (viewport_mode == ViewportMode::Map2D &&
+                   map_2d_dirty_needs_refresh &&
+                   !is_map_job_running() &&
+                   !world_existing_chunks.empty()) {
+            map_2d_dirty_needs_refresh = false;
             start_map_2d_job();
         }
     }
@@ -3975,6 +4189,51 @@ void AppState::poll_background_job() {
 
     if (has_mr_notice) {
         log_status(mr_sev, std::move(mr_msg));
+    }
+
+    // Дренаж результатов фоновой загрузки Mojang client.jar
+    bool has_mj_notice = false;
+    StatusSeverity mj_sev = StatusSeverity::Info;
+    std::string mj_msg;
+    std::optional<std::vector<mmep::net::MojangVersionEntry>> ready_manifest;
+    std::optional<std::filesystem::path> ready_client_jar;
+    {
+        std::lock_guard lock(mojang.mutex);
+        if (mojang.has_completion_notice) {
+            has_mj_notice = true;
+            mj_sev = mojang.completion_severity;
+            mj_msg = std::move(mojang.completion_message);
+            mojang.has_completion_notice = false;
+        }
+        if (mojang.ready_manifest.has_value()) {
+            ready_manifest = std::move(mojang.ready_manifest);
+            mojang.ready_manifest.reset();
+        }
+        if (mojang.ready_client_jar.has_value()) {
+            ready_client_jar = std::move(mojang.ready_client_jar);
+            mojang.ready_client_jar.reset();
+        }
+    }
+    if (ready_manifest.has_value()) {
+        mojang.all_versions = std::move(*ready_manifest);
+        if (mojang.selected_version_id.empty()) {
+            for (const auto& v : mojang.all_versions) {
+                if (v.type == "release") {
+                    mojang.selected_version_id = v.id;
+                    break;
+                }
+            }
+        }
+    }
+    if (has_mj_notice) {
+        log_status(mj_sev, std::move(mj_msg));
+    }
+    if (ready_client_jar.has_value()) {
+        if (std::find(discovered_client_jars.begin(), discovered_client_jars.end(), *ready_client_jar) ==
+            discovered_client_jars.end()) {
+            discovered_client_jars.insert(discovered_client_jars.begin(), *ready_client_jar);
+        }
+        set_vanilla_jar(*ready_client_jar);
     }
 }
 
@@ -4324,13 +4583,14 @@ void AppState::start_streaming_3d_chunks(
     bool clip_xz_to_box,
     bool reset_scene,
     mmep::world::ChunkPos center_chunk,
-    bool force_surface_only) {
+    bool force_surface_only,
+    bool quiet_log) {
     if (is_streaming_3d_running()) {
         cancel_and_join_worker();
     } else {
         join_worker_if_needed();
         if (is_job_running()) {
-            log_status(StatusSeverity::Warning, "Дождитесь завершения текущего экспорта.");
+            log_status(StatusSeverity::Warning, "Дождитесь завершения текущей фоновой задачи.");
             return;
         }
     }
@@ -4339,11 +4599,13 @@ void AppState::start_streaming_3d_chunks(
     if (reset_scene) {
         streaming_atlas_->reset();
         loaded_3d_chunks.clear();
+        queued_incremental_remesh_.clear();
         has_loaded_3d_bounds = false;
         streaming_scene_initialized = false;
     }
 
     const std::size_t total_targets = sorted_targets.size();
+    const bool is_nether = (session->dimension().id == "minecraft:the_nether");
     mmep::mesher::MeshOptions m_opts = mesh_options;
     const bool auto_surface =
         (settings.auto_surface_threshold_chunks > 0 &&
@@ -4351,6 +4613,10 @@ void AppState::start_streaming_3d_chunks(
     m_opts.surface_only =
         force_surface_only || stream_surface_only_override || mesh_options.surface_only ||
         (reset_scene ? auto_surface : active_scene_surface_only);
+    m_opts.surface_skip_nether_ceiling = is_nether;
+    if (is_nether && m_opts.surface_only) {
+        m_opts.surface_margin_below = std::max(m_opts.surface_margin_below, 6);
+    }
     if (reset_scene) {
         active_scene_surface_only = m_opts.surface_only;
         active_scene_clip_xz = clip_xz_to_box;
@@ -4369,7 +4635,6 @@ void AppState::start_streaming_3d_chunks(
         (safe_rss_budget_bytes > 0) ? safe_rss_budget_bytes : compute_safe_rss_budget_bytes();
 
     mmep::world::WorldSession* session_ptr = session.get();
-    const bool is_nether = (session->dimension().id == "minecraft:the_nether");
     const std::shared_ptr<const mmep::assets::AssetVfs> vfs_snap = vfs;
     mmep::render::DynamicTextureAtlas* atlas_ptr = streaming_atlas_.get();
 
@@ -4377,17 +4642,19 @@ void AppState::start_streaming_3d_chunks(
     has_stream_center = true;
     pending_chunk_updates.clear();
 
-    spdlog::info(
-        "3D-стриминг старт ({} пот.): чанков={}, выгрузка={}, центр=({},{}), surface_only={}, cull_caves={}, лимит VRAM={} МиБ, мягкий лимит RAM={} МиБ",
-        workers,
-        total_targets,
-        evict_chunks.size(),
-        center_chunk.x,
-        center_chunk.z,
-        m_opts.surface_only ? "on" : "off",
-        m_opts.cull_caves ? "on" : "off",
-        max_gpu_bytes / (1024ULL * 1024ULL),
-        soft_rss_budget / (1024ULL * 1024ULL));
+    if (!quiet_log) {
+        spdlog::info(
+            "3D-стриминг старт ({} пот.): чанков={}, выгрузка={}, центр=({},{}), surface_only={}, cull_caves={}, лимит VRAM={} МиБ, мягкий лимит RAM={} МиБ",
+            workers,
+            total_targets,
+            evict_chunks.size(),
+            center_chunk.x,
+            center_chunk.z,
+            m_opts.surface_only ? "on" : "off",
+            m_opts.cull_caves ? "on" : "off",
+            max_gpu_bytes / (1024ULL * 1024ULL),
+            soft_rss_budget / (1024ULL * 1024ULL));
+    }
 
     {
         std::lock_guard lock(job.mutex);
@@ -4400,8 +4667,10 @@ void AppState::start_streaming_3d_chunks(
         job.stream_batches.clear();
         job.progress_done = 0;
         job.progress_total = total_targets;
-        job.stage = "3D-прогрузка (" + std::to_string(workers) + " пот.): 0 / " +
-                    std::to_string(total_targets) + " чанков...";
+        job.stage = quiet_log
+            ? "Обновление 3D..."
+            : ("3D-прогрузка (" + std::to_string(workers) + " пот.): 0 / " +
+               std::to_string(total_targets) + " чанков...");
     }
 
     worker_thread_ = std::thread([this,
@@ -4415,6 +4684,7 @@ void AppState::start_streaming_3d_chunks(
                                   clip_hi,
                                   clip_xz_to_box,
                                   reset_scene,
+                                  quiet_log,
                                   m_opts,
                                   workers,
                                   max_gpu_bytes,
@@ -4757,9 +5027,13 @@ void AppState::start_streaming_3d_chunks(
             job.is_streaming_3d = false;
             job.progress_done = done_chunks;
             job.stage.clear();
-            job.completion_severity = sev;
-            job.completion_message = std::move(notice);
-            job.has_completion_notice = true;
+            const bool suppress_notice =
+                quiet_log && error_msg.empty() && !stopped_by_ram_guard && !stopped_by_vram_guard;
+            if (!suppress_notice) {
+                job.completion_severity = sev;
+                job.completion_message = std::move(notice);
+                job.has_completion_notice = true;
+            }
         }
         wake_ui_loop();
     });
@@ -5494,6 +5768,333 @@ void AppState::start_mrpack_install_and_mount(const std::filesystem::path& mrpac
             modrinth.running = false;
             modrinth.worker_finished = true;
             modrinth.stage.clear();
+        }
+        wake_ui_loop();
+    });
+}
+
+void AppState::copy_selection_to_clipboard() {
+    if (session == nullptr) {
+        log_status(StatusSeverity::Warning, "Откройте мир, чтобы скопировать выделение.");
+        return;
+    }
+    if (is_job_running() && !is_streaming_3d_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения текущей фоновой задачи.");
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    }
+
+    const auto [lo, hi] = normalized_selection();
+    auto res = mmep::world::copy_box_from_session(*session, lo, hi, true, true);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка копирования в буфер: " + res.error().message);
+        return;
+    }
+
+    clipboard = std::move(res.value());
+    clipboard_rotation_turns = 0;
+    log_status(
+        StatusSeverity::Success,
+        "Скопировано в буфер: " + std::to_string(clipboard->width) + "x" +
+            std::to_string(clipboard->height) + "x" + std::to_string(clipboard->length) +
+            " (блоков: " + std::to_string(clipboard->non_air_count()) +
+            ", BlockEntities: " + std::to_string(clipboard->block_entities.size()) +
+            "). Нажмите Ctrl+V для штампа вставки.");
+}
+
+void AppState::cut_selection_to_clipboard() {
+    if (session == nullptr) {
+        log_status(StatusSeverity::Warning, "Откройте мир, чтобы вырезать выделение.");
+        return;
+    }
+    if (session->is_read_only()) {
+        log_status(StatusSeverity::Warning, "Мир открыт в режиме только чтения (Read-Only).");
+        return;
+    }
+    if (is_job_running() && !is_streaming_3d_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения текущей фоновой задачи.");
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    }
+
+    const auto [lo, hi] = normalized_selection();
+    auto res = mmep::world::cut_box_from_session(*session, lo, hi, true, true);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка вырезания области: " + res.error().message);
+        return;
+    }
+
+    clipboard = std::move(res.value());
+    clipboard_rotation_turns = 0;
+    map_2d_dirty_needs_refresh = true;
+    remesh_dirty_bounds(lo, hi);
+    if (viewport_mode == ViewportMode::Map2D) {
+        start_map_2d_job();
+    }
+    log_status(
+        StatusSeverity::Success,
+        "Вырезано в буфер: " + std::to_string(clipboard->width) + "x" +
+            std::to_string(clipboard->height) + "x" + std::to_string(clipboard->length) +
+            " (блоков: " + std::to_string(clipboard->non_air_count()) +
+            "). Нажмите Ctrl+V для штампа или Ctrl+Z для отмены.");
+}
+
+void AppState::import_schem_to_clipboard(const std::filesystem::path& path) {
+    auto imp = mmep::exporter::import_schem_file(path);
+    if (!imp) {
+        log_status(StatusSeverity::Error, "Ошибка импорта .schem: " + imp.error().message);
+        return;
+    }
+
+    const int ver = imp.value().schem_version;
+    clipboard = std::move(imp.value().clipboard);
+    clipboard_rotation_turns = 0;
+    editor_tool = EditorTool::PasteStamp;
+    if (session != nullptr && viewport_mode == ViewportMode::Map2D) {
+        set_viewport_mode(ViewportMode::Perspective3D);
+    }
+    log_status(
+        StatusSeverity::Success,
+        "Схематика «" + clipboard->name + "» (Sponge v" + std::to_string(ver) + ") загружена в штамп: " +
+            std::to_string(clipboard->width) + "x" + std::to_string(clipboard->height) + "x" +
+            std::to_string(clipboard->length) + " (блоков: " +
+            std::to_string(clipboard->non_air_count()) + ", BE: " +
+            std::to_string(clipboard->block_entities.size()) + "). ЛКМ в 3D — вставить, R — поворот.");
+}
+
+void AppState::rotate_clipboard_90(int quarter_turns_cw) {
+    if (!clipboard.has_value() || clipboard->empty()) {
+        return;
+    }
+    clipboard->rotate_y_90(quarter_turns_cw);
+    clipboard_rotation_turns = ((clipboard_rotation_turns + quarter_turns_cw) % 4 + 4) % 4;
+    log_status(
+        StatusSeverity::Info,
+        "Штамп повернут (" + std::to_string(clipboard_rotation_turns * 90) + "°): " +
+            std::to_string(clipboard->width) + "x" + std::to_string(clipboard->height) + "x" +
+            std::to_string(clipboard->length));
+}
+
+void AppState::flip_clipboard(bool flip_x, bool flip_z) {
+    if (!clipboard.has_value() || clipboard->empty()) {
+        return;
+    }
+    clipboard->flip(flip_x, flip_z);
+    log_status(
+        StatusSeverity::Info,
+        std::string("Штамп отражён по ") + (flip_x ? (flip_z ? "X и Z" : "X") : "Z") + ".");
+}
+
+mmep::world::BlockPos AppState::resolve_clipboard_paste_anchor(
+    mmep::world::BlockPos target_block) const noexcept {
+    if (!clipboard.has_value() || !paste_center_xz) {
+        return target_block;
+    }
+    return mmep::world::BlockPos{
+        target_block.x - (clipboard->width / 2),
+        target_block.y,
+        target_block.z - (clipboard->length / 2)
+    };
+}
+
+void AppState::paste_clipboard_at(mmep::world::BlockPos target_block) {
+    if (session == nullptr) {
+        log_status(StatusSeverity::Warning, "Откройте мир, чтобы вставить штамп.");
+        return;
+    }
+    if (session->is_read_only()) {
+        log_status(StatusSeverity::Warning, "Мир открыт в режиме только чтения (Read-Only).");
+        return;
+    }
+    if (!clipboard.has_value() || clipboard->empty()) {
+        log_status(StatusSeverity::Warning, "Буфер обмена пуст. Скопируйте область (Ctrl+C) или загрузите .schem.");
+        return;
+    }
+    if (is_job_running() && !is_streaming_3d_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения текущей фоновой задачи.");
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    }
+
+    const auto anchor = resolve_clipboard_paste_anchor(target_block);
+    mmep::world::PasteOptions opts{};
+    opts.skip_air = paste_skip_air;
+    opts.include_block_entities = paste_include_block_entities;
+    opts.paste_biomes = paste_biomes;
+    opts.record_undo = true;
+    opts.skip_missing_chunks = true;
+
+    auto res = mmep::world::paste_clipboard_into_session(*session, *clipboard, anchor, opts);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка вставки штампа: " + res.error().message);
+        return;
+    }
+
+    const auto& ps = res.value();
+    map_2d_dirty_needs_refresh = true;
+    if (ps.has_dirty_bounds) {
+        remesh_dirty_bounds(ps.dirty_min, ps.dirty_max);
+    }
+    if (viewport_mode == ViewportMode::Map2D) {
+        start_map_2d_job();
+    }
+
+    std::string msg =
+        "Вставлен штамп «" + clipboard->name + "» в (" +
+        std::to_string(anchor.x) + ", " + std::to_string(anchor.y) + ", " + std::to_string(anchor.z) +
+        "): блоков " + std::to_string(ps.blocks_pasted) +
+        ", чанков " + std::to_string(ps.chunks_touched);
+    if (ps.block_entities_pasted > 0) {
+        msg += ", BE " + std::to_string(ps.block_entities_pasted);
+    }
+    if (ps.blocks_clipped_y > 0) {
+        msg += " [обрезано за пределом высоты Y: " + std::to_string(ps.blocks_clipped_y) + "]";
+    }
+    if (ps.chunks_skipped > 0) {
+        msg += " [пропущено несуществующих ч.: " + std::to_string(ps.chunks_skipped) + "]";
+    }
+    log_status(StatusSeverity::Success, std::move(msg));
+}
+
+void AppState::clear_clipboard() {
+    clipboard.reset();
+    clipboard_rotation_turns = 0;
+    if (editor_tool == EditorTool::PasteStamp) {
+        editor_tool = EditorTool::SelectBox;
+    }
+    log_status(StatusSeverity::Info, "Буфер обмена очищен.");
+}
+
+bool AppState::is_mojang_job_running() const {
+    std::lock_guard lock(mojang.mutex);
+    return mojang.running;
+}
+
+void AppState::join_mojang_worker_if_needed() {
+    bool finished = false;
+    {
+        std::lock_guard lock(mojang.mutex);
+        finished = mojang.worker_finished;
+    }
+    if (finished && mojang_worker_thread_.joinable()) {
+        mojang_worker_thread_.join();
+        std::lock_guard lock(mojang.mutex);
+        mojang.worker_finished = false;
+    }
+}
+
+std::filesystem::path AppState::mojang_data_dir() const {
+    if (const std::string custom = get_env_str("MMEP_DATA_DIR"); !custom.empty()) {
+        return mmep::io::path_from_utf8(custom) / "mc-data";
+    }
+#ifdef _WIN32
+    if (const std::string local_app = get_env_str("LOCALAPPDATA"); !local_app.empty()) {
+        return mmep::io::path_from_utf8(local_app) / "mmep" / "mc-data";
+    }
+#else
+    if (const std::string xdg = get_env_str("XDG_DATA_HOME"); !xdg.empty()) {
+        return mmep::io::path_from_utf8(xdg) / "mmep" / "mc-data";
+    }
+    if (const std::string home = get_env_str("HOME"); !home.empty()) {
+        return mmep::io::path_from_utf8(home) / ".local" / "share" / "mmep" / "mc-data";
+    }
+#endif
+    return std::filesystem::temp_directory_path() / "mmep-mc-data";
+}
+
+void AppState::start_mojang_fetch_manifest() {
+    join_mojang_worker_if_needed();
+    if (is_mojang_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения текущей операции Mojang.");
+        return;
+    }
+
+    {
+        std::lock_guard lock(mojang.mutex);
+        mojang.running = true;
+        mojang.worker_finished = false;
+        mojang.stage = "Загрузка списка версий с piston-meta.mojang.com...";
+        mojang.progress_now = 0;
+        mojang.progress_total = 0;
+    }
+
+    mojang_worker_thread_ = std::thread([this]() {
+        auto res = mmep::net::fetch_mojang_manifest();
+        {
+            std::lock_guard lock(mojang.mutex);
+            if (!res) {
+                mojang.completion_severity = StatusSeverity::Error;
+                mojang.completion_message = "Ошибка загрузки списка версий Mojang: " + res.error().message;
+            } else {
+                const std::size_t total = res.value().size();
+                mojang.ready_manifest = std::move(res.value());
+                mojang.completion_severity = StatusSeverity::Success;
+                mojang.completion_message =
+                    "Загружен официальный манифест Mojang: версий " + std::to_string(total) + ".";
+            }
+            mojang.has_completion_notice = true;
+            mojang.running = false;
+            mojang.worker_finished = true;
+            mojang.stage.clear();
+        }
+        wake_ui_loop();
+    });
+}
+
+void AppState::start_mojang_install_version(const mmep::net::MojangVersionEntry& entry) {
+    join_mojang_worker_if_needed();
+    if (is_mojang_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения текущей загрузки Mojang.");
+        return;
+    }
+
+    const std::filesystem::path data_dir = mojang_data_dir();
+    {
+        std::lock_guard lock(mojang.mutex);
+        mojang.running = true;
+        mojang.worker_finished = false;
+        mojang.stage = "Подготовка загрузки Minecraft " + entry.id + "...";
+        mojang.progress_now = 0;
+        mojang.progress_total = 0;
+    }
+
+    mojang_worker_thread_ = std::thread([this, entry, data_dir]() {
+        auto on_status = [this](std::string_view st) {
+            std::lock_guard lock(mojang.mutex);
+            mojang.stage = std::string(st);
+        };
+        auto on_progress = [this](std::uint64_t now, std::uint64_t total) {
+            std::lock_guard lock(mojang.mutex);
+            mojang.progress_now = now;
+            mojang.progress_total = total;
+        };
+
+        auto inst = mmep::net::install_mojang_version(entry, data_dir, on_status, on_progress);
+        {
+            std::lock_guard lock(mojang.mutex);
+            if (!inst) {
+                mojang.completion_severity = StatusSeverity::Error;
+                mojang.completion_message =
+                    "Ошибка скачивания client.jar (" + entry.id + "): " + inst.error().message;
+            } else {
+                const auto& r = inst.value();
+                mojang.ready_client_jar = r.client_jar;
+                mojang.completion_severity = StatusSeverity::Success;
+                mojang.completion_message =
+                    "Клиент Minecraft " + r.version_id + " " +
+                    (r.client_was_cached ? "подключён из кэша (SHA-1 OK)" : "скачан и проверен по SHA-1") +
+                    (r.ru_lang_installed ? " + ru_ru.json" : "") + ".";
+            }
+            mojang.has_completion_notice = true;
+            mojang.running = false;
+            mojang.worker_finished = true;
+            mojang.stage.clear();
         }
         wake_ui_loop();
     });

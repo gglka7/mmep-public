@@ -490,6 +490,19 @@ void draw_resource_packs_tab_prism(SDL_Window* window, AppState& state, const Ui
 
 void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColors& colors) {
     const bool non_stream_busy = state.is_job_running() && !state.is_streaming_3d_running();
+
+    bool mj_busy = false;
+    std::string mj_stage;
+    std::uint64_t mj_now = 0;
+    std::uint64_t mj_total = 0;
+    {
+        std::lock_guard lock(state.mojang.mutex);
+        mj_busy = state.mojang.running;
+        mj_stage = state.mojang.stage;
+        mj_now = state.mojang.progress_now;
+        mj_total = state.mojang.progress_total;
+    }
+
     ImGui::SeparatorText("Активный клиент Minecraft (текстуры и модели блоков)");
 
     if (state.has_vanilla_client_loaded()) {
@@ -504,35 +517,200 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
                         state.vfs_block_ids.size());
     ImGui::Spacing();
 
-    ImGui::BeginDisabled(non_stream_busy);
-    if (draw_icon_button(UiIcon::JavaJar, "Выбрать client.jar на диске...", colors, true, ImVec2(260.0f, 30.0f))) {
+    ImGui::BeginDisabled(non_stream_busy || mj_busy);
+    if (draw_icon_button(UiIcon::JavaJar, "Выбрать client.jar на диске...", colors, true, ImVec2(245.0f, 28.0f))) {
         open_native_dialog(window, state, DialogAction::SelectVanillaJar);
     }
     ImGui::SameLine();
-    if (draw_icon_button(UiIcon::Refresh, "Пересканировать", colors, false, ImVec2(170.0f, 30.0f))) {
+    if (draw_icon_button(UiIcon::Refresh, "Пересканировать", colors, false, ImVec2(160.0f, 28.0f))) {
         state.discovered_client_jars = discover_local_client_jars();
     }
     ImGui::EndDisabled();
 
+    // 1. Локально найденные версии (компактно, с прокруткой если много)
     ImGui::Spacing();
-    ImGui::SeparatorText("Автоматически найденные локальные версии");
-    if (state.discovered_client_jars.empty()) {
-        ImGui::TextDisabled("Локальные client.jar не найдены в стандартных папках (.minecraft, PrismLauncher, MultiMC).");
-    } else {
-        for (std::size_t i = 0; i < state.discovered_client_jars.size(); ++i) {
-            const auto& jar = state.discovered_client_jars[i];
-            const bool is_cur = (jar == state.asset_profile.vanilla_client_jar);
-            ImGui::PushID(static_cast<int>(i));
-            ImGui::BeginDisabled(non_stream_busy);
-            if (draw_icon_small_button(UiIcon::Check, is_cur ? "Активен" : "Подключить", colors, is_cur)) {
-                state.set_vanilla_jar(jar);
+    char local_hdr[96];
+    std::snprintf(local_hdr, sizeof(local_hdr),
+                  "Найденные локальные версии (%zu)##LocalJarsHdr",
+                  state.discovered_client_jars.size());
+    if (ImGui::CollapsingHeader(
+            local_hdr,
+            state.discovered_client_jars.empty() ? 0 : ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (state.discovered_client_jars.empty()) {
+            ImGui::TextDisabled("Локальные client.jar не найдены в стандартных папках (.minecraft, PrismLauncher, Modrinth, кэш MMEP).");
+        } else {
+            const float list_h = std::min(115.0f, static_cast<float>(state.discovered_client_jars.size()) * 27.0f + 10.0f);
+            if (ImGui::BeginChild("##LocalJarsList", ImVec2(0.0f, list_h), ImGuiChildFlags_Borders)) {
+                for (std::size_t i = 0; i < state.discovered_client_jars.size(); ++i) {
+                    const auto& jar = state.discovered_client_jars[i];
+                    const bool is_cur = (jar == state.asset_profile.vanilla_client_jar);
+                    ImGui::PushID(static_cast<int>(i));
+                    ImGui::BeginDisabled(non_stream_busy || mj_busy);
+                    if (draw_icon_small_button(UiIcon::Check, is_cur ? "Активен" : "Подключить", colors, is_cur)) {
+                        state.set_vanilla_jar(jar);
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine(0.0f, 8.0f);
+                    ImGui::TextUnformatted(mmep::io::path_to_utf8(jar).c_str());
+                    ImGui::PopID();
+                }
             }
-            ImGui::EndDisabled();
-            ImGui::SameLine(0.0f, 8.0f);
-            ImGui::TextUnformatted(mmep::io::path_to_utf8(jar).c_str());
-            ImGui::PopID();
+            ImGui::EndChild();
         }
     }
+
+    // 2. Встроенный загрузчик официальных client.jar Mojang (Piston Meta + SHA-1 + кэш)
+    ImGui::Spacing();
+    ImGui::SeparatorText("Скачать официальный client.jar с серверов Mojang");
+    ImGui::TextDisabled("Источник: piston-meta.mojang.com | Проверка SHA-1 | Автоустановка ru_ru.json | Кэш: %s",
+                        mmep::io::path_to_utf8(state.mojang_data_dir() / "versions").c_str());
+
+    ImGui::BeginDisabled(mj_busy);
+    const float fetch_btn_w = 215.0f;
+    const float snap_w = 110.0f;
+    ImGui::SetNextItemWidth(std::max(140.0f, ImGui::GetContentRegionAvail().x - fetch_btn_w - snap_w - 16.0f));
+    input_text_mod("##MojangVerFilter", state.mojang.search_query);
+    if (state.mojang.search_query.empty() && !ImGui::IsItemActive()) {
+        const ImVec2 r0 = ImGui::GetItemRectMin();
+        ImGui::GetWindowDrawList()->AddText(
+            ImVec2(r0.x + 8.0f, r0.y + 4.0f),
+            ImGui::ColorConvertFloat4ToU32(colors.text_muted),
+            "Поиск версии (напр. 1.21.4, 1.20.1, 26.1)...");
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox("Снапшоты", &state.mojang.show_snapshots);
+    ImGui::SameLine();
+    if (draw_icon_button(
+            UiIcon::DownloadCloud,
+            state.mojang.all_versions.empty() ? "Загрузить список версий" : "Обновить список",
+            colors,
+            state.mojang.all_versions.empty(),
+            ImVec2(fetch_btn_w, 0.0f))) {
+        state.start_mojang_fetch_manifest();
+    }
+    ImGui::EndDisabled();
+
+    if (mj_busy) {
+        ImGui::Spacing();
+        if (mj_total > 0) {
+            char prog_lbl[96];
+            std::snprintf(
+                prog_lbl,
+                sizeof(prog_lbl),
+                "%s  (%.1f / %.1f МиБ)",
+                mj_stage.c_str(),
+                static_cast<double>(mj_now) / (1024.0 * 1024.0),
+                static_cast<double>(mj_total) / (1024.0 * 1024.0));
+            const float frac = std::clamp(
+                static_cast<float>(mj_now) / static_cast<float>(mj_total), 0.0f, 1.0f);
+            ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f), prog_lbl);
+        } else {
+            ImGui::TextColored(colors.accent, "%s", mj_stage.c_str());
+        }
+    }
+
+    if (state.mojang.all_versions.empty()) {
+        if (!mj_busy) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("Нажмите «Загрузить список версий», чтобы выбрать и скачать официальный client.jar Minecraft (1.18–26.4+).");
+        }
+        return;
+    }
+
+    mmep::net::VersionFilterOptions fopt{};
+    fopt.search_query = state.mojang.search_query;
+    fopt.show_releases = true;
+    fopt.show_snapshots = state.mojang.show_snapshots;
+    fopt.newest_first = true;
+    const auto filtered = mmep::net::filter_and_sort_versions(state.mojang.all_versions, fopt);
+
+    const mmep::net::MojangVersionEntry* selected_entry = nullptr;
+    for (const auto& v : filtered) {
+        if (v.id == state.mojang.selected_version_id) {
+            selected_entry = &v;
+            break;
+        }
+    }
+    if (selected_entry == nullptr && !filtered.empty()) {
+        state.mojang.selected_version_id = filtered.front().id;
+        selected_entry = &filtered.front();
+    }
+
+    ImGui::Spacing();
+    const float dl_bar_h = 38.0f;
+    const float tbl_h = std::max(120.0f, ImGui::GetContentRegionAvail().y - dl_bar_h - 6.0f);
+    const std::filesystem::path versions_root = state.mojang_data_dir() / "versions";
+
+    if (ImGui::BeginTable(
+            "##MojangVersionsTable",
+            4,
+            ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+                ImGuiTableFlags_SizingStretchProp,
+            ImVec2(0.0f, tbl_h))) {
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableSetupColumn("Версия Minecraft", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+        ImGui::TableSetupColumn("Тип", ImGuiTableColumnFlags_WidthFixed, 92.0f);
+        ImGui::TableSetupColumn("Дата выхода", ImGuiTableColumnFlags_WidthFixed, 108.0f);
+        ImGui::TableSetupColumn("Кэш", ImGuiTableColumnFlags_WidthFixed, 96.0f);
+        ImGui::TableHeadersRow();
+
+        const std::size_t max_rows = std::min<std::size_t>(filtered.size(), 150);
+        std::error_code ec;
+        for (std::size_t i = 0; i < max_rows; ++i) {
+            const auto& v = filtered[i];
+            const bool is_sel = (v.id == state.mojang.selected_version_id);
+            const std::filesystem::path cached_jar = versions_root / v.id / "client.jar";
+            const bool is_cached = std::filesystem::is_regular_file(cached_jar, ec) && !ec;
+
+            ImGui::TableNextRow();
+            ImGui::PushID(static_cast<int>(i));
+
+            ImGui::TableSetColumnIndex(0);
+            if (ImGui::Selectable((v.id + "##mjrow_" + std::to_string(i)).c_str(),
+                                  is_sel, ImGuiSelectableFlags_SpanAllColumns)) {
+                state.mojang.selected_version_id = v.id;
+                selected_entry = &v;
+            }
+
+            ImGui::TableSetColumnIndex(1);
+            if (v.type == "release") {
+                ImGui::TextColored(colors.status_ok, "Релиз");
+            } else {
+                ImGui::TextDisabled("%s", v.type.c_str());
+            }
+
+            ImGui::TableSetColumnIndex(2);
+            const std::string date_short =
+                (v.release_time.size() >= 10) ? v.release_time.substr(0, 10) : v.release_time;
+            ImGui::TextDisabled("%s", date_short.c_str());
+
+            ImGui::TableSetColumnIndex(3);
+            if (is_cached) {
+                ImGui::TextColored(colors.accent, "В кэше");
+            } else {
+                ImGui::TextDisabled("Mojang CDN");
+            }
+
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+
+    ImGui::Spacing();
+    ImGui::BeginDisabled(mj_busy || non_stream_busy || selected_entry == nullptr);
+    std::string btn_label = (selected_entry != nullptr)
+        ? ("Скачать и подключить Minecraft " + selected_entry->id)
+        : "Выберите версию выше";
+    if (draw_icon_button(UiIcon::DownloadCloud, btn_label.c_str(), colors, true, ImVec2(320.0f, 30.0f))) {
+        if (selected_entry != nullptr) {
+            state.start_mojang_install_version(*selected_entry);
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    ImGui::TextDisabled("Показано: %zu / %zu",
+                        std::min<std::size_t>(filtered.size(), 150),
+                        filtered.size());
 }
 
 void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors& colors) {

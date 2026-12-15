@@ -16,9 +16,11 @@
 #include "mmep/export/glb_exporter.hpp"
 #include "mmep/export/obj_exporter.hpp"
 #include "mmep/export/schem_exporter.hpp"
+#include "mmep/export/schem_importer.hpp"
 #include "mmep/mesher/mesh_data.hpp"
 #include "mmep/mesher/world_mesher.hpp"
 #include "mmep/net/modrinth_client.hpp"
+#include "mmep/net/mojang_versions.hpp"
 #include "mmep/render/camera.hpp"
 #include "mmep/render/texture_atlas.hpp"
 #include "mmep/render/voxel_raycast.hpp"
@@ -26,6 +28,7 @@
 #include "mmep/render/world_map_2d.hpp"
 #include "mmep/world/block_state.hpp"
 #include "mmep/world/brush_ops.hpp"
+#include "mmep/world/clipboard.hpp"
 #include "mmep/world/coords.hpp"
 #include "mmep/world/world_session.hpp"
 
@@ -79,6 +82,7 @@ enum class EditorTool {
     BrushSmooth = 3,
     BrushBiome  = 4,
     Eyedropper  = 5,
+    PasteStamp  = 6,
 };
 
 [[nodiscard]] std::string_view editor_tool_label(EditorTool tool) noexcept;
@@ -124,6 +128,7 @@ enum class DialogAction {
     ExportOutputFile,
     ExportIndevPng,
     ImportMrpackFile,
+    ImportSchemFile,
 };
 
 enum class HdScreenshotCameraMode {
@@ -261,6 +266,29 @@ struct ModrinthBrowserState {
     std::optional<std::pair<std::string, std::vector<mmep::net::ModrinthVersion>>> ready_versions;
     std::vector<std::filesystem::path> ready_mount_mods;
     std::vector<std::filesystem::path> ready_mount_resource_packs;
+};
+
+struct MojangDownloaderState {
+    // UI-поток
+    std::string search_query;
+    bool show_snapshots = false;
+    std::vector<mmep::net::MojangVersionEntry> all_versions;
+    std::string selected_version_id;
+
+    // Фоновый поток загрузки с piston-meta.mojang.com
+    mutable std::mutex mutex;
+    bool running = false;
+    bool worker_finished = false;
+    std::string stage;
+    std::uint64_t progress_now = 0;
+    std::uint64_t progress_total = 0;
+
+    bool has_completion_notice = false;
+    StatusSeverity completion_severity = StatusSeverity::Info;
+    std::string completion_message;
+
+    std::optional<std::vector<mmep::net::MojangVersionEntry>> ready_manifest;
+    std::optional<std::filesystem::path> ready_client_jar;
 };
 
 struct Map2DViewState {
@@ -442,6 +470,7 @@ public:
     // Синхронизация состояния вьюпорта с главным циклом SDL_GPU
     bool request_clear_gpu_scene = false;
     bool request_clear_map_2d = false;
+    bool map_2d_dirty_needs_refresh = false;
     bool camera_interaction_active = false;
     bool viewport_dragging_rmb = false;
     bool viewport_dragging_mmb = false;
@@ -513,6 +542,14 @@ public:
     BlockCategory palette_category = BlockCategory::All;
     std::string scene_filter_exclude_input;
 
+    // Буфер обмена (Copy/Cut/Paste) и импортированная схематика (.schem v1/v2/v3)
+    std::optional<mmep::world::VoxelClipboard> clipboard;
+    bool paste_skip_air = true;
+    bool paste_include_block_entities = true;
+    bool paste_biomes = false;
+    bool paste_center_xz = true;
+    int clipboard_rotation_turns = 0; // 0..3 CW по +Y (для стрелки превью)
+
     // Настройки экспорта
     ExportFormat export_format = ExportFormat::Glb;
     ExportPreset export_preset = ExportPreset::BlenderGlb;
@@ -528,10 +565,11 @@ public:
     std::deque<StatusEntry> status_log;
     static constexpr std::size_t kMaxLogEntries = 128;
 
-    // Фоновый экспорт / мешинг, 2D-карта и Modrinth API v2
+    // Фоновый экспорт / мешинг, 2D-карта, Modrinth API v2 и Mojang client.jar
     BackgroundJobState job;
     Map2DJobState map_job;
     ModrinthBrowserState modrinth;
+    MojangDownloaderState mojang;
 
     // Управление логом
     void log_status(StatusSeverity severity, std::string message);
@@ -594,8 +632,13 @@ public:
     void begin_brush_stroke();
     void apply_active_brush_at(mmep::world::BlockPos center, bool erase_mode);
     void end_brush_stroke();
-    void remesh_dirty_bounds(mmep::world::BlockPos dirty_lo, mmep::world::BlockPos dirty_hi);
-    void remesh_chunks_incremental(const std::vector<mmep::world::ChunkPos>& dirty_chunks);
+    void remesh_dirty_bounds(
+        mmep::world::BlockPos dirty_lo,
+        mmep::world::BlockPos dirty_hi,
+        bool quiet_log = false);
+    void remesh_chunks_incremental(
+        const std::vector<mmep::world::ChunkPos>& dirty_chunks,
+        bool quiet_log = false);
     [[nodiscard]] std::pair<mmep::world::BlockPos, mmep::world::BlockPos> resolve_hd_screenshot_bounds(
         const mmep::render::VoxelRenderer& renderer) const noexcept;
     void preview_hd_screenshot_camera(const mmep::render::VoxelRenderer& renderer);
@@ -606,6 +649,15 @@ public:
     void execute_quick_clean_selection(int preset); // 0=осушить, 1=убрать растения/листву, 2=убрать снег
     void perform_undo();
     void perform_redo();
+    void copy_selection_to_clipboard();
+    void cut_selection_to_clipboard();
+    void import_schem_to_clipboard(const std::filesystem::path& path);
+    void rotate_clipboard_90(int quarter_turns_cw);
+    void flip_clipboard(bool flip_x, bool flip_z);
+    [[nodiscard]] mmep::world::BlockPos resolve_clipboard_paste_anchor(
+        mmep::world::BlockPos target_block) const noexcept;
+    void paste_clipboard_at(mmep::world::BlockPos target_block);
+    void clear_clipboard();
     void save_world_changes();
     void autofit_selection_y_to_blocks();
     [[nodiscard]] std::optional<std::int32_t> probe_surface_y_at(std::int32_t world_x, std::int32_t world_z);
@@ -655,6 +707,10 @@ public:
     void start_modrinth_fetch_versions(int hit_index);
     void start_modrinth_download_and_mount(int version_index);
     void start_mrpack_install_and_mount(const std::filesystem::path& mrpack_path);
+    [[nodiscard]] bool is_mojang_job_running() const;
+    [[nodiscard]] std::filesystem::path mojang_data_dir() const;
+    void start_mojang_fetch_manifest();
+    void start_mojang_install_version(const mmep::net::MojangVersionEntry& entry);
     void poll_background_job();
 
 private:
@@ -675,21 +731,25 @@ private:
         bool clip_xz_to_box,
         bool reset_scene,
         mmep::world::ChunkPos center_chunk,
-        bool force_surface_only = false);
+        bool force_surface_only = false,
+        bool quiet_log = false);
     void join_worker_if_needed();
     void cancel_and_join_worker();
     void join_map_worker_if_needed();
     void cancel_and_join_map_worker();
     void join_modrinth_worker_if_needed();
+    void join_mojang_worker_if_needed();
 
     std::unique_ptr<mmep::assets::ModelResolver> editor_models_;
     std::unique_ptr<mmep::assets::TextureRegistry> editor_textures_;
     std::unique_ptr<mmep::assets::BiomeColorRegistry> editor_biomes_;
     std::unique_ptr<mmep::render::DynamicTextureAtlas> streaming_atlas_;
+    std::set<mmep::world::ChunkPos> queued_incremental_remesh_;
 
     std::thread worker_thread_;
     std::thread map_worker_thread_;
     std::thread modrinth_worker_thread_;
+    std::thread mojang_worker_thread_;
 };
 
 } // namespace mmep::desktop

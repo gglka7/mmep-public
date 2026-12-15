@@ -422,6 +422,40 @@ void draw_ui_icon(ImDrawList* dl, ImVec2 p, float s, UiIcon icon, ImU32 col) {
             dl->AddLine(pt(p, s, 0.18f, 0.18f), pt(p, s, 0.82f, 0.82f), col, t * 1.25f);
             break;
         }
+        case UiIcon::PasteStamp: {
+            // Штамп / вставка схематики (рукоятка + широкая подошва)
+            dl->AddCircle(pt(p, s, 0.50f, 0.26f), s * 0.12f, col, 12, t);
+            dl->AddLine(pt(p, s, 0.44f, 0.38f), pt(p, s, 0.40f, 0.58f), col, t);
+            dl->AddLine(pt(p, s, 0.56f, 0.38f), pt(p, s, 0.60f, 0.58f), col, t);
+            dl->AddRect(pt(p, s, 0.18f, 0.58f), pt(p, s, 0.82f, 0.76f), col, 1.5f, 0, t);
+            dl->AddLine(pt(p, s, 0.16f, 0.86f), pt(p, s, 0.84f, 0.86f), col, t * 1.2f);
+            break;
+        }
+        case UiIcon::Copy: {
+            dl->AddRect(pt(p, s, 0.34f, 0.16f), pt(p, s, 0.84f, 0.68f), col, 1.5f, 0, t);
+            dl->AddLine(pt(p, s, 0.34f, 0.32f), pt(p, s, 0.16f, 0.32f), col, t);
+            dl->AddLine(pt(p, s, 0.16f, 0.32f), pt(p, s, 0.16f, 0.84f), col, t);
+            dl->AddLine(pt(p, s, 0.16f, 0.84f), pt(p, s, 0.66f, 0.84f), col, t);
+            dl->AddLine(pt(p, s, 0.66f, 0.84f), pt(p, s, 0.66f, 0.68f), col, t);
+            break;
+        }
+        case UiIcon::Cut: {
+            dl->AddCircle(pt(p, s, 0.28f, 0.72f), s * 0.12f, col, 12, t);
+            dl->AddCircle(pt(p, s, 0.72f, 0.72f), s * 0.12f, col, 12, t);
+            dl->AddLine(pt(p, s, 0.34f, 0.62f), pt(p, s, 0.76f, 0.20f), col, t);
+            dl->AddLine(pt(p, s, 0.66f, 0.62f), pt(p, s, 0.24f, 0.20f), col, t);
+            break;
+        }
+        case UiIcon::RotateCw: {
+            dl->PathArcTo(pt(p, s, 0.50f, 0.52f), s * 0.30f, -2.5f, 1.8f, 14);
+            dl->PathStroke(col, ImDrawFlags_None, t * 1.15f);
+            dl->AddTriangleFilled(
+                pt(p, s, 0.82f, 0.24f),
+                pt(p, s, 0.84f, 0.48f),
+                pt(p, s, 0.60f, 0.38f),
+                col);
+            break;
+        }
     }
 }
 

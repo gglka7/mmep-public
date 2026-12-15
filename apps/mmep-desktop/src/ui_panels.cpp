@@ -172,6 +172,8 @@ const char* editor_tool_hint(EditorTool tool) noexcept {
             return "ЛКМ: перекрасить биом (в сфере или на всю высоту столбца) | [ / ]: радиус";
         case EditorTool::Eyedropper:
             return "ЛКМ или I / Shift+СКМ: взять блок, его BlockState-свойства и биом под курсором";
+        case EditorTool::PasteStamp:
+            return "ЛКМ в 3D: вставить буфер/.schem на грань (+Shift: утопить на 1 блок) | R / Shift+R: поворот 90°";
     }
     return "";
 }
@@ -424,7 +426,7 @@ void draw_modrinth_browser_tab(SDL_Window* window, AppState& state, const UiColo
     }
 }
 
-void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
+void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColors& colors) {
     const bool busy = state.is_job_running();
 
     if (state.session == nullptr) {
@@ -449,10 +451,11 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
         {EditorTool::BrushSphere, UiIcon::BrushSphere, "Кисть: Сфера"},
         {EditorTool::BrushSmooth, UiIcon::BrushSmooth, "Сглаживание"},
         {EditorTool::BrushBiome,  UiIcon::BrushBiome,  "Кисть: Биом"},
+        {EditorTool::PasteStamp,  UiIcon::PasteStamp,  "Штамп"},
     };
 
     if (ImGui::BeginTable("##ToolGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 7; ++i) {
             if (i % 2 == 0) {
                 ImGui::TableNextRow();
             }
@@ -462,6 +465,16 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
                 state.editor_tool = kTools[i].tool;
             }
         }
+        ImGui::TableSetColumnIndex(1);
+        const bool non_stream_busy_btn = busy && !state.is_streaming_3d_running();
+        ImGui::BeginDisabled(non_stream_busy_btn);
+        if (draw_icon_button(UiIcon::Folder, "Импорт .schem", colors, false, ImVec2(-1.0f, 0.0f))) {
+            open_native_dialog(window, state, DialogAction::ImportSchemFile);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Загрузить Sponge Schematic (.schem v1/v2/v3) в штамп вставки");
+        }
+        ImGui::EndDisabled();
         ImGui::EndTable();
     }
 
@@ -478,6 +491,106 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
     ImGui::EndChild();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
+
+    // 2a. Буфер обмена и Штамп (.schem v1/v2/v3)
+    const bool show_clipboard_panel =
+        (state.editor_tool == EditorTool::PasteStamp || state.clipboard.has_value());
+    if (show_clipboard_panel) {
+        ImGui::Spacing();
+        ImGui::SeparatorText("Буфер обмена и Штамп (.schem)");
+
+        const bool non_stream_busy_cb = busy && !state.is_streaming_3d_running();
+        const bool has_w = (state.session != nullptr && !non_stream_busy_cb);
+        const bool can_ed = (has_w && !state.session->is_read_only());
+
+        ImGui::BeginDisabled(!has_w);
+        if (draw_icon_small_button(UiIcon::Copy, "Копир. (Ctrl+C)", colors)) {
+            state.copy_selection_to_clipboard();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::BeginDisabled(!can_ed);
+        if (draw_icon_small_button(UiIcon::Cut, "Вырез.", colors)) {
+            state.cut_selection_to_clipboard();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::BeginDisabled(non_stream_busy_cb);
+        if (draw_icon_small_button(UiIcon::Folder, ".schem...", colors)) {
+            open_native_dialog(window, state, DialogAction::ImportSchemFile);
+        }
+        ImGui::EndDisabled();
+
+        if (state.clipboard.has_value() && !state.clipboard->empty()) {
+            const auto& clip = *state.clipboard;
+            ImGui::Spacing();
+            ImGui::TextColored(colors.accent, "%s", clip.name.c_str());
+            if (state.fonts.mono != nullptr) {
+                ImGui::PushFont(state.fonts.mono);
+            }
+            ImGui::TextDisabled(
+                "%dx%dx%d | Блоков: %zu | BE: %zu | Поворот: %d°",
+                clip.width,
+                clip.height,
+                clip.length,
+                clip.non_air_count(),
+                clip.block_entities.size(),
+                state.clipboard_rotation_turns * 90);
+            if (state.fonts.mono != nullptr) {
+                ImGui::PopFont();
+            }
+
+            if (draw_icon_small_button(UiIcon::RotateCw, "+90° (R)", colors)) {
+                state.rotate_clipboard_90(+1);
+            }
+            ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::SmallButton("-90°##ClipRotCCW")) {
+                state.rotate_clipboard_90(-1);
+            }
+            ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::SmallButton("Зерк. X")) {
+                state.flip_clipboard(true, false);
+            }
+            ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::SmallButton("Зерк. Z")) {
+                state.flip_clipboard(false, true);
+            }
+            ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::SmallButton("Обрезать воздух")) {
+                if (state.clipboard->trim_empty_bounds()) {
+                    state.log_status(
+                        StatusSeverity::Info,
+                        "Штамп обрезан по непустым блокам: " +
+                            std::to_string(state.clipboard->width) + "x" +
+                            std::to_string(state.clipboard->height) + "x" +
+                            std::to_string(state.clipboard->length));
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Удалить пустые воздушные слои по краям штампа (не трогая воздух внутри)");
+            }
+
+            ImGui::Checkbox("Пропускать воздух (skip_air)", &state.paste_skip_air);
+            ImGui::Checkbox("Центрировать по XZ на курсоре", &state.paste_center_xz);
+            ImGui::Checkbox("Переносить BlockEntities (сундуки/таблички)", &state.paste_include_block_entities);
+            if (!clip.biomes.empty()) {
+                ImGui::Checkbox("Переносить биомы из штампа", &state.paste_biomes);
+            }
+
+            const float half_w = std::max(80.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.55f);
+            ImGui::BeginDisabled(!can_ed);
+            if (draw_icon_button(UiIcon::PasteStamp, "Вставить в курсор", colors, true, ImVec2(half_w, 0.0f))) {
+                state.paste_clipboard_at(state.cursor_block);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine(0.0f, 6.0f);
+            if (draw_icon_button(UiIcon::Trash, "Очистить", colors, false, ImVec2(-1.0f, 0.0f))) {
+                state.clear_clipboard();
+            }
+        } else {
+            ImGui::TextDisabled("Буфер пуст. Выделите постройку и нажмите Ctrl+C или загрузите .schem.");
+        }
+    }
 
     // 2. Контекстные параметры кисти (показываются ТОЛЬКО когда активна кисть!)
     const bool is_brush =
@@ -562,15 +675,35 @@ void draw_inspector_editor_3d(AppState& state, const UiColors& colors) {
     }
 
     // 3. Активный блок и умный категоризированный каталог блоков (как в Mine-imator / Creative)
-    if (state.editor_tool != EditorTool::BrushBiome && state.editor_tool != EditorTool::BrushSmooth) {
+    if (state.editor_tool != EditorTool::BrushBiome &&
+        state.editor_tool != EditorTool::BrushSmooth &&
+        state.editor_tool != EditorTool::PasteStamp) {
         ImGui::Spacing();
         ImGui::SeparatorText("Палитра блоков");
 
         ImGui::SetNextItemWidth(-1.0f);
         input_text_string("##ActiveBlockId", state.active_block_id);
-        const std::string cur_friendly = friendly_block_name(state.active_block_id);
-        ImGui::TextDisabled("Выбран: %s (%s)", cur_friendly.c_str(),
-                            block_category_label(classify_block_category(state.active_block_id)).data());
+        {
+            const auto built_st = state.build_active_block_state();
+            const auto valid_res = mmep::world::normalize_and_validate_resource_id(built_st.id);
+            if (!valid_res) {
+                ImGui::TextColored(
+                    colors.status_err,
+                    "Некорректный ID блока (только a-z, 0-9, _, -, ., /)");
+            } else {
+                const std::string cur_friendly = friendly_block_name(valid_res.value());
+                ImGui::TextDisabled("Выбран: %s (%s)", cur_friendly.c_str(),
+                                    block_category_label(classify_block_category(valid_res.value())).data());
+                if (state.has_vanilla_client_loaded() &&
+                    !state.vfs_block_ids.empty() &&
+                    valid_res.value() != "minecraft:air" &&
+                    !std::binary_search(state.vfs_block_ids.begin(), state.vfs_block_ids.end(), valid_res.value())) {
+                    ImGui::TextColored(
+                        colors.status_warn,
+                        "Не найден в загруженных ассетах (возможна опечатка или не подключён мод)");
+                }
+            }
+        }
 
         // Выбор осмысленной категории блоков (Природа, Дерево, Стройка, Стекло и Цвет, Освещение, Растения, Декор, Жидкости, Моды)
         ImGui::SetNextItemWidth(-1.0f);
@@ -1648,7 +1781,7 @@ void draw_right_inspector_panel(
             };
 
             if (ImGui::BeginTabItem("Редактор", nullptr, tab_flags(0))) {
-                draw_inspector_editor_3d(state, colors);
+                draw_inspector_editor_3d(window, state, colors);
                 ImGui::EndTabItem();
             }
             const int filter_count =

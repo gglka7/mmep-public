@@ -22,6 +22,9 @@ public:
 
     void release() noexcept;
     [[nodiscard]] bool holds_lock() const noexcept;
+    // Verifies the lock descriptor is still active and session.lock on disk still matches our token
+    // (detects external takeover by a running Minecraft client or another tool before overwriting .mca).
+    [[nodiscard]] io::Result<bool> verify_still_owned() const;
 
 private:
     struct Impl;

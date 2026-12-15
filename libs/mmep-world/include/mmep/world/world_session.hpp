@@ -39,18 +39,22 @@ struct WorldSessionOptions {
     bool create_region_backup_on_save = true;
     std::size_t max_cache_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB LRU cap
     std::size_t max_undo_steps = 128;
+    std::size_t max_undo_bytes = 512ULL * 1024ULL * 1024ULL; // 512 MiB adaptive COW undo memory budget
 };
 
 struct EditStats {
     std::size_t blocks_changed = 0;
     std::size_t block_entities_removed = 0;
     std::size_t chunks_touched = 0;
+    std::size_t chunks_skipped_errors = 0;
+    std::string first_chunk_error;
     bool cancelled = false;
 };
 
 struct BulkEditOptions {
     unsigned int thread_count = 0; // 0 = auto (hardware_concurrency)
     bool record_undo = true;
+    bool skip_corrupt_chunks = true; // Skip individual corrupt/missing-.mcc chunks instead of aborting bulk edits
     const std::vector<ChunkPos>* existing_chunks_filter = nullptr;
     const std::atomic<bool>* cancel_flag = nullptr;
     std::function<void(std::size_t chunks_done, std::size_t chunks_total, std::size_t blocks_changed)> on_progress;
@@ -95,6 +99,8 @@ public:
     [[nodiscard]] const DimensionInfo& dimension() const noexcept { return dimension_; }
     [[nodiscard]] bool is_read_only() const noexcept { return options_.read_only; }
     [[nodiscard]] std::int32_t world_data_version() const noexcept { return world_data_version_; }
+    [[nodiscard]] std::int32_t min_valid_y() const noexcept { return min_valid_y_; }
+    [[nodiscard]] std::int32_t max_valid_y() const noexcept { return max_valid_y_; }
 
     [[nodiscard]] BlockStateInterner& block_interner() noexcept { return block_interner_; }
     [[nodiscard]] const BlockStateInterner& block_interner() const noexcept { return block_interner_; }
@@ -110,6 +116,8 @@ public:
     [[nodiscard]] std::size_t dirty_chunk_count() const noexcept;
     [[nodiscard]] std::size_t cached_memory_bytes() const noexcept { return cached_bytes_; }
     void set_max_cache_bytes(std::size_t bytes);
+    void set_max_undo_bytes(std::size_t bytes);
+    [[nodiscard]] std::size_t undo_memory_bytes() const noexcept;
     [[nodiscard]] std::uint64_t edit_revision() const noexcept { return edit_revision_; }
     [[nodiscard]] const std::vector<ChunkPos>& last_undo_redo_chunks() const noexcept {
         return last_undo_redo_chunks_;
@@ -124,8 +132,12 @@ public:
     void commit_transaction();
     void rollback_transaction();
     [[nodiscard]] bool has_active_transaction() const noexcept { return active_tx_.has_value(); }
+    // Low-level hooks for high-throughput bulk/clipboard editors mutating a cached ChunkData* directly
+    void record_chunk_for_transaction(ChunkPos pos, const ChunkData& chunk);
+    void notify_chunk_mutated(ChunkPos pos);
 
     [[nodiscard]] io::Result<bool> set_block(BlockPos pos, RuntimeStateId state);
+    [[nodiscard]] io::Result<bool> set_block_entity(const RawBlockEntity& be);
     [[nodiscard]] io::Result<bool> set_biome(BlockPos pos, BiomeId biome);
     [[nodiscard]] io::Result<EditStats> fill_box(BlockPos min_pos, BlockPos max_pos, RuntimeStateId state);
     [[nodiscard]] io::Result<EditStats> replace_box(
@@ -194,6 +206,8 @@ private:
     void touch_lru(ChunkPos pos);
     void update_cached_bytes(CacheEntry& entry);
     void evict_lru_if_needed(std::optional<ChunkPos> pinned_pos = std::nullopt);
+    void trim_undo_stack_to_budget();
+    void expand_valid_y_from_chunk(const ChunkData& chunk) noexcept;
     void record_chunk_before_mutation(ChunkPos pos, const ChunkData& chunk);
     [[nodiscard]] static ChunkSnapshot capture_snapshot(const ChunkData& chunk);
     void apply_snapshot(ChunkData& chunk, const ChunkSnapshot& snap);
@@ -202,6 +216,8 @@ private:
     DimensionInfo dimension_;
     WorldSessionOptions options_;
     std::int32_t world_data_version_ = 0;
+    std::int32_t min_valid_y_ = -64;
+    std::int32_t max_valid_y_ = 319;
     std::optional<SessionLock> session_lock_;
 
     BlockStateInterner block_interner_;

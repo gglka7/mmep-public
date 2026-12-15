@@ -1,0 +1,341 @@
+# SPDX-License-Identifier: MPL-2.0
+# Copyright (c) 2026 MMEP Contributors
+#
+# Clean-room Blender 3.6 - 4.x importer & material tuner for MMEP exports (.glb / .obj).
+# NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
+
+bl_info = {
+    "name": "MMEP World Importer (Minecraft GLB / OBJ)",
+    "author": "MMEP Contributors",
+    "version": (0, 4, 0),
+    "blender": (3, 6, 0),
+    "location": "File > Import > MMEP World (.glb / .obj) & 3D View > N-Panel > MMEP",
+    "description": (
+        "Imports MMEP .glb/.obj Minecraft world exports with crisp Closest pixel filtering, "
+        "biome vertex tinting, alpha-clipped foliage, and matte/water PBR shading."
+    ),
+    "category": "Import-Export",
+}
+
+import os
+import bpy
+from bpy.props import BoolProperty, FloatProperty, StringProperty
+from bpy_extras.io_utils import ImportHelper
+
+
+def _set_input_if_exists(node, names, value):
+    for name in names:
+        sock = node.inputs.get(name)
+        if sock is not None and not sock.is_linked:
+            sock.default_value = value
+            return True
+    return False
+
+
+def _mesh_color_attribute_name(obj):
+    if obj.type != "MESH" or obj.data is None:
+        return None
+    mesh = obj.data
+    if hasattr(mesh, "color_attributes") and len(mesh.color_attributes) > 0:
+        for attr in mesh.color_attributes:
+            if attr.name in ("COLOR_0", "Color", "Col"):
+                return attr.name
+        return mesh.color_attributes[0].name
+    if hasattr(mesh, "vertex_colors") and len(mesh.vertex_colors) > 0:
+        return mesh.vertex_colors[0].name
+    return None
+
+
+def _has_vertex_color_node(node_tree):
+    for node in node_tree.nodes:
+        if node.type in ("VERTEX_COLOR", "ATTRIBUTE"):
+            return True
+    return False
+
+
+def _ensure_vertex_color_multiply(mat, color_attr_name):
+    nt = mat.node_tree
+    if nt is None or not color_attr_name or _has_vertex_color_node(nt):
+        return
+
+    bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf is None:
+        return
+
+    base_input = bsdf.inputs.get("Base Color")
+    if base_input is None or not base_input.is_linked:
+        return
+
+    orig_link = base_input.links[0]
+    from_socket = orig_link.from_socket
+    nt.links.remove(orig_link)
+
+    vcol = nt.nodes.new("ShaderNodeVertexColor")
+    vcol.layer_name = color_attr_name
+    vcol.location = (bsdf.location.x - 420.0, bsdf.location.y - 160.0)
+
+    if bpy.app.version >= (3, 4, 0):
+        mix = nt.nodes.new("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.blend_type = "MULTIPLY"
+        mix.clamp_factor = True
+        mix.inputs[0].default_value = 1.0  # Factor
+        mix.location = (bsdf.location.x - 210.0, bsdf.location.y + 40.0)
+        nt.links.new(from_socket, mix.inputs[6])  # A
+        nt.links.new(vcol.outputs["Color"], mix.inputs[7])  # B
+        nt.links.new(mix.outputs[2], base_input)  # Result
+    else:
+        mix = nt.nodes.new("ShaderNodeMixRGB")
+        mix.blend_type = "MULTIPLY"
+        mix.inputs["Fac"].default_value = 1.0
+        mix.location = (bsdf.location.x - 210.0, bsdf.location.y + 40.0)
+        nt.links.new(from_socket, mix.inputs["Color1"])
+        nt.links.new(vcol.outputs["Color"], mix.inputs["Color2"])
+        nt.links.new(mix.outputs["Color"], base_input)
+
+
+def _classify_material(mat_name_lower):
+    if any(k in mat_name_lower for k in ("translucent", "water", "glass", "ice", "slime", "honey", "portal")):
+        return "translucent"
+    if any(k in mat_name_lower for k in ("cutout", "leaves", "grass", "flower", "vine", "sapling", "fern", "crop", "rail", "torch", "ladder", "bars")):
+        return "cutout"
+    return "opaque"
+
+
+def tune_mmep_objects(
+    objects,
+    matte_roughness=0.90,
+    specular_level=0.12,
+    apply_water_glass_pbr=True,
+    wire_vertex_colors=True,
+):
+    tuned_materials = set()
+    tuned_images = set()
+
+    for obj in objects:
+        if obj.type != "MESH" or obj.data is None:
+            continue
+
+        color_attr = _mesh_color_attribute_name(obj) if wire_vertex_colors else None
+
+        for slot in obj.material_slots:
+            mat = slot.material
+            if mat is None or mat.name in tuned_materials:
+                continue
+            tuned_materials.add(mat.name)
+
+            mat.use_nodes = True
+            nt = mat.node_tree
+            if nt is None:
+                continue
+
+            # 1. Crisp Minecraft pixel art: force Closest (Nearest) texture interpolation
+            tex_nodes = [n for n in nt.nodes if n.type == "TEX_IMAGE"]
+            for tex in tex_nodes:
+                tex.interpolation = "Closest"
+                if tex.image is not None and tex.image.name not in tuned_images:
+                    tuned_images.add(tex.image.name)
+
+            bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+            if bsdf is None:
+                continue
+
+            # 2. Ensure biome vertex tint (COLOR_0) multiplies Base Color when present
+            if color_attr:
+                _ensure_vertex_color_multiply(mat, color_attr)
+
+            # 3. Configure alpha & roughness per voxel material bucket
+            kind = _classify_material(mat.name.lower())
+            if kind == "cutout":
+                _set_input_if_exists(bsdf, ("Roughness",), matte_roughness)
+                _set_input_if_exists(bsdf, ("Specular IOR Level", "Specular"), specular_level)
+                mat.use_backface_culling = False
+                if hasattr(mat, "blend_method"):
+                    mat.blend_method = "CLIP"
+                if hasattr(mat, "shadow_method"):
+                    mat.shadow_method = "CLIP"
+                if hasattr(mat, "alpha_threshold"):
+                    mat.alpha_threshold = 0.5
+                if tex_nodes and bsdf.inputs.get("Alpha") is not None and not bsdf.inputs["Alpha"].is_linked:
+                    nt.links.new(tex_nodes[0].outputs["Alpha"], bsdf.inputs["Alpha"])
+
+            elif kind == "translucent":
+                mat.use_backface_culling = False
+                if apply_water_glass_pbr:
+                    _set_input_if_exists(bsdf, ("Roughness",), 0.08)
+                    _set_input_if_exists(bsdf, ("Specular IOR Level", "Specular"), 0.50)
+                    _set_input_if_exists(bsdf, ("IOR",), 1.333)
+                else:
+                    _set_input_if_exists(bsdf, ("Roughness",), 0.25)
+                if hasattr(mat, "blend_method"):
+                    mat.blend_method = "BLEND"
+                if hasattr(mat, "shadow_method"):
+                    mat.shadow_method = "HASHED"
+                if hasattr(mat, "surface_render_method"):
+                    mat.surface_render_method = "BLENDED"
+                if tex_nodes and bsdf.inputs.get("Alpha") is not None and not bsdf.inputs["Alpha"].is_linked:
+                    nt.links.new(tex_nodes[0].outputs["Alpha"], bsdf.inputs["Alpha"])
+
+            else:
+                _set_input_if_exists(bsdf, ("Roughness",), matte_roughness)
+                _set_input_if_exists(bsdf, ("Specular IOR Level", "Specular"), specular_level)
+
+    return len(tuned_materials), len(tuned_images)
+
+
+def setup_mmep_daylight_sky(context):
+    scene = context.scene
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("MMEP_World")
+    world = scene.world
+    world.use_nodes = True
+    nt = world.node_tree
+    nt.nodes.clear()
+
+    out = nt.nodes.new("ShaderNodeOutputWorld")
+    out.location = (300.0, 0.0)
+
+    bg = nt.nodes.new("ShaderNodeBackground")
+    bg.location = (80.0, 0.0)
+    bg.inputs["Strength"].default_value = 0.65
+
+    sky = nt.nodes.new("ShaderNodeTexSky")
+    sky.location = (-180.0, 0.0)
+    sky.sky_type = "NISHITA"
+    sky.sun_elevation = 0.72  # ~41 degrees
+    sky.sun_rotation = 0.65
+
+    nt.links.new(sky.outputs["Color"], bg.inputs["Color"])
+    nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+
+
+class MMEP_OT_import_world(bpy.types.Operator, ImportHelper):
+    """Import an MMEP .glb or .obj Minecraft world with crisp voxel shading"""
+
+    bl_idname = "mmep.import_world"
+    bl_label = "Import MMEP World (.glb / .obj)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filter_glob: StringProperty(
+        default="*.glb;*.gltf;*.obj",
+        options={"HIDDEN"},
+    )
+    matte_roughness: FloatProperty(
+        name="Voxel Roughness",
+        description="Roughness for solid and cutout Minecraft blocks",
+        default=0.90,
+        min=0.0,
+        max=1.0,
+    )
+    specular_level: FloatProperty(
+        name="Voxel Specular",
+        description="Specular intensity for matte blocks",
+        default=0.12,
+        min=0.0,
+        max=1.0,
+    )
+    apply_water_glass_pbr: BoolProperty(
+        name="Glossy Water & Glass",
+        description="Set low roughness and IOR 1.333 for translucent water/glass materials",
+        default=True,
+    )
+    wire_vertex_colors: BoolProperty(
+        name="Ensure Biome Vertex Colors",
+        description="Ensure COLOR_0 biome tint multiplies Base Color when present",
+        default=True,
+    )
+    setup_sky: BoolProperty(
+        name="Setup Daylight Nishita Sky",
+        description="Configure a clean procedural Nishita sky world shader",
+        default=False,
+    )
+
+    def execute(self, context):
+        ext = os.path.splitext(self.filepath)[1].lower()
+        before = set(bpy.data.objects)
+
+        if ext in (".glb", ".gltf"):
+            bpy.ops.import_scene.gltf(filepath=self.filepath)
+        elif ext == ".obj":
+            if hasattr(bpy.ops.wm, "obj_import"):
+                bpy.ops.wm.obj_import(filepath=self.filepath)
+            else:
+                bpy.ops.import_scene.obj(filepath=self.filepath)
+        else:
+            self.report({"ERROR"}, f"Unsupported file format: {ext}. Expected .glb, .gltf, or .obj.")
+            return {"CANCELLED"}
+
+        imported = [obj for obj in bpy.data.objects if obj not in before]
+        mat_count, img_count = tune_mmep_objects(
+            imported,
+            matte_roughness=self.matte_roughness,
+            specular_level=self.specular_level,
+            apply_water_glass_pbr=self.apply_water_glass_pbr,
+            wire_vertex_colors=self.wire_vertex_colors,
+        )
+
+        if self.setup_sky:
+            setup_mmep_daylight_sky(context)
+
+        self.report(
+            {"INFO"},
+            f"MMEP imported {len(imported)} object(s): tuned {mat_count} material(s), {img_count} pixel texture(s).",
+        )
+        return {"FINISHED"}
+
+
+class MMEP_OT_tune_selected_materials(bpy.types.Operator):
+    """Apply MMEP pixel-art Closest filtering and matte voxel PBR to selected meshes"""
+
+    bl_idname = "mmep.tune_selected_materials"
+    bl_label = "Tune Selected MMEP Materials"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        objs = list(context.selected_objects)
+        if not objs:
+            self.report({"WARNING"}, "Select one or more imported MMEP mesh objects first.")
+            return {"CANCELLED"}
+        mat_count, img_count = tune_mmep_objects(objs)
+        self.report({"INFO"}, f"Tuned {mat_count} material(s) and {img_count} texture(s) to Closest pixel filtering.")
+        return {"FINISHED"}
+
+
+class MMEP_PT_viewport_panel(bpy.types.Panel):
+    bl_label = "MMEP World Tools"
+    bl_idname = "MMEP_PT_viewport_panel"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "MMEP"
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator(MMEP_OT_import_world.bl_idname, icon="IMPORT")
+        layout.operator(MMEP_OT_tune_selected_materials.bl_idname, icon="SHADING_RENDERED")
+
+
+def _menu_func_import(self, context):
+    self.layout.operator(MMEP_OT_import_world.bl_idname, text="MMEP World (.glb / .obj)")
+
+
+_CLASSES = (
+    MMEP_OT_import_world,
+    MMEP_OT_tune_selected_materials,
+    MMEP_PT_viewport_panel,
+)
+
+
+def register():
+    for cls in _CLASSES:
+        bpy.utils.register_class(cls)
+    bpy.types.TOPBAR_MT_file_import.append(_menu_func_import)
+
+
+def unregister():
+    bpy.types.TOPBAR_MT_file_import.remove(_menu_func_import)
+    for cls in reversed(_CLASSES):
+        bpy.utils.unregister_class(cls)
+
+
+if __name__ == "__main__":
+    register()
