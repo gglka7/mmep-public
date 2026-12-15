@@ -3,6 +3,7 @@
 
 #include "app_settings.hpp"
 
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 
 #include <SDL3/SDL.h>
@@ -258,28 +259,10 @@ bool save_user_settings(const UserSettings& s) {
     j["saved_mods"] = encode_sources(s.saved_mods);
     j["saved_resource_packs"] = encode_sources(s.saved_resource_packs);
 
-    std::filesystem::path tmp = path;
-    tmp += ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return false;
-        }
-        const std::string dumped = j.dump(2);
-        out.write(dumped.data(), static_cast<std::streamsize>(dumped.size()));
-        out.flush();
-        if (!out) {
-            out.close();
-            std::filesystem::remove(tmp, ec);
-            return false;
-        }
-    }
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return false;
-    }
-    return true;
+    const std::string dumped = j.dump(2);
+    const std::span<const std::uint8_t> raw(
+        reinterpret_cast<const std::uint8_t*>(dumped.data()), dumped.size());
+    return mmep::io::write_file_atomic_durable(path, raw).ok();
 }
 
 void record_recent_world(UserSettings& settings, const std::filesystem::path& world_dir) {
@@ -317,6 +300,9 @@ void record_recent_world(UserSettings& settings, const std::filesystem::path& wo
 std::vector<std::filesystem::path> discover_local_client_jars() {
     std::vector<std::filesystem::path> roots;
 #ifdef _WIN32
+    if (const std::string localapp = read_env_str("LOCALAPPDATA"); !localapp.empty()) {
+        roots.push_back(mmep::io::path_from_utf8(localapp) / "mmep" / "mc-data" / "versions");
+    }
     if (const std::string appdata = read_env_str("APPDATA"); !appdata.empty()) {
         const auto ad = mmep::io::path_from_utf8(appdata);
         roots.push_back(ad / ".minecraft" / "versions");
@@ -325,8 +311,12 @@ std::vector<std::filesystem::path> discover_local_client_jars() {
         roots.push_back(ad / "ModrinthApp" / "meta" / "versions");
     }
 #else
+    if (const std::string xdg_data = read_env_str("XDG_DATA_HOME"); !xdg_data.empty()) {
+        roots.push_back(mmep::io::path_from_utf8(xdg_data) / "mmep" / "mc-data" / "versions");
+    }
     if (const std::string home = read_env_str("HOME"); !home.empty()) {
         const auto h = mmep::io::path_from_utf8(home);
+        roots.push_back(h / ".local" / "share" / "mmep" / "mc-data" / "versions");
         roots.push_back(h / ".minecraft" / "versions");
         roots.push_back(h / ".local" / "share" / "PrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
         roots.push_back(h / ".var" / "app" / "org.prismlauncher.PrismLauncher" / "data" / "PrismLauncher" /

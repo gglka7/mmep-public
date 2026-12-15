@@ -96,16 +96,19 @@ io::Result<BrushResult> apply_shape_brush(
         return io::make_error("Cannot apply brush in read-only mode");
     }
 
-    const int r = std::clamp(radius, 0, 32);
+    const int r = std::clamp(radius, 0, 64);
     const double r_sq = (static_cast<double>(r) + 0.35) * (static_cast<double>(r) + 0.35);
     const NormalizedClip clip = make_clip(mask);
 
     std::int32_t x0 = center.x - r;
     std::int32_t x1 = center.x + r;
-    std::int32_t y0 = center.y - r;
-    std::int32_t y1 = center.y + r;
+    std::int32_t y0 = std::max(center.y - r, session.min_valid_y());
+    std::int32_t y1 = std::min(center.y + r, session.max_valid_y());
     std::int32_t z0 = center.z - r;
     std::int32_t z1 = center.z + r;
+    if (y0 > y1) {
+        return BrushResult{};
+    }
 
     if (clip.enabled) {
         x0 = std::max(x0, clip.lo.x);
@@ -148,8 +151,12 @@ io::Result<BrushResult> apply_shape_brush(
                     cached_cpos = cpos;
                     auto chunk_res = session.get_chunk(cpos);
                     if (!chunk_res) {
-                        if (auto_tx) session.rollback_transaction();
-                        return chunk_res.error();
+                        ++result.stats.chunks_skipped_errors;
+                        if (result.stats.first_chunk_error.empty()) {
+                            result.stats.first_chunk_error = chunk_res.error().message;
+                        }
+                        cached_chunk = nullptr;
+                        continue;
                     }
                     cached_chunk = chunk_res.value();
                 }
@@ -157,8 +164,9 @@ io::Result<BrushResult> apply_shape_brush(
                     continue;
                 }
 
-                const RuntimeStateId cur_sid = cached_chunk->get_block(
-                    block_local_in_section(x), y, block_local_in_section(z));
+                const int lx = block_local_in_section(x);
+                const int lz = block_local_in_section(z);
+                const RuntimeStateId cur_sid = cached_chunk->get_block(lx, y, lz);
                 if (cur_sid == fill_state) {
                     continue;
                 }
@@ -167,20 +175,21 @@ io::Result<BrushResult> apply_shape_brush(
                 }
 
                 const BlockPos pos{x, y, z};
-                auto set_res = session.set_block(pos, fill_state);
-                if (!set_res) {
-                    if (auto_tx) session.rollback_transaction();
-                    return set_res.error();
+                session.record_chunk_for_transaction(cpos, *cached_chunk);
+                cached_chunk->set_block(lx, y, lz, fill_state);
+                if (cached_chunk->remove_block_entity_at(pos)) {
+                    ++result.stats.block_entities_removed;
                 }
-                if (set_res.value()) {
-                    ++result.stats.blocks_changed;
-                    touched_chunks.insert(cpos);
-                    expand_dirty(result, pos);
-                }
+                ++result.stats.blocks_changed;
+                touched_chunks.insert(cpos);
+                expand_dirty(result, pos);
             }
         }
     }
 
+    for (const auto& cpos : touched_chunks) {
+        session.notify_chunk_mutated(cpos);
+    }
     result.stats.chunks_touched = touched_chunks.size();
     if (auto_tx) {
         session.commit_transaction();
@@ -198,7 +207,7 @@ io::Result<BrushResult> apply_smooth_brush(
         return io::make_error("Cannot apply smooth brush in read-only mode");
     }
 
-    const int r = std::clamp(radius, 1, 24);
+    const int r = std::clamp(radius, 1, 32);
     const int iters = std::clamp(iterations, 1, 4);
     const double r_sq = (static_cast<double>(r) + 0.35) * (static_cast<double>(r) + 0.35);
     const NormalizedClip clip = make_clip(mask);
@@ -241,7 +250,8 @@ io::Result<BrushResult> apply_smooth_brush(
                 if (cached_chunk != nullptr) {
                     initial[idx] = cached_chunk->get_block(
                         block_local_in_section(wx), wy, block_local_in_section(wz));
-                    if (!cached_chunk->read_only_warning) {
+                    if (!cached_chunk->read_only_warning &&
+                        wy >= session.min_valid_y() && wy <= session.max_valid_y()) {
                         chunk_writable[idx] = 1;
                     }
                 }
@@ -385,7 +395,7 @@ io::Result<BrushResult> apply_biome_brush(
         return io::make_error("Cannot apply biome brush in read-only mode");
     }
 
-    const int r = std::clamp(radius, 0, 32);
+    const int r = std::clamp(radius, 0, 64);
     const double r_sq = (static_cast<double>(r) + 0.35) * (static_cast<double>(r) + 0.35);
     const NormalizedClip clip = make_clip(mask);
 
@@ -393,8 +403,11 @@ io::Result<BrushResult> apply_biome_brush(
     std::int32_t x1 = center.x + r;
     std::int32_t z0 = center.z - r;
     std::int32_t z1 = center.z + r;
-    std::int32_t y0 = full_column ? std::min(col_min_y, col_max_y) : (center.y - r);
-    std::int32_t y1 = full_column ? std::max(col_min_y, col_max_y) : (center.y + r);
+    std::int32_t y0 = std::max(full_column ? std::min(col_min_y, col_max_y) : (center.y - r), session.min_valid_y());
+    std::int32_t y1 = std::min(full_column ? std::max(col_min_y, col_max_y) : (center.y + r), session.max_valid_y());
+    if (y0 > y1) {
+        return BrushResult{};
+    }
 
     if (clip.enabled) {
         x0 = std::max(x0, clip.lo.x);
@@ -431,8 +444,12 @@ io::Result<BrushResult> apply_biome_brush(
                 cached_cpos = cpos;
                 auto chunk_res = session.get_chunk(cpos);
                 if (!chunk_res) {
-                    if (auto_tx) session.rollback_transaction();
-                    return chunk_res.error();
+                    ++result.stats.chunks_skipped_errors;
+                    if (result.stats.first_chunk_error.empty()) {
+                        result.stats.first_chunk_error = chunk_res.error().message;
+                    }
+                    cached_chunk = nullptr;
+                    continue;
                 }
                 cached_chunk = chunk_res.value();
             }
@@ -440,7 +457,8 @@ io::Result<BrushResult> apply_biome_brush(
                 continue;
             }
 
-            // Для 4x4x4 биомов достаточно шага 1 (WorldSession::set_biome пропускает уже совпадающие ячейки)
+            const int lx = block_local_in_section(x);
+            const int lz = block_local_in_section(z);
             for (std::int32_t y = y0; y <= y1; ++y) {
                 if (!full_column) {
                     const double dy = static_cast<double>(y - center.y);
@@ -448,25 +466,22 @@ io::Result<BrushResult> apply_biome_brush(
                         continue;
                     }
                 }
-                if (cached_chunk->get_biome(block_local_in_section(x), y, block_local_in_section(z)) ==
-                    target_biome) {
+                if (cached_chunk->get_biome(lx, y, lz) == target_biome) {
                     continue;
                 }
                 const BlockPos pos{x, y, z};
-                auto set_res = session.set_biome(pos, target_biome);
-                if (!set_res) {
-                    if (auto_tx) session.rollback_transaction();
-                    return set_res.error();
-                }
-                if (set_res.value()) {
-                    ++result.stats.blocks_changed;
-                    touched_chunks.insert(cpos);
-                    expand_dirty(result, pos);
-                }
+                session.record_chunk_for_transaction(cpos, *cached_chunk);
+                cached_chunk->set_biome(lx, y, lz, target_biome);
+                ++result.stats.blocks_changed;
+                touched_chunks.insert(cpos);
+                expand_dirty(result, pos);
             }
         }
     }
 
+    for (const auto& cpos : touched_chunks) {
+        session.notify_chunk_mutated(cpos);
+    }
     result.stats.chunks_touched = touched_chunks.size();
     if (auto_tx) {
         session.commit_transaction();

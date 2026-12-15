@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 MMEP Contributors
 
+#include "mmep/io/hash.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/brush_ops.hpp"
 #include "mmep/world/region_file.hpp"
@@ -9,6 +10,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -418,4 +420,87 @@ TEST_CASE("Multithreaded bulk Fill, predicate Replace, and Biome operations work
     REQUIRE(bio_res.ok());
     REQUIRE(bio_res.value().chunks_touched == 16);
     REQUIRE(ws.get_biome(BlockPos{50, 70, 50}).value() == jungle);
+}
+
+TEST_CASE("Parallel bulk edits skip corrupt or missing-mcc chunks cleanly when configured", "[world][parallel][resilience]") {
+    using namespace mmep::world;
+    TempWorldGuard tmp("corrupt_mcc");
+
+    const auto region_dir = tmp.dir / "region";
+    std::filesystem::create_directories(region_dir);
+    const auto mca_path = region_dir / "r.0.0.mca";
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed_chunks;
+    seed_chunks[{0, 0}] = make_test_chunk_payload(0, 0, 4189, kChunkCompZlib, false);
+    seed_chunks[{1, 0}] = make_test_chunk_payload(1, 0, 4189, kChunkCompZlib, false);
+    REQUIRE(write_region_chunks_atomic(mca_path, RegionPos{0, 0}, seed_chunks).ok());
+
+    // Mark chunk (1,0) as external .mcc (bit 0x80) without creating c.1.0.mcc on disk
+    auto raw_mca = mmep::io::read_file_bytes(mca_path);
+    REQUIRE(raw_mca.ok());
+    auto& bytes = raw_mca.value();
+    const std::size_t slot1_off = 1 * 4;
+    const std::uint32_t loc = (static_cast<std::uint32_t>(bytes[slot1_off]) << 24U) |
+                              (static_cast<std::uint32_t>(bytes[slot1_off + 1]) << 16U) |
+                              (static_cast<std::uint32_t>(bytes[slot1_off + 2]) << 8U) |
+                              static_cast<std::uint32_t>(bytes[slot1_off + 3]);
+    const std::size_t chunk_off = static_cast<std::size_t>(loc >> 8U) * 4096ULL;
+    REQUIRE(chunk_off + 5 <= bytes.size());
+    bytes[chunk_off + 4] |= kChunkCompExternalFlag;
+    {
+        std::ofstream out(mca_path, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.good());
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+
+    auto ws_res = WorldSession::open(tmp.dir, "minecraft:overworld", WorldSessionOptions{});
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+
+    const auto stone = ws.block_interner().intern_simple("minecraft:stone");
+    const auto gold = ws.block_interner().intern_simple("minecraft:gold_block");
+    const auto desert = ws.biome_interner().intern("minecraft:desert");
+
+    // Strict mode (skip_corrupt_chunks = false) must fail on missing .mcc
+    BulkEditOptions strict_opts{};
+    strict_opts.thread_count = 2;
+    strict_opts.skip_corrupt_chunks = false;
+    auto strict_res = ws.fill_box_parallel(BlockPos{0, 64, 0}, BlockPos{20, 64, 3}, gold, strict_opts);
+    REQUIRE_FALSE(strict_res.ok());
+
+    // Resilient mode (default skip_corrupt_chunks = true) succeeds on healthy chunk (0,0) and reports 1 skipped chunk
+    BulkEditOptions safe_opts{};
+    safe_opts.thread_count = 2;
+    safe_opts.skip_corrupt_chunks = true;
+
+    auto fill_res = ws.fill_box_parallel(BlockPos{0, 64, 0}, BlockPos{20, 64, 3}, gold, safe_opts);
+    REQUIRE(fill_res.ok());
+    REQUIRE(fill_res.value().chunks_touched == 1);
+    REQUIRE(fill_res.value().chunks_skipped_errors == 1);
+    REQUIRE_FALSE(fill_res.value().first_chunk_error.empty());
+    REQUIRE(ws.get_block(BlockPos{1, 64, 1}).value() == gold);
+
+    // Replace matching in resilient mode
+    auto rep_res = ws.replace_matching_box_parallel(
+        BlockPos{0, 64, 0},
+        BlockPos{20, 64, 3},
+        [gold](RuntimeStateId sid) { return sid == gold; },
+        stone,
+        safe_opts);
+    REQUIRE(rep_res.ok());
+    REQUIRE(rep_res.value().chunks_touched == 1);
+    REQUIRE(rep_res.value().chunks_skipped_errors == 1);
+    REQUIRE(ws.get_block(BlockPos{1, 64, 1}).value() == stone);
+
+    // Biome edit in resilient mode
+    auto bio_res = ws.set_biome_box_parallel(BlockPos{0, 64, 0}, BlockPos{20, 64, 3}, desert, safe_opts);
+    REQUIRE(bio_res.ok());
+    REQUIRE(bio_res.value().chunks_touched == 1);
+    REQUIRE(bio_res.value().chunks_skipped_errors == 1);
+    REQUIRE(ws.get_biome(BlockPos{1, 64, 1}).value() == desert);
+
+    // Undo cleanly reverts biome and replace on chunk (0,0)
+    REQUIRE(ws.undo().ok());
+    REQUIRE(ws.undo().ok());
+    REQUIRE(ws.get_block(BlockPos{1, 64, 1}).value() == gold);
 }

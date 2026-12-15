@@ -1507,7 +1507,7 @@ void VoxelRenderer::render_into_targets(
             append_box_edges(depth_lines, lo, hi, col_main);
             append_box_edges(xray_lines, lo, hi, col_xray);
         } else if (ghost.kind == GhostPreviewKind::CubeBrush) {
-            const int r = std::clamp(ghost.radius, 0, 32);
+            const int r = std::clamp(ghost.radius, 0, 64);
             const glm::vec3 lo(
                 static_cast<float>(static_cast<double>(ghost.center.x - r) - 0.02 - ref_origin.x),
                 static_cast<float>(static_cast<double>(ghost.center.y - r) - 0.02 - ref_origin.y),
@@ -1519,7 +1519,7 @@ void VoxelRenderer::render_into_targets(
             append_box_edges(depth_lines, lo, hi, col_main);
             append_box_edges(xray_lines, lo, hi, col_xray);
         } else if (ghost.kind == GhostPreviewKind::SphereBrush) {
-            const int r = std::clamp(ghost.radius, 0, 32);
+            const int r = std::clamp(ghost.radius, 0, 64);
             const glm::vec3 ctr(
                 static_cast<float>(static_cast<double>(ghost.center.x) + 0.5 - ref_origin.x),
                 static_cast<float>(static_cast<double>(ghost.center.y) + 0.5 - ref_origin.y),
@@ -1527,6 +1527,58 @@ void VoxelRenderer::render_into_targets(
             const float rad = static_cast<float>(r) + 0.52f;
             append_sphere_circles(depth_lines, ctr, rad, col_main);
             append_sphere_circles(xray_lines, ctr, rad, col_xray);
+        } else if (ghost.kind == GhostPreviewKind::ClipboardBox) {
+            const int bw = std::max(1, ghost.box_size.x);
+            const int bh = std::max(1, ghost.box_size.y);
+            const int bl = std::max(1, ghost.box_size.z);
+            const glm::vec3 lo(
+                static_cast<float>(static_cast<double>(ghost.center.x) - 0.025 - ref_origin.x),
+                static_cast<float>(static_cast<double>(ghost.center.y) - 0.025 - ref_origin.y),
+                static_cast<float>(static_cast<double>(ghost.center.z) - 0.025 - ref_origin.z));
+            const glm::vec3 hi(
+                static_cast<float>(static_cast<double>(ghost.center.x + bw) + 0.025 - ref_origin.x),
+                static_cast<float>(static_cast<double>(ghost.center.y + bh) + 0.025 - ref_origin.y),
+                static_cast<float>(static_cast<double>(ghost.center.z + bl) + 0.025 - ref_origin.z));
+            append_box_edges(depth_lines, lo, hi, col_main);
+            append_box_edges(xray_lines, lo, hi, col_xray);
+
+            // Стрелка ориентации на нижней плоскости штампа (показывает поворот 0/90/180/270°)
+            const glm::vec3 base_c((lo.x + hi.x) * 0.5f, lo.y + 0.08f, (lo.z + hi.z) * 0.5f);
+            const float span_x = (hi.x - lo.x) * 0.38f;
+            const float span_z = (hi.z - lo.z) * 0.38f;
+            const int turns = ((ghost.orientation_turns % 4) + 4) % 4;
+            glm::vec3 fwd(0.0f, 0.0f, -1.0f);
+            glm::vec3 right(1.0f, 0.0f, 0.0f);
+            float arrow_len = span_z;
+            float head_half = std::min(span_x, span_z) * 0.42f;
+            if (turns == 1) {
+                fwd = glm::vec3(1.0f, 0.0f, 0.0f);
+                right = glm::vec3(0.0f, 0.0f, 1.0f);
+                arrow_len = span_x;
+            } else if (turns == 2) {
+                fwd = glm::vec3(0.0f, 0.0f, 1.0f);
+                right = glm::vec3(-1.0f, 0.0f, 0.0f);
+                arrow_len = span_z;
+            } else if (turns == 3) {
+                fwd = glm::vec3(-1.0f, 0.0f, 0.0f);
+                right = glm::vec3(0.0f, 0.0f, -1.0f);
+                arrow_len = span_x;
+            }
+            arrow_len = std::max(0.45f, arrow_len);
+            head_half = std::clamp(head_half, 0.22f, arrow_len * 0.55f);
+
+            const glm::vec3 tail = base_c - fwd * (arrow_len * 0.55f);
+            const glm::vec3 tip = base_c + fwd * arrow_len;
+            const glm::vec3 wing_l = tip - fwd * head_half - right * (head_half * 0.75f);
+            const glm::vec3 wing_r = tip - fwd * head_half + right * (head_half * 0.75f);
+            const std::array<std::uint8_t, 4> arrow_col{255, 232, 130, 255};
+            auto push_arrow_seg = [&](const glm::vec3& a, const glm::vec3& b) {
+                xray_lines.push_back(LineVertex{{a.x, a.y, a.z}, {arrow_col[0], arrow_col[1], arrow_col[2], arrow_col[3]}});
+                xray_lines.push_back(LineVertex{{b.x, b.y, b.z}, {arrow_col[0], arrow_col[1], arrow_col[2], arrow_col[3]}});
+            };
+            push_arrow_seg(tail, tip);
+            push_arrow_seg(tip, wing_l);
+            push_arrow_seg(tip, wing_r);
         }
     }
 

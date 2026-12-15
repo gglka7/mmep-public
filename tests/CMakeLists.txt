@@ -10,6 +10,8 @@ add_executable(mmep-tests
     test_nbt.cpp
     test_world.cpp
     test_world_session.cpp
+    test_clipboard.cpp
+    test_core_hardening.cpp
     test_assets.cpp
     test_models.cpp
     test_textures_biomes.cpp

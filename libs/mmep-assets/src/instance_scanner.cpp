@@ -202,10 +202,12 @@ void scan_saves_folder(const std::filesystem::path& saves_dir, std::vector<Disco
             continue;
         }
         const auto p = entry.path();
-        const bool has_level = std::filesystem::is_regular_file(p / "level.dat", ec);
-        const bool has_region = std::filesystem::is_directory(p / "region", ec) ||
-                                std::filesystem::is_directory(p / "dimensions", ec);
-        if (has_level || has_region) {
+        const bool has_region =
+            std::filesystem::is_directory(p / "region", ec) ||
+            std::filesystem::is_directory(p / "DIM-1" / "region", ec) ||
+            std::filesystem::is_directory(p / "DIM1" / "region", ec) ||
+            std::filesystem::is_directory(p / "dimensions", ec);
+        if (has_region) {
             out.push_back(DiscoveredWorld{p.filename().string(), p});
         }
     }

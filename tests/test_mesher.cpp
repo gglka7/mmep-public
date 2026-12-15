@@ -426,3 +426,85 @@ TEST_CASE("WorldMesher surface_only mode skips deep underground caves while pres
     REQUIRE(m_surf.value().stats.faces_emitted > 64); // All 64 top grass faces + sides preserved
     REQUIRE(m_surf.value().stats.faces_emitted < m_full.value().stats.faces_emitted);
 }
+
+TEST_CASE("WorldMesher Nether surface_only skips bedrock ceiling and meshes interior floor and walls", "[mesher][nether]") {
+    using namespace mmep::assets;
+    using namespace mmep::world;
+    using namespace mmep::mesher;
+
+    AssetVfs empty_vfs;
+    ModelResolver models(empty_vfs);
+    TextureRegistry textures(empty_vfs);
+    BiomeColorRegistry biomes(empty_vfs);
+
+    TempMeshWorld tmp("nether_surface");
+    BlockStateInterner b_int;
+    BiomeInterner bm_int;
+    ChunkData c;
+    c.pos = ChunkPos{0, 0};
+    c.data_version = 4189;
+    const auto bedrock = b_int.intern_simple("minecraft:bedrock");
+    const auto netherrack = b_int.intern_simple("minecraft:netherrack");
+    const auto quartz = b_int.intern_simple("minecraft:nether_quartz_ore");
+
+    // Solid Nether ceiling Y=120..127, open cavern Y=41..119, floor Y=32..40, and solid wall at x=0 Y=32..127
+    for (int z = 0; z < 8; ++z) {
+        for (int x = 0; x < 8; ++x) {
+            for (int y = 120; y <= 127; ++y) {
+                c.set_block(x, y, z, (y == 127) ? bedrock : netherrack);
+            }
+            for (int y = 32; y <= 40; ++y) {
+                c.set_block(x, y, z, (y == 40) ? quartz : netherrack);
+            }
+            if (x == 0) {
+                for (int y = 41; y <= 119; ++y) {
+                    c.set_block(x, y, z, netherrack);
+                }
+            }
+        }
+    }
+    write_single_chunk_world(tmp.dir, c, b_int, bm_int);
+
+    WorldSessionOptions ro;
+    ro.read_only = true;
+    auto ws = WorldSession::open(tmp.dir, "minecraft:overworld", ro);
+    REQUIRE(ws.ok());
+
+    // Without Nether ceiling skip, surface_only gets stuck on Y=127 ceiling and misses the Y=40 cavern floor
+    MeshOptions vanilla_surf;
+    vanilla_surf.surface_only = true;
+    vanilla_surf.surface_skip_nether_ceiling = false;
+    vanilla_surf.surface_margin_below = 6;
+    auto m_ceiling = mesh_world_box(*ws.value(), models, textures, biomes, BlockPos{0, 32, 0}, BlockPos{7, 127, 7}, vanilla_surf);
+    REQUIRE(m_ceiling.ok());
+
+    // With Nether ceiling skip, mesher drops past ceiling down to floor Y=40 and keeps adjacent cavern wall
+    MeshOptions nether_surf;
+    nether_surf.surface_only = true;
+    nether_surf.surface_skip_nether_ceiling = true;
+    nether_surf.surface_margin_below = 6;
+    auto m_nether = mesh_world_box(*ws.value(), models, textures, biomes, BlockPos{0, 32, 0}, BlockPos{7, 127, 7}, nether_surf);
+    REQUIRE(m_nether.ok());
+
+    float min_y_ceiling = 9999.0f;
+    for (const auto& b : m_ceiling.value().batches) {
+        for (const auto& v : b.vertices) {
+            const float wy = static_cast<float>(m_ceiling.value().origin.y) + v.pos[1];
+            if (wy < min_y_ceiling) min_y_ceiling = wy;
+        }
+    }
+    float min_y_nether = 9999.0f;
+    float max_y_nether = -9999.0f;
+    for (const auto& b : m_nether.value().batches) {
+        for (const auto& v : b.vertices) {
+            const float wy = static_cast<float>(m_nether.value().origin.y) + v.pos[1];
+            if (wy < min_y_nether) min_y_nether = wy;
+            if (wy > max_y_nether) max_y_nether = wy;
+        }
+    }
+    // Ceiling-stuck mode never reaches Y=40 floor; Nether mode exposes floor around Y=34..41 AND cavern wall up to ~122!
+    REQUIRE(min_y_ceiling > 110.0f);
+    REQUIRE(min_y_nether <= 41.0f);
+    REQUIRE(max_y_nether >= 100.0f);
+    REQUIRE(m_nether.value().stats.faces_emitted > m_ceiling.value().stats.faces_emitted);
+}

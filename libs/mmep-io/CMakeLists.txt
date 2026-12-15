@@ -2,6 +2,7 @@
 # Copyright (c) 2026 MMEP Contributors
 
 add_library(mmep-io STATIC
+    src/atomic_file.cpp
     src/hash.cpp
     src/compression.cpp
     src/zip_archive.cpp

@@ -20,6 +20,7 @@ struct MeshOptions {
     bool face_culling = true;
     bool cull_caves = false;             // BFS from sky/open air to strip isolated underground caves
     bool surface_only = false;           // Fast large-area mode: meshes only visible top surface & cliffs (skips deep underground)
+    bool surface_skip_nether_ceiling = false; // In Nether, skip bedrock ceiling (Y<=126) down to first air before tracking surface
     int surface_margin_below = 3;        // Depth margin below surface / cliff drop for overhangs & water
     bool center_xz_origin = false;       // If true, places local (0, 0, 0) at bottom-center of selection
     int biome_blend_radius = 2;          // 0 = sharp biome borders, 2 = 5x5 smooth biome blend
