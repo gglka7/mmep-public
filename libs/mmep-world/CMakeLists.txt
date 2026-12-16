@@ -8,8 +8,10 @@ add_library(mmep-world STATIC
     src/clipboard.cpp
     src/chunk_section.cpp
     src/chunk.cpp
+    src/edit_layers.cpp
     src/region_file.cpp
     src/session_lock.cpp
+    src/world_metadata.cpp
     src/world_session.cpp
 )
 add_library(mmep::world ALIAS mmep-world)
@@ -25,5 +27,6 @@ target_link_libraries(mmep-world
         mmep::nbt
     PRIVATE
         mmep-warnings
+        nlohmann_json::nlohmann_json
         spdlog::spdlog
 )

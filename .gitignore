@@ -42,11 +42,13 @@ customMaps/
 .env
 .env.*
 
-# IDEs & OS
+# IDEs, Python & OS
 .vscode/
 .idea/
 .vs/
 .cache/
+__pycache__/
+*.pyc
 compile_commands.json
 .DS_Store
 Thumbs.db

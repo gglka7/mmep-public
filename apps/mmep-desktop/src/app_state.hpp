@@ -30,6 +30,8 @@
 #include "mmep/world/brush_ops.hpp"
 #include "mmep/world/clipboard.hpp"
 #include "mmep/world/coords.hpp"
+#include "mmep/world/edit_layers.hpp"
+#include "mmep/world/world_metadata.hpp"
 #include "mmep/world/world_session.hpp"
 
 #include <atomic>
@@ -129,6 +131,12 @@ enum class DialogAction {
     ExportIndevPng,
     ImportMrpackFile,
     ImportSchemFile,
+    SaveWorldCopyFolder,
+    SaveMmepProjectFile,
+    LoadMmepProjectFile,
+    AddLocalModFile,
+    AddLocalModsFolder,
+    AddLocalResourcePackFile,
 };
 
 enum class HdScreenshotCameraMode {
@@ -150,6 +158,7 @@ struct HdScreenshotConfig {
     int ind_quarter_turn = 0; // 0..3 (поворот Indev на 90°)
     bool transparent_bg = true;
     bool include_grid = false;
+    bool show_frame_overlay = false; // Паспарту-рамка точного соотношения сторон HD PNG во вьюпорте
     std::filesystem::path pending_output_path;
     bool exit_after_export = false;
 };
@@ -313,6 +322,18 @@ struct AutosaveVersionEntry {
     mmep::world::AutosaveSnapshotInfo info;
 };
 
+struct GlobalAutosaveEntry {
+    std::string world_name;
+    std::filesystem::path world_dir;
+    std::string dimension_id;
+    std::filesystem::path root_dir;
+    std::filesystem::path latest_snapshot_dir;
+    std::string kind_label;
+    std::size_t chunk_count = 0;
+    std::size_t version_count = 0;
+    std::int64_t saved_at_unix = 0;
+};
+
 struct WorldDocument {
     std::uint64_t id = 0;
     std::string display_name;
@@ -325,6 +346,13 @@ struct WorldDocument {
     std::vector<mmep::world::ChunkPos> world_existing_chunks;
     std::int32_t world_bounds_min_y = -64;
     std::int32_t world_bounds_max_y = 319;
+
+    // Сводка мира, метаданные проекта .mmep, локальные ресурсы и слои правок
+    mmep::world::WorldSummary world_summary;
+    mmep::world::MmepProjectMetadata mmep_metadata;
+    mmep::world::EditLayerStack edit_layers;
+    std::vector<mmep::assets::SourceDescriptor> local_mods;
+    std::vector<mmep::assets::SourceDescriptor> local_resource_packs;
 
     ViewportMode viewport_mode = ViewportMode::Map2D;
     mmep::render::Camera camera;
@@ -399,9 +427,11 @@ public:
     int pending_close_doc_idx = -1;
     bool show_preferences_modal = false;
     int preferences_tab = 0;
+    int rebinding_key_action = -1; // -1 = не ждём клавишу; 0..11 = индекс привязки в KeyBindings
     bool show_mods_manager_modal = false;
-    int mods_manager_tab = 0; // 0=Моды, 1=Ресурспаки, 2=Клиент JAR, 3=Modrinth, 4=Инстансы
+    int mods_manager_tab = 0; // 0=Общие моды, 1=Локальные для мира, 2=Ресурспаки, 3=Клиент JAR, 4=Modrinth, 5=Сборки
     int selected_mod_idx = -1;
+    int selected_local_mod_idx = -1;
     int selected_rp_idx = -1;
     std::string mod_list_filter;
     bool show_log_panel = false;
@@ -409,8 +439,14 @@ public:
     bool show_right_panel = true;
     bool show_controls_help = false;
     bool dismiss_missing_jar_banner = false;
-    int left_panel_tab_request = -1;  // 0=Мир, 1=Ресурсы, 2=Modrinth
+    int left_panel_tab_request = -1;  // 0=Мир, 1=Слои, 2=Ресурсы
     int right_panel_tab_request = -1; // 0=Редактор, 1=Фильтр 3D, 2=Экспорт
+
+    // Встроенная командная строка во вьюпорте (/tp, /gm, /help)
+    bool show_command_bar = false;
+    bool focus_command_bar_input = false;
+    std::string command_bar_input;
+    std::deque<std::string> command_bar_output;
     std::filesystem::path active_log_path;
     std::uint64_t cached_rss_bytes = 0;
     std::uint64_t safe_rss_budget_bytes = 0;
@@ -432,6 +468,15 @@ public:
     std::string last_autosave_label;
     std::optional<AutosaveVersionEntry> pending_autosave_recovery;
     std::vector<AutosaveVersionEntry> recovery_versions;
+    std::vector<GlobalAutosaveEntry> global_autosaves;
+
+    // Сводка активного мира, .mmep метаданные, слои правок и локальные ресурсы мира
+    mmep::world::WorldSummary world_summary;
+    mmep::world::MmepProjectMetadata mmep_metadata;
+    mmep::world::EditLayerStack edit_layers;
+    std::vector<mmep::assets::SourceDescriptor> local_mods;
+    std::vector<mmep::assets::SourceDescriptor> local_resource_packs;
+    std::string new_layer_name_draft = "Слой правок";
 
     // Миры и лаунчеры
     std::vector<mmep::assets::DiscoveredInstance> local_instances;
@@ -612,7 +657,35 @@ public:
     void move_resource_pack(std::size_t idx, int delta);
     void remove_mod(std::size_t idx);
     void remove_resource_pack(std::size_t idx);
+    // Локальные ресурсы текущей карты (не влияют на другие открытые миры)
+    void add_local_mod_source(const std::filesystem::path& path);
+    void add_local_mods_from_directory(const std::filesystem::path& dir_path);
+    void add_local_resource_pack_source(const std::filesystem::path& path);
+    void set_local_mod_enabled(std::size_t idx, bool enabled);
+    void remove_local_mod(std::size_t idx);
+    void clear_local_mods();
+    void set_local_resource_pack_enabled(std::size_t idx, bool enabled);
+    void remove_local_resource_pack(std::size_t idx);
     void rebuild_vfs();
+
+    // Слои правок пользователя (как в Photoshop)
+    void create_edit_layer(std::string name);
+    void toggle_edit_layer_visible(std::uint64_t layer_id);
+    void flatten_edit_layer(std::uint64_t layer_id);
+    void delete_edit_layer(std::uint64_t layer_id);
+
+    // Сводка карты, метаданные .mmep и история изменений
+    void refresh_world_summary();
+    void record_world_history(
+        std::string action,
+        std::string detail,
+        std::size_t blocks_changed = 0,
+        std::size_t chunks_touched = 0);
+    void save_mmep_project(const std::filesystem::path& mmep_path);
+    void load_mmep_project(const std::filesystem::path& mmep_path);
+
+    // Командная строка (/tp, /gm, /help)
+    void execute_console_command(std::string_view raw_cmd);
 
     void save_asset_profile(const std::filesystem::path& json_path);
     void load_asset_profile(const std::filesystem::path& json_path);
@@ -658,7 +731,8 @@ public:
         mmep::world::BlockPos target_block) const noexcept;
     void paste_clipboard_at(mmep::world::BlockPos target_block);
     void clear_clipboard();
-    void save_world_changes();
+    void save_world_changes(bool confirm_direct_overwrite = false);
+    void save_world_as_copy(const std::filesystem::path& dest_world_dir);
     void autofit_selection_y_to_blocks();
     [[nodiscard]] std::optional<std::int32_t> probe_surface_y_at(std::int32_t world_x, std::int32_t world_z);
 
@@ -669,6 +743,9 @@ public:
         std::string_view dim_id) const;
     [[nodiscard]] std::vector<AutosaveVersionEntry> scan_autosave_versions_for_active() const;
     void refresh_recovery_versions();
+    void refresh_global_autosaves();
+    void open_and_restore_global_autosave(std::size_t index);
+    void discard_global_autosave(std::size_t index);
     void tick_autosave();
     void run_manual_autosave_now(bool quiet = false);
     void flush_emergency_autosave_on_exit();

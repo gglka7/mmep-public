@@ -11,6 +11,7 @@
 #include "mmep/world/world_session.hpp"
 
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 
@@ -39,7 +40,7 @@ struct MeshOptions {
 struct ChunkGridSnapshot {
     const world::BlockStateInterner* block_interner = nullptr;
     const world::BiomeInterner* biome_interner = nullptr;
-    std::map<world::ChunkPos, const world::ChunkData*> chunks;
+    std::map<world::ChunkPos, std::shared_ptr<const world::ChunkData>> chunks;
 };
 
 // Meshes [min_pos..max_pos] from an immutable chunk snapshot (safe to call concurrently from worker threads).

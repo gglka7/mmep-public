@@ -196,8 +196,9 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     base_voxel.target_info.color_target_descriptions = &color_opaque_desc;
     pipeline_opaque_ = SDL_CreateGPUGraphicsPipeline(device_, &base_voxel);
 
-    // Pipeline Cutout (двусторонний, depth write ON, discard в фрагментном шейдере)
-    base_voxel.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    // Pipeline Cutout (backface culling ON как в ванильном Minecraft: чистая объёмная листва без внутренней каши;
+    // тонкие растения cross/vine/lily_pad уже имеют обе грани в JSON-моделях)
+    base_voxel.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
     base_voxel.depth_stencil_state.enable_depth_write = true;
     base_voxel.target_info.color_target_descriptions = &color_opaque_desc;
     pipeline_cutout_ = SDL_CreateGPUGraphicsPipeline(device_, &base_voxel);
@@ -1646,8 +1647,50 @@ void VoxelRenderer::render_into_targets(
     SDL_Rect scissor{0, 0, static_cast<int>(width), static_cast<int>(height)};
     SDL_SetGPUScissor(pass, &scissor);
 
-    // 3. Отрисовка 3D воксельных бакетов по чанкам (Opaque -> Cutout -> Translucent)
+    // 3. Отрисовка 3D воксельных бакетов по чанкам (Frustum Culling + Opaque -> Cutout -> Translucent)
+    scene_stats_.visible_chunks_last_frame = 0;
     if (scene_stats_.has_scene && atlas_texture_ != nullptr && !chunk_buckets_.empty()) {
+        // 6-плоскостной clip-space Frustum Culling по AABB каждого чанка (совместим с Reverse-Z и ортографией)
+        auto is_chunk_in_frustum = [&](const ChunkGpuBuckets& ch) noexcept -> bool {
+            if (!ch.has_bounds) {
+                return true;
+            }
+            const float x0 = static_cast<float>(static_cast<double>(ch.bounds_min.x) - ref_origin.x) - 0.5f;
+            const float y0 = static_cast<float>(static_cast<double>(ch.bounds_min.y) - ref_origin.y) - 0.5f;
+            const float z0 = static_cast<float>(static_cast<double>(ch.bounds_min.z) - ref_origin.z) - 0.5f;
+            const float x1 = static_cast<float>(static_cast<double>(ch.bounds_max.x + 1) - ref_origin.x) + 0.5f;
+            const float y1 = static_cast<float>(static_cast<double>(ch.bounds_max.y + 1) - ref_origin.y) + 0.5f;
+            const float z1 = static_cast<float>(static_cast<double>(ch.bounds_max.z + 1) - ref_origin.z) + 0.5f;
+
+            const glm::vec3 corners[8] = {
+                {x0, y0, z0}, {x1, y0, z0}, {x0, y1, z0}, {x1, y1, z0},
+                {x0, y0, z1}, {x1, y0, z1}, {x0, y1, z1}, {x1, y1, z1},
+            };
+
+            int out_left = 0, out_right = 0, out_bottom = 0, out_top = 0, out_far = 0, out_near = 0;
+            for (const glm::vec3& p : corners) {
+                const glm::vec4 c = vp * glm::vec4(p, 1.0f);
+                if (c.x < -c.w) ++out_left;
+                if (c.x >  c.w) ++out_right;
+                if (c.y < -c.w) ++out_bottom;
+                if (c.y >  c.w) ++out_top;
+                if (c.z < 0.0f) ++out_far;
+                if (c.z >  c.w) ++out_near;
+            }
+            return !(out_left == 8 || out_right == 8 || out_bottom == 8 ||
+                     out_top == 8 || out_far == 8 || out_near == 8);
+        };
+
+        std::vector<const ChunkGpuBuckets*> visible_chunks;
+        visible_chunks.reserve(chunk_buckets_.size());
+        for (const auto& [cpos, chunk] : chunk_buckets_) {
+            (void)cpos;
+            if (is_chunk_in_frustum(chunk)) {
+                visible_chunks.push_back(&chunk);
+            }
+        }
+        scene_stats_.visible_chunks_last_frame = visible_chunks.size();
+
         SDL_GPUTextureSamplerBinding tex_binding{atlas_texture_, nearest_sampler_};
         SDL_BindGPUFragmentSamplers(pass, 0, &tex_binding, 1);
 
@@ -1660,8 +1703,8 @@ void VoxelRenderer::render_into_targets(
                              float alpha_cutoff,
                              float force_opaque) {
             bool bound_pipe = false;
-            for (const auto& [cpos, chunk] : chunk_buckets_) {
-                (void)cpos;
+            for (const ChunkGpuBuckets* chunk_ptr : visible_chunks) {
+                const ChunkGpuBuckets& chunk = *chunk_ptr;
                 const GpuBucketBuffers& bucket = bucket_getter(chunk);
                 if (bucket.vertex_buffer == nullptr || bucket.index_buffer == nullptr || bucket.index_count == 0) {
                     continue;

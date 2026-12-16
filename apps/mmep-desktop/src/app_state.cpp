@@ -7,11 +7,13 @@
 #include "mmep/assets/biome_colors.hpp"
 #include "mmep/assets/block_model.hpp"
 #include "mmep/assets/texture_registry.hpp"
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/region_file.hpp"
 
 #include <SDL3/SDL.h>
+#include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
@@ -887,6 +889,7 @@ AppState::AppState()
 
     focus_camera_on_selection();
     focus_map_2d_on_selection();
+    refresh_global_autosaves();
     log_status(StatusSeverity::Info, "MMEP готов к работе. Выберите мир на стартовом экране.");
 }
 
@@ -904,14 +907,16 @@ void AppState::apply_settings_to_runtime() {
     theme = settings.theme;
     accent = settings.accent;
     ui_rounding = std::clamp(settings.ui_rounding, 0.0f, 8.0f);
-    camera_speed = std::clamp(settings.default_camera_speed, 1.0f, 2000.0f);
+    const float min_spd = std::clamp(settings.camera_speed_min, 0.5f, 50.0f);
+    const float max_spd = std::clamp(settings.camera_speed_max, std::max(min_spd + 1.0f, 50.0f), 5000.0f);
+    camera_speed = std::clamp(settings.default_camera_speed, min_spd, max_spd);
     stream_radius_chunks = std::clamp(settings.default_stream_radius, 4, 128);
-    stream_max_gpu_mb = static_cast<std::size_t>(std::clamp(settings.max_gpu_vram_mb, 256, 6144));
+    stream_max_gpu_mb = static_cast<std::size_t>(std::clamp(settings.max_gpu_vram_mb, 256, 16384));
     stream_cull_caves_auto = settings.auto_cull_caves;
     mesh_options.colorize_missing_blocks = settings.colorize_without_client_jar;
 
     const std::uint64_t total_ram = get_system_total_ram_bytes();
-    const int ram_pct = std::clamp(settings.ram_budget_percent, 30, 75);
+    const int ram_pct = std::clamp(settings.ram_budget_percent, 30, 85);
     if (total_ram > 0) {
         const std::uint64_t computed = (total_ram * static_cast<std::uint64_t>(ram_pct)) / 100ULL;
         safe_rss_budget_bytes = std::max<std::uint64_t>(computed, 1536ULL * 1024ULL * 1024ULL);
@@ -920,19 +925,24 @@ void AppState::apply_settings_to_runtime() {
     }
 
     const std::size_t cache_bytes =
-        static_cast<std::size_t>(std::clamp(settings.world_cache_mb, 256, 8192)) * 1024ULL * 1024ULL;
+        static_cast<std::size_t>(std::clamp(settings.world_cache_mb, 256, 16384)) * 1024ULL * 1024ULL;
     const std::size_t undo_bytes = (safe_rss_budget_bytes > 0)
         ? std::clamp<std::size_t>(safe_rss_budget_bytes / 5ULL, 128ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL)
         : (512ULL * 1024ULL * 1024ULL);
     if (session != nullptr && !is_job_running()) {
         session->set_max_cache_bytes(cache_bytes);
         session->set_max_undo_bytes(undo_bytes);
+        if (!session->is_read_only()) {
+            session->set_safe_copy_mode(settings.safe_world_copy_mode);
+        }
     }
 
     autosave_enabled = settings.autosave_enabled;
     autosave_interval_sec = std::clamp(settings.autosave_interval_min, 1, 60) * 60;
     autosave_max_versions = std::clamp(settings.autosave_max_versions, 1, 20);
     autosave_write_directly_to_world = settings.autosave_write_directly;
+
+    spdlog::set_level(settings.verbose_debug_logs ? spdlog::level::debug : spdlog::level::info);
 }
 
 void AppState::save_settings() {
@@ -1119,6 +1129,16 @@ void AppState::clear_active_world_fields() {
     camera_smooth_step_y = 0.0;
     hovered_selection_face = -1;
     dragging_selection_face = -1;
+    viewport_brush_dragging = false;
+    last_brush_stamp_pos.reset();
+    editor_tool = EditorTool::SelectBox;
+    world_summary = mmep::world::WorldSummary{};
+    mmep_metadata = mmep::world::MmepProjectMetadata{};
+    edit_layers.clear();
+    local_mods.clear();
+    local_resource_packs.clear();
+    selected_local_mod_idx = -1;
+    hd_screenshot.show_frame_overlay = false;
     pending_autosave_recovery.reset();
     show_autosave_restore_modal = false;
     last_autosave_label.clear();
@@ -1143,6 +1163,11 @@ void AppState::stash_active_doc() {
     doc.world_existing_chunks = world_existing_chunks;
     doc.world_bounds_min_y = world_bounds_min_y;
     doc.world_bounds_max_y = world_bounds_max_y;
+    doc.world_summary = world_summary;
+    doc.mmep_metadata = mmep_metadata;
+    doc.edit_layers = std::move(edit_layers);
+    doc.local_mods = local_mods;
+    doc.local_resource_packs = local_resource_packs;
     doc.viewport_mode = viewport_mode;
     doc.camera = camera;
     doc.map_2d_view = map_2d_view;
@@ -1157,9 +1182,13 @@ void AppState::stash_active_doc() {
 }
 
 void AppState::restore_doc_to_active(int doc_index) {
+    const bool had_local_assets = !local_mods.empty() || !local_resource_packs.empty();
     clear_active_world_fields();
     if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
         active_doc_idx = -1;
+        if (had_local_assets) {
+            rebuild_vfs();
+        }
         return;
     }
     active_doc_idx = doc_index;
@@ -1172,7 +1201,13 @@ void AppState::restore_doc_to_active(int doc_index) {
     world_existing_chunks = doc.world_existing_chunks;
     world_bounds_min_y = doc.world_bounds_min_y;
     world_bounds_max_y = doc.world_bounds_max_y;
-    viewport_mode = doc.viewport_mode;
+    world_summary = doc.world_summary;
+    mmep_metadata = doc.mmep_metadata;
+    edit_layers = std::move(doc.edit_layers);
+    local_mods = doc.local_mods;
+    local_resource_packs = doc.local_resource_packs;
+    // При переключении вкладок не запускаем тяжёлый авто-рендер 3D сразу — безопасно возвращаем 2D-карту
+    viewport_mode = ViewportMode::Map2D;
     camera = doc.camera;
     map_2d_view = doc.map_2d_view;
     cursor_block = doc.cursor_block;
@@ -1184,10 +1219,13 @@ void AppState::restore_doc_to_active(int doc_index) {
     last_autosave_label = doc.last_autosave_label;
     pending_autosave_recovery = doc.pending_autosave_recovery;
 
+    const bool has_local_assets = !local_mods.empty() || !local_resource_packs.empty();
     if (session != nullptr) {
         const int fmt = infer_pack_format(session->world_data_version());
         asset_profile.target_pack_format = fmt;
-        if (vfs != nullptr) {
+        if (had_local_assets || has_local_assets) {
+            rebuild_vfs();
+        } else if (vfs != nullptr) {
             vfs->set_target_pack_format(fmt);
             vfs_indexed_files = vfs->indexed_file_count();
         }
@@ -1264,7 +1302,7 @@ void AppState::save_doc_tab_and_close(int doc_index) {
             log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед сохранением.");
             return;
         }
-        save_world_changes();
+        save_world_changes(true);
         if (session != nullptr && session->dirty_chunk_count() > 0) {
             return;
         }
@@ -1274,7 +1312,7 @@ void AppState::save_doc_tab_and_close(int doc_index) {
 
     auto& doc = *open_docs[static_cast<std::size_t>(doc_index)];
     if (doc.session != nullptr && !doc.session->is_read_only() && doc.session->dirty_chunk_count() > 0) {
-        auto res = doc.session->save_dirty_chunks();
+        auto res = doc.session->save_dirty_chunks(true);
         if (!res) {
             log_status(
                 StatusSeverity::Error,
@@ -1309,14 +1347,14 @@ bool AppState::save_all_unsaved_docs() {
             continue;
         }
         if (i == active_doc_idx) {
-            save_world_changes();
+            save_world_changes(true);
             if (session != nullptr && session->dirty_chunk_count() > 0) {
                 all_ok = false;
             }
         } else {
             auto& doc = *open_docs[static_cast<std::size_t>(i)];
             if (doc.session != nullptr && !doc.session->is_read_only()) {
-                auto res = doc.session->save_dirty_chunks();
+                auto res = doc.session->save_dirty_chunks(true);
                 if (!res) {
                     log_status(
                         StatusSeverity::Error,
@@ -1465,9 +1503,10 @@ bool AppState::open_world(
 
     mmep::world::WorldSessionOptions opts{};
     opts.read_only = open_read_only;
+    opts.safe_copy_mode = settings.safe_world_copy_mode && !open_read_only;
     opts.create_region_backup_on_save = true;
     opts.max_cache_bytes =
-        static_cast<std::size_t>(std::clamp(settings.world_cache_mb, 256, 8192)) * 1024ULL * 1024ULL;
+        static_cast<std::size_t>(std::clamp(settings.world_cache_mb, 256, 16384)) * 1024ULL * 1024ULL;
     opts.max_undo_bytes = (safe_rss_budget_bytes > 0)
         ? std::clamp<std::size_t>(safe_rss_budget_bytes / 5ULL, 128ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL)
         : (512ULL * 1024ULL * 1024ULL);
@@ -1540,6 +1579,10 @@ bool AppState::open_world(
     camera_smooth_step_y = 0.0;
     hovered_selection_face = -1;
     dragging_selection_face = -1;
+    viewport_brush_dragging = false;
+    last_brush_stamp_pos.reset();
+    editor_tool = EditorTool::SelectBox;
+    viewport_mode = ViewportMode::Map2D;
     pending_autosave_recovery.reset();
     show_autosave_restore_modal = false;
     last_autosave_label.clear();
@@ -1674,21 +1717,36 @@ bool AppState::open_world(
     if (world_spawn.has_value()) {
         oss << " | Спавн:(" << world_spawn->x << "," << world_spawn->y << "," << world_spawn->z << ")";
     }
-    oss << (session->is_read_only() ? " [Read-Only]" : " [Edit]");
+    oss << (session->is_read_only()
+                ? " [Read-Only]"
+                : (session->is_safe_copy_mode() ? " [Безопасная копия]" : " [Прямая запись]"));
     log_status(StatusSeverity::Success, oss.str());
 
-    // 4. Проверяем наличие снимков автосохранения (в стиле Blender)
+    // 3b. Сводка мира и метаданные .mmep (история изменений)
+    refresh_world_summary();
+    mmep_metadata.world_name = world_summary.level_name.empty()
+        ? mmep::io::path_to_utf8(world_dir.filename())
+        : world_summary.level_name;
+    mmep_metadata.world_path = mmep::io::path_to_utf8(world_dir);
+    mmep_metadata.dimension_id = dim_id;
+    mmep_metadata.data_version = session->world_data_version();
+    mmep_metadata.safe_copy_mode = session->is_safe_copy_mode();
+    record_world_history(
+        "Открытие мира",
+        "Измерение " + dim_id + " (" + std::to_string(world_existing_chunks.size()) + " чанков)");
+
+    // 4. Проверяем наличие снимков автосохранения (неблокирующий баннер — без принудительного модала!)
     if (!session->is_read_only()) {
         const auto versions = scan_autosave_versions_for_active();
         if (!versions.empty()) {
             pending_autosave_recovery = versions.front();
-            show_autosave_restore_modal = true;
+            show_autosave_restore_modal = false;
             log_status(
                 StatusSeverity::Warning,
                 "Найдено автосохранение от " +
                     format_unix_datetime(versions.front().info.saved_at_unix) + " (" +
                     std::to_string(versions.front().info.chunks.size()) +
-                    " чанков). Восстановите через «Файл → Восстановить» или в окне.");
+                    " чанков). Восстановите через панель над картой или «Файл → Восстановить».");
         }
     }
 
@@ -2086,13 +2144,37 @@ void AppState::rebuild_vfs() {
         return;
     }
 
-    // Нормализуем порядок приоритета внутри слоёв:
-    // верхний ресурспак в списке -> наибольший order_in_layer (перекрывает нижние)
-    const int rp_count = static_cast<int>(asset_profile.resource_packs.size());
-    for (int i = 0; i < rp_count; ++i) {
+    // Объединяем Общие ресурсы (Ванила + глобальные моды/паки) и Локальные ресурсы текущей карты
+    // Локальные ресурсы карты имеют более высокий приоритет, чем общие!
+    mmep::assets::AssetProfile combined = asset_profile;
+
+    const int global_mod_cnt = static_cast<int>(combined.mods.size());
+    for (int i = 0; i < global_mod_cnt; ++i) {
+        combined.mods[static_cast<std::size_t>(i)].layer = mmep::assets::SourceLayer::Mod;
+        combined.mods[static_cast<std::size_t>(i)].order_in_layer = i;
+    }
+    for (std::size_t i = 0; i < local_mods.size(); ++i) {
+        auto copy = local_mods[i];
+        copy.layer = mmep::assets::SourceLayer::Mod;
+        copy.order_in_layer = global_mod_cnt + static_cast<int>(i);
+        combined.mods.push_back(std::move(copy));
+    }
+
+    const int global_rp_cnt = static_cast<int>(combined.resource_packs.size());
+    const int local_rp_cnt = static_cast<int>(local_resource_packs.size());
+    for (int i = 0; i < global_rp_cnt; ++i) {
         asset_profile.resource_packs[static_cast<std::size_t>(i)].layer =
             mmep::assets::SourceLayer::ResourcePack;
-        asset_profile.resource_packs[static_cast<std::size_t>(i)].order_in_layer = rp_count - i;
+        asset_profile.resource_packs[static_cast<std::size_t>(i)].order_in_layer = global_rp_cnt - i;
+        combined.resource_packs[static_cast<std::size_t>(i)].layer =
+            mmep::assets::SourceLayer::ResourcePack;
+        combined.resource_packs[static_cast<std::size_t>(i)].order_in_layer = global_rp_cnt - i;
+    }
+    for (int i = 0; i < local_rp_cnt; ++i) {
+        auto copy = local_resource_packs[static_cast<std::size_t>(i)];
+        copy.layer = mmep::assets::SourceLayer::ResourcePack;
+        copy.order_in_layer = global_rp_cnt + (local_rp_cnt - i);
+        combined.resource_packs.push_back(std::move(copy));
     }
     for (std::size_t i = 0; i < asset_profile.mods.size(); ++i) {
         asset_profile.mods[i].layer = mmep::assets::SourceLayer::Mod;
@@ -2100,9 +2182,9 @@ void AppState::rebuild_vfs() {
     }
 
     auto fresh_vfs = std::make_shared<mmep::assets::AssetVfs>();
-    fresh_vfs->set_target_pack_format(asset_profile.target_pack_format);
+    fresh_vfs->set_target_pack_format(combined.target_pack_format);
 
-    auto res = mmep::assets::apply_profile_to_vfs(asset_profile, *fresh_vfs);
+    auto res = mmep::assets::apply_profile_to_vfs(combined, *fresh_vfs);
     if (!res) {
         log_status(
             StatusSeverity::Warning,
@@ -2333,11 +2415,9 @@ void AppState::cycle_viewport_mode() noexcept {
             set_viewport_mode(ViewportMode::Perspective3D);
             break;
         case ViewportMode::Perspective3D:
-            set_viewport_mode(ViewportMode::TopDownOrtho3D);
-            break;
-        case ViewportMode::TopDownOrtho3D:
             set_viewport_mode(ViewportMode::IsometricIndev);
             break;
+        case ViewportMode::TopDownOrtho3D:
         case ViewportMode::IsometricIndev:
             set_viewport_mode(ViewportMode::Map2D);
             break;
@@ -2420,6 +2500,11 @@ void AppState::place_single_block_at(mmep::world::BlockPos pos) {
         log_status(StatusSeverity::Warning, "Мир открыт в режиме только для чтения (Read-Only).");
         return;
     }
+    std::string layer_reason;
+    if (!edit_layers.can_edit_pos(pos, &layer_reason)) {
+        log_status(StatusSeverity::Warning, "Слой правок: " + layer_reason);
+        return;
+    }
     const mmep::world::BlockState st = build_active_block_state();
     if (auto v = mmep::world::normalize_and_validate_resource_id(st.id); !v) {
         log_status(StatusSeverity::Error, "Некорректный ID блока «" + active_block_id + "»: " + v.error().message);
@@ -2432,6 +2517,12 @@ void AppState::place_single_block_at(mmep::world::BlockPos pos) {
                 std::to_string(session->min_valid_y()) + ".." + std::to_string(session->max_valid_y()) + ").");
         return;
     }
+    mmep::world::RuntimeStateId prev_sid = mmep::world::kAirStateId;
+    if (edit_layers.active_layer() != nullptr) {
+        if (auto prev_res = session->get_block(pos)) {
+            prev_sid = prev_res.value();
+        }
+    }
     const mmep::world::RuntimeStateId sid = session->block_interner().intern(st);
     auto res = session->set_block(pos, sid);
     if (!res) {
@@ -2439,8 +2530,9 @@ void AppState::place_single_block_at(mmep::world::BlockPos pos) {
         return;
     }
     if (res.value()) {
+        edit_layers.record_active_edit(pos, prev_sid, sid);
         cursor_block = pos;
-        remesh_dirty_bounds(pos, pos);
+        remesh_dirty_bounds(pos, pos, true);
     }
 }
 
@@ -2452,14 +2544,26 @@ void AppState::break_single_block_at(mmep::world::BlockPos pos) {
         log_status(StatusSeverity::Warning, "Мир открыт в режиме только для чтения (Read-Only).");
         return;
     }
+    std::string layer_reason;
+    if (!edit_layers.can_edit_pos(pos, &layer_reason)) {
+        log_status(StatusSeverity::Warning, "Слой правок: " + layer_reason);
+        return;
+    }
+    mmep::world::RuntimeStateId prev_sid = mmep::world::kAirStateId;
+    if (edit_layers.active_layer() != nullptr) {
+        if (auto prev_res = session->get_block(pos)) {
+            prev_sid = prev_res.value();
+        }
+    }
     auto res = session->set_block(pos, mmep::world::kAirStateId);
     if (!res) {
         log_status(StatusSeverity::Error, "Ошибка удаления блока: " + res.error().message);
         return;
     }
     if (res.value()) {
+        edit_layers.record_active_edit(pos, prev_sid, mmep::world::kAirStateId);
         cursor_block = pos;
-        remesh_dirty_bounds(pos, pos);
+        remesh_dirty_bounds(pos, pos, true);
     }
 }
 
@@ -2481,7 +2585,47 @@ void AppState::apply_active_brush_at(mmep::world::BlockPos center, bool erase_mo
         return;
     }
 
-    const mmep::world::BrushMask mask = build_active_brush_mask();
+    const mmep::world::EditLayer* active_layer = edit_layers.active_layer();
+    if (active_layer != nullptr) {
+        if (active_layer->locked) {
+            log_status(StatusSeverity::Warning, "Активный слой «" + active_layer->name + "» заблокирован.");
+            return;
+        }
+        if (!active_layer->visible) {
+            log_status(StatusSeverity::Warning, "Активный слой «" + active_layer->name + "» скрыт.");
+            return;
+        }
+    }
+
+    mmep::world::BrushMask mask = build_active_brush_mask();
+    if (active_layer != nullptr && active_layer->has_clip_box) {
+        const mmep::world::BlockPos l_lo{
+            std::min(active_layer->clip_min.x, active_layer->clip_max.x),
+            std::min(active_layer->clip_min.y, active_layer->clip_max.y),
+            std::min(active_layer->clip_min.z, active_layer->clip_max.z),
+        };
+        const mmep::world::BlockPos l_hi{
+            std::max(active_layer->clip_min.x, active_layer->clip_max.x),
+            std::max(active_layer->clip_min.y, active_layer->clip_max.y),
+            std::max(active_layer->clip_min.z, active_layer->clip_max.z),
+        };
+        if (mask.clip_to_box) {
+            mask.clip_min = mmep::world::BlockPos{
+                std::max(mask.clip_min.x, l_lo.x),
+                std::max(mask.clip_min.y, l_lo.y),
+                std::max(mask.clip_min.z, l_lo.z),
+            };
+            mask.clip_max = mmep::world::BlockPos{
+                std::min(mask.clip_max.x, l_hi.x),
+                std::min(mask.clip_max.y, l_hi.y),
+                std::min(mask.clip_max.z, l_hi.z),
+            };
+        } else {
+            mask.clip_to_box = true;
+            mask.clip_min = l_lo;
+            mask.clip_max = l_hi;
+        }
+    }
     mmep::io::Result<mmep::world::BrushResult> res = mmep::world::BrushResult{};
 
     if (editor_tool == EditorTool::BrushCube || editor_tool == EditorTool::BrushSphere) {
@@ -2826,6 +2970,7 @@ std::pair<mmep::world::BlockPos, mmep::world::BlockPos> AppState::resolve_hd_scr
 }
 
 void AppState::preview_hd_screenshot_camera(const mmep::render::VoxelRenderer& renderer) {
+    hd_screenshot.show_frame_overlay = true;
     if (hd_screenshot.camera_mode == HdScreenshotCameraMode::CurrentView) {
         if (viewport_mode == ViewportMode::Map2D) {
             set_viewport_mode(ViewportMode::Perspective3D);
@@ -3472,7 +3617,7 @@ void AppState::perform_redo() {
     }
 }
 
-void AppState::save_world_changes() {
+void AppState::save_world_changes(bool confirm_direct_overwrite) {
     if (session == nullptr || is_job_running()) {
         return;
     }
@@ -3485,7 +3630,7 @@ void AppState::save_world_changes() {
         return;
     }
 
-    auto res = session->save_dirty_chunks();
+    auto res = session->save_dirty_chunks(confirm_direct_overwrite);
     if (!res) {
         log_status(StatusSeverity::Error, "Ошибка сохранения мира: " + res.error().message);
         return;
@@ -3501,11 +3646,43 @@ void AppState::save_world_changes() {
     autosave_had_dirty_chunks = false;
     last_autosaved_revision = session->edit_revision();
     last_autosave_time = std::chrono::steady_clock::now();
+    refresh_global_autosaves();
+
+    record_world_history(
+        "Сохранение в мир",
+        "Регионов: " + std::to_string(s.regions_written) + ", бэкапов: " + std::to_string(s.backups_created),
+        0,
+        s.chunks_written);
 
     std::ostringstream oss;
     oss << "Мир сохранен: регионов " << s.regions_written
         << ", чанков " << s.chunks_written
         << ", бэкапов (.mmep.bak) " << s.backups_created;
+    log_status(StatusSeverity::Success, oss.str());
+}
+
+void AppState::save_world_as_copy(const std::filesystem::path& dest_world_dir) {
+    if (session == nullptr || is_job_running()) {
+        return;
+    }
+    if (dest_world_dir.empty()) {
+        return;
+    }
+    auto res = session->save_as_world_copy(dest_world_dir);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка сохранения копии мира: " + res.error().message);
+        return;
+    }
+    const auto& s = res.value();
+    record_world_history(
+        "Сохранение копии мира",
+        mmep::io::path_to_utf8(dest_world_dir),
+        0,
+        s.chunks_written);
+    std::ostringstream oss;
+    oss << "Копия мира сохранена в \"" << mmep::io::path_to_utf8(dest_world_dir)
+        << "\" (регионов: " << s.regions_written << ", чанков: " << s.chunks_written
+        << "). Исходный мир не изменён!";
     log_status(StatusSeverity::Success, oss.str());
 }
 
@@ -3635,6 +3812,7 @@ void AppState::tick_autosave() {
     if (!autosave_enabled ||
         autosave_interval_sec <= 0 ||
         session == nullptr ||
+        is_job_running() ||
         session->is_read_only() ||
         show_autosave_restore_modal ||
         pending_autosave_recovery.has_value()) {
@@ -3701,7 +3879,7 @@ void AppState::run_manual_autosave_now(bool quiet) {
             .count());
 
     if (autosave_write_directly_to_world) {
-        save_world_changes();
+        save_world_changes(true);
         last_autosave_time = std::chrono::steady_clock::now();
         last_autosave_label = format_unix_time_hms(now_unix) + " (в мир)";
         return;
@@ -3721,6 +3899,19 @@ void AppState::run_manual_autosave_now(bool quiet) {
     if (!res) {
         log_status(StatusSeverity::Error, "Ошибка автосохранения: " + res.error().message);
         return;
+    }
+
+    // Сохраняем метаданные мира рядом со снимком для списка автосейвов на Стартовом экране
+    {
+        nlohmann::json meta = {
+            {"world_name", mmep::io::path_to_utf8(current_world_dir.filename())},
+            {"world_dir", mmep::io::path_to_utf8(current_world_dir)},
+            {"dimension_id", session->dimension().id},
+        };
+        const std::string dumped = meta.dump(2);
+        const std::span<const std::uint8_t> raw(
+            reinterpret_cast<const std::uint8_t*>(dumped.data()), dumped.size());
+        (void)mmep::io::write_file_atomic_durable(root / "world_meta.json", raw);
     }
 
     last_autosaved_revision = session->edit_revision();
@@ -3790,6 +3981,15 @@ void AppState::flush_emergency_autosave_on_exit() {
         if (doc.session->dirty_chunk_count() > 0) {
             auto res = doc.session->write_autosave_snapshot(root / "quit");
             if (res) {
+                nlohmann::json meta = {
+                    {"world_name", doc.display_name},
+                    {"world_dir", mmep::io::path_to_utf8(doc.world_dir)},
+                    {"dimension_id", doc.session->dimension().id},
+                };
+                const std::string dumped = meta.dump(2);
+                const std::span<const std::uint8_t> raw(
+                    reinterpret_cast<const std::uint8_t*>(dumped.data()), dumped.size());
+                (void)mmep::io::write_file_atomic_durable(root / "world_meta.json", raw);
                 spdlog::info(
                     "Quit-снимок при выходе ({}): {} чанков",
                     doc.display_name,
@@ -3922,13 +4122,13 @@ void AppState::apply_export_preset(ExportPreset preset) {
 
 unsigned int AppState::resolved_worker_thread_count() const noexcept {
     if (settings.worker_threads > 0) {
-        return static_cast<unsigned int>(std::clamp(settings.worker_threads, 1, 16));
+        return static_cast<unsigned int>(std::clamp(settings.worker_threads, 1, 32));
     }
     const unsigned int hw = std::thread::hardware_concurrency();
     if (hw <= 2) {
         return std::max(1U, hw);
     }
-    return std::clamp(hw - 1U, 2U, 12U);
+    return std::clamp(hw - 1U, 2U, 16U);
 }
 
 bool AppState::is_job_running() const {
@@ -3981,6 +4181,8 @@ void AppState::cancel_and_join_worker() {
     job.is_bulk_edit = false;
     job.post_edit_remesh_needed = false;
     job.post_edit_refresh_map = false;
+    job.has_completion_notice = false;
+    job.completion_message.clear();
     job.stage.clear();
     job.progress_done = 0;
     job.progress_total = 0;
@@ -4602,6 +4804,7 @@ void AppState::start_streaming_3d_chunks(
         queued_incremental_remesh_.clear();
         has_loaded_3d_bounds = false;
         streaming_scene_initialized = false;
+        request_clear_gpu_scene = false;
     }
 
     const std::size_t total_targets = sorted_targets.size();
@@ -4614,7 +4817,7 @@ void AppState::start_streaming_3d_chunks(
         force_surface_only || stream_surface_only_override || mesh_options.surface_only ||
         (reset_scene ? auto_surface : active_scene_surface_only);
     m_opts.surface_skip_nether_ceiling = is_nether;
-    if (is_nether && m_opts.surface_only) {
+    if (m_opts.surface_only) {
         m_opts.surface_margin_below = std::max(m_opts.surface_margin_below, 6);
     }
     if (reset_scene) {
@@ -4630,7 +4833,7 @@ void AppState::start_streaming_3d_chunks(
 
     const unsigned int workers = resolved_worker_thread_count();
     const std::size_t max_gpu_bytes =
-        std::clamp<std::size_t>(stream_max_gpu_mb, 256, 6144) * 1024ULL * 1024ULL;
+        std::clamp<std::size_t>(stream_max_gpu_mb, 256, 16384) * 1024ULL * 1024ULL;
     const std::uint64_t soft_rss_budget =
         (safe_rss_budget_bytes > 0) ? safe_rss_budget_bytes : compute_safe_rss_budget_bytes();
 
@@ -4861,9 +5064,9 @@ void AppState::start_streaming_3d_chunks(
                         if (snap.chunks.contains(np)) {
                             continue;
                         }
-                        auto c_res = session_ptr->get_chunk(np);
-                        if (c_res && c_res.value() != nullptr) {
-                            snap.chunks.emplace(np, c_res.value());
+                        auto c_res = session_ptr->get_chunk_shared(np);
+                        if (c_res && c_res.value()) {
+                            snap.chunks.emplace(np, std::move(c_res.value()));
                         }
                     }
                 }
@@ -6098,6 +6301,684 @@ void AppState::start_mojang_install_version(const mmep::net::MojangVersionEntry&
         }
         wake_ui_loop();
     });
+}
+
+// ============================================================================
+// Локальные ресурсы текущей карты (отделены от глобального стека модов/паков)
+// ============================================================================
+
+void AppState::add_local_mod_source(const std::filesystem::path& path) {
+    if (session == nullptr || path.empty()) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    std::error_code ec;
+    const auto norm = std::filesystem::weakly_canonical(path, ec);
+    const auto& final_p = ec ? path : norm;
+    for (const auto& existing : local_mods) {
+        if (existing.path == final_p) {
+            return;
+        }
+    }
+    const std::string fname = mmep::io::path_to_utf8(final_p.filename());
+    mmep::assets::SourceDescriptor desc{};
+    desc.id = make_unique_source_id(local_mods, "lmod", fname);
+    desc.display_name = fname;
+    desc.layer = mmep::assets::SourceLayer::Mod;
+    desc.path = final_p;
+    desc.enabled = true;
+    desc.order_in_layer = static_cast<int>(local_mods.size());
+    local_mods.push_back(std::move(desc));
+    rebuild_vfs();
+    log_status(StatusSeverity::Success, "Локальный мод карты добавлен: " + fname);
+}
+
+void AppState::add_local_mods_from_directory(const std::filesystem::path& dir_path) {
+    if (session == nullptr || dir_path.empty()) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir_path, ec) || ec) {
+        return;
+    }
+    std::size_t added = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir_path, ec)) {
+        if (ec) {
+            break;
+        }
+        if (!entry.is_regular_file(ec) || ec) {
+            continue;
+        }
+        const std::string fname = mmep::io::path_to_utf8(entry.path().filename());
+        std::string lower = fname;
+        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (!lower.ends_with(".jar") && !lower.ends_with(".zip")) {
+            continue;
+        }
+        const auto norm = std::filesystem::weakly_canonical(entry.path(), ec);
+        const auto& final_p = ec ? entry.path() : norm;
+        bool dup = false;
+        for (const auto& ex : local_mods) {
+            if (ex.path == final_p) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        mmep::assets::SourceDescriptor desc{};
+        desc.id = make_unique_source_id(local_mods, "lmod", fname);
+        desc.display_name = fname;
+        desc.layer = mmep::assets::SourceLayer::Mod;
+        desc.path = final_p;
+        desc.enabled = true;
+        desc.order_in_layer = static_cast<int>(local_mods.size());
+        local_mods.push_back(std::move(desc));
+        ++added;
+    }
+    if (added > 0) {
+        rebuild_vfs();
+        log_status(
+            StatusSeverity::Success,
+            "Локальные моды карты добавлены из папки: +" + std::to_string(added));
+    }
+}
+
+void AppState::add_local_resource_pack_source(const std::filesystem::path& path) {
+    if (session == nullptr || path.empty()) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    std::error_code ec;
+    const auto norm = std::filesystem::weakly_canonical(path, ec);
+    const auto& final_p = ec ? path : norm;
+    for (const auto& existing : local_resource_packs) {
+        if (existing.path == final_p) {
+            return;
+        }
+    }
+    const std::string fname = mmep::io::path_to_utf8(final_p.filename());
+    mmep::assets::SourceDescriptor desc{};
+    desc.id = make_unique_source_id(local_resource_packs, "lrp", fname);
+    desc.display_name = fname;
+    desc.layer = mmep::assets::SourceLayer::ResourcePack;
+    desc.path = final_p;
+    desc.enabled = true;
+    local_resource_packs.insert(local_resource_packs.begin(), std::move(desc));
+    rebuild_vfs();
+    log_status(StatusSeverity::Success, "Локальный ресурспак карты добавлен: " + fname);
+}
+
+void AppState::set_local_mod_enabled(std::size_t idx, bool enabled) {
+    if (idx >= local_mods.size() || local_mods[idx].enabled == enabled) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    local_mods[idx].enabled = enabled;
+    rebuild_vfs();
+}
+
+void AppState::remove_local_mod(std::size_t idx) {
+    if (idx >= local_mods.size()) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    local_mods.erase(local_mods.begin() + static_cast<std::ptrdiff_t>(idx));
+    if (selected_local_mod_idx >= static_cast<int>(local_mods.size())) {
+        selected_local_mod_idx = static_cast<int>(local_mods.size()) - 1;
+    }
+    rebuild_vfs();
+}
+
+void AppState::clear_local_mods() {
+    if (local_mods.empty()) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    local_mods.clear();
+    selected_local_mod_idx = -1;
+    rebuild_vfs();
+}
+
+void AppState::set_local_resource_pack_enabled(std::size_t idx, bool enabled) {
+    if (idx >= local_resource_packs.size() || local_resource_packs[idx].enabled == enabled) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    local_resource_packs[idx].enabled = enabled;
+    rebuild_vfs();
+}
+
+void AppState::remove_local_resource_pack(std::size_t idx) {
+    if (idx >= local_resource_packs.size()) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    local_resource_packs.erase(local_resource_packs.begin() + static_cast<std::ptrdiff_t>(idx));
+    rebuild_vfs();
+}
+
+// ============================================================================
+// Слои правок пользователя (как в Photoshop)
+// ============================================================================
+
+void AppState::create_edit_layer(std::string name) {
+    if (session == nullptr) {
+        return;
+    }
+    const std::uint64_t id = edit_layers.create_layer(std::move(name));
+    if (const auto* layer = edit_layers.find_layer(id)) {
+        record_world_history("Новый слой правок", layer->name);
+        log_status(StatusSeverity::Info, "Создан слой правок: " + layer->name);
+    }
+}
+
+void AppState::toggle_edit_layer_visible(std::uint64_t layer_id) {
+    if (session == nullptr || is_job_running()) {
+        return;
+    }
+    const auto* layer = edit_layers.find_layer(layer_id);
+    if (layer == nullptr) {
+        return;
+    }
+    const bool next_vis = !layer->visible;
+    auto res = edit_layers.set_layer_visible(*session, layer_id, next_vis);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка переключения слоя: " + res.error().message);
+        return;
+    }
+    if (!res.value().empty()) {
+        remesh_chunks_incremental(res.value(), true);
+        map_2d_dirty_needs_refresh = true;
+    }
+}
+
+void AppState::flatten_edit_layer(std::uint64_t layer_id) {
+    const auto* layer = edit_layers.find_layer(layer_id);
+    const std::string lname = layer ? layer->name : std::string{};
+    if (edit_layers.flatten_layer(layer_id)) {
+        record_world_history("Сведение слоя в мир", lname);
+        log_status(StatusSeverity::Success, "Слой «" + lname + "» сведён в базовый мир.");
+    }
+}
+
+void AppState::delete_edit_layer(std::uint64_t layer_id) {
+    if (session == nullptr || is_job_running()) {
+        return;
+    }
+    const auto* layer = edit_layers.find_layer(layer_id);
+    const std::string lname = layer ? layer->name : std::string{};
+    auto res = edit_layers.delete_layer(*session, layer_id);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка удаления слоя: " + res.error().message);
+        return;
+    }
+    if (!res.value().empty()) {
+        remesh_chunks_incremental(res.value(), true);
+        map_2d_dirty_needs_refresh = true;
+    }
+    record_world_history("Удаление слоя правок", lname);
+    log_status(StatusSeverity::Info, "Слой «" + lname + "» удалён (его правки отменены).");
+}
+
+// ============================================================================
+// Сводка карты, метаданные .mmep и история изменений
+// ============================================================================
+
+void AppState::refresh_world_summary() {
+    if (current_world_dir.empty()) {
+        world_summary = mmep::world::WorldSummary{};
+        return;
+    }
+    const std::string active_dim = (session != nullptr) ? session->dimension().id : "minecraft:overworld";
+    world_summary = mmep::world::inspect_world_summary(
+        current_world_dir, active_dim, world_existing_chunks.size());
+}
+
+void AppState::record_world_history(
+    std::string action,
+    std::string detail,
+    std::size_t blocks_changed,
+    std::size_t chunks_touched) {
+    const std::int64_t now_unix = static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    mmep::world::WorldHistoryEntry entry{};
+    entry.timestamp_unix = now_unix;
+    entry.action = std::move(action);
+    entry.detail = std::move(detail);
+    if (const auto* layer = edit_layers.active_layer()) {
+        entry.layer_name = layer->name;
+    }
+    entry.blocks_changed = blocks_changed;
+    entry.chunks_touched = chunks_touched;
+    if (mmep_metadata.created_unix == 0) {
+        mmep_metadata.created_unix = now_unix;
+    }
+    mmep_metadata.updated_unix = now_unix;
+    ++mmep_metadata.total_edits;
+    mmep_metadata.history.push_back(std::move(entry));
+    if (mmep_metadata.history.size() > 200) {
+        mmep_metadata.history.erase(mmep_metadata.history.begin());
+    }
+}
+
+void AppState::save_mmep_project(const std::filesystem::path& mmep_path) {
+    if (session == nullptr || mmep_path.empty()) {
+        return;
+    }
+    mmep_metadata.world_path = mmep::io::path_to_utf8(current_world_dir);
+    mmep_metadata.dimension_id = session->dimension().id;
+    mmep_metadata.data_version = session->world_data_version();
+    mmep_metadata.safe_copy_mode = session->is_safe_copy_mode();
+    mmep_metadata.local_mods.clear();
+    for (const auto& m : local_mods) {
+        mmep_metadata.local_mods.push_back({mmep::io::path_to_utf8(m.path), m.enabled});
+    }
+    mmep_metadata.local_resource_packs.clear();
+    for (const auto& rp : local_resource_packs) {
+        mmep_metadata.local_resource_packs.push_back({mmep::io::path_to_utf8(rp.path), rp.enabled});
+    }
+    record_world_history("Сохранение проекта .mmep", mmep::io::path_to_utf8(mmep_path.filename()));
+
+    auto res = mmep::world::save_mmep_project_file(mmep_path, mmep_metadata);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка записи .mmep: " + res.error().message);
+        return;
+    }
+    log_status(StatusSeverity::Success, "Метаданные проекта сохранены: " + mmep::io::path_to_utf8(mmep_path));
+}
+
+void AppState::load_mmep_project(const std::filesystem::path& mmep_path) {
+    auto res = mmep::world::load_mmep_project_file(mmep_path);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка чтения .mmep: " + res.error().message);
+        return;
+    }
+    const auto loaded = std::move(res.value());
+    if (!loaded.world_path.empty()) {
+        const auto wpath = mmep::io::path_from_utf8(loaded.world_path);
+        std::error_code ec;
+        if (std::filesystem::is_directory(wpath, ec) && !ec) {
+            if (!open_world(wpath, loaded.dimension_id)) {
+                return;
+            }
+        }
+    }
+    mmep_metadata = loaded;
+    local_mods.clear();
+    local_resource_packs.clear();
+    std::error_code ec;
+    for (const auto& m : loaded.local_mods) {
+        const auto p = mmep::io::path_from_utf8(m.path);
+        if (!p.empty() && std::filesystem::exists(p, ec) && !ec) {
+            mmep::assets::SourceDescriptor d{};
+            const std::string fname = mmep::io::path_to_utf8(p.filename());
+            d.id = make_unique_source_id(local_mods, "lmod", fname);
+            d.display_name = fname;
+            d.layer = mmep::assets::SourceLayer::Mod;
+            d.path = p;
+            d.enabled = m.enabled;
+            local_mods.push_back(std::move(d));
+        }
+    }
+    for (const auto& rp : loaded.local_resource_packs) {
+        const auto p = mmep::io::path_from_utf8(rp.path);
+        if (!p.empty() && std::filesystem::exists(p, ec) && !ec) {
+            mmep::assets::SourceDescriptor d{};
+            const std::string fname = mmep::io::path_to_utf8(p.filename());
+            d.id = make_unique_source_id(local_resource_packs, "lrp", fname);
+            d.display_name = fname;
+            d.layer = mmep::assets::SourceLayer::ResourcePack;
+            d.path = p;
+            d.enabled = rp.enabled;
+            local_resource_packs.push_back(std::move(d));
+        }
+    }
+    if (!local_mods.empty() || !local_resource_packs.empty()) {
+        rebuild_vfs();
+    }
+    log_status(
+        StatusSeverity::Success,
+        "Проект .mmep загружен (записей истории: " + std::to_string(mmep_metadata.history.size()) + ")");
+}
+
+// ============================================================================
+// Глобальный неблокирующий список автосохранений для всех карт
+// ============================================================================
+
+void AppState::refresh_global_autosaves() {
+    global_autosaves.clear();
+    const std::filesystem::path base =
+        !settings.autosave_custom_dir.empty()
+            ? mmep::io::path_from_utf8(settings.autosave_custom_dir)
+            : resolve_autosave_root_dir();
+
+    std::error_code ec;
+    if (!std::filesystem::is_directory(base, ec) || ec) {
+        return;
+    }
+
+    std::unordered_map<std::string, std::pair<std::string, std::filesystem::path>> key_lookup;
+    auto register_known_world = [&](const std::string& name, const std::filesystem::path& wdir) {
+        for (const char* dim : {"minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"}) {
+            key_lookup[make_autosave_dir_key(wdir, dim)] = {name, wdir};
+        }
+    };
+    for (const auto& rw : settings.recent_worlds) {
+        register_known_world(rw.name, mmep::io::path_from_utf8(rw.path));
+    }
+    for (const auto& inst : local_instances) {
+        for (const auto& w : inst.worlds) {
+            register_known_world(w.name, w.path);
+        }
+    }
+
+    for (const auto& entry : std::filesystem::directory_iterator(base, ec)) {
+        if (ec) {
+            break;
+        }
+        if (!entry.is_directory(ec) || ec) {
+            continue;
+        }
+        const std::filesystem::path world_root = entry.path();
+        const std::string dir_key = mmep::io::path_to_utf8(world_root.filename());
+
+        std::vector<AutosaveVersionEntry> versions;
+        auto try_inspect = [&](const std::filesystem::path& p, std::string kind) {
+            auto r = mmep::world::inspect_autosave_snapshot(p);
+            if (r && r.value().has_value() && !r.value()->chunks.empty()) {
+                versions.push_back(AutosaveVersionEntry{p, std::move(kind), *r.value()});
+            }
+        };
+        try_inspect(world_root, "Автосохранение");
+        for (const auto& sub : std::filesystem::directory_iterator(world_root, ec)) {
+            if (ec) {
+                break;
+            }
+            if (!sub.is_directory(ec) || ec) {
+                continue;
+            }
+            const std::string sname = mmep::io::path_to_utf8(sub.path().filename());
+            if (sname == "quit") {
+                try_inspect(sub.path(), "Последний сеанс");
+            } else if (sname.starts_with("autosave_")) {
+                try_inspect(sub.path(), "Автосохранение");
+            }
+        }
+        if (versions.empty()) {
+            continue;
+        }
+        std::sort(versions.begin(), versions.end(), [](const auto& a, const auto& b) {
+            return a.info.saved_at_unix > b.info.saved_at_unix;
+        });
+
+        GlobalAutosaveEntry item{};
+        item.root_dir = world_root;
+        item.latest_snapshot_dir = versions.front().dir;
+        item.kind_label = versions.front().kind_label;
+        item.chunk_count = versions.front().info.chunks.size();
+        item.version_count = versions.size();
+        item.saved_at_unix = versions.front().info.saved_at_unix;
+        item.dimension_id = versions.front().info.dimension_id.empty()
+            ? "minecraft:overworld"
+            : versions.front().info.dimension_id;
+
+        const auto meta_path = world_root / "world_meta.json";
+        if (std::filesystem::is_regular_file(meta_path, ec) && !ec) {
+            try {
+                std::ifstream in(meta_path, std::ios::binary);
+                auto j = nlohmann::json::parse(in, nullptr, false);
+                if (j.is_object()) {
+                    item.world_name = j.value("world_name", std::string{});
+                    item.world_dir = mmep::io::path_from_utf8(j.value("world_dir", std::string{}));
+                    if (j.contains("dimension_id") && j["dimension_id"].is_string()) {
+                        item.dimension_id = j["dimension_id"].get<std::string>();
+                    }
+                }
+            } catch (...) {
+            }
+        }
+        if (item.world_dir.empty()) {
+            if (auto it = key_lookup.find(dir_key); it != key_lookup.end()) {
+                item.world_name = it->second.first;
+                item.world_dir = it->second.second;
+            } else {
+                const auto us = dir_key.rfind('_');
+                item.world_name = (us != std::string::npos && us > 0) ? dir_key.substr(0, us) : dir_key;
+            }
+        }
+        if (item.world_name.empty() && !item.world_dir.empty()) {
+            item.world_name = mmep::io::path_to_utf8(item.world_dir.filename());
+        }
+        global_autosaves.push_back(std::move(item));
+    }
+
+    std::sort(global_autosaves.begin(), global_autosaves.end(), [](const auto& a, const auto& b) {
+        return a.saved_at_unix > b.saved_at_unix;
+    });
+}
+
+void AppState::open_and_restore_global_autosave(std::size_t index) {
+    if (index >= global_autosaves.size()) {
+        return;
+    }
+    const GlobalAutosaveEntry item = global_autosaves[index];
+    if (item.world_dir.empty()) {
+        log_status(
+            StatusSeverity::Warning,
+            "Путь к миру для этого старого автосохранения неизвестен. Сначала откройте мир вручную.");
+        return;
+    }
+    if (!open_world(item.world_dir, item.dimension_id)) {
+        return;
+    }
+    restore_autosave_from_dir(item.latest_snapshot_dir);
+}
+
+void AppState::discard_global_autosave(std::size_t index) {
+    if (index >= global_autosaves.size()) {
+        return;
+    }
+    const auto root = global_autosaves[index].root_dir;
+    mmep::world::clear_autosave_snapshot(root);
+    refresh_global_autosaves();
+    log_status(StatusSeverity::Info, "Автосохранение удалено.");
+}
+
+// ============================================================================
+// Встроенная командная строка во вьюпорте (/help, /tp, /gm, /load)
+// ============================================================================
+
+void AppState::execute_console_command(std::string_view raw_cmd) {
+    std::string line(raw_cmd);
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+        line.erase(line.begin());
+    }
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) {
+        line.pop_back();
+    }
+    if (line.empty()) {
+        return;
+    }
+
+    auto push_out = [&](std::string msg) {
+        command_bar_output.push_back(std::move(msg));
+        while (command_bar_output.size() > 8) {
+            command_bar_output.pop_front();
+        }
+    };
+
+    if (line.front() == '/') {
+        line.erase(line.begin());
+    }
+    std::istringstream iss(line);
+    std::string cmd;
+    iss >> cmd;
+    std::transform(cmd.begin(), cmd.end(), cmd.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+
+    if (cmd == "help" || cmd == "?") {
+        push_out("Команды MMEP:");
+        push_out("  /tp <x> <y> <z>     — телепорт камеры на точные координаты");
+        push_out("  /tp <x> <z>         — телепорт на поверхность в точке (X, Z)");
+        push_out("  /tp spawn           — телепорт на точку спавна мира");
+        push_out("  /gm <fly|walk|1|0>  — переключить полёт (Creative/Spectator) или ходьбу");
+        push_out("  /load               — загрузить 3D-область вокруг текущей камеры");
+        return;
+    }
+
+    if (cmd == "tp" || cmd == "teleport") {
+        std::string arg1;
+        if (!(iss >> arg1)) {
+            push_out("Использование: /tp <x> <y> <z> | /tp <x> <z> | /tp spawn");
+            return;
+        }
+        std::string low1 = arg1;
+        std::transform(low1.begin(), low1.end(), low1.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (low1 == "spawn") {
+            if (!world_spawn.has_value()) {
+                push_out("Точка спавна не найдена в level.dat.");
+                return;
+            }
+            const glm::dvec3 p(
+                static_cast<double>(world_spawn->x) + 0.5,
+                static_cast<double>(world_spawn->y) + 2.0,
+                static_cast<double>(world_spawn->z) + 0.5);
+            camera.set_position(p);
+            map_2d_view.center_x = p.x;
+            map_2d_view.center_z = p.z;
+            cursor_block = *world_spawn;
+            camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+            push_out("Телепорт на спавн: (" + std::to_string(world_spawn->x) + ", " +
+                     std::to_string(world_spawn->y) + ", " + std::to_string(world_spawn->z) + ")");
+            log_status(StatusSeverity::Info, "Телепорт на спавн выполнен.");
+            return;
+        }
+
+        try {
+            const double a = std::stod(arg1);
+            double b = 0.0;
+            double c = 0.0;
+            if (!(iss >> b)) {
+                push_out("Недостаточно координат. Пример: /tp 120 72 -45 или /tp 120 -45");
+                return;
+            }
+            double tx = a;
+            double ty = 72.0;
+            double tz = b;
+            if (iss >> c) {
+                ty = b;
+                tz = c;
+            } else {
+                const auto sy = probe_surface_y_at(
+                    static_cast<std::int32_t>(std::floor(tx)),
+                    static_cast<std::int32_t>(std::floor(tz)));
+                ty = sy.has_value() ? static_cast<double>(*sy + 3) : static_cast<double>(world_bounds_max_y);
+            }
+            camera.set_position(glm::dvec3(tx, ty, tz));
+            map_2d_view.center_x = tx;
+            map_2d_view.center_z = tz;
+            cursor_block = mmep::world::BlockPos{
+                static_cast<std::int32_t>(std::floor(tx)),
+                static_cast<std::int32_t>(std::floor(ty)),
+                static_cast<std::int32_t>(std::floor(tz)),
+            };
+            camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+            push_out("Телепорт: (" + std::to_string(static_cast<int>(std::round(tx))) + ", " +
+                     std::to_string(static_cast<int>(std::round(ty))) + ", " +
+                     std::to_string(static_cast<int>(std::round(tz))) + ")");
+            if (viewport_mode != ViewportMode::Map2D && session != nullptr && stream_auto_follow_camera) {
+                start_viewport_mesh_around_camera(false);
+            }
+        } catch (...) {
+            push_out("Некорректные числа в /tp. Пример: /tp 0 80 0");
+        }
+        return;
+    }
+
+    if (cmd == "gm" || cmd == "gamemode") {
+        std::string mode_arg;
+        if (!(iss >> mode_arg)) {
+            camera_walk_physics = !camera_walk_physics;
+            push_out(std::string("Режим камеры: ") + (camera_walk_physics ? "Ходьба (физика)" : "Свободный полёт"));
+            return;
+        }
+        std::transform(mode_arg.begin(), mode_arg.end(), mode_arg.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (mode_arg == "0" || mode_arg == "s" || mode_arg == "survival" || mode_arg == "walk") {
+            camera_walk_physics = true;
+            camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+            if (viewport_mode != ViewportMode::Perspective3D) {
+                set_viewport_mode(ViewportMode::Perspective3D);
+            }
+            push_out("Режим: Ходьба с физикой (Survival).");
+        } else if (mode_arg == "1" || mode_arg == "c" || mode_arg == "creative" ||
+                   mode_arg == "3" || mode_arg == "sp" || mode_arg == "spectator" || mode_arg == "fly") {
+            camera_walk_physics = false;
+            camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+            push_out("Режим: Свободный полёт (Creative / Spectator).");
+        } else {
+            push_out("Неизвестный режим. Используйте: /gm fly | /gm walk | /gm 1 | /gm 0 | /gm 3");
+        }
+        return;
+    }
+
+    if (cmd == "load" || cmd == "stream") {
+        if (session == nullptr) {
+            push_out("Сначала откройте мир.");
+            return;
+        }
+        if (viewport_mode == ViewportMode::Map2D) {
+            set_viewport_mode(ViewportMode::Perspective3D);
+        }
+        start_viewport_mesh_around_camera(false);
+        push_out("Запущена 3D-прогрузка вокруг камеры.");
+        return;
+    }
+
+    push_out("Неизвестная команда: /" + cmd + ". Введите /help для списка команд.");
 }
 
 } // namespace mmep::desktop

@@ -1,23 +1,33 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 MMEP Contributors
 
+#include "mmep/assets/asset_vfs.hpp"
+#include "mmep/assets/biome_colors.hpp"
+#include "mmep/assets/block_model.hpp"
+#include "mmep/assets/texture_registry.hpp"
+#include "mmep/export/schem_exporter.hpp"
 #include "mmep/export/schem_importer.hpp"
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/hash.hpp"
+#include "mmep/mesher/world_mesher.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/block_state.hpp"
 #include "mmep/world/brush_ops.hpp"
 #include "mmep/world/clipboard.hpp"
+#include "mmep/world/edit_layers.hpp"
 #include "mmep/world/region_file.hpp"
+#include "mmep/world/world_metadata.hpp"
 #include "mmep/world/world_session.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -340,4 +350,250 @@ TEST_CASE("Adversarial & fuzz inputs never crash NBT, RegionFile, or Sponge .sch
         REQUIRE_FALSE(mmep::world::read_region_chunk(mca0, mmep::world::RegionPos{0, 0}, 0, 0).ok());
         REQUIRE_FALSE(mmep::world::read_region_chunk(mca0, mmep::world::RegionPos{0, 0}, 1, 0).ok());
     }
+}
+
+TEST_CASE("Safe copy mode protects source world and save_as_world_copy writes isolated modified copy", "[world][hardening][safe_copy]") {
+    using namespace mmep::world;
+    TempHardeningDir tmp("safe_copy");
+    const auto src_world = tmp.dir / "orig_world";
+    const auto dst_world = tmp.dir / "saved_copy";
+    std::filesystem::create_directories(src_world / "region");
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed;
+    seed[{0, 0}] = make_simple_chunk(0, 0, 3955);
+    const auto src_mca = src_world / "region" / "r.0.0.mca";
+    REQUIRE(write_region_chunks_atomic(src_mca, RegionPos{0, 0}, seed).ok());
+
+    const auto before_bytes = mmep::io::read_file_bytes(src_mca);
+    REQUIRE(before_bytes.ok());
+
+    WorldSessionOptions opts;
+    opts.safe_copy_mode = true;
+    auto ws_res = WorldSession::open(src_world, "minecraft:overworld", opts);
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+    REQUIRE(ws.is_safe_copy_mode());
+    REQUIRE_FALSE(std::filesystem::exists(src_world / "session.lock"));
+
+    const auto diamond = ws.block_interner().intern_simple("minecraft:diamond_block");
+    REQUIRE(ws.set_block(BlockPos{2, 64, 2}, diamond).ok());
+    REQUIRE(ws.dirty_chunk_count() == 1);
+
+    // Direct overwrite must be blocked in safe copy mode unless explicitly allowed
+    REQUIRE_FALSE(ws.save_dirty_chunks(false).ok());
+    REQUIRE(ws.dirty_chunk_count() == 1);
+
+    // Reject saving copy onto source directory or nested inside source directory
+    REQUIRE_FALSE(ws.save_as_world_copy(src_world).ok());
+    REQUIRE_FALSE(ws.save_as_world_copy(src_world / "nested_copy").ok());
+
+    // Save into isolated world copy must succeed, leave source world byte-for-byte identical,
+    // and preserve dirty flags in the source-bound session so edits aren't lost on LRU eviction!
+    auto copy_res = ws.save_as_world_copy(dst_world);
+    REQUIRE(copy_res.ok());
+    REQUIRE(copy_res.value().chunks_written == 1);
+    REQUIRE(ws.dirty_chunk_count() == 1);
+
+    const auto after_bytes = mmep::io::read_file_bytes(src_mca);
+    REQUIRE(after_bytes.ok());
+    REQUIRE(after_bytes.value() == before_bytes.value());
+    REQUIRE_FALSE(std::filesystem::exists(src_world / "session.lock"));
+
+    // Verify copy actually contains the diamond edit
+    WorldSessionOptions ro;
+    ro.read_only = true;
+    auto check_copy = WorldSession::open(dst_world, "minecraft:overworld", ro);
+    REQUIRE(check_copy.ok());
+    const auto b_copy = check_copy.value()->get_block(BlockPos{2, 64, 2});
+    REQUIRE(b_copy.ok());
+    REQUIRE(check_copy.value()->block_interner().get(b_copy.value()).id == "minecraft:diamond_block");
+}
+
+TEST_CASE("Tight LRU cache eviction stays safe under meshing, schem export, parallel edits, undo/redo, and atomic stats", "[world][hardening][lru]") {
+    using namespace mmep::world;
+    TempHardeningDir tmp("lru_stress");
+    std::filesystem::create_directories(tmp.dir / "region");
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed;
+    for (int cx = 0; cx < 4; ++cx) {
+        for (int cz = 0; cz < 3; ++cz) {
+            seed[{cx, cz}] = make_simple_chunk(cx, cz, 4189);
+        }
+    }
+    REQUIRE(write_region_chunks_atomic(tmp.dir / "region" / "r.0.0.mca", RegionPos{0, 0}, seed).ok());
+
+    WorldSessionOptions opts;
+    opts.safe_copy_mode = true;
+    opts.max_cache_bytes = 64ULL * 1024ULL; // Extremely tight budget forcing continuous LRU eviction
+    auto ws_res = WorldSession::open(tmp.dir, "minecraft:overworld", opts);
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+
+    // Concurrent lock-free stat reader while mutating & evicting chunks
+    std::atomic<bool> stop_reader{false};
+    std::atomic<std::size_t> stat_reads{0};
+    std::thread reader([&]() {
+        while (!stop_reader.load(std::memory_order_relaxed)) {
+            (void)ws.dirty_chunk_count();
+            (void)ws.cached_memory_bytes();
+            (void)ws.loaded_chunk_count();
+            stat_reads.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    // 1. Mesh across all 12 chunks under tight LRU
+    mmep::assets::AssetVfs vfs;
+    mmep::assets::ModelResolver models(vfs);
+    mmep::assets::TextureRegistry textures(vfs);
+    mmep::assets::BiomeColorRegistry biomes(vfs);
+    auto mesh_res = mmep::mesher::mesh_world_box(
+        ws, models, textures, biomes, BlockPos{0, 64, 0}, BlockPos{63, 64, 47});
+    REQUIRE(mesh_res.ok());
+    REQUIRE(mesh_res.value().stats.non_air_blocks == 64 * 48);
+
+    // 2. Export Sponge .schem v2 across all 12 chunks under tight LRU
+    const auto schem_out = tmp.dir / "lru.schem";
+    auto schem_res = mmep::exporter::export_world_box_to_schem_v2(
+        ws, BlockPos{0, 64, 0}, BlockPos{63, 64, 47}, schem_out);
+    REQUIRE(schem_res.ok());
+    REQUIRE(schem_res.value().width == 64);
+    REQUIRE(schem_res.value().length == 48);
+
+    // 3. Parallel fill with record_undo=true, then undo + redo across evicted chunks
+    const auto gold = ws.block_interner().intern_simple("minecraft:gold_block");
+    BulkEditOptions bopt1;
+    bopt1.thread_count = 4;
+    bopt1.record_undo = true;
+    auto fill_res = ws.fill_box_parallel(BlockPos{0, 64, 0}, BlockPos{63, 64, 47}, gold, bopt1);
+    REQUIRE(fill_res.ok());
+    REQUIRE(fill_res.value().blocks_changed == 64 * 48);
+    REQUIRE(ws.dirty_chunk_count() == 12);
+
+    REQUIRE(ws.undo().ok());
+    REQUIRE(ws.get_block(BlockPos{0, 64, 0}).value() != gold);
+    REQUIRE(ws.get_block(BlockPos{63, 64, 47}).value() != gold);
+
+    REQUIRE(ws.redo().ok());
+    REQUIRE(ws.get_block(BlockPos{0, 64, 0}).value() == gold);
+    REQUIRE(ws.get_block(BlockPos{63, 64, 47}).value() == gold);
+
+    // 4. Parallel fill with record_undo=false must also preserve dirty chunks without silent eviction loss
+    const auto iron = ws.block_interner().intern_simple("minecraft:iron_block");
+    BulkEditOptions bopt2;
+    bopt2.thread_count = 4;
+    bopt2.record_undo = false;
+    auto fill2 = ws.fill_box_parallel(BlockPos{0, 64, 0}, BlockPos{63, 64, 47}, iron, bopt2);
+    REQUIRE(fill2.ok());
+    REQUIRE(ws.dirty_chunk_count() == 12);
+    REQUIRE(ws.get_block(BlockPos{62, 64, 46}).value() == iron);
+
+    stop_reader.store(true, std::memory_order_relaxed);
+    reader.join();
+    REQUIRE(stat_reads.load() > 0);
+}
+
+TEST_CASE("WorldSummary inspection and .mmep metadata JSON round-trip", "[world][metadata]") {
+    using namespace mmep::world;
+    TempHardeningDir tmp("metadata");
+    std::filesystem::create_directories(tmp.dir / "region");
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed;
+    seed[{0, 0}] = make_simple_chunk(0, 0, 5023);
+    REQUIRE(write_region_chunks_atomic(tmp.dir / "region" / "r.0.0.mca", RegionPos{0, 0}, seed).ok());
+
+    REQUIRE(data_version_to_mc_label(3465).find("1.20") != std::string::npos);
+    REQUIRE(data_version_to_mc_label(5023).find("26") != std::string::npos);
+
+    const auto summary = inspect_world_summary(tmp.dir, "minecraft:overworld", 1);
+    REQUIRE(summary.region_file_count == 1);
+    REQUIRE(summary.chunk_count == 1);
+    REQUIRE(summary.disk_size_bytes > 0);
+
+    MmepProjectMetadata meta;
+    meta.world_name = "TestWorld";
+    meta.dimension_id = "minecraft:overworld";
+    meta.data_version = 5023;
+    meta.safe_copy_mode = true;
+    meta.total_edits = 3;
+    meta.local_mods.push_back({"mod_a.jar", true});
+    meta.local_resource_packs.push_back({"pack_b.zip", false});
+    meta.history.push_back({1700000000, "fill", "Filled area with stone", "Base", 128, 2});
+
+    const auto mmep_file = tmp.dir / "project.mmep";
+    REQUIRE(save_mmep_project_file(mmep_file, meta).ok());
+    auto loaded = load_mmep_project_file(mmep_file);
+    REQUIRE(loaded.ok());
+    REQUIRE(loaded.value().world_name == "TestWorld");
+    REQUIRE(loaded.value().data_version == 5023);
+    REQUIRE(loaded.value().total_edits == 3);
+    REQUIRE(loaded.value().local_mods.size() == 1);
+    REQUIRE(loaded.value().local_mods[0].path == "mod_a.jar");
+    REQUIRE(loaded.value().local_resource_packs.size() == 1);
+    REQUIRE_FALSE(loaded.value().local_resource_packs[0].enabled);
+    REQUIRE(loaded.value().history.size() == 1);
+    REQUIRE(loaded.value().history[0].action == "fill");
+    REQUIRE(loaded.value().history[0].blocks_changed == 128);
+}
+
+TEST_CASE("EditLayerStack supports non-destructive hide/show, clip box, flatten, and delete rollback", "[world][layers]") {
+    using namespace mmep::world;
+    TempHardeningDir tmp("layers");
+    std::filesystem::create_directories(tmp.dir / "region");
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed;
+    seed[{0, 0}] = make_simple_chunk(0, 0, 4189);
+    REQUIRE(write_region_chunks_atomic(tmp.dir / "region" / "r.0.0.mca", RegionPos{0, 0}, seed).ok());
+
+    WorldSessionOptions opts;
+    opts.safe_copy_mode = true;
+    auto ws_res = WorldSession::open(tmp.dir, "minecraft:overworld", opts);
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+
+    const auto stone = ws.get_block(BlockPos{4, 64, 4}).value();
+    const auto gold = ws.block_interner().intern_simple("minecraft:gold_block");
+    const auto emerald = ws.block_interner().intern_simple("minecraft:emerald_block");
+
+    EditLayerStack stack;
+    const auto layer1 = stack.create_layer("Decor");
+    REQUIRE(stack.active_layer_id() == layer1);
+
+    // Set clip box [0..5, 60..70, 0..5] and verify enforcement
+    auto* l1 = stack.find_layer(layer1);
+    REQUIRE(l1 != nullptr);
+    l1->has_clip_box = true;
+    l1->clip_min = {0, 60, 0};
+    l1->clip_max = {5, 70, 5};
+    REQUIRE(stack.can_edit_pos(BlockPos{4, 64, 4}));
+    REQUIRE_FALSE(stack.can_edit_pos(BlockPos{10, 64, 10}));
+
+    // Record edit on layer1
+    REQUIRE(ws.set_block(BlockPos{4, 64, 4}, gold).ok());
+    stack.record_active_edit(BlockPos{4, 64, 4}, stone, gold);
+    REQUIRE(ws.get_block(BlockPos{4, 64, 4}).value() == gold);
+
+    // Hide layer1 -> block reverts to base stone
+    auto hide_res = stack.set_layer_visible(ws, layer1, false);
+    REQUIRE(hide_res.ok());
+    REQUIRE(ws.get_block(BlockPos{4, 64, 4}).value() == stone);
+
+    // Show layer1 -> gold returns
+    auto show_res = stack.set_layer_visible(ws, layer1, true);
+    REQUIRE(show_res.ok());
+    REQUIRE(ws.get_block(BlockPos{4, 64, 4}).value() == gold);
+
+    // Create layer2, edit block, then delete layer2 -> rolls back to layer1 (gold)
+    const auto layer2 = stack.create_layer("TempOverlay");
+    REQUIRE(ws.set_block(BlockPos{4, 64, 4}, emerald).ok());
+    stack.record_active_edit(BlockPos{4, 64, 4}, gold, emerald);
+    REQUIRE(ws.get_block(BlockPos{4, 64, 4}).value() == emerald);
+
+    auto del_res = stack.delete_layer(ws, layer2);
+    REQUIRE(del_res.ok());
+    REQUIRE(ws.get_block(BlockPos{4, 64, 4}).value() == gold);
+
+    // Flatten layer1 -> commits edits to base and removes layer1
+    REQUIRE(stack.flatten_layer(layer1));
+    REQUIRE(stack.layers().empty());
+    REQUIRE(ws.get_block(BlockPos{4, 64, 4}).value() == gold);
 }

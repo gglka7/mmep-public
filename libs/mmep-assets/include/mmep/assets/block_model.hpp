@@ -15,6 +15,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mmep::assets {
@@ -37,6 +38,7 @@ struct ModelFace {
     std::optional<Direction> cullface;
     int rotation = 0;                                     // 0, 90, 180, 270
     int tintindex = -1;                                   // >= 0 means biome-tinted face
+    bool force_translucent = false;                       // Minecraft 26.x object texture flag
 };
 
 struct ElementRotation {
@@ -65,10 +67,11 @@ struct ObjTriangle {
 struct BlockModel {
     std::string id;
     bool ambient_occlusion = true;
-    std::unordered_map<std::string, std::string> textures; // key -> resolved resource location
+    std::unordered_map<std::string, std::string> textures;        // key -> resolved resource location
+    std::unordered_set<std::string> force_translucent_textures;   // keys marked force_translucent=true (MC 26.x)
     std::vector<ModelElement> elements;
     std::vector<ObjTriangle> obj_triangles;
-    bool is_full_opaque_cube = false;                      // Derived strictly from geometry
+    bool is_full_opaque_cube = false;                             // Derived strictly from geometry
 };
 
 struct ModelVariantRef {

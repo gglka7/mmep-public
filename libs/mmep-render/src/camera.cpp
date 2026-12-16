@@ -99,7 +99,7 @@ glm::dvec3 Camera::position() const noexcept {
 }
 
 void Camera::set_fov_y_deg(float deg) noexcept {
-    fov_y_deg_ = std::clamp(deg, 30.0f, 110.0f);
+    fov_y_deg_ = std::clamp(deg, 30.0f, 150.0f);
 }
 
 void Camera::set_ortho_height(double blocks_tall) noexcept {
