@@ -597,3 +597,283 @@ TEST_CASE("EditLayerStack supports non-destructive hide/show, clip box, flatten,
     REQUIRE(stack.layers().empty());
     REQUIRE(ws.get_block(BlockPos{4, 64, 4}).value() == gold);
 }
+
+TEST_CASE("Golden chunk NBT round-trip, lighting/neighbor ring invalidation, tick cleanup, proto-chunk guard, and DataVersion biome guard", "[world][hardening][integrity]") {
+    using namespace mmep::world;
+    using namespace mmep::nbt;
+    TempHardeningDir tmp("integrity");
+    std::filesystem::create_directories(tmp.dir / "region");
+
+    auto build_rich_chunk = [](int cx, int cz, std::int32_t dv, std::string status_str) {
+        BlockStateInterner b_int;
+        BiomeInterner bm_int;
+        ChunkData c;
+        c.pos = {cx, cz};
+        c.data_version = dv;
+        c.status = status_str;
+        c.passthrough_root.set("Status", NbtTag(status_str));
+        c.passthrough_root.set("isLightOn", NbtTag(static_cast<std::int8_t>(1)));
+        c.passthrough_root.set("CustomModPayload", NbtTag(std::string("preserve-me-v42")));
+        NbtCompound hm;
+        hm.set("WORLD_SURFACE", NbtTag(LongArray{1, 2, 3}));
+        c.passthrough_root.set("Heightmaps", NbtTag(std::move(hm)));
+
+        const auto stone = b_int.intern_simple("minecraft:stone");
+        c.set_block(15, 64, 4, stone);
+        c.set_block(2, 64, 2, stone);
+
+        // Scheduled ticks at (cx*16 + 15, 64, cz*16 + 4) [will be modified] and (cx*16 + 2, 64, cz*16 + 2) [untouched]
+        // Added AFTER initial block seeding so set_block() does not strip them during fixture setup.
+        NbtList bticks;
+        bticks.element_type = TagType::Compound;
+        {
+            NbtCompound t1;
+            t1.set("i", NbtTag(std::string("minecraft:repeater")));
+            t1.set("x", NbtTag(cx * 16 + 15));
+            t1.set("y", NbtTag(64));
+            t1.set("z", NbtTag(cz * 16 + 4));
+            t1.set("t", NbtTag(5));
+            bticks.items.push_back(NbtTag(std::move(t1)));
+
+            NbtCompound t2;
+            t2.set("i", NbtTag(std::string("minecraft:stone")));
+            t2.set("x", NbtTag(cx * 16 + 2));
+            t2.set("y", NbtTag(64));
+            t2.set("z", NbtTag(cz * 16 + 2));
+            t2.set("t", NbtTag(10));
+            bticks.items.push_back(NbtTag(std::move(t2)));
+        }
+        c.passthrough_root.set("block_ticks", NbtTag(std::move(bticks)));
+
+        // Inject synthetic BlockLight/SkyLight into section Y=4
+        auto sec_mut = c.sections.at(4)->clone_mutable();
+        sec_mut->passthrough_nbt().set("BlockLight", NbtTag(ByteArray(2048, 7)));
+        sec_mut->passthrough_nbt().set("SkyLight", NbtTag(ByteArray(2048, 15)));
+        c.sections[4] = std::move(sec_mut);
+        c.dirty = false; // Encode cleanly without stripping caches!
+        c.border_dirty_mask = 0;
+        c.light_invalidation_only = false;
+        c.edit_revision = 0;
+
+        auto enc = encode_chunk_nbt(c, b_int, bm_int);
+        REQUIRE(enc.ok());
+        auto wire = serialize_nbt(enc.value());
+        REQUIRE(wire.ok());
+        return RawChunkPayload{kChunkCompZlib, 1000, std::move(wire.value())};
+    };
+
+    // 1. Golden round-trip: untouched chunk must preserve custom NBT, Heightmaps, isLightOn, BlockLight, SkyLight, and ticks
+    {
+        auto raw0 = build_rich_chunk(0, 0, 4189, "minecraft:full");
+        auto parsed0 = parse_nbt_raw(raw0.uncompressed_nbt);
+        REQUIRE(parsed0.ok());
+        BlockStateInterner b_int;
+        BiomeInterner bm_int;
+        auto dec = decode_chunk_nbt(parsed0.value(), b_int, bm_int);
+        REQUIRE(dec.ok());
+        REQUIRE_FALSE(dec.value().dirty);
+        REQUIRE(dec.value().status == "minecraft:full");
+        REQUIRE_FALSE(dec.value().is_proto_chunk());
+
+        auto reenc = encode_chunk_nbt(dec.value(), b_int, bm_int);
+        REQUIRE(reenc.ok());
+        const auto* rc = reenc.value().tag.as_compound();
+        REQUIRE(rc != nullptr);
+        REQUIRE(*rc->get_string("CustomModPayload") == "preserve-me-v42");
+        REQUIRE(rc->contains("Heightmaps"));
+        REQUIRE(rc->get_byte("isLightOn").value_or(0) == 1);
+        const auto* secs = rc->get_list("sections");
+        REQUIRE(secs != nullptr);
+        REQUIRE(secs->items[0].as_compound()->contains("BlockLight"));
+        REQUIRE(secs->items[0].as_compound()->contains("SkyLight"));
+        REQUIRE(rc->get_list("block_ticks")->items.size() == 2);
+    }
+
+    // 2. Border edit in (0,0) must strip Heightmaps/BlockLight/SkyLight & target tick in (0,0),
+    //    reset lighting in neighbor (1,0) while preserving (1,0)'s Heightmaps, and guard proto-chunk (2,0)!
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed;
+    seed[{0, 0}] = build_rich_chunk(0, 0, 4189, "minecraft:full");
+    seed[{1, 0}] = build_rich_chunk(1, 0, 4189, "minecraft:full");
+    seed[{2, 0}] = build_rich_chunk(2, 0, 4189, "minecraft:biomes"); // Proto-chunk!
+    REQUIRE(write_region_chunks_atomic(tmp.dir / "region" / "r.0.0.mca", RegionPos{0, 0}, seed).ok());
+
+    WorldSessionOptions opts;
+    opts.create_region_backup_on_save = true;
+    opts.reuse_existing_region_backup = true;
+    auto ws_res = WorldSession::open(tmp.dir, "minecraft:overworld", opts);
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+
+    const auto gold = ws.block_interner().intern_simple("minecraft:gold_block");
+
+    // Proto-chunk (2,0) must reject direct set_block and be skipped by fill_box_parallel
+    REQUIRE_FALSE(ws.set_block(BlockPos{32, 64, 4}, gold).ok());
+    BulkEditOptions bopt;
+    bopt.thread_count = 2;
+    auto fproto = ws.fill_box_parallel(BlockPos{32, 64, 4}, BlockPos{33, 64, 5}, gold, bopt);
+    REQUIRE(fproto.ok());
+    REQUIRE(fproto.value().blocks_changed == 0);
+    REQUIRE(fproto.value().chunks_skipped_proto == 1);
+
+    // Edit border block lx=15 in chunk (0,0) -> triggers neighbor (1,0) light invalidation!
+    REQUIRE(ws.set_block(BlockPos{15, 64, 4}, gold).ok());
+    auto save_res = ws.save_dirty_chunks();
+    REQUIRE(save_res.ok());
+    REQUIRE(save_res.value().chunks_written == 1);
+    REQUIRE(save_res.value().neighbor_lighting_chunks_invalidated == 1);
+    REQUIRE(save_res.value().backups_created == 1);
+
+    // Inspect saved NBT on disk for (0,0) and (1,0)
+    auto r0 = read_region_chunk(tmp.dir / "region" / "r.0.0.mca", RegionPos{0, 0}, 0, 0);
+    REQUIRE(r0.ok());
+    auto n0 = parse_nbt_raw(r0.value()->uncompressed_nbt);
+    REQUIRE(n0.ok());
+    const auto* c0 = n0.value().tag.as_compound();
+    REQUIRE_FALSE(c0->contains("Heightmaps"));
+    REQUIRE(c0->get_byte("isLightOn").value_or(1) == 0);
+    REQUIRE_FALSE(c0->get_list("sections")->items[0].as_compound()->contains("BlockLight"));
+    REQUIRE_FALSE(c0->get_list("sections")->items[0].as_compound()->contains("SkyLight"));
+    // Tick at (15,64,4) removed, tick at (2,64,2) preserved!
+    REQUIRE(c0->get_list("block_ticks")->items.size() == 1);
+    REQUIRE(c0->get_list("block_ticks")->items[0].as_compound()->get_int("x").value_or(-1) == 2);
+    REQUIRE(*c0->get_string("CustomModPayload") == "preserve-me-v42");
+
+    auto r1 = read_region_chunk(tmp.dir / "region" / "r.0.0.mca", RegionPos{0, 0}, 1, 0);
+    REQUIRE(r1.ok());
+    auto n1 = parse_nbt_raw(r1.value()->uncompressed_nbt);
+    REQUIRE(n1.ok());
+    const auto* c1 = n1.value().tag.as_compound();
+    REQUIRE(c1->contains("Heightmaps")); // Neighbor Heightmaps untouched!
+    REQUIRE(c1->get_byte("isLightOn").value_or(1) == 0);
+    REQUIRE_FALSE(c1->get_list("sections")->items[0].as_compound()->contains("BlockLight"));
+    REQUIRE_FALSE(c1->get_list("sections")->items[0].as_compound()->contains("SkyLight"));
+
+    // 3. DataVersion biome guard: pre-26.4 chunk (< 5136) with 16x16x16 biome section must downsample to 4x4x4 on encode
+    {
+        BlockStateInterner b_int;
+        BiomeInterner bm_int;
+        const auto b1 = bm_int.intern("minecraft:plains");
+        const auto b2 = bm_int.intern("minecraft:desert");
+        ChunkData old_c;
+        old_c.pos = {0, 0};
+        old_c.data_version = 4189; // Pre-26.4!
+        auto sec = std::make_shared<ChunkSection>();
+        sec->fill_biomes(b1, BiomeResolution::PerBlock16x16x16);
+        sec->set_biome(4, 4, 4, b2); // Triggers palette size 2 with 4096 entries
+        old_c.sections[0] = std::move(sec);
+
+        auto enc = encode_chunk_nbt(old_c, b_int, bm_int);
+        REQUIRE(enc.ok());
+        const auto* bm_tag = enc.value().tag.as_compound()->get_list("sections")->items[0]
+                                 .as_compound()->get_compound("biomes");
+        REQUIRE(bm_tag != nullptr);
+        const auto* longs = bm_tag->get("data")->as_long_array();
+        REQUIRE(longs != nullptr);
+        // 4x4x4 with 2 biomes (1 bit each) packs 64 entries into 1 Long (NOT 64 Longs for 4096 entries!)
+        REQUIRE(longs->size() == 1);
+    }
+}
+
+TEST_CASE("SSD write-amplification guards: zero-copy world copy, incremental autosave, and one-time backup", "[world][hardening][ssd]") {
+    using namespace mmep::world;
+    TempHardeningDir tmp("ssd_guards");
+    const auto src_dir = tmp.dir / "src_world";
+    std::filesystem::create_directories(src_dir / "region");
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> reg0;
+    for (int cx = 0; cx < 8; ++cx) {
+        reg0[{cx, 0}] = make_simple_chunk(cx, 0, 4189);
+    }
+    REQUIRE(write_region_chunks_atomic(src_dir / "region" / "r.0.0.mca", RegionPos{0, 0}, reg0).ok());
+    // Add an untouched second region r.1.0.mca
+    REQUIRE(write_region_chunks_atomic(src_dir / "region" / "r.1.0.mca", RegionPos{1, 0}, reg0).ok());
+
+    const auto orig_r0 = mmep::io::read_file_bytes(src_dir / "region" / "r.0.0.mca");
+    const auto orig_r1 = mmep::io::read_file_bytes(src_dir / "region" / "r.1.0.mca");
+    REQUIRE(orig_r0.ok());
+    REQUIRE(orig_r1.ok());
+
+    WorldSessionOptions opts;
+    opts.safe_copy_mode = true;
+    opts.incremental_autosave = true;
+    opts.world_copy_mode = WorldCopyMode::HardlinkOrReflink;
+    auto ws_res = WorldSession::open(src_dir, "minecraft:overworld", opts);
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+
+    const auto gold = ws.block_interner().intern_simple("minecraft:gold_block");
+    const auto iron = ws.block_interner().intern_simple("minecraft:iron_block");
+    for (int cx = 0; cx < 8; ++cx) {
+        REQUIRE(ws.set_block(BlockPos{cx * 16 + 2, 64, 2}, gold).ok());
+    }
+
+    // 1. WorldCopyMode::HardlinkOrReflink vs FullCopy write amplification
+    mmep::io::reset_session_bytes_written();
+    auto full_res = ws.save_as_world_copy(tmp.dir / "copy_full", WorldCopyMode::FullCopy);
+    REQUIRE(full_res.ok());
+    const std::uint64_t full_bytes = mmep::io::session_bytes_written();
+
+    mmep::io::reset_session_bytes_written();
+    auto zero_res = ws.save_as_world_copy(tmp.dir / "copy_zero", WorldCopyMode::HardlinkOrReflink);
+    REQUIRE(zero_res.ok());
+    const std::uint64_t zero_bytes = mmep::io::session_bytes_written();
+    REQUIRE(zero_res.value().zero_copy_files_linked >= 2);
+    REQUIRE(zero_bytes < full_bytes);
+
+    // Original world must remain 100% byte-for-byte untouched!
+    REQUIRE(mmep::io::read_file_bytes(src_dir / "region" / "r.0.0.mca").value() == orig_r0.value());
+    REQUIRE(mmep::io::read_file_bytes(src_dir / "region" / "r.1.0.mca").value() == orig_r1.value());
+
+    // 2. Incremental autosave across 8 dirty chunks after modifying just 1 block in 1 chunk
+    const auto snap1 = tmp.dir / "snap_1";
+    const auto snap2 = tmp.dir / "snap_2";
+    mmep::io::reset_session_bytes_written();
+    auto a1 = ws.write_autosave_snapshot(snap1);
+    REQUIRE(a1.ok());
+    REQUIRE(a1.value() == 8);
+    const std::uint64_t snap1_bytes = mmep::io::session_bytes_written();
+
+    REQUIRE(ws.set_block(BlockPos{2, 64, 3}, iron).ok());
+    mmep::io::reset_session_bytes_written();
+    auto a2 = ws.write_autosave_snapshot(snap2, snap1);
+    REQUIRE(a2.ok());
+    REQUIRE(a2.value() == 8);
+    const std::uint64_t snap2_bytes = mmep::io::session_bytes_written();
+    REQUIRE(snap2_bytes < snap1_bytes / 2ULL); // Reused 7 of 8 chunks with zero SSD writes!
+
+    // Restoring snap2 into a fresh session must recover ALL 8 dirty chunks including the new iron edit
+    auto ws2_res = WorldSession::open(src_dir, "minecraft:overworld", opts);
+    REQUIRE(ws2_res.ok());
+    auto rest = ws2_res.value()->restore_autosave_snapshot(snap2);
+    REQUIRE(rest.ok());
+    REQUIRE(rest.value() == 8);
+    REQUIRE(ws2_res.value()->block_interner().get(ws2_res.value()->get_block(BlockPos{2, 64, 3}).value()).id ==
+            "minecraft:iron_block");
+    REQUIRE(ws2_res.value()->block_interner().get(ws2_res.value()->get_block(BlockPos{7 * 16 + 2, 64, 2}).value()).id ==
+            "minecraft:gold_block");
+
+    // 3. One-time .mmep.bak reuse across sessions
+    const auto direct_world = tmp.dir / "direct_world";
+    std::filesystem::create_directories(direct_world / "region");
+    REQUIRE(write_region_chunks_atomic(direct_world / "region" / "r.0.0.mca", RegionPos{0, 0}, reg0).ok());
+    {
+        WorldSessionOptions dopts;
+        dopts.reuse_existing_region_backup = true;
+        auto dw = WorldSession::open(direct_world, "minecraft:overworld", dopts);
+        REQUIRE(dw.ok());
+        REQUIRE(dw.value()->set_block(BlockPos{1, 64, 1}, dw.value()->block_interner().intern_simple("minecraft:gold_block")).ok());
+        auto s1 = dw.value()->save_dirty_chunks();
+        REQUIRE(s1.ok());
+        REQUIRE(s1.value().backups_created == 1);
+    }
+    {
+        WorldSessionOptions dopts;
+        dopts.reuse_existing_region_backup = true;
+        auto dw2 = WorldSession::open(direct_world, "minecraft:overworld", dopts);
+        REQUIRE(dw2.ok());
+        REQUIRE(dw2.value()->set_block(BlockPos{2, 64, 2}, dw2.value()->block_interner().intern_simple("minecraft:iron_block")).ok());
+        auto s2 = dw2.value()->save_dirty_chunks();
+        REQUIRE(s2.ok());
+        REQUIRE(s2.value().backups_created == 0); // Existing .mmep.bak reused without SSD rewrite!
+    }
+}

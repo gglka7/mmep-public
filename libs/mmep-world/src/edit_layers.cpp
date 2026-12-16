@@ -93,14 +93,35 @@ void EditLayerStack::record_active_edit(
     if (active == nullptr || before_state == after_state) {
         return;
     }
-    if (auto it = active->deltas.find(pos); it != active->deltas.end()) {
-        it->second.layer_state = after_state;
-        if (it->second.layer_state == it->second.base_state) {
-            active->deltas.erase(it);
+
+    const ChunkPos cp{block_to_chunk(pos.x), block_to_chunk(pos.z)};
+    const std::uint32_t key = pack_layer_local_pos(
+        block_local_in_section(pos.x), pos.y, block_local_in_section(pos.z));
+
+    auto cit = active->chunk_deltas.find(cp);
+    if (cit != active->chunk_deltas.end()) {
+        if (auto dit = cit->second.find(key); dit != cit->second.end()) {
+            dit->second.layer_state = after_state;
+            if (dit->second.layer_state == dit->second.base_state) {
+                cit->second.erase(dit);
+                if (active->total_delta_count > 0) {
+                    --active->total_delta_count;
+                }
+                if (cit->second.empty()) {
+                    active->chunk_deltas.erase(cit);
+                }
+            }
+            return;
         }
-    } else {
-        active->deltas.emplace(pos, BlockLayerDelta{before_state, after_state});
     }
+
+    if (active->total_delta_count >= EditLayer::kDefaultMaxDeltas) {
+        active->hit_delta_limit = true;
+        return;
+    }
+
+    active->chunk_deltas[cp].emplace(key, BlockLayerDelta{before_state, after_state});
+    ++active->total_delta_count;
 }
 
 RuntimeStateId EditLayerStack::compute_effective_state(
@@ -111,8 +132,8 @@ RuntimeStateId EditLayerStack::compute_effective_state(
         if (!layer.visible) {
             continue;
         }
-        if (auto it = layer.deltas.find(pos); it != layer.deltas.end()) {
-            result = it->second.layer_state;
+        if (const auto* d = layer.find_delta(pos); d != nullptr) {
+            result = d->layer_state;
         }
     }
     return result;
@@ -136,33 +157,36 @@ io::Result<std::vector<ChunkPos>> EditLayerStack::set_layer_visible(
     target->visible = visible;
     std::set<ChunkPos> touched_chunks;
 
-    if (!target->deltas.empty()) {
+    if (!target->empty()) {
         const bool started_tx = !session.has_active_transaction();
         if (started_tx) {
             session.begin_transaction(
                 (visible ? "Show Layer: " : "Hide Layer: ") + target->name);
         }
 
-        for (const auto& [pos, delta] : target->deltas) {
-            // Find the earliest recorded base_state for pos across the stack
-            RuntimeStateId base = delta.base_state;
-            for (const auto& layer : layers_) {
-                if (auto it = layer.deltas.find(pos); it != layer.deltas.end()) {
-                    base = it->second.base_state;
-                    break;
+        // Chunk-ordered iteration maximizes CPU/LRU locality in WorldSession
+        for (const auto& [cp, cmap] : target->chunk_deltas) {
+            for (const auto& [packed, delta] : cmap) {
+                const BlockPos pos = unpack_layer_local_pos(cp, packed);
+                RuntimeStateId base = delta.base_state;
+                for (const auto& layer : layers_) {
+                    if (const auto* d = layer.find_delta(pos); d != nullptr) {
+                        base = d->base_state;
+                        break;
+                    }
                 }
-            }
-            const RuntimeStateId desired = compute_effective_state(pos, base);
-            auto set_res = session.set_block(pos, desired);
-            if (!set_res) {
-                target->visible = !visible;
-                if (started_tx) {
-                    session.rollback_transaction();
+                const RuntimeStateId desired = compute_effective_state(pos, base);
+                auto set_res = session.set_block(pos, desired);
+                if (!set_res) {
+                    target->visible = !visible;
+                    if (started_tx) {
+                        session.rollback_transaction();
+                    }
+                    return set_res.error();
                 }
-                return set_res.error();
-            }
-            if (set_res.value()) {
-                touched_chunks.insert(ChunkPos{block_to_chunk(pos.x), block_to_chunk(pos.z)});
+                if (set_res.value()) {
+                    touched_chunks.insert(cp);
+                }
             }
         }
 
@@ -185,11 +209,14 @@ bool EditLayerStack::flatten_layer(std::uint64_t id) {
     // If this layer was visible, its layer_state becomes the new base_state for layers above it
     if (it->visible) {
         const auto next_it = std::next(it);
-        for (const auto& [pos, delta] : it->deltas) {
-            for (auto above = next_it; above != layers_.end(); ++above) {
-                if (auto dit = above->deltas.find(pos); dit != above->deltas.end()) {
-                    dit->second.base_state = delta.layer_state;
-                    break;
+        for (const auto& [cp, cmap] : it->chunk_deltas) {
+            for (const auto& [packed, delta] : cmap) {
+                const BlockPos pos = unpack_layer_local_pos(cp, packed);
+                for (auto above = next_it; above != layers_.end(); ++above) {
+                    if (auto* d = above->find_delta_mut(pos); d != nullptr) {
+                        d->base_state = delta.layer_state;
+                        break;
+                    }
                 }
             }
         }
@@ -211,7 +238,7 @@ io::Result<std::vector<ChunkPos>> EditLayerStack::delete_layer(
     }
 
     std::vector<ChunkPos> touched;
-    if (target->visible && !target->deltas.empty()) {
+    if (target->visible && !target->empty()) {
         auto hide_res = set_layer_visible(session, id, false);
         if (!hide_res) {
             return hide_res.error();

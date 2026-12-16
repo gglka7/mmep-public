@@ -153,7 +153,16 @@ int main(int argc, char** argv) {
         SDL_GPU_PRESENTMODE_VSYNC);
 
     const char* active_driver = SDL_GetGPUDeviceDriver(gpu_device);
-    spdlog::info("SDL_GPU initialized using backend: {}", active_driver ? active_driver : "unknown");
+    const auto& gpu_hw = mmep::desktop::query_gpu_hardware_info();
+    if (gpu_hw.detected) {
+        spdlog::info(
+            "SDL_GPU initialized using backend: {} | GPU: {} ({} MiB VRAM)",
+            active_driver ? active_driver : "unknown",
+            gpu_hw.device_name,
+            gpu_hw.dedicated_vram_bytes / (1024ULL * 1024ULL));
+    } else {
+        spdlog::info("SDL_GPU initialized using backend: {}", active_driver ? active_driver : "unknown");
+    }
 
     mmep::render::VoxelRenderer voxel_renderer;
     if (auto init_res = voxel_renderer.init(gpu_device); !init_res) {
@@ -630,6 +639,9 @@ int main(int argc, char** argv) {
     }
 
     state.flush_emergency_autosave_on_exit();
+    if (auto lg = spdlog::default_logger(); lg != nullptr) {
+        lg->flush();
+    }
 
     SDL_WaitForGPUIdle(gpu_device);
     voxel_renderer.shutdown();

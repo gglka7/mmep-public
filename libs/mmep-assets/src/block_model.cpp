@@ -81,8 +81,14 @@ bool approx_eq(float a, float b) noexcept {
 
 bool compute_is_full_opaque_cube(const BlockModel& model) noexcept {
     for (const auto& elem : model.elements) {
-        if (elem.rotation.has_value() && !approx_eq(elem.rotation->angle, 0.0f)) {
-            continue;
+        if (elem.rotation.has_value()) {
+            const auto& r = *elem.rotation;
+            const bool has_rot = r.is_euler
+                ? (!approx_eq(r.euler_deg[0], 0.0f) || !approx_eq(r.euler_deg[1], 0.0f) || !approx_eq(r.euler_deg[2], 0.0f))
+                : !approx_eq(r.angle, 0.0f);
+            if (has_rot) {
+                continue;
+            }
         }
         const bool full_bounds =
             approx_eq(elem.from[0], 0.0f) && approx_eq(elem.from[1], 0.0f) && approx_eq(elem.from[2], 0.0f) &&
@@ -111,6 +117,7 @@ ModelVariantRef parse_variant_ref(const nlohmann::json& j) {
     }
     ref.x = j.value("x", 0);
     ref.y = j.value("y", 0);
+    ref.z = j.value("z", 0);
     ref.uvlock = j.value("uvlock", false);
     ref.weight = std::max(1, j.value("weight", 1));
     return ref;
@@ -455,6 +462,13 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                 elem.to = {ej["to"][0].get<float>(), ej["to"][1].get<float>(), ej["to"][2].get<float>()};
             }
             elem.shade = ej.value("shade", true);
+            if (ej.contains("shade_direction_override") && ej["shade_direction_override"].is_string()) {
+                elem.shade_direction_override = parse_direction(ej["shade_direction_override"].get<std::string>());
+                if (elem.shade_direction_override == Direction::Up) {
+                    elem.shade = false;
+                }
+            }
+            elem.light_emission = std::clamp(ej.value("light_emission", 0), 0, 15);
 
             if (ej.contains("rotation") && ej["rotation"].is_object()) {
                 const auto& rj = ej["rotation"];
@@ -462,10 +476,19 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                 if (rj.contains("origin") && rj["origin"].is_array() && rj["origin"].size() == 3) {
                     rot.origin = {rj["origin"][0].get<float>(), rj["origin"][1].get<float>(), rj["origin"][2].get<float>()};
                 }
-                if (rj.contains("axis") && rj["axis"].is_string() && !rj["axis"].get<std::string>().empty()) {
-                    rot.axis = rj["axis"].get<std::string>()[0];
+                if (rj.contains("x") || rj.contains("y") || rj.contains("z")) {
+                    rot.is_euler = true;
+                    rot.euler_deg = {
+                        rj.value("x", 0.0f),
+                        rj.value("y", 0.0f),
+                        rj.value("z", 0.0f)
+                    };
+                } else {
+                    if (rj.contains("axis") && rj["axis"].is_string() && !rj["axis"].get<std::string>().empty()) {
+                        rot.axis = rj["axis"].get<std::string>()[0];
+                    }
+                    rot.angle = rj.value("angle", 0.0f);
                 }
-                rot.angle = rj.value("angle", 0.0f);
                 rot.rescale = rj.value("rescale", false);
                 elem.rotation = rot;
             }
@@ -625,6 +648,7 @@ ResolvedBlockAppearance ModelResolver::resolve(
         part.model = std::move(model_res.value());
         part.rot_x = ref.x;
         part.rot_y = ref.y;
+        part.rot_z = ref.z;
         part.uvlock = ref.uvlock;
         if (part.model->is_full_opaque_cube) {
             result.is_full_opaque_cube = true;

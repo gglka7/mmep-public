@@ -11,6 +11,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
@@ -122,10 +123,11 @@ std::filesystem::path init_desktop_logging(const std::filesystem::path& explicit
 
     auto logger = std::make_shared<spdlog::logger>("mmep", sinks.begin(), sinks.end());
     logger->set_level(spdlog::level::info);
-    // Сбрасываем буфер на диск на каждом info+, чтобы логи сохранились даже при OOM SIGKILL
-    logger->flush_on(spdlog::level::info);
+    // Буферизируем info-логи (сброс раз в 3 сек и немедленно на warn/err), чтобы не изнашивать SSD
+    logger->flush_on(spdlog::level::warn);
     logger->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%l] %v");
     spdlog::set_default_logger(std::move(logger));
+    spdlog::flush_every(std::chrono::seconds(3));
 
     if (!active_path.empty()) {
         const std::uint64_t total_ram_mb = get_system_total_ram_bytes() / (1024ULL * 1024ULL);

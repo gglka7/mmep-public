@@ -918,9 +918,16 @@ void draw_inspector_export(
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::DragFloat("##GlbScale", &state.glb_options.scale, 0.05f, 0.01f, 100.0f, "Масштаб: %.2f м/бл");
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::SliderInt("##GlbGutter", &state.glb_options.atlas_gutter_px, 0, 4, "Отступ атласа: %d px");
+        ImGui::SliderInt("##GlbGutter", &state.glb_options.atlas_gutter_px, 0, 8, "Отступ атласа: %d px");
         ImGui::Checkbox("Встроить текстуры в .glb", &state.glb_options.embed_textures);
         ImGui::Checkbox("Двусторонние прозрачные", &state.glb_options.double_sided_transparent);
+        if (state.glb_options.embed_textures) {
+            ImGui::PushStyleColor(ImGuiCol_Text, colors.text_muted);
+            ImGui::TextWrapped(
+                "Примечание: встроенный атлас содержит текстуры из client.jar/модов. "
+                "Не распространяйте и не продавайте .glb с чужими текстурами без разрешения правообладателей.");
+            ImGui::PopStyleColor();
+        }
     } else if (state.export_format == ExportFormat::Obj) {
         ImGui::SeparatorText("Параметры Wavefront OBJ (.obj)");
         ImGui::SetNextItemWidth(-1.0f);
@@ -1411,7 +1418,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             }
 
                             ImGui::TextDisabled("Изменено блоков: %zu%s",
-                                                rit->deltas.size(),
+                                                rit->delta_count(),
                                                 rit->has_clip_box ? " | [Маска]" : "");
                             if (auto* mutable_layer = state.edit_layers.find_layer(lid)) {
                                 if (ImGui::SmallButton(mutable_layer->has_clip_box ? "Снять маску" : "Маска по выделению")) {

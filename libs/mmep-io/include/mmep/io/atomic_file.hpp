@@ -18,4 +18,18 @@ namespace mmep::io {
     const std::filesystem::path& target,
     std::span<const std::uint8_t> data);
 
+// Zero-write-amplification file clone helper: tries CoW reflink (Linux FICLONE) -> hardlink
+// (when allow_hardlink is true) -> standard file copy fallback.
+// Safe for files subsequently overwritten via atomic temp+rename (which breaks hardlinks cleanly).
+[[nodiscard]] Result<bool> clone_or_link_file(
+    const std::filesystem::path& src,
+    const std::filesystem::path& dst,
+    bool allow_hardlink = true,
+    bool* used_zero_copy = nullptr);
+
+// Lock-free telemetry of bytes written to disk by MMEP during the current process session.
+[[nodiscard]] std::uint64_t session_bytes_written() noexcept;
+void add_session_bytes_written(std::uint64_t bytes) noexcept;
+void reset_session_bytes_written() noexcept;
+
 } // namespace mmep::io

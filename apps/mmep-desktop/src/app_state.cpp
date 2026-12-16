@@ -911,27 +911,54 @@ void AppState::apply_settings_to_runtime() {
     const float max_spd = std::clamp(settings.camera_speed_max, std::max(min_spd + 1.0f, 50.0f), 5000.0f);
     camera_speed = std::clamp(settings.default_camera_speed, min_spd, max_spd);
     stream_radius_chunks = std::clamp(settings.default_stream_radius, 4, 128);
-    stream_max_gpu_mb = static_cast<std::size_t>(std::clamp(settings.max_gpu_vram_mb, 256, 16384));
+
+    // Адаптивный или ручной бюджет VRAM (привязан к реально обнаруженной видеокарте)
+    if (settings.auto_gpu_vram) {
+        const int rec_vram = compute_recommended_vram_budget_mb();
+        settings.max_gpu_vram_mb = rec_vram;
+        stream_max_gpu_mb = static_cast<std::size_t>(rec_vram);
+    } else {
+        stream_max_gpu_mb = static_cast<std::size_t>(std::clamp(settings.max_gpu_vram_mb, 128, 131072));
+    }
     stream_cull_caves_auto = settings.auto_cull_caves;
     mesh_options.colorize_missing_blocks = settings.colorize_without_client_jar;
 
+    // Адаптивный или полностью свободный ручной лимит ОЗУ в МиБ (как в Prism Launcher)
     const std::uint64_t total_ram = get_system_total_ram_bytes();
-    const int ram_pct = std::clamp(settings.ram_budget_percent, 30, 85);
-    if (total_ram > 0) {
-        const std::uint64_t computed = (total_ram * static_cast<std::uint64_t>(ram_pct)) / 100ULL;
-        safe_rss_budget_bytes = std::max<std::uint64_t>(computed, 1536ULL * 1024ULL * 1024ULL);
+    if (settings.auto_ram_budget || settings.ram_budget_mb <= 0) {
+        const int rec_ram_mb = compute_recommended_ram_budget_mb();
+        settings.ram_budget_mb = rec_ram_mb;
+        safe_rss_budget_bytes = static_cast<std::uint64_t>(rec_ram_mb) * 1024ULL * 1024ULL;
+        if (total_ram > 0) {
+            settings.ram_budget_percent = static_cast<int>(
+                std::clamp<std::uint64_t>((safe_rss_budget_bytes * 100ULL) / total_ram, 10ULL, 100ULL));
+        }
     } else {
-        safe_rss_budget_bytes = compute_safe_rss_budget_bytes();
+        safe_rss_budget_bytes =
+            static_cast<std::uint64_t>(std::clamp(settings.ram_budget_mb, 512, 524288)) * 1024ULL * 1024ULL;
+        if (total_ram > 0) {
+            settings.ram_budget_percent = static_cast<int>(
+                std::clamp<std::uint64_t>((safe_rss_budget_bytes * 100ULL) / total_ram, 10ULL, 100ULL));
+        }
     }
 
     const std::size_t cache_bytes =
-        static_cast<std::size_t>(std::clamp(settings.world_cache_mb, 256, 16384)) * 1024ULL * 1024ULL;
-    const std::size_t undo_bytes = (safe_rss_budget_bytes > 0)
-        ? std::clamp<std::size_t>(safe_rss_budget_bytes / 5ULL, 128ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL)
-        : (512ULL * 1024ULL * 1024ULL);
+        static_cast<std::size_t>(std::clamp(settings.world_cache_mb, 128, 262144)) * 1024ULL * 1024ULL;
+    const std::size_t undo_bytes = (settings.undo_budget_mb > 0)
+        ? (static_cast<std::size_t>(std::clamp(settings.undo_budget_mb, 64, 131072)) * 1024ULL * 1024ULL)
+        : ((safe_rss_budget_bytes > 0)
+               ? std::clamp<std::size_t>(safe_rss_budget_bytes / 5ULL, 128ULL * 1024ULL * 1024ULL, 2048ULL * 1024ULL * 1024ULL)
+               : (512ULL * 1024ULL * 1024ULL));
+    const auto copy_mode = settings.world_copy_zero_write
+        ? mmep::world::WorldCopyMode::HardlinkOrReflink
+        : mmep::world::WorldCopyMode::FullCopy;
+
     if (session != nullptr && !is_job_running()) {
         session->set_max_cache_bytes(cache_bytes);
         session->set_max_undo_bytes(undo_bytes);
+        session->set_world_copy_mode(copy_mode);
+        session->set_incremental_autosave(settings.incremental_autosave);
+        session->set_reuse_existing_region_backup(settings.reuse_existing_region_backup);
         if (!session->is_read_only()) {
             session->set_safe_copy_mode(settings.safe_world_copy_mode);
         }
@@ -1505,11 +1532,18 @@ bool AppState::open_world(
     opts.read_only = open_read_only;
     opts.safe_copy_mode = settings.safe_world_copy_mode && !open_read_only;
     opts.create_region_backup_on_save = true;
+    opts.reuse_existing_region_backup = settings.reuse_existing_region_backup;
+    opts.incremental_autosave = settings.incremental_autosave;
+    opts.world_copy_mode = settings.world_copy_zero_write
+        ? mmep::world::WorldCopyMode::HardlinkOrReflink
+        : mmep::world::WorldCopyMode::FullCopy;
     opts.max_cache_bytes =
-        static_cast<std::size_t>(std::clamp(settings.world_cache_mb, 256, 16384)) * 1024ULL * 1024ULL;
-    opts.max_undo_bytes = (safe_rss_budget_bytes > 0)
-        ? std::clamp<std::size_t>(safe_rss_budget_bytes / 5ULL, 128ULL * 1024ULL * 1024ULL, 1024ULL * 1024ULL * 1024ULL)
-        : (512ULL * 1024ULL * 1024ULL);
+        static_cast<std::size_t>(std::clamp(settings.world_cache_mb, 128, 262144)) * 1024ULL * 1024ULL;
+    opts.max_undo_bytes = (settings.undo_budget_mb > 0)
+        ? (static_cast<std::size_t>(std::clamp(settings.undo_budget_mb, 64, 131072)) * 1024ULL * 1024ULL)
+        : ((safe_rss_budget_bytes > 0)
+               ? std::clamp<std::size_t>(safe_rss_budget_bytes / 5ULL, 128ULL * 1024ULL * 1024ULL, 2048ULL * 1024ULL * 1024ULL)
+               : (512ULL * 1024ULL * 1024ULL));
 
     auto opened = mmep::world::WorldSession::open(
         world_dir,
@@ -3889,9 +3923,28 @@ void AppState::run_manual_autosave_now(bool quiet) {
     if (root.empty()) {
         return;
     }
+
+    // Находим самый свежий предыдущий снимок для инкрементального переиспользования нетронутых чанков (экономия SSD)
+    std::filesystem::path prev_snap_dir;
+    {
+        std::error_code pec;
+        if (std::filesystem::is_directory(root, pec) && !pec) {
+            for (const auto& entry : std::filesystem::directory_iterator(root, pec)) {
+                if (pec) break;
+                if (entry.is_directory(pec) && !pec) {
+                    const std::string name = mmep::io::path_to_utf8(entry.path().filename());
+                    if (name.starts_with("autosave_") &&
+                        (prev_snap_dir.empty() || entry.path() > prev_snap_dir)) {
+                        prev_snap_dir = entry.path();
+                    }
+                }
+            }
+        }
+    }
+
     const std::filesystem::path snap_dir = root / ("autosave_" + std::to_string(now_unix));
 
-    auto res = session->write_autosave_snapshot(snap_dir);
+    auto res = session->write_autosave_snapshot(snap_dir, prev_snap_dir);
     last_autosave_time = std::chrono::steady_clock::now();
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         last_autosave_time - t0)
@@ -3979,7 +4032,21 @@ void AppState::flush_emergency_autosave_on_exit() {
             continue;
         }
         if (doc.session->dirty_chunk_count() > 0) {
-            auto res = doc.session->write_autosave_snapshot(root / "quit");
+            std::filesystem::path latest_auto;
+            std::error_code pec;
+            if (std::filesystem::is_directory(root, pec) && !pec) {
+                for (const auto& entry : std::filesystem::directory_iterator(root, pec)) {
+                    if (pec) break;
+                    if (entry.is_directory(pec) && !pec) {
+                        const std::string name = mmep::io::path_to_utf8(entry.path().filename());
+                        if (name.starts_with("autosave_") &&
+                            (latest_auto.empty() || entry.path() > latest_auto)) {
+                            latest_auto = entry.path();
+                        }
+                    }
+                }
+            }
+            auto res = doc.session->write_autosave_snapshot(root / "quit", latest_auto);
             if (res) {
                 nlohmann::json meta = {
                     {"world_name", doc.display_name},

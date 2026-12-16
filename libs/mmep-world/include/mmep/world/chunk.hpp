@@ -17,7 +17,13 @@
 namespace mmep::world {
 
 inline constexpr std::int32_t kMinTier1DataVersion = 2825;
+inline constexpr std::int32_t kMinPerBlockBiomeDataVersion = 5136; // Minecraft 26.4 16x16x16 per-block biomes
 inline constexpr std::int32_t kMaxVerifiedDataVersion = 5200;
+
+inline constexpr std::uint8_t kChunkBorderWest  = 1U << 0U; // lx == 0  (neighbor cx - 1)
+inline constexpr std::uint8_t kChunkBorderEast  = 1U << 1U; // lx == 15 (neighbor cx + 1)
+inline constexpr std::uint8_t kChunkBorderNorth = 1U << 2U; // lz == 0  (neighbor cz - 1)
+inline constexpr std::uint8_t kChunkBorderSouth = 1U << 3U; // lz == 15 (neighbor cz + 1)
 
 enum class PaletteSchema : std::uint8_t {
     LegacyNameProperties = 0, // 1.18 - 26.2: { Name, Properties }
@@ -40,16 +46,26 @@ struct ChunkData {
 
     bool dirty = false;
     bool read_only_warning = false;
+    bool light_invalidation_only = false; // Neighbor chunk touched only to reset lighting cache
+    std::uint8_t border_dirty_mask = 0;   // Bitmask of kChunkBorder* edges modified
+    std::uint64_t edit_revision = 0;      // Monotonic per-chunk mutation counter (for incremental autosave)
+    std::string status;                   // Raw NBT Status/status (e.g., "minecraft:full")
 
     std::map<std::int8_t, std::shared_ptr<const ChunkSection>> sections;
     std::vector<RawBlockEntity> block_entities;
     nbt::NbtCompound passthrough_root;
+
+    [[nodiscard]] bool is_proto_chunk() const noexcept {
+        return !status.empty() && status != "minecraft:full" && status != "full";
+    }
 
     [[nodiscard]] RuntimeStateId get_block(int lx, int world_y, int lz) const noexcept;
     void set_block(int lx, int world_y, int lz, RuntimeStateId state);
     [[nodiscard]] BiomeId get_biome(int lx, int world_y, int lz) const noexcept;
     void set_biome(int lx, int world_y, int lz, BiomeId biome);
     bool remove_block_entity_at(BlockPos pos);
+    std::size_t remove_scheduled_ticks_at(BlockPos pos);
+    std::size_t remove_scheduled_ticks_in_box(BlockPos min_pos, BlockPos max_pos);
 
     // Fast single-clone-per-section bulk operations (thread-safe on disjoint ChunkData instances)
     struct LocalEditResult {

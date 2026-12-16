@@ -38,8 +38,17 @@ struct KeyBindings {
     int delete_selection = static_cast<int>(ImGuiKey_Delete);
 };
 
+struct GpuHardwareInfo {
+    std::string device_name;
+    std::uint64_t dedicated_vram_bytes = 0;
+    bool detected = false;
+};
+
 [[nodiscard]] const char* key_display_name(int imgui_key_code) noexcept;
 [[nodiscard]] std::uint64_t query_total_system_ram_bytes() noexcept;
+[[nodiscard]] const GpuHardwareInfo& query_gpu_hardware_info() noexcept;
+[[nodiscard]] int compute_recommended_vram_budget_mb() noexcept;
+[[nodiscard]] int compute_recommended_ram_budget_mb() noexcept;
 
 struct UserSettings {
     // 1. Интерфейс
@@ -58,18 +67,25 @@ struct UserSettings {
     bool swap_qe_vertical = false;
     float walk_speed = 5.6f;
 
-    // 3. 3D и Производительность (свободные лимиты для современных систем)
+    // 3. 3D и Производительность (адаптивно по железу + свободный ручной ввод в МиБ как в Prism)
     int default_stream_radius = 16;           // 4..128 чанков
-    int max_gpu_vram_mb = 2048;               // 256..16384 МиБ (до 16 ГиБ VRAM)
-    int world_cache_mb = 1024;                // 256..16384 МиБ
-    int worker_threads = 0;                   // 0 = авто (по ядрам CPU), 1..32
-    int ram_budget_percent = 60;              // 30..85 % от ОЗУ системы
+    bool auto_gpu_vram = true;                // Авто-адаптация (~70% от реальной VRAM GPU)
+    int max_gpu_vram_mb = 2048;               // Ручной предел VRAM в МиБ (свободный ввод, предупреждение > физ. VRAM)
+    bool auto_ram_budget = true;              // Авто-адаптация (~65% от системного ОЗУ)
+    int ram_budget_mb = 0;                    // Ручной мягкий предел ОЗУ в МиБ (0 = авто; без искусственного потолка)
+    int world_cache_mb = 1024;                // Ручной лимит кэша чанков в МиБ
+    int undo_budget_mb = 0;                   // Ручной лимит буфера Undo в МиБ (0 = авто)
+    int worker_threads = 0;                   // 0 = авто (по ядрам CPU), ручной ввод 1..128
+    int ram_budget_percent = 65;              // Для обратной совместимости настроек
     int auto_surface_threshold_chunks = 600;  // Авто-режим «Только поверхность» при > N чанков (0 = выкл)
     bool auto_cull_caves = true;
     bool colorize_without_client_jar = true;
 
-    // 4. Файлы, Безопасность и Автосохранение
+    // 4. Файлы, Безопасность, SSD и Автосохранение
     bool safe_world_copy_mode = true;         // Защищает оригинальный мир (сохранение в копию по умолчанию)
+    bool world_copy_zero_write = true;        // Reflink/Hardlink для нетронутых файлов при копировании (экономия SSD)
+    bool incremental_autosave = true;         // Писать в автосейв только изменившиеся чанки (экономия SSD)
+    bool reuse_existing_region_backup = true; // Создавать .mmep.bak один раз, не перезаписывать повторно
     bool verbose_debug_logs = false;          // Подробные диагностические логи (в релизе выкл по умолчанию)
     bool autosave_enabled = true;
     int autosave_interval_min = 2;            // 1..60 мин

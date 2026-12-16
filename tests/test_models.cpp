@@ -259,3 +259,50 @@ TEST_CASE("ModelResolver supports MC 26.x object textures with force_translucent
     REQUIRE_FALSE(wall_empty.is_missing_fallback);
     REQUIRE(wall_empty.parts.empty());
 }
+
+TEST_CASE("ModelResolver supports 1.21.11-26.3 z-rotation, Euler rotation, shade_direction_override, and light_emission", "[assets][model][26x]") {
+    using namespace mmep::assets;
+
+    auto zip = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/models/block/modern_lamp.json", to_bytes(R"({
+            "elements": [{
+                "from": [4, 4, 4],
+                "to": [12, 12, 12],
+                "shade_direction_override": "up",
+                "light_emission": 15,
+                "rotation": { "origin": [8, 8, 8], "x": 15.0, "y": 30.0, "z": 45.0 },
+                "faces": {
+                    "north": { "texture": "minecraft:block/glowstone" }
+                }
+            }]
+        })")},
+        {"assets/minecraft/blockstates/modern_lamp.json", to_bytes(R"({
+            "variants": {
+                "": { "model": "minecraft:block/modern_lamp", "x": 90, "y": 180, "z": 270 }
+            }
+        })")}
+    });
+    REQUIRE(zip.ok());
+
+    AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"v263", "V263", SourceLayer::VanillaBase, {}, true, 0},
+                                      zip.value()).ok());
+
+    ModelResolver resolver(vfs);
+    const auto lamp = resolver.resolve("minecraft:modern_lamp", {});
+    REQUIRE_FALSE(lamp.is_missing_fallback);
+    REQUIRE(lamp.parts.size() == 1);
+    REQUIRE(lamp.parts[0].rot_x == 90);
+    REQUIRE(lamp.parts[0].rot_y == 180);
+    REQUIRE(lamp.parts[0].rot_z == 270);
+
+    const auto& elem = lamp.parts[0].model->elements[0];
+    REQUIRE(elem.shade_direction_override == Direction::Up);
+    REQUIRE_FALSE(elem.shade);
+    REQUIRE(elem.light_emission == 15);
+    REQUIRE(elem.rotation.has_value());
+    REQUIRE(elem.rotation->is_euler);
+    REQUIRE(elem.rotation->euler_deg[0] == 15.0f);
+    REQUIRE(elem.rotation->euler_deg[1] == 30.0f);
+    REQUIRE(elem.rotation->euler_deg[2] == 45.0f);
+}
