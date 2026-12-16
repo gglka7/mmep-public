@@ -178,254 +178,6 @@ const char* editor_tool_hint(EditorTool tool) noexcept {
     return "";
 }
 
-void format_compact_count(char* buf, std::size_t buf_size, std::uint64_t count) {
-    if (count >= 1'000'000ULL) {
-        std::snprintf(buf, buf_size, "%.1fM", static_cast<double>(count) / 1'000'000.0);
-    } else if (count >= 1'000ULL) {
-        std::snprintf(buf, buf_size, "%.1fK", static_cast<double>(count) / 1'000.0);
-    } else {
-        std::snprintf(buf, buf_size, "%llu", static_cast<unsigned long long>(count));
-    }
-}
-
-void draw_modrinth_browser_tab(SDL_Window* window, AppState& state, const UiColors& colors) {
-    bool mr_busy = false;
-    std::string mr_stage;
-    std::uint64_t prog_now = 0;
-    std::uint64_t prog_total = 0;
-    {
-        std::lock_guard lock(state.modrinth.mutex);
-        mr_busy = state.modrinth.running;
-        mr_stage = state.modrinth.stage;
-        prog_now = state.modrinth.progress_now;
-        prog_total = state.modrinth.progress_total;
-    }
-    const bool busy = mr_busy || state.is_job_running();
-
-    ImGui::BeginDisabled(busy);
-
-    // Строка поиска
-    const float search_btn_w = 72.0f;
-    ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - search_btn_w - 6.0f));
-    const bool enter_pressed = input_text_string(
-        "##ModrinthQuery",
-        state.modrinth.query,
-        ImGuiInputTextFlags_EnterReturnsTrue);
-    ImGui::SameLine();
-    if (ImGui::Button("Поиск##ModrinthSearchBtn", ImVec2(search_btn_w, 0.0f)) || enter_pressed) {
-        state.start_modrinth_search();
-    }
-
-    // Фильтры: Тип, Загрузчик, Версия MC, Сортировка
-    static constexpr const char* kTypeLabels[] = {
-        "Все",
-        "Моды",
-        "Ресурспаки",
-        "Модпаки (.mrpack)",
-    };
-    int type_idx = static_cast<int>(state.modrinth.project_type);
-    const float half_w = std::max(70.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f);
-    ImGui::SetNextItemWidth(half_w);
-    if (ImGui::Combo("##MrType", &type_idx, kTypeLabels, 4)) {
-        state.modrinth.project_type = static_cast<mmep::net::ModrinthProjectType>(type_idx);
-    }
-    ImGui::SameLine();
-    static constexpr const char* kLoaderLabels[] = {
-        "Загрузчик: Любой",
-        "fabric",
-        "forge",
-        "neoforge",
-        "quilt",
-    };
-    ImGui::SetNextItemWidth(-1.0f);
-    ImGui::Combo("##MrLoader", &state.modrinth.loader_idx, kLoaderLabels, 5);
-
-    ImGui::TextDisabled("MC:");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(std::max(55.0f, half_w - 28.0f));
-    input_text_string("##MrMcVer", state.modrinth.game_version);
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Опциональный фильтр версии Minecraft (например, 1.20.1). Пусто = любая.");
-    }
-    ImGui::SameLine();
-    static constexpr const char* kSortLabels[] = {
-        "По релевантности",
-        "По загрузкам",
-        "По подпискам",
-        "Сначала новые",
-        "По обновлению",
-    };
-    int sort_idx = static_cast<int>(state.modrinth.sort);
-    ImGui::SetNextItemWidth(-1.0f);
-    if (ImGui::Combo("##MrSort", &sort_idx, kSortLabels, 5)) {
-        state.modrinth.sort = static_cast<mmep::net::ModrinthSortIndex>(sort_idx);
-    }
-
-    if (draw_icon_small_button(UiIcon::InstanceBox, "Установить локальный .mrpack...", colors)) {
-        open_native_dialog(window, state, DialogAction::ImportMrpackFile);
-    }
-
-    ImGui::EndDisabled();
-
-    // Индикатор сетевой операции
-    if (mr_busy) {
-        ImGui::Spacing();
-        ImGui::TextColored(colors.accent, "%s", mr_stage.c_str());
-        if (prog_total > 0) {
-            const float frac = std::clamp(
-                static_cast<float>(prog_now) / static_cast<float>(prog_total),
-                0.0f,
-                1.0f);
-            char ov[64];
-            std::snprintf(
-                ov,
-                sizeof(ov),
-                "%.1f / %.1f МиБ",
-                static_cast<double>(prog_now) / (1024.0 * 1024.0),
-                static_cast<double>(prog_total) / (1024.0 * 1024.0));
-            ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f), ov);
-        }
-    }
-
-    ImGui::Spacing();
-    ImGui::SeparatorText("Результаты поиска");
-    if (state.modrinth.hits.empty()) {
-        ImGui::TextDisabled("Введите запрос (например, create, sodium, framedblocks) и нажмите «Поиск».");
-        ImGui::TextDisabled("Запросы идут в публичный Modrinth API v2 без токенов.");
-    } else {
-        ImGui::TextDisabled(
-            "Найдено: %u (показано: %zu)",
-            state.modrinth.total_hits,
-            state.modrinth.hits.size());
-
-        const float list_h = std::clamp(ImGui::GetContentRegionAvail().y * 0.44f, 110.0f, 240.0f);
-        if (ImGui::BeginTable(
-                "##ModrinthHitsTable",
-                3,
-                ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
-                    ImGuiTableFlags_SizingStretchProp,
-                ImVec2(0.0f, list_h))) {
-            ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableSetupColumn("Проект", ImGuiTableColumnFlags_WidthStretch, 2.2f);
-            ImGui::TableSetupColumn("Тип", ImGuiTableColumnFlags_WidthFixed, 68.0f);
-            ImGui::TableSetupColumn("Загр.", ImGuiTableColumnFlags_WidthFixed, 54.0f);
-            ImGui::TableHeadersRow();
-
-            for (int i = 0; i < static_cast<int>(state.modrinth.hits.size()); ++i) {
-                const auto& hit = state.modrinth.hits[static_cast<std::size_t>(i)];
-                ImGui::TableNextRow();
-                ImGui::PushID(i);
-
-                ImGui::TableSetColumnIndex(0);
-                const bool selected = (state.modrinth.selected_hit_idx == i);
-                if (ImGui::Selectable(
-                        hit.title.c_str(),
-                        selected,
-                        ImGuiSelectableFlags_SpanAllColumns)) {
-                    state.modrinth.selected_hit_idx = i;
-                    const std::string pid = hit.project_id.empty() ? hit.slug : hit.project_id;
-                    if (!busy && state.modrinth.versions_project_id != pid) {
-                        state.start_modrinth_fetch_versions(i);
-                    }
-                }
-                if (ImGui::IsItemHovered() && !hit.description.empty()) {
-                    ImGui::SetTooltip("%s\nАвтор: %s | slug: %s",
-                                      hit.description.c_str(),
-                                      hit.author.c_str(),
-                                      hit.slug.c_str());
-                }
-
-                ImGui::TableSetColumnIndex(1);
-                ImGui::TextDisabled("%s", hit.project_type.c_str());
-
-                ImGui::TableSetColumnIndex(2);
-                char dl_buf[24];
-                format_compact_count(dl_buf, sizeof(dl_buf), hit.downloads);
-                ImGui::TextDisabled("%s", dl_buf);
-
-                ImGui::PopID();
-            }
-            ImGui::EndTable();
-        }
-    }
-
-    // Блок версий выбранного проекта
-    if (state.modrinth.selected_hit_idx >= 0 &&
-        state.modrinth.selected_hit_idx < static_cast<int>(state.modrinth.hits.size())) {
-        const auto& hit = state.modrinth.hits[static_cast<std::size_t>(state.modrinth.selected_hit_idx)];
-        const std::string pid = hit.project_id.empty() ? hit.slug : hit.project_id;
-
-        ImGui::Spacing();
-        ImGui::SeparatorText("Выбранный проект и версии");
-        ImGui::TextUnformatted(hit.title.c_str());
-        if (!hit.description.empty()) {
-            ImGui::TextDisabled("%s", hit.description.c_str());
-        }
-
-        ImGui::BeginDisabled(busy);
-        if (ImGui::SmallButton("Загрузить список версий")) {
-            state.start_modrinth_fetch_versions(state.modrinth.selected_hit_idx);
-        }
-        ImGui::EndDisabled();
-
-        if (state.modrinth.versions_project_id == pid && !state.modrinth.versions.empty()) {
-            if (state.modrinth.selected_version_idx < 0 ||
-                state.modrinth.selected_version_idx >= static_cast<int>(state.modrinth.versions.size())) {
-                state.modrinth.selected_version_idx = 0;
-            }
-
-            const auto& cur_v =
-                state.modrinth.versions[static_cast<std::size_t>(state.modrinth.selected_version_idx)];
-            const std::string preview =
-                cur_v.version_number + " (" +
-                (cur_v.game_versions.empty() ? "?" : cur_v.game_versions.front()) + ")";
-
-            ImGui::SetNextItemWidth(-1.0f);
-            if (ImGui::BeginCombo("##MrVersionCombo", preview.c_str())) {
-                const std::size_t max_show = std::min<std::size_t>(state.modrinth.versions.size(), 40);
-                for (std::size_t vi = 0; vi < max_show; ++vi) {
-                    const auto& v = state.modrinth.versions[vi];
-                    std::string label = v.version_number;
-                    if (!v.game_versions.empty()) {
-                        label += " [MC " + v.game_versions.front() + "]";
-                    }
-                    if (!v.loaders.empty()) {
-                        label += " (" + v.loaders.front() + ")";
-                    }
-                    label += "##mrver_" + std::to_string(vi);
-                    const bool sel = (static_cast<int>(vi) == state.modrinth.selected_version_idx);
-                    if (ImGui::Selectable(label.c_str(), sel)) {
-                        state.modrinth.selected_version_idx = static_cast<int>(vi);
-                    }
-                    if (sel) {
-                        ImGui::SetItemDefaultFocus();
-                    }
-                }
-                ImGui::EndCombo();
-            }
-
-            if (const auto* pf = cur_v.primary_file(); pf != nullptr) {
-                const double kb = static_cast<double>(pf->size) / 1024.0;
-                if (state.fonts.mono != nullptr) {
-                    ImGui::PushFont(state.fonts.mono);
-                }
-                ImGui::TextDisabled("Файл: %s (%.1f КиБ)", pf->filename.c_str(), kb);
-                if (state.fonts.mono != nullptr) {
-                    ImGui::PopFont();
-                }
-
-                ImGui::BeginDisabled(busy);
-                if (draw_icon_button(UiIcon::DownloadCloud, "Скачать и подключить", colors, true, ImVec2(-1.0f, 0.0f))) {
-                    state.start_modrinth_download_and_mount(state.modrinth.selected_version_idx);
-                }
-                ImGui::EndDisabled();
-            }
-        } else if (state.modrinth.versions_project_id == pid) {
-            ImGui::TextColored(colors.status_warn, "Нет версий под выбранные фильтры MC / загрузчика.");
-        }
-    }
-}
-
 void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColors& colors) {
     const bool busy = state.is_job_running();
 
@@ -872,13 +624,13 @@ void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColor
         input_text_string("##ReplaceFromBlockId", state.replace_target_block_id);
         ImGui::SameLine();
         if (draw_icon_button(UiIcon::Eyedropper, "Курсор", colors, false, ImVec2(pick_w, 0.0f))) {
-            if (state.session != nullptr) {
+            if (state.session != nullptr && !state.is_job_running()) {
                 if (auto b = state.session->get_block(state.cursor_block); b.ok()) {
                     state.replace_target_block_id = state.session->block_interner().get(b.value()).id;
                 }
             }
         }
-        ImGui::Checkbox("Игнорировать BlockState-свойства (повороты, snowy...)", &state.replace_match_any_state);
+        ImGui::Checkbox("Любое состояние блока (повороты...)", &state.replace_match_any_state);
         if (draw_icon_button(UiIcon::ReplaceSwap, "Заменить в выделении", colors, false, ImVec2(-1.0f, 0.0f))) {
             state.execute_replace_selection();
         }
@@ -907,14 +659,16 @@ void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColor
 
     // 5. Скорость камеры и курсор (свёрнуто, чтобы не захламлять)
     if (ImGui::CollapsingHeader("Камера и Курсор")) {
+        const float min_s = std::clamp(state.settings.camera_speed_min, 0.5f, 50.0f);
+        const float max_s = std::clamp(state.settings.camera_speed_max, std::max(min_s + 1.0f, 50.0f), 5000.0f);
         ImGui::SliderFloat(
             "Скорость полёта",
             &state.camera_speed,
-            1.0f,
-            2000.0f,
+            min_s,
+            max_s,
             "%.0f бл/с",
             ImGuiSliderFlags_Logarithmic);
-        if (ImGui::Checkbox("Физика ходьбы (гравитация и коллизия, G)", &state.camera_walk_physics)) {
+        if (ImGui::Checkbox("Физика ходьбы (гравитация и коллизия)", &state.camera_walk_physics)) {
             state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
             state.camera_on_ground = false;
             state.camera_smooth_step_y = 0.0;
@@ -949,26 +703,50 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     const bool non_stream_busy = state.is_job_running() && !streaming;
 
     ImGui::TextWrapped(
-        "Фильтр видимости блоков влияет на построение 3D-сцены и 3D-экспорт (GLB / OBJ). "
-        "Удобно для скрытия растительности, воды или камня при осмотре построек и руд.");
+        "Управляет тем, какие блоки строятся в 3D-вьюпорте и при 3D-экспорте (GLB / OBJ).");
     ImGui::Spacing();
 
     ImGui::BeginDisabled(non_stream_busy);
 
-    ImGui::SeparatorText("Быстрые переключатели");
-    ImGui::Checkbox("Только поверхность (для больших областей)", &state.mesh_options.surface_only);
-    if (state.mesh_options.surface_only) {
-        ImGui::SliderInt("Глубина обрывов (блоков)", &state.mesh_options.surface_margin_below, 2, 24);
+    // 1. Визуальные переключатели категорий (понятные чипы вместо сухого списка)
+    ImGui::SeparatorText("Категории отображения");
+    const float half_w = std::max(90.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f);
+
+    if (draw_icon_button(UiIcon::Layers, "Только верх", colors, state.mesh_options.surface_only, ImVec2(half_w, 28.0f))) {
+        state.mesh_options.surface_only = !state.mesh_options.surface_only;
     }
-    ImGui::Checkbox("Показывать жидкости (вода / лава)", &state.mesh_options.include_fluids);
-    ImGui::Checkbox("Скрыть растения, цветы и листву", &state.mesh_options.hide_plants);
-    ImGui::Checkbox("Скрыть камень, сланец и породу (X-Ray)", &state.mesh_options.hide_stone_and_deepslate);
-    if (ImGui::Checkbox("Цветные блоки без client.jar (вместо эмокубов)", &state.mesh_options.colorize_missing_blocks)) {
-        state.save_settings();
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Только верхний слой и обрывы — ускоряет гигантские области в 5-10x");
+    }
+    ImGui::SameLine(0.0f, 6.0f);
+    const bool hide_fluids = !state.mesh_options.include_fluids;
+    if (draw_icon_button(UiIcon::DrainWater, "Скрыть воду", colors, hide_fluids, ImVec2(-1.0f, 28.0f))) {
+        state.mesh_options.include_fluids = !state.mesh_options.include_fluids;
     }
 
+    if (draw_icon_button(UiIcon::LeafOff, "Без растений", colors, state.mesh_options.hide_plants, ImVec2(half_w, 28.0f))) {
+        state.mesh_options.hide_plants = !state.mesh_options.hide_plants;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Скрыть траву, цветы, листву и кусты, чтобы лучше видеть постройки и рельеф");
+    }
+    ImGui::SameLine(0.0f, 6.0f);
+    if (draw_icon_button(UiIcon::FilterFunnel, "X-Ray (руды)", colors, state.mesh_options.hide_stone_and_deepslate, ImVec2(-1.0f, 28.0f))) {
+        state.mesh_options.hide_stone_and_deepslate = !state.mesh_options.hide_stone_and_deepslate;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Скрыть камень, глубинный сланец, гранит, андезит и диорит");
+    }
+
+    if (state.mesh_options.surface_only) {
+        ImGui::Spacing();
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderInt("##SurfMargin", &state.mesh_options.surface_margin_below, 2, 24, "Глубина обрывов: %d бл.");
+    }
+
+    // 2. Показать только совпадающие (с быстрыми тегами-примерами)
     ImGui::Spacing();
-    ImGui::SeparatorText("Показать только совпадающие (подстрока)");
+    ImGui::SeparatorText("Показать ТОЛЬКО блоки по фильтру");
     ImGui::SetNextItemWidth(-1.0f);
     input_text_string("##OnlyBlockSubstr", state.mesh_options.only_block_substring);
     if (state.mesh_options.only_block_substring.empty() && !ImGui::IsItemActive()) {
@@ -976,12 +754,30 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         ImGui::GetWindowDrawList()->AddText(
             ImVec2(min_r.x + 8.0f, min_r.y + 4.0f),
             ImGui::ColorConvertFloat4ToU32(colors.text_muted),
-            "Пусто = все блоки (напр. ore, chest, create:)");
+            "Напр.: ore, chest, glass, oak_ (пусто = все)");
+    }
+    if (ImGui::SmallButton("Руды (ore)")) {
+        state.mesh_options.only_block_substring = "ore";
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ImGui::SmallButton("Сундуки")) {
+        state.mesh_options.only_block_substring = "chest";
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    if (ImGui::SmallButton("Стекло")) {
+        state.mesh_options.only_block_substring = "glass";
+    }
+    if (!state.mesh_options.only_block_substring.empty()) {
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::SmallButton("×##ClearSub")) {
+            state.mesh_options.only_block_substring.clear();
+        }
     }
 
+    // 3. Чёрный список блоков (скрыть конкретные ID)
     ImGui::Spacing();
-    ImGui::SeparatorText("Исключённые блоки (скрыть по ID)");
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - 86.0f);
+    ImGui::SeparatorText("Скрыть конкретные блоки (ID)");
+    ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - 84.0f));
     input_text_string("##ExcludeBlockInput", state.scene_filter_exclude_input);
     ImGui::SameLine();
     if (ImGui::Button("Скрыть##AddExclBtn", ImVec2(-1.0f, 0.0f))) {
@@ -994,30 +790,33 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
             state.scene_filter_exclude_input.clear();
         }
     }
-    if (ImGui::SmallButton("+ Скрыть активный блок из палитры")) {
+    if (ImGui::SmallButton("+ Скрыть блок из кисти")) {
         if (!state.active_block_id.empty()) {
             state.mesh_options.excluded_block_ids.insert(state.active_block_id);
         }
     }
     if (!state.mesh_options.excluded_block_ids.empty()) {
         ImGui::SameLine();
-        if (ImGui::SmallButton("Очистить список")) {
+        if (ImGui::SmallButton("Очистить")) {
             state.mesh_options.excluded_block_ids.clear();
         }
     }
 
-    if (ImGui::BeginChild("##ExcludedBlocksList", ImVec2(0.0f, 130.0f), ImGuiChildFlags_Borders)) {
+    if (ImGui::BeginChild("##ExcludedBlocksList", ImVec2(0.0f, 118.0f), ImGuiChildFlags_Borders)) {
         if (state.mesh_options.excluded_block_ids.empty()) {
-            ImGui::TextDisabled("Список исключений пуст.");
+            ImGui::TextDisabled("Нет скрытых блоков.");
         } else {
             std::string to_remove;
             for (const auto& bid : state.mesh_options.excluded_block_ids) {
                 ImGui::PushID(bid.c_str());
-                if (ImGui::SmallButton("x")) {
+                if (ImGui::SmallButton("×")) {
                     to_remove = bid;
                 }
                 ImGui::SameLine(0.0f, 6.0f);
-                ImGui::Text("%s  (%s)", friendly_block_name(bid).c_str(), bid.c_str());
+                ImGui::Text("%s", friendly_block_name(bid).c_str());
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s", bid.c_str());
+                }
                 ImGui::PopID();
             }
             if (!to_remove.empty()) {
@@ -1030,20 +829,15 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     ImGui::Spacing();
     const bool can_apply = (state.session != nullptr && !non_stream_busy);
     ImGui::BeginDisabled(!can_apply);
-    ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.97f, 0.98f, 1.0f, 1.0f));
-    if (ImGui::Button("Применить фильтр к 3D-сцене", ImVec2(-1.0f, 0.0f))) {
+    if (draw_icon_button(UiIcon::Check, "Применить фильтр к 3D", colors, true, ImVec2(-1.0f, 28.0f))) {
         if (state.viewport_mode == ViewportMode::Map2D) {
             state.set_viewport_mode(ViewportMode::Perspective3D);
         }
         state.start_viewport_mesh_around_camera(false);
     }
-    ImGui::PopStyleColor(4);
     ImGui::EndDisabled();
 
-    if (ImGui::Button("Сбросить все фильтры", ImVec2(-1.0f, 0.0f))) {
+    if (draw_icon_button(UiIcon::Refresh, "Сбросить все фильтры", colors, false, ImVec2(-1.0f, 26.0f))) {
         state.mesh_options.surface_only = false;
         state.stream_surface_only_override = false;
         state.mesh_options.include_fluids = true;
@@ -1108,33 +902,38 @@ void draw_inspector_export(
 
     if (state.export_format != ExportFormat::SchemV2) {
         ImGui::Spacing();
-        ImGui::SeparatorText("Параметры мешера (mmep-mesher)");
-        ImGui::Checkbox("Отсекать скрытые грани (Face Culling)", &state.mesh_options.face_culling);
-        ImGui::Checkbox("Вырезать изолированные пещеры (Cave Culling)", &state.mesh_options.cull_caves);
+        ImGui::SeparatorText("Параметры мешера");
+        ImGui::Checkbox("Отсекать скрытые грани", &state.mesh_options.face_culling);
+        ImGui::Checkbox("Скрывать закрытые пещеры", &state.mesh_options.cull_caves);
         ImGui::Checkbox("Центрировать XZ в (0, 0, 0)", &state.mesh_options.center_xz_origin);
-        ImGui::Checkbox("Включать жидкости (вода / waterlogged / лава)", &state.mesh_options.include_fluids);
-        ImGui::Checkbox("Прокси-кубы для неизвестных блоков", &state.mesh_options.emit_missing_cubes);
-        ImGui::SliderInt("Сглаживание биомов", &state.mesh_options.biome_blend_radius, 0, 4);
+        ImGui::Checkbox("Включать жидкости (вода/лава)", &state.mesh_options.include_fluids);
+        ImGui::Checkbox("Прокси-кубы для неизвестных", &state.mesh_options.emit_missing_cubes);
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderInt("##BiomeBlend", &state.mesh_options.biome_blend_radius, 0, 4, "Сглаживание биомов: %d");
     }
 
     ImGui::Spacing();
     if (state.export_format == ExportFormat::Glb) {
         ImGui::SeparatorText("Параметры glTF Binary (.glb)");
-        ImGui::DragFloat("Масштаб (м/блок)", &state.glb_options.scale, 0.05f, 0.01f, 100.0f, "%.2f");
-        ImGui::SliderInt("Отступ атласа (gutter px)", &state.glb_options.atlas_gutter_px, 0, 4);
-        ImGui::Checkbox("Встроить текстуры внутрь .glb", &state.glb_options.embed_textures);
-        ImGui::Checkbox("Двусторонние Cutout/Translucent", &state.glb_options.double_sided_transparent);
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::DragFloat("##GlbScale", &state.glb_options.scale, 0.05f, 0.01f, 100.0f, "Масштаб: %.2f м/бл");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderInt("##GlbGutter", &state.glb_options.atlas_gutter_px, 0, 4, "Отступ атласа: %d px");
+        ImGui::Checkbox("Встроить текстуры в .glb", &state.glb_options.embed_textures);
+        ImGui::Checkbox("Двусторонние прозрачные", &state.glb_options.double_sided_transparent);
     } else if (state.export_format == ExportFormat::Obj) {
         ImGui::SeparatorText("Параметры Wavefront OBJ (.obj)");
-        ImGui::DragFloat("Масштаб (м/блок)", &state.obj_options.scale, 0.05f, 0.01f, 100.0f, "%.2f");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::DragFloat("##ObjScale", &state.obj_options.scale, 0.05f, 0.01f, 100.0f, "Масштаб: %.2f м/бл");
         ImGui::Checkbox("Экспортировать PNG текстуры", &state.obj_options.export_textures);
-        ImGui::Checkbox("Перевернуть V (Blender UV)", &state.obj_options.flip_v);
-        ImGui::Checkbox("Разделять группы по материалам", &state.obj_options.split_groups_by_material);
+        ImGui::Checkbox("Перевернуть V (UV)", &state.obj_options.flip_v);
+        ImGui::Checkbox("Группы по материалам", &state.obj_options.split_groups_by_material);
     } else {
-        ImGui::SeparatorText("Параметры Sponge Schematic v2 (.schem)");
-        ImGui::Checkbox("Только ванильные блоки (Mine-imator)", &state.schem_options.vanilla_only);
-        ImGui::Checkbox("Включать BlockEntities (сундуки/таблички)", &state.schem_options.include_block_entities);
-        input_text_string("Имя схематики", state.schem_options.schematic_name);
+        ImGui::SeparatorText("Sponge Schematic v2 (.schem)");
+        ImGui::Checkbox("Только ванильные блоки", &state.schem_options.vanilla_only);
+        ImGui::Checkbox("Включать BlockEntities", &state.schem_options.include_block_entities);
+        ImGui::SetNextItemWidth(-1.0f);
+        input_text_string("##SchemName", state.schem_options.schematic_name);
     }
 
     ImGui::Spacing();
@@ -1157,7 +956,7 @@ void draw_inspector_export(
     ImGui::EndDisabled();
 
     ImGui::Spacing();
-    ImGui::SeparatorText("HD-скриншот 2.5D Indev / Орто (.png)");
+    ImGui::SeparatorText("HD-скриншот (.png)");
     {
         struct ResPreset {
             const char* label;
@@ -1165,11 +964,11 @@ void draw_inspector_export(
             std::uint32_t h;
         };
         static constexpr ResPreset kResPresets[] = {
-            {"1920x1080 (Full HD)", 1920U, 1080U},
-            {"2560x1440 (2K QHD)",  2560U, 1440U},
-            {"3840x2160 (4K UHD)",  3840U, 2160U},
-            {"4096x4096 (4K Квадрат)", 4096U, 4096U},
-            {"7680x4320 (8K UHD)",  7680U, 4320U},
+            {"1920x1080 (Full HD 16:9)", 1920U, 1080U},
+            {"2560x1440 (2K QHD 16:9)",  2560U, 1440U},
+            {"3840x2160 (4K UHD 16:9)",  3840U, 2160U},
+            {"4096x4096 (4K Квадрат 1:1)", 4096U, 4096U},
+            {"7680x4320 (8K UHD 16:9)",  7680U, 4320U},
         };
         const char* cur_res_label = "Пользовательское";
         for (const auto& p : kResPresets) {
@@ -1193,22 +992,14 @@ void draw_inspector_export(
             ImGui::EndCombo();
         }
 
-        static constexpr const char* kCamLabels[] = {
-            "2.5D Indev (авто-кадр)",
-            "Орто Сверху (авто-кадр)",
-            "Текущий ракурс 3D-камеры",
-        };
-        const int cam_idx = static_cast<int>(state.hd_screenshot.camera_mode);
+        const bool is_indev_hd = (state.hd_screenshot.camera_mode == HdScreenshotCameraMode::IndevAutoFit);
         ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::BeginCombo("##HdCamCombo", kCamLabels[std::clamp(cam_idx, 0, 2)])) {
-            for (int i = 0; i < 3; ++i) {
-                const bool sel = (cam_idx == i);
-                if (ImGui::Selectable(kCamLabels[i], sel)) {
-                    state.hd_screenshot.camera_mode = static_cast<HdScreenshotCameraMode>(i);
-                }
-                if (sel) {
-                    ImGui::SetItemDefaultFocus();
-                }
+        if (ImGui::BeginCombo("##HdCamCombo", is_indev_hd ? "2.5D Indev (авто-кадр)" : "Текущий ракурс камеры")) {
+            if (ImGui::Selectable("2.5D Indev (авто-кадр)", is_indev_hd)) {
+                state.hd_screenshot.camera_mode = HdScreenshotCameraMode::IndevAutoFit;
+            }
+            if (ImGui::Selectable("Текущий ракурс камеры", !is_indev_hd)) {
+                state.hd_screenshot.camera_mode = HdScreenshotCameraMode::CurrentView;
             }
             ImGui::EndCombo();
         }
@@ -1270,14 +1061,14 @@ void draw_inspector_export(
         }
 
         ImGui::Checkbox("Прозрачный фон PNG (Alpha=0)", &state.hd_screenshot.transparent_bg);
+        ImGui::Checkbox("Рамка кадра во вьюпорте (WYSIWYG)", &state.hd_screenshot.show_frame_overlay);
         ImGui::BeginDisabled(!can_run);
-        if (state.hd_screenshot.camera_mode != HdScreenshotCameraMode::CurrentView) {
-            if (draw_icon_button(UiIcon::Camera, "Показать ракурс во вьюпорте", colors, false, ImVec2(-1.0f, 0.0f))) {
-                state.preview_hd_screenshot_camera(renderer);
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Навести 3D-вьюпорт точно так же, как будет откадрирован HD-скриншот");
-            }
+        if (draw_icon_button(UiIcon::FrameCrop, "Предпросмотр кадра (WYSIWYG)", colors, state.hd_screenshot.show_frame_overlay, ImVec2(-1.0f, 0.0f))) {
+            state.preview_hd_screenshot_camera(renderer);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Показать точные границы итогового PNG (%ux%u) поверх 3D-вьюпорта",
+                              state.hd_screenshot.width, state.hd_screenshot.height);
         }
         if (draw_icon_button(UiIcon::ExportOut, "Сохранить HD-скриншот (.png)...", colors, true, ImVec2(-1.0f, 0.0f))) {
             open_native_dialog(window, state, DialogAction::ExportIndevPng);
@@ -1381,30 +1172,40 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
             };
 
             // =================================================================
-            // Вкладка 1: МИР, НАВИГАЦИЯ И ИНСТАНСЫ
+            // Вкладка 1: СВОДКА МИРА, НАВИГАЦИЯ И ИСТОРИЯ (.mmep)
             // =================================================================
             if (ImGui::BeginTabItem("Мир", nullptr, tab_flags(0))) {
-                ImGui::BeginDisabled(non_stream_busy);
-                ImGui::Checkbox("Открывать в режиме Read-Only", &state.open_read_only);
-
-                if (ImGui::Button("Открыть мир...", ImVec2(ImGui::GetContentRegionAvail().x * 0.64f, 0.0f))) {
-                    open_native_dialog(window, state, DialogAction::OpenWorldFolder);
-                }
-                ImGui::SameLine();
-                ImGui::BeginDisabled(state.session == nullptr);
-                if (ImGui::Button("Закрыть", ImVec2(-1.0f, 0.0f))) {
-                    state.close_world();
-                }
-                ImGui::EndDisabled();
-                ImGui::EndDisabled();
-
                 if (state.session != nullptr) {
+                    // Бейдж режима защиты мира + быстрое сохранение копии
+                    const bool is_ro = state.session->is_read_only();
+                    const bool is_safe = state.session->is_safe_copy_mode();
+                    if (is_ro) {
+                        ImGui::TextColored(colors.accent_hover, "[Только чтение — Read-Only]");
+                    } else if (is_safe) {
+                        ImGui::TextColored(colors.status_ok, "[Безопасная копия — оригинал защищён]");
+                    } else {
+                        ImGui::TextColored(colors.status_warn, "[Прямая запись в мир (.mmep.bak)]");
+                    }
+
+                    ImGui::BeginDisabled(non_stream_busy);
+                    if (draw_icon_small_button(UiIcon::ShieldCopy, "Копия мира...", colors, true)) {
+                        open_native_dialog(window, state, DialogAction::SaveWorldCopyFolder);
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (draw_icon_small_button(UiIcon::Folder, "Другой мир...", colors)) {
+                        open_native_dialog(window, state, DialogAction::OpenWorldFolder);
+                    }
+                    ImGui::EndDisabled();
+
+                    // Полная сводка карты
                     ImGui::Spacing();
+                    ImGui::SeparatorText("Сводка карты");
+                    const auto& sum = state.world_summary;
                     if (ImGui::BeginTable(
-                            "##LeftWorldMeta",
+                            "##LeftWorldSummary",
                             2,
                             ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingStretchProp)) {
-                        ImGui::TableSetupColumn("K", ImGuiTableColumnFlags_WidthFixed, 92.0f);
+                        ImGui::TableSetupColumn("K", ImGuiTableColumnFlags_WidthFixed, 94.0f);
                         ImGui::TableSetupColumn("V", ImGuiTableColumnFlags_WidthStretch);
 
                         auto row = [&](const char* k, const std::string& v, bool mono = false) {
@@ -1415,15 +1216,32 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             if (mono && state.fonts.mono != nullptr) {
                                 ImGui::PushFont(state.fonts.mono);
                             }
-                            ImGui::TextUnformatted(v.c_str());
+                            ImGui::TextWrapped("%s", v.c_str());
                             if (mono && state.fonts.mono != nullptr) {
                                 ImGui::PopFont();
                             }
                         };
 
-                        row("Мир", mmep::io::path_to_utf8(state.current_world_dir.filename()));
-                        row("DataVersion", std::to_string(state.session->world_data_version()), true);
-                        row("Чанков", std::to_string(state.world_existing_chunks.size()), true);
+                        row("Название", sum.level_name.empty()
+                                            ? mmep::io::path_to_utf8(state.current_world_dir.filename())
+                                            : sum.level_name);
+                        row("Версия MC",
+                            sum.mc_version_label + " (DV " + std::to_string(state.session->world_data_version()) + ")",
+                            true);
+                        {
+                            char sz_buf[48];
+                            const double mb = static_cast<double>(sum.disk_size_bytes) / (1024.0 * 1024.0);
+                            std::snprintf(sz_buf, sizeof(sz_buf), "%.1f МиБ", mb);
+                            row("Размер", sz_buf, true);
+                        }
+                        row("Регионы/чанки",
+                            std::to_string(sum.region_file_count) + " рег. / " +
+                                std::to_string(state.world_existing_chunks.size()) + " ч.",
+                            true);
+                        if (!sum.game_type_label.empty()) {
+                            row("Режим игры", sum.game_type_label);
+                        }
+                        row("Измерения", std::to_string(state.dimensions.size()), true);
                         row("Высоты Y",
                             std::to_string(state.world_bounds_min_y) + " .. " +
                                 std::to_string(state.world_bounds_max_y),
@@ -1438,59 +1256,39 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         ImGui::EndTable();
                     }
 
-                    // Быстрая навигация: К спавну / Перейти к координатам X Z
+                    // Быстрая навигация: К спавну / Перейти к координатам X Z / Консоль
                     ImGui::Spacing();
-                    if (ImGui::CollapsingHeader("Навигация по координатам", ImGuiTreeNodeFlags_DefaultOpen)) {
+                    if (ImGui::CollapsingHeader("Навигация и Телепорт", ImGuiTreeNodeFlags_DefaultOpen)) {
                         static int goto_xz[2] = {0, 0};
-                        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.62f);
+                        ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - 84.0f));
                         ImGui::InputInt2("##GotoXZ", goto_xz);
                         ImGui::SameLine();
                         if (ImGui::Button("Перейти##GotoBtn", ImVec2(-1.0f, 0.0f))) {
-                            const int target_y = state.probe_surface_y_at(goto_xz[0], goto_xz[1]).value_or(
-                                std::clamp(
-                                    (state.world_bounds_min_y + state.world_bounds_max_y) / 2,
-                                    state.world_bounds_min_y,
-                                    state.world_bounds_max_y));
-                            state.map_2d_view.center_x = static_cast<double>(goto_xz[0]);
-                            state.map_2d_view.center_z = static_cast<double>(goto_xz[1]);
-                            state.cursor_block = mmep::world::BlockPos{goto_xz[0], target_y, goto_xz[1]};
-                            const mmep::world::BlockPos lo{
-                                goto_xz[0] - 24,
-                                std::max(state.world_bounds_min_y, target_y - 32),
-                                goto_xz[1] - 24};
-                            const mmep::world::BlockPos hi{goto_xz[0] + 24, target_y + 4, goto_xz[1] + 24};
-                            state.camera.focus_box(lo, hi);
-                            if (state.viewport_mode != ViewportMode::Map2D) {
-                                state.start_viewport_mesh_around_camera(false);
-                            }
+                            state.execute_console_command(
+                                "/tp " + std::to_string(goto_xz[0]) + " " + std::to_string(goto_xz[1]));
                         }
                         if (state.world_spawn.has_value()) {
-                            if (ImGui::SmallButton("Перейти к спавну")) {
+                            if (draw_icon_small_button(UiIcon::Home, "К спавну", colors)) {
                                 goto_xz[0] = state.world_spawn->x;
                                 goto_xz[1] = state.world_spawn->z;
-                                const int sp_y = state.probe_surface_y_at(goto_xz[0], goto_xz[1])
-                                    .value_or(state.world_spawn->y);
-                                state.map_2d_view.center_x = static_cast<double>(state.world_spawn->x);
-                                state.map_2d_view.center_z = static_cast<double>(state.world_spawn->z);
-                                const mmep::world::BlockPos lo{
-                                    state.world_spawn->x - 24,
-                                    std::max(state.world_bounds_min_y, sp_y - 32),
-                                    state.world_spawn->z - 24};
-                                const mmep::world::BlockPos hi{
-                                    state.world_spawn->x + 24,
-                                    sp_y + 4,
-                                    state.world_spawn->z + 24};
-                                state.camera.focus_box(lo, hi);
-                                if (state.viewport_mode != ViewportMode::Map2D) {
-                                    state.start_viewport_mesh_around_camera(false);
+                                state.execute_console_command("/tp spawn");
+                            }
+                            ImGui::SameLine(0.0f, 4.0f);
+                        }
+                        if (draw_icon_small_button(UiIcon::LogTerminal, "Консоль /tp", colors, state.show_command_bar)) {
+                            state.show_command_bar = !state.show_command_bar;
+                            if (state.show_command_bar) {
+                                state.focus_command_bar_input = true;
+                                if (state.command_bar_input.empty()) {
+                                    state.command_bar_input = "/";
                                 }
                             }
                         }
                     }
 
-                    if (ImGui::CollapsingHeader("Область выделения (Box)")) {
+                    if (ImGui::CollapsingHeader("Рамка выделения (редактирование)")) {
                         draw_selection_bounds_editor(state);
-                        if (ImGui::SmallButton("Загрузить выделение в 3D")) {
+                        if (draw_icon_small_button(UiIcon::Cube3D, "Загрузить выделение в 3D", colors)) {
                             if (state.viewport_mode == ViewportMode::Map2D) {
                                 state.focus_camera_on_selection();
                                 state.set_viewport_mode(ViewportMode::Perspective3D);
@@ -1498,125 +1296,303 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             state.start_viewport_mesh_job();
                         }
                     }
-                } else {
+
+                    // Метаданные .mmep и журнал истории изменений мира
                     ImGui::Spacing();
-                    ImGui::TextDisabled("Выберите папку сохранения или кликните по миру из инстанса ниже.");
-                }
+                    ImGui::SeparatorText("История мира (.mmep)");
+                    if (draw_icon_small_button(UiIcon::Save, "Сохранить .mmep...", colors)) {
+                        open_native_dialog(window, state, DialogAction::SaveMmepProjectFile);
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (draw_icon_small_button(UiIcon::Folder, "Открыть .mmep...", colors)) {
+                        open_native_dialog(window, state, DialogAction::LoadMmepProjectFile);
+                    }
 
-                // Локальные инстансы лаунчеров
-                ImGui::Spacing();
-                ImGui::SeparatorText("Инстансы лаунчеров");
-                ImGui::BeginDisabled(non_stream_busy);
-                if (ImGui::SmallButton("Обновить")) {
-                    state.refresh_local_instances();
-                }
-                ImGui::SameLine();
-                if (ImGui::SmallButton("Сканировать папку...")) {
-                    open_native_dialog(window, state, DialogAction::ScanInstanceFolder);
-                }
-                ImGui::SameLine();
-                ImGui::TextDisabled("(%zu)", state.local_instances.size());
-
-                const float inst_h = std::max(120.0f, ImGui::GetContentRegionAvail().y);
-                if (ImGui::BeginChild("##InstancesChild", ImVec2(0.0f, inst_h), ImGuiChildFlags_Borders)) {
-                    if (state.local_instances.empty()) {
-                        ImGui::TextDisabled("Инстансы не найдены.");
-                        ImGui::TextDisabled("Нажмите «Сканировать папку...» для Prism / MultiMC / .minecraft.");
-                    } else {
-                        for (std::size_t i = 0; i < state.local_instances.size(); ++i) {
-                            const auto& inst = state.local_instances[i];
-                            ImGui::PushID(static_cast<int>(i));
-                            const std::string node_label =
-                                inst.name + " [" + std::string(mmep::assets::launcher_kind_name(inst.launcher)) + "]";
-                            if (ImGui::TreeNodeEx(node_label.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
-                                ImGui::TextDisabled(
-                                    "Модов: %zu | Паков: %zu | Миров: %zu",
-                                    inst.mods.size(),
-                                    inst.resource_packs.size(),
-                                    inst.worlds.size());
-                                if (ImGui::SmallButton("Подключить ассеты в VFS")) {
-                                    state.selected_instance_idx = static_cast<int>(i);
-                                    state.apply_instance_assets(inst);
+                    const float hist_h = std::max(100.0f, ImGui::GetContentRegionAvail().y);
+                    if (ImGui::BeginChild("##MmepHistoryList", ImVec2(0.0f, hist_h), ImGuiChildFlags_Borders)) {
+                        if (state.mmep_metadata.history.empty()) {
+                            ImGui::TextDisabled("История правок пока пуста.");
+                        } else {
+                            for (auto it = state.mmep_metadata.history.rbegin();
+                                 it != state.mmep_metadata.history.rend();
+                                 ++it) {
+                                ImGui::TextColored(colors.accent, "%s", it->action.c_str());
+                                if (!it->detail.empty()) {
+                                    ImGui::TextDisabled("  %s", it->detail.c_str());
                                 }
-                                for (std::size_t w = 0; w < inst.worlds.size(); ++w) {
-                                    ImGui::PushID(static_cast<int>(w));
-                                    if (ImGui::Selectable(("  " + inst.worlds[w].name).c_str())) {
-                                        state.selected_instance_idx = static_cast<int>(i);
-                                        if (state.vfs_indexed_files == 0) {
-                                            state.apply_instance_assets(inst);
-                                        }
-                                        state.open_world(inst.worlds[w].path);
-                                    }
-                                    ImGui::PopID();
+                                if (it->blocks_changed > 0 || it->chunks_touched > 0) {
+                                    ImGui::TextDisabled("  блоков: %zu | чанков: %zu",
+                                                        it->blocks_changed,
+                                                        it->chunks_touched);
                                 }
-                                ImGui::TreePop();
                             }
-                            ImGui::PopID();
                         }
                     }
+                    ImGui::EndChild();
+                } else {
+                    ImGui::Spacing();
+                    ImGui::TextDisabled("Откройте мир через «Файл → Открыть мир...» или Стартовый экран.");
+                }
+                ImGui::EndTabItem();
+            }
+
+            // =================================================================
+            // Вкладка 2: СЛОИ ПРАВОК ПОЛЬЗОВАТЕЛЯ (как в Photoshop)
+            // =================================================================
+            char layers_tab_lbl[48];
+            std::snprintf(layers_tab_lbl, sizeof(layers_tab_lbl), "Слои (%zu)##LeftLayersTab",
+                          state.edit_layers.layers().size());
+            if (ImGui::BeginTabItem(layers_tab_lbl, nullptr, tab_flags(1))) {
+                ImGui::TextWrapped(
+                    "Неразрушающие слои правок поверх мира. Можно скрывать/показывать слой, блокировать его или ограничить маской выделения.");
+                ImGui::Spacing();
+
+                const bool can_layers = (state.session != nullptr && !state.session->is_read_only() && !non_stream_busy);
+                ImGui::BeginDisabled(!can_layers);
+
+                ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - 92.0f));
+                input_text_string("##NewLayerName", state.new_layer_name_draft);
+                ImGui::SameLine(0.0f, 4.0f);
+                if (draw_icon_button(UiIcon::Plus, "Слой", colors, true, ImVec2(-1.0f, 0.0f))) {
+                    state.create_edit_layer(state.new_layer_name_draft);
+                }
+
+                ImGui::Spacing();
+                ImGui::SeparatorText("Стек слоёв (верхний перекрывает нижние)");
+
+                std::uint64_t toggle_vis_id = 0;
+                std::uint64_t flatten_id = 0;
+                std::uint64_t delete_id = 0;
+
+                if (ImGui::BeginChild("##EditLayersStackList", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
+                    const auto& layers = state.edit_layers.layers();
+                    for (auto rit = layers.rbegin(); rit != layers.rend(); ++rit) {
+                        const std::uint64_t lid = rit->id;
+                        const bool is_active = (state.edit_layers.active_layer_id() == lid);
+                        ImGui::PushID(static_cast<int>(lid));
+                        ImGui::PushStyleColor(
+                            ImGuiCol_ChildBg,
+                            is_active ? colors.accent_subtle : colors.bg_panel_alt);
+                        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
+                        if (ImGui::BeginChild(
+                                "##LayerRow",
+                                ImVec2(-1.0f, 0.0f),
+                                ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                            if (draw_icon_small_button(
+                                    rit->visible ? UiIcon::EyeOpen : UiIcon::EyeClosed,
+                                    "##Vis",
+                                    colors,
+                                    rit->visible)) {
+                                toggle_vis_id = lid;
+                            }
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip(rit->visible ? "Скрыть слой (временно откатить правки)" : "Показать слой");
+                            }
+                            ImGui::SameLine(0.0f, 3.0f);
+                            if (auto* mutable_layer = state.edit_layers.find_layer(lid)) {
+                                if (draw_icon_small_button(
+                                        mutable_layer->locked ? UiIcon::Lock : UiIcon::Unlock,
+                                        "##Lock",
+                                        colors,
+                                        mutable_layer->locked)) {
+                                    mutable_layer->locked = !mutable_layer->locked;
+                                }
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip(mutable_layer->locked ? "Разблокировать слой" : "Заблокировать от правок");
+                                }
+                            }
+                            ImGui::SameLine(0.0f, 6.0f);
+                            if (ImGui::Selectable(
+                                    (rit->name + "##SelLayer").c_str(),
+                                    is_active,
+                                    ImGuiSelectableFlags_None,
+                                    ImVec2(std::max(60.0f, ImGui::GetContentRegionAvail().x - 4.0f), 0.0f))) {
+                                state.edit_layers.set_active_layer(lid);
+                            }
+
+                            ImGui::TextDisabled("Изменено блоков: %zu%s",
+                                                rit->deltas.size(),
+                                                rit->has_clip_box ? " | [Маска]" : "");
+                            if (auto* mutable_layer = state.edit_layers.find_layer(lid)) {
+                                if (ImGui::SmallButton(mutable_layer->has_clip_box ? "Снять маску" : "Маска по выделению")) {
+                                    if (mutable_layer->has_clip_box) {
+                                        mutable_layer->has_clip_box = false;
+                                    } else {
+                                        const auto [lo, hi] = state.normalized_selection();
+                                        mutable_layer->clip_min = lo;
+                                        mutable_layer->clip_max = hi;
+                                        mutable_layer->has_clip_box = true;
+                                    }
+                                }
+                            }
+                            ImGui::SameLine(0.0f, 4.0f);
+                            if (ImGui::SmallButton("Свести")) {
+                                flatten_id = lid;
+                            }
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("Объединить правки этого слоя с базовым миром");
+                            }
+                            ImGui::SameLine(0.0f, 4.0f);
+                            if (ImGui::SmallButton("×##DelLayer")) {
+                                delete_id = lid;
+                            }
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("Удалить слой и отменить все его изменения");
+                            }
+                        }
+                        ImGui::EndChild();
+                        ImGui::PopStyleVar();
+                        ImGui::PopStyleColor();
+                        ImGui::Spacing();
+                        ImGui::PopID();
+                    }
+
+                    // Базовый слой мира
+                    const bool base_active = (state.edit_layers.active_layer_id() == 0);
+                    ImGui::PushStyleColor(
+                        ImGuiCol_ChildBg,
+                        base_active ? colors.accent_subtle : colors.bg_panel_alt);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
+                    if (ImGui::BeginChild(
+                            "##BaseWorldLayerRow",
+                            ImVec2(-1.0f, 0.0f),
+                            ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                        if (ImGui::Selectable("Базовый мир (напрямую)##BaseWorldSel", base_active)) {
+                            state.edit_layers.set_active_layer(0);
+                        }
+                        ImGui::TextDisabled("Правки идут напрямую в мир (отмена через Ctrl+Z).");
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor();
                 }
                 ImGui::EndChild();
+
+                if (toggle_vis_id != 0) {
+                    state.toggle_edit_layer_visible(toggle_vis_id);
+                } else if (flatten_id != 0) {
+                    state.flatten_edit_layer(flatten_id);
+                } else if (delete_id != 0) {
+                    state.delete_edit_layer(delete_id);
+                }
+
                 ImGui::EndDisabled();
                 ImGui::EndTabItem();
             }
 
             // =================================================================
-            // Вкладка 2: РЕСУРСЫ (стек Asset VFS: client.jar -> Моды -> Ресурспаки)
+            // Вкладка 3: РЕСУРСЫ (Общие vs Локальные для текущей карты)
             // =================================================================
             char res_tab_label[64];
             std::snprintf(
                 res_tab_label,
                 sizeof(res_tab_label),
                 "Ресурсы (%zu)##LeftResTab",
-                state.asset_profile.mods.size() + state.asset_profile.resource_packs.size());
-            if (ImGui::BeginTabItem(res_tab_label, nullptr, tab_flags(1))) {
+                state.asset_profile.mods.size() + state.asset_profile.resource_packs.size() +
+                    state.local_mods.size() + state.local_resource_packs.size());
+            if (ImGui::BeginTabItem(res_tab_label, nullptr, tab_flags(2))) {
                 ImGui::BeginDisabled(non_stream_busy);
 
-                // Крупная кнопка полного Менеджера модов в стиле Prism Launcher
-                if (draw_icon_button(UiIcon::ModPuzzle, "Менеджер модов и ресурсов...", colors, true, ImVec2(-1.0f, 30.0f))) {
+                if (draw_icon_button(UiIcon::ModPuzzle, "Менеджер модов и ресурсов...", colors, true, ImVec2(-1.0f, 28.0f))) {
                     state.mods_manager_tab = 0;
                     state.show_mods_manager_modal = true;
                 }
                 ImGui::Spacing();
 
-                // 1. Vanilla client.jar
-                ImGui::SeparatorText("1. Текстуры Minecraft (client.jar)");
+                // 1. Общие ресурсы (Ванила + глобальные моды/паки)
+                ImGui::SeparatorText("Общий слой (Ванила + общие)");
                 if (state.asset_profile.vanilla_client_jar.empty()) {
-                    ImGui::TextColored(colors.status_warn, "Не выбран (цветной 3D-режим)");
+                    ImGui::TextColored(colors.status_warn, "client.jar не выбран (цветной режим)");
                 } else {
                     ImGui::TextColored(
                         colors.status_ok,
-                        "%s",
+                        "client.jar: %s",
                         mmep::io::path_to_utf8(state.asset_profile.vanilla_client_jar.filename()).c_str());
                 }
-                if (draw_icon_button(UiIcon::JavaJar, "Выбрать client.jar...", colors, false, ImVec2(-1.0f, 0.0f))) {
+                if (draw_icon_small_button(UiIcon::JavaJar, "client.jar...", colors)) {
                     open_native_dialog(window, state, DialogAction::SelectVanillaJar);
                 }
-                ImGui::TextDisabled("В VFS файлов: %zu | Блоков: %zu",
-                                    state.vfs_indexed_files,
-                                    state.vfs_block_ids.size());
-
-                // 2. Моды (свободная локальная загрузка, без проверок хэшей!)
-                ImGui::Spacing();
-                ImGui::SeparatorText("2. Моды (локально и Modrinth)");
-                if (draw_icon_small_button(UiIcon::Plus, "Файлы", colors)) {
+                ImGui::SameLine(0.0f, 4.0f);
+                if (draw_icon_small_button(UiIcon::Plus, "+ Общие моды", colors)) {
                     open_native_dialog(window, state, DialogAction::AddModFile);
                 }
-                ImGui::SameLine(0.0f, 4.0f);
-                if (draw_icon_small_button(UiIcon::Folder, "Папка", colors)) {
-                    open_native_dialog(window, state, DialogAction::AddModsFolder);
+                ImGui::TextDisabled("Общих модов: %zu | Паков: %zu | VFS: %zu ф.",
+                                    state.asset_profile.mods.size(),
+                                    state.asset_profile.resource_packs.size(),
+                                    state.vfs_indexed_files);
+
+                // 2. Локальный слой текущей карты (перекрывает общий!)
+                ImGui::Spacing();
+                ImGui::SeparatorText("Локальный слой этой карты");
+                ImGui::TextDisabled("Подключаются только для открытого мира.");
+                if (draw_icon_small_button(UiIcon::Plus, "+ Мод карты", colors, true)) {
+                    open_native_dialog(window, state, DialogAction::AddLocalModFile);
                 }
                 ImGui::SameLine(0.0f, 4.0f);
-                if (draw_icon_small_button(UiIcon::DownloadCloud, "Modrinth", colors)) {
-                    state.mods_manager_tab = 3;
-                    state.show_mods_manager_modal = true;
+                if (draw_icon_small_button(UiIcon::Folder, "+ Папка", colors)) {
+                    open_native_dialog(window, state, DialogAction::AddLocalModsFolder);
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                if (draw_icon_small_button(UiIcon::ResourcePack, "+ Пак", colors)) {
+                    open_native_dialog(window, state, DialogAction::AddLocalResourcePackFile);
                 }
 
+                int rm_lmod = -1;
+                if (ImGui::BeginChild("##LocalModsMiniList", ImVec2(0.0f, 130.0f), ImGuiChildFlags_Borders)) {
+                    if (state.local_mods.empty() && state.local_resource_packs.empty()) {
+                        ImGui::TextDisabled("Локальные моды и ресурспаки для этой карты не заданы.");
+                    } else {
+                        for (std::size_t i = 0; i < state.local_mods.size(); ++i) {
+                            auto& lm = state.local_mods[i];
+                            ImGui::PushID(static_cast<int>(i));
+                            bool en = lm.enabled;
+                            if (ImGui::Checkbox("##lm_en", &en)) {
+                                state.set_local_mod_enabled(i, en);
+                            }
+                            ImGui::SameLine(0.0f, 4.0f);
+                            ImGui::TextUnformatted(lm.display_name.c_str());
+                            ImGui::SameLine();
+                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
+                            if (ImGui::SmallButton("×")) {
+                                rm_lmod = static_cast<int>(i);
+                            }
+                            ImGui::PopID();
+                        }
+                        int rm_lrp = -1;
+                        for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
+                            auto& lrp = state.local_resource_packs[i];
+                            ImGui::PushID(static_cast<int>(i + 1000));
+                            bool en = lrp.enabled;
+                            if (ImGui::Checkbox("##lrp_en", &en)) {
+                                state.set_local_resource_pack_enabled(i, en);
+                            }
+                            ImGui::SameLine(0.0f, 4.0f);
+                            ImGui::TextColored(colors.accent_hover, "[RP] %s", lrp.display_name.c_str());
+                            ImGui::SameLine();
+                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
+                            if (ImGui::SmallButton("×")) {
+                                rm_lrp = static_cast<int>(i);
+                            }
+                            ImGui::PopID();
+                        }
+                        if (rm_lrp >= 0) {
+                            state.remove_local_resource_pack(static_cast<std::size_t>(rm_lrp));
+                        }
+                    }
+                }
+                ImGui::EndChild();
+                if (rm_lmod >= 0) {
+                    state.remove_local_mod(static_cast<std::size_t>(rm_lmod));
+                }
+
+                // 3. Общие моды (быстрый просмотр и вкл/выкл)
+                ImGui::Spacing();
+                ImGui::SeparatorText("Общие моды");
                 int remove_mod_idx = -1;
-                if (ImGui::BeginChild("##VfsModsList", ImVec2(0.0f, 175.0f), ImGuiChildFlags_Borders)) {
+                const float gmod_h = std::max(100.0f, ImGui::GetContentRegionAvail().y - 36.0f);
+                if (ImGui::BeginChild("##VfsModsList", ImVec2(0.0f, gmod_h), ImGuiChildFlags_Borders)) {
                     if (state.asset_profile.mods.empty()) {
-                        ImGui::TextDisabled("Моды не добавлены.");
-                        ImGui::TextDisabled("Нажмите «+ Файлы» или «Менеджер модов» выше.");
+                        ImGui::TextDisabled("Общие моды не добавлены.");
                     } else {
                         for (std::size_t i = 0; i < state.asset_profile.mods.size(); ++i) {
                             const auto& mod = state.asset_profile.mods[i];
@@ -1627,31 +1603,15 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                 state.set_mod_enabled(i, enabled);
                             }
                             ImGui::SameLine(0.0f, 4.0f);
-                            const ImVec2 ip = ImGui::GetCursorScreenPos();
-                            draw_ui_icon(
-                                ImGui::GetWindowDrawList(),
-                                ImVec2(ip.x, ip.y + 3.0f),
-                                13.0f,
-                                UiIcon::ModPuzzle,
-                                enabled ? ImGui::ColorConvertFloat4ToU32(colors.accent)
-                                        : ImGui::ColorConvertFloat4ToU32(colors.text_muted));
-                            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 17.0f);
                             const std::string& label = meta.display_name.empty() ? mod.display_name : meta.display_name;
                             if (!enabled) {
                                 ImGui::TextDisabled("%s", label.c_str());
                             } else {
                                 ImGui::TextUnformatted(label.c_str());
                             }
-                            if (ImGui::IsItemHovered()) {
-                                ImGui::SetTooltip("%s (%s %s)\nФайл: %s",
-                                                  label.c_str(),
-                                                  meta.loader.c_str(),
-                                                  meta.version.c_str(),
-                                                  mod.display_name.c_str());
-                            }
                             ImGui::SameLine();
                             ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
-                            if (ImGui::SmallButton("x")) {
+                            if (ImGui::SmallButton("×")) {
                                 remove_mod_idx = static_cast<int>(i);
                             }
                             ImGui::PopID();
@@ -1661,75 +1621,6 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                 ImGui::EndChild();
                 if (remove_mod_idx >= 0) {
                     state.remove_mod(static_cast<std::size_t>(remove_mod_idx));
-                }
-
-                // 3. Ресурспаки
-                ImGui::Spacing();
-                ImGui::SeparatorText("3. Ресурспаки (верхний главнее)");
-                if (ImGui::SmallButton("+ ZIP##RP")) {
-                    open_native_dialog(window, state, DialogAction::AddResourcePackFile);
-                }
-                ImGui::SameLine();
-                if (ImGui::SmallButton("+ Папка##RP")) {
-                    open_native_dialog(window, state, DialogAction::AddResourcePackFolder);
-                }
-
-                int remove_rp_idx = -1;
-                int move_rp_idx = -1;
-                int move_rp_delta = 0;
-
-                const float rp_list_h = std::max(95.0f, ImGui::GetContentRegionAvail().y - 54.0f);
-                if (ImGui::BeginChild("##VfsResourcePacksList", ImVec2(0.0f, rp_list_h), ImGuiChildFlags_Borders)) {
-                    if (state.asset_profile.resource_packs.empty()) {
-                        ImGui::TextDisabled("Ресурспаки не добавлены.");
-                    } else {
-                        const std::size_t count = state.asset_profile.resource_packs.size();
-                        for (std::size_t i = 0; i < count; ++i) {
-                            const auto& rp = state.asset_profile.resource_packs[i];
-                            ImGui::PushID(static_cast<int>(i));
-
-                            bool enabled = rp.enabled;
-                            if (ImGui::Checkbox("##RpEn", &enabled)) {
-                                state.set_resource_pack_enabled(i, enabled);
-                            }
-                            ImGui::SameLine(0.0f, 4.0f);
-
-                            ImGui::BeginDisabled(i == 0);
-                            if (ImGui::SmallButton("^")) {
-                                move_rp_idx = static_cast<int>(i);
-                                move_rp_delta = -1;
-                            }
-                            ImGui::EndDisabled();
-
-                            ImGui::SameLine(0.0f, 2.0f);
-                            ImGui::BeginDisabled(i + 1 >= count);
-                            if (ImGui::SmallButton("v")) {
-                                move_rp_idx = static_cast<int>(i);
-                                move_rp_delta = +1;
-                            }
-                            ImGui::EndDisabled();
-
-                            ImGui::SameLine(0.0f, 2.0f);
-                            if (ImGui::SmallButton("x")) {
-                                remove_rp_idx = static_cast<int>(i);
-                            }
-
-                            ImGui::SameLine(0.0f, 6.0f);
-                            if (!enabled) {
-                                ImGui::TextDisabled("%s", rp.display_name.c_str());
-                            } else {
-                                ImGui::TextUnformatted(rp.display_name.c_str());
-                            }
-                            ImGui::PopID();
-                        }
-                    }
-                }
-                ImGui::EndChild();
-
-                if (remove_rp_idx >= 0) {
-                    state.remove_resource_pack(static_cast<std::size_t>(remove_rp_idx));
-                } else if (move_rp_idx >= 0 && move_rp_delta != 0) {
-                    state.move_resource_pack(static_cast<std::size_t>(move_rp_idx), move_rp_delta);
                 }
 
                 ImGui::Spacing();
@@ -1742,19 +1633,6 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                 }
 
                 ImGui::EndDisabled();
-                ImGui::EndTabItem();
-            }
-
-            // =================================================================
-            // Вкладка 3: MODRINTH API v2 (поиск, загрузка SHA-512, .mrpack)
-            // =================================================================
-            ImGuiTabItemFlags mr_flags = tab_flags(2);
-            if (state.modrinth.focus_tab_requested) {
-                mr_flags |= ImGuiTabItemFlags_SetSelected;
-                state.modrinth.focus_tab_requested = false;
-            }
-            if (ImGui::BeginTabItem("Modrinth", nullptr, mr_flags)) {
-                draw_modrinth_browser_tab(window, state, colors);
                 ImGui::EndTabItem();
             }
 

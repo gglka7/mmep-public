@@ -553,8 +553,30 @@ int main(int argc, char** argv) {
             if (state.active_doc_idx >= 0 && state.viewport_mode != mmep::desktop::ViewportMode::Map2D) {
                 const auto [sel_lo, sel_hi] = state.normalized_selection();
                 const auto ui_colors = mmep::desktop::make_ui_colors(state.theme, state.accent);
+                mmep::render::Camera viewport_cam = state.camera;
+                if (state.hd_screenshot.show_frame_overlay &&
+                    state.viewport_px_w > 0 && state.viewport_px_h > 0) {
+                    const double vp_aspect =
+                        static_cast<double>(state.viewport_px_w) / static_cast<double>(state.viewport_px_h);
+                    const double hd_w =
+                        static_cast<double>(std::clamp<std::uint32_t>(state.hd_screenshot.width, 64U, 8192U));
+                    const double hd_h =
+                        static_cast<double>(std::clamp<std::uint32_t>(state.hd_screenshot.height, 64U, 8192U));
+                    const double target_aspect = hd_w / hd_h;
+                    if (target_aspect > vp_aspect + 1e-4) {
+                        const double k = target_aspect / vp_aspect;
+                        if (viewport_cam.is_ortho()) {
+                            viewport_cam.set_ortho_height(viewport_cam.ortho_height() * k);
+                        } else {
+                            constexpr double kPi = 3.14159265358979323846;
+                            const double half_rad = static_cast<double>(viewport_cam.fov_y_deg()) * kPi / 360.0;
+                            const double new_fov = 2.0 * std::atan(std::tan(half_rad) * k) * 180.0 / kPi;
+                            viewport_cam.set_fov_y_deg(static_cast<float>(std::clamp(new_fov, 30.0, 148.0)));
+                        }
+                    }
+                }
                 mmep::render::RenderFrameParams frame_params{};
-                frame_params.camera = &state.camera;
+                frame_params.camera = &viewport_cam;
                 frame_params.selection_min = sel_lo;
                 frame_params.selection_max = sel_hi;
                 frame_params.cursor_block = state.cursor_block;

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -71,21 +72,21 @@ io::Result<SchemExportStats> export_world_box_to_schem_v2(
         return io::make_error("Schematic dimension exceeds Sponge v2 signed short limit (32767)");
     }
 
-    // Pre-fetch chunks covering selection
-    std::map<world::ChunkPos, const world::ChunkData*> chunk_cache;
+    // Pre-fetch chunks covering selection as shared_ptr (immune to LRU cache eviction)
+    std::map<world::ChunkPos, std::shared_ptr<const world::ChunkData>> chunk_cache;
     std::int32_t detected_dv = session.world_data_version();
 
     for (std::int32_t cz = world::block_to_chunk(z0); cz <= world::block_to_chunk(z1); ++cz) {
         for (std::int32_t cx = world::block_to_chunk(x0); cx <= world::block_to_chunk(x1); ++cx) {
-            auto c_res = session.get_chunk(world::ChunkPos{cx, cz});
+            auto c_res = session.get_chunk_shared(world::ChunkPos{cx, cz});
             if (!c_res) {
                 return c_res.error();
             }
-            if (c_res.value() != nullptr) {
+            if (c_res.value()) {
                 if (detected_dv == 0 && c_res.value()->data_version > 0) {
                     detected_dv = c_res.value()->data_version;
                 }
-                chunk_cache.emplace(world::ChunkPos{cx, cz}, c_res.value());
+                chunk_cache.emplace(world::ChunkPos{cx, cz}, std::move(c_res.value()));
             }
         }
     }

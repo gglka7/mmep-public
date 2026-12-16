@@ -248,6 +248,10 @@ bool is_invisible_technical_block(std::string_view id) noexcept {
            id == "minecraft:moving_piston";
 }
 
+bool is_leaves_block_id(std::string_view id) noexcept {
+    return id.find("leaves") != std::string_view::npos;
+}
+
 bool is_plant_or_foliage_block(std::string_view id) noexcept {
     if (id.find("leaves") != std::string_view::npos ||
         id.find("flower") != std::string_view::npos ||
@@ -653,11 +657,13 @@ io::Result<MeshResult> mesh_snapshot_box(
             // иначе подземные блоки (камень/сланец) излучают все 6 граней и взрывают сцену в 75x!
             opaque = options.emit_missing_cubes && !is_known_non_opaque_fallback(st.id);
         } else if (opaque && !app.parts.empty()) {
-            // Verify the primary block texture is actually Opaque (excludes glass, leaves, ice)
+            // Verify the primary block texture is actually Opaque (excludes glass, leaves, ice, force_translucent)
             for (const auto& elem : app.parts.front().model->elements) {
                 for (const auto& f : elem.faces) {
                     if (f.has_value() && !f->texture.empty()) {
-                        if (auto t = textures.load_texture(f->texture)) {
+                        if (f->force_translucent) {
+                            opaque = false;
+                        } else if (auto t = textures.load_texture(f->texture)) {
                             if (t.value()->alpha_class != assets::AlphaClass::Opaque) {
                                 opaque = false;
                             }
@@ -1133,9 +1139,13 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
                                 if (n_sid != world::kAirStateId) {
                                     bool culled = is_full_opaque_occluder(n_sid);
-                                    // Cull internal faces between identical translucent/glass blocks
-                                    if (!culled && n_sid == sid && app.is_full_opaque_cube) {
-                                        culled = true;
+                                    // Cull internal faces between identical glass/ice/translucent blocks,
+                                    // but keep internal faces between leaves blocks (matches Minecraft Fancy leaves).
+                                    if (!culled && app.is_full_opaque_cube && !is_leaves_block_id(st.id)) {
+                                        const auto& n_st = block_interner.get(n_sid);
+                                        if (n_st.id == st.id) {
+                                            culled = true;
+                                        }
                                     }
                                     if (culled) {
                                         ++result.stats.faces_culled;
@@ -1172,7 +1182,11 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 ? sample_blended_tint(wx, wy, wz, tint_kind)
                                 : std::array<std::uint8_t, 4>{255, 255, 255, 255};
 
-                            collector.emit_quad(face.texture, std::nullopt, corners, normal, uvs, color);
+                            const std::optional<assets::AlphaClass> alpha_override =
+                                face.force_translucent
+                                    ? std::optional<assets::AlphaClass>(assets::AlphaClass::Translucent)
+                                    : std::nullopt;
+                            collector.emit_quad(face.texture, alpha_override, corners, normal, uvs, color);
                         }
                     }
                 }
@@ -1207,12 +1221,12 @@ io::Result<MeshResult> mesh_world_box(
     snapshot.biome_interner = &session.biome_interner();
     for (std::int32_t cz = cz_min; cz <= cz_max; ++cz) {
         for (std::int32_t cx = cx_min; cx <= cx_max; ++cx) {
-            auto c_res = session.get_chunk(world::ChunkPos{cx, cz});
+            auto c_res = session.get_chunk_shared(world::ChunkPos{cx, cz});
             if (!c_res) {
                 return c_res.error();
             }
-            if (c_res.value() != nullptr) {
-                snapshot.chunks.emplace(world::ChunkPos{cx, cz}, c_res.value());
+            if (c_res.value()) {
+                snapshot.chunks.emplace(world::ChunkPos{cx, cz}, std::move(c_res.value()));
             }
         }
     }

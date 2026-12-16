@@ -333,3 +333,71 @@ TEST_CASE("Sponge .schem v3 importer decodes nested Blocks, Biomes, BlockEntitie
     REQUIRE(bad_wire.ok());
     REQUIRE_FALSE(import_schem_bytes(bad_wire.value()).ok());
 }
+
+TEST_CASE("GLB exporter encodes COLOR_0 biome tint in linear RGB per glTF 2.0 specification", "[export][glb]") {
+    using namespace mmep::assets;
+    using namespace mmep::mesher;
+    using namespace mmep::exporter;
+
+    AssetVfs vfs;
+    TextureRegistry textures(vfs);
+
+    MeshResult mesh;
+    mesh.origin = {0, 0, 0};
+    mesh.texture_ids = {"mmep:missing"};
+
+    MeshBatch batch;
+    batch.texture_index = 0;
+    batch.bucket = AlphaClass::Opaque;
+    // Standard Plains grass sRGB tint: (145, 189, 89, 255) -> linear u8 should be ~(72, 130, 25, 255)
+    const std::array<std::uint8_t, 4> srgb_grass = {145, 189, 89, 255};
+    batch.vertices = {
+        {{0.0f, 0.0f, 0.0f}, {0, 1, 0}, {0, 0}, srgb_grass},
+        {{1.0f, 0.0f, 0.0f}, {0, 1, 0}, {1, 0}, srgb_grass},
+        {{1.0f, 0.0f, 1.0f}, {0, 1, 0}, {1, 1}, srgb_grass},
+    };
+    batch.indices = {0, 1, 2};
+    mesh.batches.push_back(std::move(batch));
+
+    const auto tmp_glb = std::filesystem::temp_directory_path() / "mmep_test_glb_linear_color.glb";
+    std::error_code ec;
+    std::filesystem::remove(tmp_glb, ec);
+
+    auto res = export_mesh_to_glb(mesh, textures, tmp_glb);
+    REQUIRE(res.ok());
+
+    auto bytes_res = mmep::io::read_file_bytes(tmp_glb);
+    std::filesystem::remove(tmp_glb, ec);
+    REQUIRE(bytes_res.ok());
+    const auto& glb = bytes_res.value();
+    REQUIRE(glb.size() > 28);
+
+    auto read_le32 = [&](std::size_t off) -> std::uint32_t {
+        return static_cast<std::uint32_t>(glb[off]) |
+               (static_cast<std::uint32_t>(glb[off + 1]) << 8U) |
+               (static_cast<std::uint32_t>(glb[off + 2]) << 16U) |
+               (static_cast<std::uint32_t>(glb[off + 3]) << 24U);
+    };
+    const std::uint32_t json_len = read_le32(12);
+    const std::string json_str(reinterpret_cast<const char*>(glb.data() + 20), json_len);
+    const auto gltf = nlohmann::json::parse(json_str);
+    const std::size_t bin_start = 20 + json_len + 8;
+
+    const auto col_acc_idx = gltf["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"].get<std::size_t>();
+    const auto col_bv_idx = gltf["accessors"][col_acc_idx]["bufferView"].get<std::size_t>();
+    const auto col_off = gltf["bufferViews"][col_bv_idx]["byteOffset"].get<std::size_t>();
+
+    const std::uint8_t r_lin = glb[bin_start + col_off + 0];
+    const std::uint8_t g_lin = glb[bin_start + col_off + 1];
+    const std::uint8_t b_lin = glb[bin_start + col_off + 2];
+    const std::uint8_t a_lin = glb[bin_start + col_off + 3];
+
+    // Exact IEC 61966-2-1 sRGB->Linear: 145->72, 189->130, 89->25, alpha unchanged (255)
+    REQUIRE(r_lin >= 70);
+    REQUIRE(r_lin <= 74);
+    REQUIRE(g_lin >= 128);
+    REQUIRE(g_lin <= 132);
+    REQUIRE(b_lin >= 24);
+    REQUIRE(b_lin <= 27);
+    REQUIRE(a_lin == 255);
+}

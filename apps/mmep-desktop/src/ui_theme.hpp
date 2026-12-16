@@ -11,15 +11,16 @@
 namespace mmep::desktop {
 
 enum class ThemePreset {
-    BlenderDark  = 0, // Нейтральный тёмно-серый Blender 4.x (по умолчанию)
-    DarkSlate    = 1, // Глубокий графитово-сланцевый
-    WarmCharcoal = 2, // Тёплый угольный
+    BlenderDark  = 0, // Графит (нейтральная тёмная)
+    DarkSlate    = 1, // Тёмный сланец
+    WarmCharcoal = 2, // Тёплый антрацит
 };
 
 enum class AccentPreset {
-    BlenderBlue = 0, // #4772B3 — спокойный фирменный синий Blender
-    AmberCopper = 1, // #D48535 — тёплый инженерный янтарь
-    EmeraldTeal = 2, // #2FA68E — сдержанный изумруд
+    BlenderBlue = 0, // #4772B3 — кобальт
+    AmberCopper = 1, // #D48535 — янтарь
+    EmeraldTeal = 2, // #2FA68E — изумруд
+    Amethyst    = 3, // #8E6CD8 — аметист
 };
 
 [[nodiscard]] std::string_view theme_preset_name(ThemePreset theme) noexcept;

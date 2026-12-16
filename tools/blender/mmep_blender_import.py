@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: MPL-2.0
 # Copyright (c) 2026 MMEP Contributors
 #
-# Clean-room Blender 3.6 - 4.x importer & material tuner for MMEP exports (.glb / .obj).
+# Clean-room Blender 3.6 - 5.x importer & material tuner for MMEP exports (.glb / .obj).
 # NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 
 bl_info = {
     "name": "MMEP World Importer (Minecraft GLB / OBJ)",
     "author": "MMEP Contributors",
-    "version": (0, 4, 0),
+    "version": (0, 5, 0),
     "blender": (3, 6, 0),
     "location": "File > Import > MMEP World (.glb / .obj) & 3D View > N-Panel > MMEP",
     "description": (
@@ -95,11 +95,16 @@ def _ensure_vertex_color_multiply(mat, color_attr_name):
 
 
 def _classify_material(mat_name_lower):
-    if any(k in mat_name_lower for k in ("translucent", "water", "glass", "ice", "slime", "honey", "portal")):
+    if any(k in mat_name_lower for k in ("translucent", "_blend", "water", "glass", "ice", "slime", "honey", "portal")):
         return "translucent"
     if any(k in mat_name_lower for k in ("cutout", "leaves", "grass", "flower", "vine", "sapling", "fern", "crop", "rail", "torch", "ladder", "bars")):
         return "cutout"
     return "opaque"
+
+
+def _ensure_use_nodes(id_block):
+    if bpy.app.version < (5, 0, 0) and hasattr(id_block, "use_nodes"):
+        id_block.use_nodes = True
 
 
 def tune_mmep_objects(
@@ -124,7 +129,7 @@ def tune_mmep_objects(
                 continue
             tuned_materials.add(mat.name)
 
-            mat.use_nodes = True
+            _ensure_use_nodes(mat)
             nt = mat.node_tree
             if nt is None:
                 continue
@@ -188,7 +193,7 @@ def setup_mmep_daylight_sky(context):
     if scene.world is None:
         scene.world = bpy.data.worlds.new("MMEP_World")
     world = scene.world
-    world.use_nodes = True
+    _ensure_use_nodes(world)
     nt = world.node_tree
     nt.nodes.clear()
 
@@ -197,13 +202,27 @@ def setup_mmep_daylight_sky(context):
 
     bg = nt.nodes.new("ShaderNodeBackground")
     bg.location = (80.0, 0.0)
-    bg.inputs["Strength"].default_value = 0.65
 
     sky = nt.nodes.new("ShaderNodeTexSky")
     sky.location = (-180.0, 0.0)
-    sky.sky_type = "NISHITA"
-    sky.sun_elevation = 0.72  # ~41 degrees
-    sky.sun_rotation = 0.65
+    avail_sky_types = {i.identifier for i in sky.bl_rna.properties["sky_type"].enum_items}
+    chosen_sky = None
+    for candidate in ("MULTIPLE_SCATTERING", "NISHITA", "SINGLE_SCATTERING", "PREETHAM"):
+        if candidate in avail_sky_types:
+            sky.sky_type = candidate
+            chosen_sky = candidate
+            break
+    if hasattr(sky, "sun_elevation"):
+        sky.sun_elevation = 0.72  # ~41 degrees
+    if hasattr(sky, "sun_rotation"):
+        sky.sun_rotation = 0.65
+
+    # Physical sky models (Nishita / Multiple / Single Scattering) output real-world luminance,
+    # so a lower background strength yields balanced exposure under AgX/Filmic without clipping.
+    if chosen_sky in ("MULTIPLE_SCATTERING", "NISHITA", "SINGLE_SCATTERING"):
+        bg.inputs["Strength"].default_value = 0.14
+    else:
+        bg.inputs["Strength"].default_value = 0.65
 
     nt.links.new(sky.outputs["Color"], bg.inputs["Color"])
     nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
@@ -245,8 +264,8 @@ class MMEP_OT_import_world(bpy.types.Operator, ImportHelper):
         default=True,
     )
     setup_sky: BoolProperty(
-        name="Setup Daylight Nishita Sky",
-        description="Configure a clean procedural Nishita sky world shader",
+        name="Setup Daylight Sky",
+        description="Configure a clean procedural daylight sky world shader",
         default=False,
     )
 
