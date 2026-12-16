@@ -185,7 +185,26 @@ void draw_autocad_document_tab_bar(
             }
         }
 
-        // 2. Вкладки открытых карт / миров (с кнопкой закрытия ×)
+        // 2. Вкладки открытых карт / миров (с аккуратной UTF-8 обрезкой длинных названий и кнопкой закрытия ×)
+        auto truncate_utf8 = [](std::string_view s, std::size_t max_chars) -> std::string {
+            std::size_t chars = 0;
+            std::size_t i = 0;
+            while (i < s.size()) {
+                const unsigned char c = static_cast<unsigned char>(s[i]);
+                std::size_t len = 1;
+                if ((c & 0xE0U) == 0xC0U) len = 2;
+                else if ((c & 0xF0U) == 0xE0U) len = 3;
+                else if ((c & 0xF8U) == 0xF0U) len = 4;
+                if (i + len > s.size()) break;
+                if (chars + 1 > max_chars) {
+                    return std::string(s.substr(0, i)) + "...";
+                }
+                i += len;
+                ++chars;
+            }
+            return std::string(s);
+        };
+
         int tab_to_activate = -2;
         int tab_to_close = -1;
 
@@ -196,7 +215,7 @@ void draw_autocad_document_tab_bar(
             const std::size_t dirty = (sess != nullptr) ? sess->dirty_chunk_count() : 0;
             const bool is_ro = (sess != nullptr) ? sess->is_read_only() : doc.read_only;
 
-            std::string label = doc.display_name;
+            std::string label = truncate_utf8(doc.display_name, 18);
             if (dirty > 0) {
                 label += " *";
             } else if (is_ro) {
@@ -229,7 +248,8 @@ void draw_autocad_document_tab_bar(
                     2.0f);
             }
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("%s%s",
+                ImGui::SetTooltip("%s\n%s%s",
+                                  doc.display_name.c_str(),
                                   mmep::io::path_to_utf8(doc.world_dir).c_str(),
                                   dirty > 0 ? "\nЕсть несохранённые правки" : "");
             }
@@ -267,7 +287,11 @@ void draw_autocad_document_tab_bar(
         const std::size_t dirty_cnt = has_active_world ? state.session->dirty_chunk_count() : 0;
 
         char mods_bar_lbl[40];
-        std::snprintf(mods_bar_lbl, sizeof(mods_bar_lbl), "Моды (%zu)##BarMods", state.asset_profile.mods.size());
+        std::snprintf(
+            mods_bar_lbl,
+            sizeof(mods_bar_lbl),
+            "Моды (%zu)##BarMods",
+            state.asset_profile.mods.size() + state.local_mods.size());
 
         const ImGuiStyle& style = ImGui::GetStyle();
         float right_w = 108.0f + 104.0f + 62.0f + style.WindowPadding.x + 20.0f; // Моды + Настройки + Логи
@@ -381,7 +405,7 @@ void draw_autocad_document_tab_bar(
 }
 
 // =============================================================================
-// Полноэкранный приветственный экран в стиле Photoshop / Blender Start Page
+// Полноэкранный приветственный экран MMEP Studio (компактная компоновка, иконки и мульти-автосейвы)
 // =============================================================================
 void draw_start_home_workspace(
     SDL_Window* window,
@@ -401,87 +425,112 @@ void draw_start_home_workspace(
         ImGuiWindowFlags_NoSavedSettings;
 
     ImGui::PushStyleColor(ImGuiCol_WindowBg, colors.bg_canvas);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(28.0f, 22.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 18.0f));
 
     if (ImGui::Begin("##MMEP_StartHomeScreen", nullptr, flags)) {
-        const float max_content_w = std::min(1260.0f, ImGui::GetContentRegionAvail().x);
+        const float max_content_w = std::min(1300.0f, ImGui::GetContentRegionAvail().x);
         const float pad_x = std::max(0.0f, (ImGui::GetContentRegionAvail().x - max_content_w) * 0.5f);
         if (pad_x > 4.0f) {
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + pad_x);
         }
 
         if (ImGui::BeginChild("##StartHomeInner", ImVec2(max_content_w, 0.0f), ImGuiChildFlags_None)) {
-            // 1. Шапка приветствия (Photoshop / Blender Studio style)
-            if (state.fonts.heading != nullptr) {
-                ImGui::PushFont(state.fonts.heading);
-            }
-            ImGui::TextUnformatted("MMEP Studio");
-            if (state.fonts.heading != nullptr) {
-                ImGui::PopFont();
-            }
-            ImGui::SameLine(0.0f, 12.0f);
-            ImGui::AlignTextToFramePadding();
-            ImGui::TextDisabled("Редактор и экспортёр миров Minecraft Java 1.18–26.4+  (MPL-2.0)");
+            // 1. Шапка: бренд + бейдж режима защиты + главные кнопки действий
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 12.0f));
+            if (ImGui::BeginChild(
+                    "##StartHeroCard",
+                    ImVec2(-1.0f, 0.0f),
+                    ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                const ImVec2 logo_pos = ImGui::GetCursorScreenPos();
+                draw_ui_icon(
+                    ImGui::GetWindowDrawList(),
+                    ImVec2(logo_pos.x, logo_pos.y + 2.0f),
+                    28.0f,
+                    UiIcon::Cube3D,
+                    ImGui::ColorConvertFloat4ToU32(colors.accent));
+                ImGui::Dummy(ImVec2(32.0f, 28.0f));
+                ImGui::SameLine(0.0f, 8.0f);
+                if (state.fonts.heading != nullptr) {
+                    ImGui::PushFont(state.fonts.heading);
+                }
+                ImGui::TextUnformatted("MMEP Studio");
+                if (state.fonts.heading != nullptr) {
+                    ImGui::PopFont();
+                }
+                ImGui::SameLine(0.0f, 14.0f);
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextDisabled("Редактор и экспортёр миров Minecraft Java 1.18–26.4+  •  MPL-2.0");
 
-            ImGui::Spacing();
+                ImGui::Spacing();
 
-            // Ряд главных действий (в стиле Prism Launcher + Photoshop Home с векторными иконками)
-            if (draw_icon_button(UiIcon::Folder, "Открыть папку мира...", colors, true, ImVec2(205.0f, 34.0f))) {
-                open_native_dialog(window, state, DialogAction::OpenWorldFolder);
+                if (draw_icon_button(UiIcon::Folder, "Открыть мир...", colors, true, ImVec2(168.0f, 32.0f))) {
+                    open_native_dialog(window, state, DialogAction::OpenWorldFolder);
+                }
+                ImGui::SameLine(0.0f, 6.0f);
+                if (draw_icon_button(UiIcon::History, "Проект .mmep...", colors, false, ImVec2(158.0f, 32.0f))) {
+                    open_native_dialog(window, state, DialogAction::LoadMmepProjectFile);
+                }
+                ImGui::SameLine(0.0f, 6.0f);
+                char home_mods_btn[64];
+                std::snprintf(home_mods_btn, sizeof(home_mods_btn), "Моды и Ресурсы (%zu)", state.asset_profile.mods.size());
+                if (draw_icon_button(UiIcon::ModPuzzle, home_mods_btn, colors, false, ImVec2(186.0f, 32.0f),
+                                     ImGui::ColorConvertFloat4ToU32(colors.accent))) {
+                    state.mods_manager_tab = 0;
+                    state.show_mods_manager_modal = true;
+                }
+                ImGui::SameLine(0.0f, 6.0f);
+                if (draw_icon_button(UiIcon::JavaJar, "client.jar...", colors, false, ImVec2(132.0f, 32.0f))) {
+                    open_native_dialog(window, state, DialogAction::SelectVanillaJar);
+                }
+                ImGui::SameLine(0.0f, 6.0f);
+                if (draw_icon_button(UiIcon::SettingsGear, "Настройки", colors, false, ImVec2(124.0f, 32.0f))) {
+                    state.show_preferences_modal = true;
+                }
+
+                ImGui::SameLine(0.0f, 14.0f);
+                if (ImGui::Checkbox("Безопасная копия", &state.settings.safe_world_copy_mode)) {
+                    state.apply_settings_to_runtime();
+                    state.save_settings();
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Защищает оригинальную папку мира от случайной перезаписи (рекомендуется)");
+                }
+                ImGui::SameLine(0.0f, 10.0f);
+                ImGui::Checkbox("Read-Only", &state.open_read_only);
             }
-            ImGui::SameLine(0.0f, 8.0f);
-            char home_mods_btn[64];
-            std::snprintf(home_mods_btn, sizeof(home_mods_btn), "Моды и Ресурсы (%zu)", state.asset_profile.mods.size());
-            if (draw_icon_button(UiIcon::ModPuzzle, home_mods_btn, colors, false, ImVec2(196.0f, 34.0f),
-                                 ImGui::ColorConvertFloat4ToU32(colors.accent))) {
-                state.mods_manager_tab = 0;
-                state.show_mods_manager_modal = true;
-            }
-            ImGui::SameLine(0.0f, 8.0f);
-            if (draw_icon_button(UiIcon::JavaJar, "Выбрать client.jar...", colors, false, ImVec2(180.0f, 34.0f))) {
-                open_native_dialog(window, state, DialogAction::SelectVanillaJar);
-            }
-            ImGui::SameLine(0.0f, 8.0f);
-            if (draw_icon_button(UiIcon::InstanceBox, "Добавить сборку...", colors, false, ImVec2(178.0f, 34.0f))) {
-                open_native_dialog(window, state, DialogAction::ScanInstanceFolder);
-            }
-            ImGui::SameLine(0.0f, 8.0f);
-            if (draw_icon_button(UiIcon::SettingsGear, "Настройки", colors, false, ImVec2(126.0f, 34.0f))) {
-                state.show_preferences_modal = true;
-            }
-            ImGui::SameLine(0.0f, 14.0f);
-            ImGui::Checkbox("Read-Only", &state.open_read_only);
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
 
             // 2. Уведомление, если client.jar ещё не подключён
             if (!state.has_vanilla_client_loaded()) {
                 ImGui::Spacing();
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.28f, 0.22f, 0.12f, 0.92f));
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 8.0f));
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.28f, 0.21f, 0.11f, 0.94f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 9.0f));
                 if (ImGui::BeginChild(
                         "##StartMissingClientJar",
                         ImVec2(-1.0f, 0.0f),
                         ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
-                    ImGui::TextColored(
-                        colors.status_warn,
-                        "Файл текстур Minecraft (client.jar) не выбран.");
-                    ImGui::TextWrapped(
-                        "Без client.jar 2D-карта и 3D-вид работают в упрощённом цветном режиме без оригинальных текстур блоков.");
+                    ImGui::TextColored(colors.status_warn, "Файл текстур Minecraft (client.jar) не подключён");
+                    ImGui::SameLine(0.0f, 12.0f);
+                    ImGui::TextDisabled("Без него блоки в 3D отображаются упрощёнными цветами.");
                     ImGui::Spacing();
                     if (!state.discovered_client_jars.empty()) {
                         const std::string jar_name =
                             mmep::io::path_to_utf8(state.discovered_client_jars.front().filename());
                         const std::string btn = "Подключить найденный: " + jar_name;
-                        if (ImGui::Button(btn.c_str())) {
+                        if (draw_icon_small_button(UiIcon::Check, btn.c_str(), colors, true)) {
                             state.set_vanilla_jar(state.discovered_client_jars.front());
                         }
                         ImGui::SameLine();
                     }
-                    if (ImGui::Button("Указать client.jar вручную...")) {
+                    if (draw_icon_small_button(UiIcon::JavaJar, "Выбрать вручную...", colors)) {
                         open_native_dialog(window, state, DialogAction::SelectVanillaJar);
                     }
                     ImGui::SameLine();
-                    if (draw_icon_button(UiIcon::DownloadCloud, "Скачать с Mojang...", colors, true)) {
-                        state.mods_manager_tab = 2;
+                    if (draw_icon_small_button(UiIcon::DownloadCloud, "Скачать с Mojang...", colors)) {
+                        state.mods_manager_tab = 3;
                         state.show_mods_manager_modal = true;
                         if (state.mojang.all_versions.empty() && !state.is_mojang_job_running()) {
                             state.start_mojang_fetch_manifest();
@@ -493,30 +542,107 @@ void draw_start_home_workspace(
                 ImGui::PopStyleColor();
             }
 
-            ImGui::Spacing();
-            ImGui::Separator();
+            // 3. Неблокирующий блок восстановления автосохранений для ВСЕХ карт (выбор пользователя!)
+            if (!state.global_autosaves.empty()) {
+                ImGui::Spacing();
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.15f, 0.20f, 0.28f, 0.94f));
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 10.0f));
+                if (ImGui::BeginChild(
+                        "##StartGlobalAutosaves",
+                        ImVec2(-1.0f, 0.0f),
+                        ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                    ImGui::TextColored(
+                        colors.accent_hover,
+                        "Несохранённые автосохранения (%zu карт) — выберите нужное:",
+                        state.global_autosaves.size());
+                    ImGui::SameLine();
+                    if (draw_icon_small_button(UiIcon::Refresh, "Обновить##RefGlobAs", colors)) {
+                        state.refresh_global_autosaves();
+                    }
+                    ImGui::Spacing();
+
+                    int restore_idx = -1;
+                    int discard_idx = -1;
+                    if (ImGui::BeginTable(
+                            "##GlobalAutosavesTable",
+                            5,
+                            ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                        ImGui::TableSetupColumn("Мир", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+                        ImGui::TableSetupColumn("Тип", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                        ImGui::TableSetupColumn("Чанки", ImGuiTableColumnFlags_WidthFixed, 95.0f);
+                        ImGui::TableSetupColumn("Время", ImGuiTableColumnFlags_WidthFixed, 132.0f);
+                        ImGui::TableSetupColumn("Действие", ImGuiTableColumnFlags_WidthFixed, 188.0f);
+                        ImGui::TableHeadersRow();
+
+                        for (std::size_t i = 0; i < state.global_autosaves.size(); ++i) {
+                            const auto& as = state.global_autosaves[i];
+                            ImGui::TableNextRow();
+                            ImGui::PushID(static_cast<int>(i + 5000));
+
+                            ImGui::TableSetColumnIndex(0);
+                            ImGui::TextUnformatted(as.world_name.c_str());
+                            if (!as.world_dir.empty() && ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("%s\nИзмерение: %s",
+                                                  mmep::io::path_to_utf8(as.world_dir).c_str(),
+                                                  as.dimension_id.c_str());
+                            }
+
+                            ImGui::TableSetColumnIndex(1);
+                            ImGui::TextDisabled("%s (%zu верс.)", as.kind_label.c_str(), as.version_count);
+
+                            ImGui::TableSetColumnIndex(2);
+                            ImGui::Text("%zu ч.", as.chunk_count);
+
+                            ImGui::TableSetColumnIndex(3);
+                            ImGui::TextDisabled("%s", format_unix_datetime_local(as.saved_at_unix).c_str());
+
+                            ImGui::TableSetColumnIndex(4);
+                            ImGui::BeginDisabled(as.world_dir.empty());
+                            if (draw_icon_small_button(UiIcon::History, "Восстановить", colors, true)) {
+                                restore_idx = static_cast<int>(i);
+                            }
+                            ImGui::EndDisabled();
+                            ImGui::SameLine(0.0f, 4.0f);
+                            if (draw_icon_small_button(UiIcon::Trash, "Удалить", colors)) {
+                                discard_idx = static_cast<int>(i);
+                            }
+                            ImGui::PopID();
+                        }
+                        ImGui::EndTable();
+                    }
+                    if (restore_idx >= 0) {
+                        state.open_and_restore_global_autosave(static_cast<std::size_t>(restore_idx));
+                    } else if (discard_idx >= 0) {
+                        state.discard_global_autosave(static_cast<std::size_t>(discard_idx));
+                    }
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            }
+
             ImGui::Spacing();
 
-            // 3. Двухколоночная студийная область: Недавние/Инстансы слева + Ресурсы/Подсказки справа
+            // 4. Двухколоночная студийная область: Недавние и Сборки лаунчеров слева + Стек ресурсов и Вкладки справа
             const float avail_w = ImGui::GetContentRegionAvail().x;
-            const float left_w = std::max(360.0f, avail_w * 0.64f - 10.0f);
-            const float right_w = std::max(240.0f, avail_w - left_w - 14.0f);
+            const float left_w = std::max(360.0f, avail_w * 0.65f - 8.0f);
+            const float right_w = std::max(250.0f, avail_w - left_w - 12.0f);
 
             ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
             if (ImGui::BeginChild("##StartLeftWorlds", ImVec2(left_w, 0.0f), ImGuiChildFlags_Borders)) {
                 ImGui::SeparatorText("Недавние миры");
                 if (state.settings.recent_worlds.empty()) {
-                    ImGui::TextDisabled("История открытых миров пока пуста. Нажмите «Открыть папку мира...» выше.");
+                    ImGui::TextDisabled("История открытых миров пока пуста. Нажмите «Открыть мир...» выше.");
                 } else {
                     if (ImGui::BeginTable(
                             "##RecentWorldsTable",
                             3,
                             ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
                                 ImGuiTableFlags_SizingStretchProp)) {
-                        ImGui::TableSetupColumn("Мир", ImGuiTableColumnFlags_WidthStretch, 1.3f);
-                        ImGui::TableSetupColumn("Путь", ImGuiTableColumnFlags_WidthStretch, 2.2f);
-                        ImGui::TableSetupColumn("Открыт", ImGuiTableColumnFlags_WidthFixed, 130.0f);
+                        ImGui::TableSetupColumn("Мир", ImGuiTableColumnFlags_WidthStretch, 1.35f);
+                        ImGui::TableSetupColumn("Папка", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                        ImGui::TableSetupColumn("Открыт", ImGuiTableColumnFlags_WidthFixed, 126.0f);
                         ImGui::TableHeadersRow();
 
                         for (std::size_t i = 0; i < state.settings.recent_worlds.size(); ++i) {
@@ -543,45 +669,69 @@ void draw_start_home_workspace(
                 }
 
                 ImGui::Spacing();
-                ImGui::SeparatorText("Миры из локальных инстансов лаунчеров");
-                if (ImGui::SmallButton("Обновить список инстансов")) {
+                ImGui::SeparatorText("Сборки и миры из лаунчеров");
+                if (draw_icon_small_button(UiIcon::Refresh, "Обновить сборки", colors)) {
                     state.refresh_local_instances();
                 }
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Добавить папку инстанса...")) {
+                if (draw_icon_small_button(UiIcon::Folder, "Добавить папку сборки...", colors)) {
                     open_native_dialog(window, state, DialogAction::ScanInstanceFolder);
                 }
 
                 ImGui::Spacing();
                 if (state.local_instances.empty()) {
-                    ImGui::TextDisabled("Локальные инстансы (.minecraft / PrismLauncher / MultiMC) не найдены.");
+                    ImGui::TextDisabled("Сборки лаунчеров (.minecraft / Prism / Modrinth / MultiMC) не найдены.");
                 } else {
                     for (std::size_t i = 0; i < state.local_instances.size(); ++i) {
                         const auto& inst = state.local_instances[i];
                         ImGui::PushID(static_cast<int>(i + 1000));
-                        const std::string header =
-                            inst.name + "  [" + std::string(mmep::assets::launcher_kind_name(inst.launcher)) + "]";
-                        if (ImGui::CollapsingHeader(header.c_str(), ImGuiTreeNodeFlags_DefaultOpen)) {
-                            ImGui::TextDisabled(
-                                "Модов: %zu  |  Ресурспаков: %zu  |  Миров: %zu",
-                                inst.mods.size(),
-                                inst.resource_packs.size(),
-                                inst.worlds.size());
-                            ImGui::SameLine(0.0f, 12.0f);
-                            if (ImGui::SmallButton("Подключить моды/паки в VFS")) {
+                        const std::string_view launcher_sv = mmep::assets::launcher_kind_name(inst.launcher);
+                        const UiIcon l_icon = launcher_icon_for_name(launcher_sv);
+                        const ImU32 l_tint = launcher_tint_for_name(launcher_sv);
+
+                        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+                        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+                        if (ImGui::BeginChild(
+                                "##InstCard",
+                                ImVec2(-1.0f, 0.0f),
+                                ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                            const ImVec2 ipos = ImGui::GetCursorScreenPos();
+                            draw_ui_icon(ImGui::GetWindowDrawList(), ipos, 18.0f, l_icon, l_tint);
+                            ImGui::Dummy(ImVec2(22.0f, 18.0f));
+                            ImGui::SameLine(0.0f, 4.0f);
+                            ImGui::Text("%s", inst.name.c_str());
+                            ImGui::SameLine(0.0f, 8.0f);
+                            ImGui::TextDisabled("[%.*s]  •  модов: %zu  •  паков: %zu",
+                                                static_cast<int>(launcher_sv.size()),
+                                                launcher_sv.data(),
+                                                inst.mods.size(),
+                                                inst.resource_packs.size());
+
+                            if (draw_icon_small_button(UiIcon::ModPuzzle, "Подключить ассеты сборки", colors)) {
                                 state.apply_instance_assets(inst);
                             }
-                            for (std::size_t w = 0; w < inst.worlds.size(); ++w) {
-                                ImGui::PushID(static_cast<int>(w));
-                                if (ImGui::Selectable(("  " + inst.worlds[w].name).c_str())) {
-                                    if (state.vfs_indexed_files == 0) {
-                                        state.apply_instance_assets(inst);
+
+                            if (!inst.worlds.empty()) {
+                                ImGui::Spacing();
+                                for (std::size_t w = 0; w < inst.worlds.size(); ++w) {
+                                    ImGui::PushID(static_cast<int>(w));
+                                    if (w > 0 && (w % 3) != 0) {
+                                        ImGui::SameLine(0.0f, 6.0f);
                                     }
-                                    state.open_world(inst.worlds[w].path);
+                                    if (draw_icon_small_button(UiIcon::World, inst.worlds[w].name.c_str(), colors)) {
+                                        if (state.vfs_indexed_files == 0) {
+                                            state.apply_instance_assets(inst);
+                                        }
+                                        state.open_world(inst.worlds[w].path);
+                                    }
+                                    ImGui::PopID();
                                 }
-                                ImGui::PopID();
                             }
                         }
+                        ImGui::EndChild();
+                        ImGui::PopStyleVar();
+                        ImGui::PopStyleColor();
+                        ImGui::Spacing();
                         ImGui::PopID();
                     }
                 }
@@ -590,12 +740,12 @@ void draw_start_home_workspace(
             ImGui::PopStyleVar();
             ImGui::PopStyleColor();
 
-            ImGui::SameLine(0.0f, 14.0f);
+            ImGui::SameLine(0.0f, 12.0f);
 
             ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
             if (ImGui::BeginChild("##StartRightEnv", ImVec2(right_w, 0.0f), ImGuiChildFlags_Borders)) {
-                ImGui::SeparatorText("Стек ресурсов (Asset VFS)");
+                ImGui::SeparatorText("Общий стек ресурсов");
                 if (state.has_vanilla_client_loaded()) {
                     ImGui::TextColored(
                         colors.status_ok,
@@ -604,12 +754,13 @@ void draw_start_home_workspace(
                 } else {
                     ImGui::TextColored(colors.status_warn, "client.jar: не выбран");
                 }
-                ImGui::TextDisabled("Модов подключено: %zu", state.asset_profile.mods.size());
-                ImGui::TextDisabled("Ресурспаков: %zu", state.asset_profile.resource_packs.size());
-                ImGui::TextDisabled("Файлов в VFS: %zu", state.vfs_indexed_files);
+                ImGui::TextDisabled("Общих модов: %zu  |  Паков: %zu",
+                                    state.asset_profile.mods.size(),
+                                    state.asset_profile.resource_packs.size());
+                ImGui::TextDisabled("Проиндексировано файлов: %zu", state.vfs_indexed_files);
 
                 ImGui::Spacing();
-                if (draw_icon_button(UiIcon::ModPuzzle, "Открыть менеджер модов...", colors, true, ImVec2(-1.0f, 28.0f))) {
+                if (draw_icon_button(UiIcon::ModPuzzle, "Менеджер модов и паков...", colors, true, ImVec2(-1.0f, 28.0f))) {
                     state.mods_manager_tab = 0;
                     state.show_mods_manager_modal = true;
                 }
@@ -617,7 +768,7 @@ void draw_start_home_workspace(
                     open_native_dialog(window, state, DialogAction::AddModsFolder);
                 }
                 if (draw_icon_button(UiIcon::DownloadCloud, "Каталог Modrinth...", colors, false, ImVec2(-1.0f, 26.0f))) {
-                    state.mods_manager_tab = 3;
+                    state.mods_manager_tab = 4;
                     state.show_mods_manager_modal = true;
                 }
                 if (draw_icon_button(UiIcon::InstanceBox, "Установить модпак (.mrpack)...", colors, false, ImVec2(-1.0f, 26.0f))) {
@@ -627,25 +778,30 @@ void draw_start_home_workspace(
                 ImGui::Spacing();
                 ImGui::SeparatorText("Открытые вкладки карт");
                 if (state.open_docs.empty()) {
-                    ImGui::TextDisabled("Открытых карт пока нет. Можно открыть сразу несколько миров во вкладках.");
+                    ImGui::TextDisabled("Можно открывать сразу несколько миров во вкладках сверху.");
                 } else {
                     for (int di = 0; di < static_cast<int>(state.open_docs.size()); ++di) {
                         const auto& d = *state.open_docs[static_cast<std::size_t>(di)];
-                        if (ImGui::Selectable((d.display_name + "##home_open_" + std::to_string(d.id)).c_str())) {
+                        if (draw_icon_button(
+                                UiIcon::World,
+                                (d.display_name + "##home_open_" + std::to_string(d.id)).c_str(),
+                                colors,
+                                false,
+                                ImVec2(-1.0f, 26.0f))) {
                             state.activate_doc_tab(di);
                         }
                     }
                 }
 
                 ImGui::Spacing();
-                ImGui::SeparatorText("Основные клавиши");
-                ImGui::TextDisabled("WASD + ПКМ : полёт в 3D");
-                ImGui::TextDisabled("E / Space  : вверх | Q / C : вниз");
-                ImGui::TextDisabled("Shift / Alt: ускорение x3 / точно x0.25");
-                ImGui::TextDisabled("G          : физика ходьбы");
-                ImGui::TextDisabled("ЛКМ по грани рамки: размер выделения");
-                ImGui::TextDisabled("1–4 / Tab  : 2D / 3D / Орто / 2.5D");
-                ImGui::TextDisabled("Ctrl+,     : Настройки программы");
+                ImGui::SeparatorText("Быстрая памятка");
+                ImGui::TextDisabled("1 / 2 / 3  — 2D Карта / 3D / 2.5D");
+                ImGui::TextDisabled("WASD + ПКМ — полёт (%s вверх / %s вниз)",
+                                    key_display_name(state.settings.keys.fly_up),
+                                    key_display_name(state.settings.keys.fly_down));
+                ImGui::TextDisabled("%s          — консоль (/tp, /gm, /help)",
+                                    key_display_name(state.settings.keys.open_command_bar));
+                ImGui::TextDisabled("Ctrl+,     — Настройки и клавиши");
             }
             ImGui::EndChild();
             ImGui::PopStyleVar();
@@ -796,21 +952,29 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
     if (state.show_preferences_modal) {
         ImGui::OpenPopup("Настройки MMEP");
         state.show_preferences_modal = false;
+        state.rebinding_key_action = -1;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(920.0f, 600.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(760.0f, 460.0f), ImVec2(1480.0f, 980.0f));
-    if (!ImGui::BeginPopupModal("Настройки MMEP", nullptr, ImGuiWindowFlags_NoCollapse)) {
+    ImGui::SetNextWindowSize(ImVec2(940.0f, 640.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(760.0f, 480.0f), ImVec2(1480.0f, 980.0f));
+    bool modal_open = true;
+    if (!ImGui::BeginPopupModal("Настройки MMEP", &modal_open, ImGuiWindowFlags_NoCollapse)) {
+        return;
+    }
+    if (!modal_open) {
+        state.rebinding_key_action = -1;
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
         return;
     }
 
-    const float footer_h = ImGui::GetFrameHeight() + 16.0f;
+    const float footer_h = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y * 3.0f + 18.0f;
     const float body_h = std::max(220.0f, ImGui::GetContentRegionAvail().y - footer_h);
 
-    // Левая колонка категорий с векторными иконками (как Prism Launcher / Blender)
+    // Левая колонка категорий с векторными иконками
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
-    if (ImGui::BeginChild("##PrefNav", ImVec2(215.0f, body_h), ImGuiChildFlags_Borders)) {
+    if (ImGui::BeginChild("##PrefNav", ImVec2(220.0f, body_h), ImGuiChildFlags_Borders)) {
         struct PrefTabInfo {
             UiIcon icon;
             const char* label;
@@ -819,12 +983,13 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
             {UiIcon::Layers,       "Интерфейс"},
             {UiIcon::Camera,       "Камера и Навигация"},
             {UiIcon::Cube3D,       "3D, Потоки и Память"},
-            {UiIcon::Save,         "Файлы и Автосохр."},
+            {UiIcon::ShieldCopy,   "Файлы и Безопасность"},
             {UiIcon::Help,         "Горячие клавиши"},
         };
         for (int i = 0; i < 5; ++i) {
             if (draw_icon_nav_item(kTabs[i].icon, kTabs[i].label, state.preferences_tab == i, 30.0f, colors)) {
                 state.preferences_tab = i;
+                state.rebinding_key_action = -1;
             }
         }
     }
@@ -834,7 +999,7 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
 
     ImGui::SameLine(0.0f, 10.0f);
 
-    // Правая область параметров: 2-колоночная адаптивная таблица (слева переносимый текст, справа контрол)
+    // Правая область параметров: адаптивная 2-колоночная таблица без обрезки текста
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
     if (ImGui::BeginChild("##PrefContent", ImVec2(0.0f, body_h), ImGuiChildFlags_Borders)) {
         auto begin_pref_table = [&](const char* id) -> bool {
@@ -866,7 +1031,7 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
         if (state.preferences_tab == 0) {
             ImGui::SeparatorText("Тема и внешний вид");
             if (begin_pref_table("##PrefUiTbl")) {
-                pref_row("Цветовая тема", "Палитра панелей, вьюпорта и рамок окна.", [&]() {
+                pref_row("Цветовая тема", "Палитра панелей, вьюпорта и границ элементов.", [&]() {
                     int theme_i = static_cast<int>(state.theme);
                     static constexpr ThemePreset kThemes[] = {
                         ThemePreset::BlenderDark,
@@ -886,14 +1051,15 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                         ImGui::EndCombo();
                     }
                 });
-                pref_row("Акцентный цвет", "Цвет активных кнопок, вкладок и выделений.", [&]() {
+                pref_row("Акцентный цвет", "Цвет активных кнопок, вкладок и рамок выделения.", [&]() {
                     static constexpr AccentPreset kAccents[] = {
                         AccentPreset::BlenderBlue,
                         AccentPreset::AmberCopper,
                         AccentPreset::EmeraldTeal,
+                        AccentPreset::Amethyst,
                     };
                     if (ImGui::BeginCombo("##PrefAccent", accent_preset_name(state.accent).data())) {
-                        for (int i = 0; i < 3; ++i) {
+                        for (int i = 0; i < 4; ++i) {
                             const bool sel = (state.accent == kAccents[i]);
                             if (ImGui::Selectable(accent_preset_name(kAccents[i]).data(), sel)) {
                                 state.accent = kAccents[i];
@@ -905,7 +1071,7 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                         ImGui::EndCombo();
                     }
                 });
-                pref_row("Скругление кнопок и полей", "По умолчанию 4 px (мягкий стиль Blender/Prism).", [&]() {
+                pref_row("Скругление кнопок и полей", "Радиус углов всех элементов интерфейса (0–8 px).", [&]() {
                     if (ImGui::SliderFloat("##PrefRounding", &state.ui_rounding, 0.0f, 8.0f, "%.0f px")) {
                         state.settings.ui_rounding = state.ui_rounding;
                         apply_desktop_theme(state.theme, state.accent, state.ui_rounding);
@@ -914,13 +1080,32 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 ImGui::EndTable();
             }
         } else if (state.preferences_tab == 1) {
-            ImGui::SeparatorText("Управление камерой 3D и физикой ходьбы");
+            ImGui::SeparatorText("Управление камерой 3D и лимиты скорости");
             if (begin_pref_table("##PrefNavTbl")) {
-                pref_row("Скорость полёта по умолчанию", "Можно также крутить «ПКМ + Колесо» прямо во вьюпорте.", [&]() {
+                pref_row("Скорость полёта по умолчанию", "Также регулируется «ПКМ + Колесо» прямо во вьюпорте.", [&]() {
+                    const float lo = std::clamp(state.settings.camera_speed_min, 0.5f, 50.0f);
+                    const float hi = std::clamp(state.settings.camera_speed_max, std::max(lo + 1.0f, 50.0f), 5000.0f);
                     if (ImGui::SliderFloat("##PrefCamSpeed", &state.settings.default_camera_speed,
-                                           1.0f, 2000.0f, "%.0f бл/с", ImGuiSliderFlags_Logarithmic)) {
+                                           lo, hi, "%.0f бл/с", ImGuiSliderFlags_Logarithmic)) {
                         state.camera_speed = state.settings.default_camera_speed;
                     }
+                });
+                pref_row("Минимум скорости камеры", "Нижний порог при уменьшении скорости колесом мыши.", [&]() {
+                    if (ImGui::SliderFloat("##PrefCamMin", &state.settings.camera_speed_min, 0.5f, 50.0f, "%.1f бл/с")) {
+                        if (state.settings.camera_speed_max < state.settings.camera_speed_min + 10.0f) {
+                            state.settings.camera_speed_max = state.settings.camera_speed_min + 10.0f;
+                        }
+                    }
+                });
+                pref_row("Максимум скорости камеры", "Верхний предел скорости полёта для огромных карт (до 5000 бл/с).", [&]() {
+                    ImGui::SliderFloat("##PrefCamMax", &state.settings.camera_speed_max,
+                                       50.0f, 5000.0f, "%.0f бл/с", ImGuiSliderFlags_Logarithmic);
+                });
+                pref_row("Ускорение камеры (Shift)", "Во сколько раз быстрее летит камера при удержании Shift.", [&]() {
+                    ImGui::SliderFloat("##PrefSprintMul", &state.settings.camera_sprint_multiplier, 1.5f, 10.0f, "x%.1f");
+                });
+                pref_row("Замедление камеры (Alt)", "Точное позиционирование при удержании Alt.", [&]() {
+                    ImGui::SliderFloat("##PrefSlowMul", &state.settings.camera_slow_multiplier, 0.05f, 0.80f, "x%.2f");
                 });
                 pref_row("Чувствительность мыши", "Скорость вращения камеры при зажатой ПКМ.", [&]() {
                     ImGui::SliderFloat("##PrefMouseSens", &state.settings.mouse_sensitivity, 0.05f, 0.80f, "%.2f");
@@ -928,65 +1113,102 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 pref_row("Инверсия оси Y мыши", "Отразить вертикальное движение обзора.", [&]() {
                     ImGui::Checkbox("Включена##PrefInvY", &state.settings.invert_mouse_y);
                 });
-                pref_row("Клавиши подъёма / спуска (E и Q)",
-                         "По умолчанию как в Blender: E вверх, Q вниз. Включите, чтобы поменять местами.", [&]() {
+                pref_row("Поменять E и Q местами",
+                         "По умолчанию E вверх, Q вниз. Можно также назначить любые клавиши в разделе «Горячие клавиши».", [&]() {
                     ImGui::Checkbox("Q вверх / E вниз##PrefSwapQE", &state.settings.swap_qe_vertical);
                 });
-                pref_row("Базовая скорость ходьбы (G)", "Скорость перемещения при включённой физике с коллизией.", [&]() {
-                    ImGui::SliderFloat("##PrefWalkSpd", &state.settings.walk_speed, 2.0f, 20.0f, "%.1f бл/с");
+                pref_row("Базовая скорость ходьбы", "Скорость перемещения при включённой физике с коллизией.", [&]() {
+                    ImGui::SliderFloat("##PrefWalkSpd", &state.settings.walk_speed, 2.0f, 30.0f, "%.1f бл/с");
                 });
                 ImGui::EndTable();
             }
         } else if (state.preferences_tab == 2) {
-            ImGui::SeparatorText("Большие области, многопоточность и лимиты памяти");
+            ImGui::SeparatorText("3D-прогрузка, многопоточность и лимиты памяти");
+            const std::uint64_t sys_ram_mb = query_total_system_ram_bytes() / (1024ULL * 1024ULL);
+            const unsigned int hw_threads = std::max(1U, std::thread::hardware_concurrency());
+            const int max_threads_ui = static_cast<int>(std::clamp(std::max(hw_threads, 16U), 4U, 32U));
+
             if (begin_pref_table("##Pref3dTbl")) {
                 pref_row("Потоки обработки (CPU)",
-                         "Используется для многопоточного 3D-мешинга и массовых операций редактора (0 = Авто).", [&]() {
-                    if (ImGui::SliderInt("##PrefThreads", &state.settings.worker_threads, 0, 16,
-                                         state.settings.worker_threads == 0 ? "Авто (%d)" : "%d пот.")) {
-                        // Применяется сразу при следующем запуске задачи
-                    }
-                    if (state.settings.worker_threads == 0) {
-                        ImGui::TextDisabled("Сейчас выбрано авто: %u потоков", state.resolved_worker_thread_count());
-                    }
+                         "Сколько ядер использовать для 3D-мешинга и массовых операций (0 = авто по CPU).", [&]() {
+                    ImGui::SliderInt("##PrefThreads", &state.settings.worker_threads, 0, max_threads_ui,
+                                     state.settings.worker_threads == 0 ? "Авто" : "%d пот.");
+                    ImGui::TextDisabled("Доступно логических ядер CPU: %u (активно: %u)",
+                                        hw_threads, state.resolved_worker_thread_count());
                 });
-                pref_row("Радиус 3D-прогрузки по умолчанию",
-                         "Количество чанков вокруг камеры (до 128 чанков = 4096×4096 блоков!).", [&]() {
+                pref_row("Радиус 3D-прогрузки вокруг камеры",
+                         "Сколько чанков загружать в каждую сторону от камеры (до 128 чанков = 4096×4096 блоков).", [&]() {
                     if (ImGui::SliderInt("##PrefRadius", &state.settings.default_stream_radius, 4, 128, "%d ч.")) {
                         state.stream_radius_chunks = state.settings.default_stream_radius;
                     }
                 });
-                pref_row("Лимит VRAM 3D-геометрии",
-                         "Максимальный объём видеопамяти под 3D-чанки. Чем выше, тем больше область влезает в 3D.", [&]() {
-                    if (ImGui::SliderInt("##PrefVram", &state.settings.max_gpu_vram_mb, 256, 6144, "%d МиБ")) {
+                pref_row("Лимит видеопамяти (VRAM) под 3D-чанки",
+                         "Ограничивает объём 3D-геометрии на видеокарте. Задайте чуть ниже объёма вашей GPU (до 16 ГиБ).", [&]() {
+                    const int v = state.settings.max_gpu_vram_mb;
+                    ImVec4 risk_col = colors.status_ok;
+                    const char* risk_txt = "Безопасно (до 4 ГиБ)";
+                    if (v > 12288) {
+                        risk_col = colors.status_err;
+                        risk_txt = "Высокая нагрузка (нужна GPU 16+ ГиБ)";
+                    } else if (v > 8192) {
+                        risk_col = ImVec4(0.92f, 0.56f, 0.22f, 1.0f);
+                        risk_txt = "Повышенный (нужна GPU 12+ ГиБ)";
+                    } else if (v > 4096) {
+                        risk_col = colors.status_warn;
+                        risk_txt = "Средний (подходит для GPU 8+ ГиБ)";
+                    }
+                    ImGui::PushStyleColor(ImGuiCol_SliderGrab, risk_col);
+                    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, risk_col);
+                    if (ImGui::SliderInt("##PrefVram", &state.settings.max_gpu_vram_mb, 256, 16384, "%d МиБ")) {
                         state.stream_max_gpu_mb = static_cast<std::size_t>(state.settings.max_gpu_vram_mb);
                     }
+                    ImGui::PopStyleColor(2);
+                    ImGui::TextColored(risk_col, "%.2f ГиБ — %s", static_cast<double>(state.settings.max_gpu_vram_mb) / 1024.0, risk_txt);
                 });
-                pref_row("Кэш чанков WorldSession (RAM)",
-                         "Сколько чанков держать декодированными в оперативной памяти.", [&]() {
-                    if (ImGui::SliderInt("##PrefCache", &state.settings.world_cache_mb, 256, 8192, "%d МиБ")) {
+                pref_row("Кэш загруженных чанков (RAM)",
+                         "Сколько оперативной памяти отдать под открытые чанки мира в редакторе.", [&]() {
+                    const int cache_mb = state.settings.world_cache_mb;
+                    const float ratio = (sys_ram_mb > 0) ? (static_cast<float>(cache_mb) / static_cast<float>(sys_ram_mb)) : 0.2f;
+                    const ImVec4 c_col = (ratio > 0.65f) ? colors.status_err
+                                       : (ratio > 0.45f) ? colors.status_warn : colors.status_ok;
+                    ImGui::PushStyleColor(ImGuiCol_SliderGrab, c_col);
+                    if (ImGui::SliderInt("##PrefCache", &state.settings.world_cache_mb, 256, 16384, "%d МиБ")) {
                         state.apply_settings_to_runtime();
                     }
+                    ImGui::PopStyleColor();
+                    ImGui::TextColored(c_col, "%.2f ГиБ из %.1f ГиБ ОЗУ системы",
+                                       static_cast<double>(state.settings.world_cache_mb) / 1024.0,
+                                       static_cast<double>(sys_ram_mb) / 1024.0);
                 });
-                pref_row("Мягкий лимит RAM (% от ОЗУ)",
-                         "Защита от аварийного завершения ядром при загрузке гигантских карт.", [&]() {
-                    if (ImGui::SliderInt("##PrefRamPct", &state.settings.ram_budget_percent, 30, 75, "%d%% ОЗУ")) {
+                pref_row("Мягкий потолок ОЗУ (% от системы)",
+                         "При превышении этого объёма MMEP остановит дальнейшее расширение 3D-сцены, чтобы система не зависла.", [&]() {
+                    const int pct = state.settings.ram_budget_percent;
+                    const ImVec4 r_col = (pct >= 78) ? colors.status_err
+                                       : (pct >= 68) ? colors.status_warn : colors.status_ok;
+                    ImGui::PushStyleColor(ImGuiCol_SliderGrab, r_col);
+                    if (ImGui::SliderInt("##PrefRamPct", &state.settings.ram_budget_percent, 30, 85, "%d%% ОЗУ")) {
                         state.apply_settings_to_runtime();
                     }
+                    ImGui::PopStyleColor();
+                    const std::uint64_t budget_mb = (sys_ram_mb * static_cast<std::uint64_t>(state.settings.ram_budget_percent)) / 100ULL;
+                    ImGui::TextColored(r_col, "%llu / %llu МиБ (%.1f ГиБ)",
+                                       static_cast<unsigned long long>(budget_mb),
+                                       static_cast<unsigned long long>(sys_ram_mb),
+                                       static_cast<double>(budget_mb) / 1024.0);
                 });
-                pref_row("Порог режима «Только поверхность»",
-                         "При загрузке больше N чанков автоматически отсекать глубокие подземные слои (0 = всегда полная глубина).", [&]() {
-                    ImGui::SliderInt("##PrefSurfThr", &state.settings.auto_surface_threshold_chunks, 0, 4096,
+                pref_row("Авто-переход в режим «Только поверхность»",
+                         "Если в 3D грузится больше N чанков, пропускать глубокие подземелья ради скорости (0 = всегда полная глубина).", [&]() {
+                    ImGui::SliderInt("##PrefSurfThr", &state.settings.auto_surface_threshold_chunks, 0, 8192,
                                      state.settings.auto_surface_threshold_chunks == 0 ? "Выключен" : "> %d ч.");
                 });
-                pref_row("Авто-скрытие пещер (> 64 чанков)",
-                         "Отсекать закрытые подземные пещеры при детальном 3D-стриминге.", [&]() {
+                pref_row("Скрывать закрытые пещеры (> 64 чанков)",
+                         "Отсекает замкнутые подземные полости, невидимые снаружи (ускоряет 3D в 3-5 раз).", [&]() {
                     if (ImGui::Checkbox("Включено##PrefCaves", &state.settings.auto_cull_caves)) {
                         state.stream_cull_caves_auto = state.settings.auto_cull_caves;
                     }
                 });
                 pref_row("Цветные блоки без client.jar",
-                         "Рисовать процедурные цвета блоков вместо фиолетовых заглушек, если текстуры не подключены.", [&]() {
+                         "Если не выбран client.jar, показывать естественные цвета блоков вместо фиолетовых заглушек.", [&]() {
                     if (ImGui::Checkbox("Включено##PrefColorize", &state.settings.colorize_without_client_jar)) {
                         state.mesh_options.colorize_missing_blocks = state.settings.colorize_without_client_jar;
                     }
@@ -994,31 +1216,39 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 ImGui::EndTable();
             }
         } else if (state.preferences_tab == 3) {
-            ImGui::SeparatorText("Автосохранение (в стиле Blender) и пути");
+            ImGui::SeparatorText("Защита миров, автосохранение и журнал");
             if (begin_pref_table("##PrefFilesTbl")) {
+                pref_row("Режим безопасной копии мира",
+                         "Не ставит session.lock на исходный мир и по умолчанию предлагает сохранять правки в отдельную копию.", [&]() {
+                    if (ImGui::Checkbox("Защищать исходный мир##PrefSafeCopy", &state.settings.safe_world_copy_mode)) {
+                        state.apply_settings_to_runtime();
+                    }
+                });
                 pref_row("Фоновое автосохранение",
-                         "Срабатывает тихо и ТОЛЬКО если в мире появились новые несохранённые правки.", [&]() {
+                         "Пишет изолированный снимок только если в мире появились новые несохранённые правки.", [&]() {
                     if (ImGui::Checkbox("Включено##PrefAutoEn", &state.autosave_enabled)) {
                         state.settings.autosave_enabled = state.autosave_enabled;
                     }
                 });
-                pref_row("Интервал автосохранения", "Как часто записывать снимок при наличии правок.", [&]() {
+                pref_row("Интервал автосохранения", "Периодичность записи снимка при наличии правок.", [&]() {
                     int mins = std::max(1, state.autosave_interval_sec / 60);
                     if (ImGui::SliderInt("##PrefAutoMin", &mins, 1, 30, "%d мин")) {
                         state.autosave_interval_sec = mins * 60;
                         state.settings.autosave_interval_min = mins;
                     }
                 });
-                pref_row("Хранить версий на мир", "Кольцевой буфер снимков для «Файл → Восстановить».", [&]() {
+                pref_row("Хранить версий на мир", "Кольцевой буфер снимков для восстановления.", [&]() {
                     if (ImGui::SliderInt("##PrefAutoVer", &state.autosave_max_versions, 1, 20, "%d верс.")) {
                         state.settings.autosave_max_versions = state.autosave_max_versions;
                     }
                 });
-                pref_row("Прямая запись в мир (.mmep.bak)",
-                         "Если выключено (рекомендуется), снимки пишутся изолированно без изменения .mca.", [&]() {
-                    ImGui::Checkbox("Писать в .mca##PrefDirect", &state.autosave_write_directly_to_world);
+                pref_row("Подробные отладочные логи",
+                         "Выключено по умолчанию для компактного журнала; включите при диагностике багов.", [&]() {
+                    if (ImGui::Checkbox("Расширенное логирование##PrefVerbose", &state.settings.verbose_debug_logs)) {
+                        state.apply_settings_to_runtime();
+                    }
                 });
-                pref_row("client.jar по умолчанию", "Автоматически загружается при каждом запуске MMEP.", [&]() {
+                pref_row("client.jar по умолчанию", "Автоматически подключается при запуске программы.", [&]() {
                     const float btn_w = 88.0f;
                     ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - btn_w - 6.0f));
                     input_text_std("##PrefClientJar", state.settings.default_vanilla_client_jar);
@@ -1027,11 +1257,11 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                         open_native_dialog(window, state, DialogAction::SelectVanillaJar);
                     }
                 });
-                pref_row("Папка автосохранений", "Пусто = стандартная системная папка состояния.", [&]() {
+                pref_row("Папка автосохранений", "Оставьте пустым для стандартной системной папки.", [&]() {
                     input_text_std("##PrefAutosaveDir", state.settings.autosave_custom_dir);
                 });
-                pref_row("Запоминать моды при перезапуске",
-                         "Автоматически восстанавливать список подключённых локальных модов и ресурспаков при запуске.", [&]() {
+                pref_row("Запоминать общие моды при запуске",
+                         "Восстанавливать глобальный стек модов и ресурспаков при следующем запуске.", [&]() {
                     ImGui::Checkbox("Включено##PrefRemMods", &state.settings.remember_mods_on_startup);
                 });
                 ImGui::EndTable();
@@ -1040,35 +1270,104 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
             ImGui::TextDisabled("Файл настроек: %s",
                                 mmep::io::path_to_utf8(resolve_settings_file_path()).c_str());
         } else {
-            ImGui::SeparatorText("Горячие клавиши MMEP");
-            if (ImGui::BeginTable("##KeymapTable", 2, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg)) {
-                ImGui::TableSetupColumn("Клавиша", ImGuiTableColumnFlags_WidthFixed, 195.0f);
-                ImGui::TableSetupColumn("Действие", ImGuiTableColumnFlags_WidthStretch);
-                auto krow = [](const char* k, const char* d) {
+            ImGui::SeparatorText("Назначаемые горячие клавиши");
+            ImGui::TextDisabled("Нажмите на кнопку клавиши, чтобы назначить новую (Esc — отмена).");
+            ImGui::Spacing();
+
+            struct KeyActionRow {
+                const char* label;
+                int* target;
+            };
+            KeyActionRow rows[] = {
+                {"Подъём камеры вверх (+Y)", &state.settings.keys.fly_up},
+                {"Спуск камеры вниз (-Y)", &state.settings.keys.fly_down},
+                {"Переключить режим ходьбы / полёта", &state.settings.keys.toggle_walk_physics},
+                {"Фокус камеры на выделенной области", &state.settings.keys.focus_selection},
+                {"Переключить режим вьюпорта (2D / 3D / 2.5D)", &state.settings.keys.cycle_viewport_mode},
+                {"Инструмент «Выделение»", &state.settings.keys.tool_select},
+                {"Пипетка (взять блок и биом под курсором)", &state.settings.keys.tool_eyedropper},
+                {"Уменьшить радиус кисти", &state.settings.keys.brush_smaller},
+                {"Увеличить радиус кисти", &state.settings.keys.brush_larger},
+                {"Открыть командную строку (/tp, /gm)", &state.settings.keys.open_command_bar},
+                {"Показать/скрыть рамку кадра HD PNG", &state.settings.keys.toggle_hd_frame},
+                {"Удалить блок под курсором", &state.settings.keys.delete_selection},
+            };
+            constexpr int kRowCount = static_cast<int>(sizeof(rows) / sizeof(rows[0]));
+
+            // Захват нажатой клавиши при активном переназначении
+            if (state.rebinding_key_action >= 0 && state.rebinding_key_action < kRowCount) {
+                if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                    state.rebinding_key_action = -1;
+                } else {
+                    for (int k = static_cast<int>(ImGuiKey_NamedKey_BEGIN);
+                         k < static_cast<int>(ImGuiKey_NamedKey_END);
+                         ++k) {
+                        const ImGuiKey key = static_cast<ImGuiKey>(k);
+                        if (key == ImGuiKey_Escape ||
+                            key == ImGuiKey_LeftCtrl || key == ImGuiKey_RightCtrl ||
+                            key == ImGuiKey_LeftShift || key == ImGuiKey_RightShift ||
+                            key == ImGuiKey_LeftAlt || key == ImGuiKey_RightAlt ||
+                            key == ImGuiKey_LeftSuper || key == ImGuiKey_RightSuper ||
+                            key >= ImGuiKey_MouseLeft) {
+                            continue;
+                        }
+                        if (ImGui::IsKeyPressed(key, false)) {
+                            *rows[state.rebinding_key_action].target = k;
+                            state.rebinding_key_action = -1;
+                            state.save_settings();
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (ImGui::BeginTable(
+                    "##RebindKeymapTable",
+                    2,
+                    ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("Действие", ImGuiTableColumnFlags_WidthStretch, 1.8f);
+                ImGui::TableSetupColumn("Клавиша", ImGuiTableColumnFlags_WidthFixed, 170.0f);
+                ImGui::TableHeadersRow();
+
+                for (int i = 0; i < kRowCount; ++i) {
                     ImGui::TableNextRow();
+                    ImGui::PushID(i + 200);
                     ImGui::TableSetColumnIndex(0);
-                    ImGui::TextUnformatted(k);
+                    ImGui::AlignTextToFramePadding();
+                    ImGui::TextWrapped("%s", rows[i].label);
+
                     ImGui::TableSetColumnIndex(1);
-                    ImGui::TextWrapped("%s", d);
-                };
-                krow("1 / 2 / 3 / 4, Tab", "Переключение 2D Карта / 3D / Орто / 2.5D");
-                krow("ПКМ + WASD", "Полёт камеры в 3D");
-                krow("E / Space и Q / C", "Подъём вверх / спуск вниз (как в Blender)");
-                krow("Shift / Alt", "Ускорение x3 / замедление x0.25");
-                krow("ПКМ + Колесо", "Скорость полёта (1–2000 бл/с)");
-                krow("G", "Вкл/выкл интерактивную физику ходьбы");
-                krow("ЛКМ по грани рамки", "Растянуть/сузить область выделения");
-                krow("F", "Сфокусировать камеру на выделении");
-                krow("Alt+ЛКМ / Del, X", "Поставить / сломать блок");
-                krow("I / Shift+СКМ", "Пипетка блока и биома");
-                krow("[ / ]", "Уменьшить / увеличить радиус кисти (до 64)");
-                krow("Esc", "Остановить 3D-прогрузку или массовую операцию редактора");
-                krow("Ctrl+M", "Открыть Менеджер модов и ресурсов (Prism-стиль)");
-                krow("Ctrl+O / Ctrl+W", "Открыть мир (новая вкладка) / закрыть вкладку");
-                krow("Ctrl+S / Ctrl+Z / Ctrl+Y", "Сохранить мир / Отменить / Повторить");
-                krow("Ctrl+,", "Открыть Настройки MMEP");
+                    const bool listening = (state.rebinding_key_action == i);
+                    if (listening) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.99f, 1.0f, 1.0f));
+                        if (ImGui::Button("Нажмите клавишу...", ImVec2(-1.0f, 0.0f))) {
+                            state.rebinding_key_action = -1;
+                        }
+                        ImGui::PopStyleColor(2);
+                    } else {
+                        char btn_lbl[64];
+                        std::snprintf(btn_lbl, sizeof(btn_lbl), "%s##KeyBtn", key_display_name(*rows[i].target));
+                        if (ImGui::Button(btn_lbl, ImVec2(-1.0f, 0.0f))) {
+                            state.rebinding_key_action = i;
+                        }
+                    }
+                    ImGui::PopID();
+                }
                 ImGui::EndTable();
             }
+
+            ImGui::Spacing();
+            if (draw_icon_small_button(UiIcon::Refresh, "Сбросить все клавиши по умолчанию", colors)) {
+                state.settings.keys = KeyBindings{};
+                state.rebinding_key_action = -1;
+                state.save_settings();
+            }
+
+            ImGui::Spacing();
+            ImGui::SeparatorText("Системные комбинации");
+            ImGui::TextDisabled("Ctrl+O — открыть мир  •  Ctrl+S — сохранить  •  Ctrl+Z/Y — отмена/повтор");
+            ImGui::TextDisabled("Ctrl+C/X/V — буфер обмена  •  Ctrl+M — моды  •  Ctrl+, — настройки  •  Esc — стоп");
         }
     }
     ImGui::EndChild();
@@ -1079,6 +1378,7 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
     ImGui::Spacing();
 
     if (draw_icon_button(UiIcon::Save, "Сохранить и закрыть", colors, true, ImVec2(195.0f, 0.0f))) {
+        state.rebinding_key_action = -1;
         state.apply_settings_to_runtime();
         state.save_settings();
         ImGui::CloseCurrentPopup();
@@ -1094,12 +1394,14 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
         state.settings.default_vanilla_client_jar = kept_jar;
         state.settings.saved_mods = kept_mods;
         state.settings.saved_resource_packs = kept_rps;
+        state.rebinding_key_action = -1;
         state.apply_settings_to_runtime();
         apply_desktop_theme(state.theme, state.accent, state.ui_rounding);
         state.save_settings();
     }
     ImGui::SameLine();
     if (ImGui::Button("Закрыть", ImVec2(95.0f, 0.0f))) {
+        state.rebinding_key_action = -1;
         ImGui::CloseCurrentPopup();
     }
 
@@ -1289,8 +1591,6 @@ void handle_global_shortcuts(SDL_Window* window, AppState& state) {
         } else if (ImGui::IsKeyPressed(ImGuiKey_2, false)) {
             state.set_viewport_mode(ViewportMode::Perspective3D);
         } else if (ImGui::IsKeyPressed(ImGuiKey_3, false)) {
-            state.set_viewport_mode(ViewportMode::TopDownOrtho3D);
-        } else if (ImGui::IsKeyPressed(ImGuiKey_4, false)) {
             state.set_viewport_mode(ViewportMode::IsometricIndev);
         }
     }
@@ -1326,21 +1626,29 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
         {"Modrinth Modpack (.mrpack)", "mrpack"},
         {"Все файлы", "*"},
     };
+    static const SDL_DialogFileFilter kMmepFilters[] = {
+        {"Проект MMEP (.mmep)", "mmep"},
+        {"Все файлы", "*"},
+    };
 
     switch (action) {
         case DialogAction::OpenWorldFolder:
         case DialogAction::ScanInstanceFolder:
         case DialogAction::AddModsFolder:
         case DialogAction::AddResourcePackFolder:
+        case DialogAction::SaveWorldCopyFolder:
+        case DialogAction::AddLocalModsFolder:
             SDL_ShowOpenFolderDialog(on_sdl_dialog_completed, ctx, window, nullptr, false);
             break;
 
         case DialogAction::AddModFile:
+        case DialogAction::AddLocalModFile:
             SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kJarFilters, 2, nullptr, true);
             break;
 
         case DialogAction::SelectVanillaJar:
         case DialogAction::AddResourcePackFile:
+        case DialogAction::AddLocalResourcePackFile:
             SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kJarFilters, 2, nullptr, false);
             break;
 
@@ -1350,6 +1658,14 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
 
         case DialogAction::SaveProfileJson:
             SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, "mmep_profile.json");
+            break;
+
+        case DialogAction::SaveMmepProjectFile:
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kMmepFilters, 2, "world.mmep");
+            break;
+
+        case DialogAction::LoadMmepProjectFile:
+            SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kMmepFilters, 2, nullptr, false);
             break;
 
         case DialogAction::ExportOutputFile:
@@ -1431,6 +1747,30 @@ void process_pending_dialogs(AppState& state) {
             case DialogAction::ImportSchemFile:
                 state.import_schem_to_clipboard(ev.path);
                 break;
+            case DialogAction::SaveWorldCopyFolder:
+                state.save_world_as_copy(ev.path);
+                break;
+            case DialogAction::SaveMmepProjectFile:
+                state.save_mmep_project(ev.path);
+                break;
+            case DialogAction::LoadMmepProjectFile:
+                state.load_mmep_project(ev.path);
+                break;
+            case DialogAction::AddLocalModFile:
+                if (!ev.paths.empty()) {
+                    for (const auto& p : ev.paths) {
+                        state.add_local_mod_source(p);
+                    }
+                } else {
+                    state.add_local_mod_source(ev.path);
+                }
+                break;
+            case DialogAction::AddLocalModsFolder:
+                state.add_local_mods_from_directory(ev.path);
+                break;
+            case DialogAction::AddLocalResourcePackFile:
+                state.add_local_resource_pack_source(ev.path);
+                break;
             case DialogAction::None:
                 break;
         }
@@ -1473,8 +1813,17 @@ bool draw_desktop_ui(
             const bool can_save =
                 (state.session != nullptr && !state.session->is_read_only() &&
                  !busy && state.session->dirty_chunk_count() > 0);
-            if (ImGui::MenuItem("Сохранить изменения мира", "Ctrl+S", false, can_save)) {
+            if (ImGui::MenuItem("Сохранить изменения мира...", "Ctrl+S", false, can_save)) {
                 state.show_save_confirm_modal = true;
+            }
+            if (ImGui::MenuItem("Сохранить как копию мира...", nullptr, false, state.session != nullptr && !busy)) {
+                open_native_dialog(window, state, DialogAction::SaveWorldCopyFolder);
+            }
+            if (ImGui::MenuItem("Сохранить метаданные проекта (.mmep)...", nullptr, false, state.session != nullptr && !busy)) {
+                open_native_dialog(window, state, DialogAction::SaveMmepProjectFile);
+            }
+            if (ImGui::MenuItem("Открыть проект (.mmep)...", nullptr, false, !non_stream_busy)) {
+                open_native_dialog(window, state, DialogAction::LoadMmepProjectFile);
             }
             if (ImGui::BeginMenu("Восстановить")) {
                 const bool has_ed_world = (state.session != nullptr && !state.session->is_read_only() && !non_stream_busy);
@@ -1590,11 +1939,18 @@ bool draw_desktop_ui(
             if (ImGui::MenuItem("3D Перспектива", "2", state.viewport_mode == ViewportMode::Perspective3D, has_world)) {
                 state.set_viewport_mode(ViewportMode::Perspective3D);
             }
-            if (ImGui::MenuItem("Орто Сверху", "3", state.viewport_mode == ViewportMode::TopDownOrtho3D, has_world)) {
-                state.set_viewport_mode(ViewportMode::TopDownOrtho3D);
-            }
-            if (ImGui::MenuItem("2.5D Изометрия", "4", state.viewport_mode == ViewportMode::IsometricIndev, has_world)) {
+            if (ImGui::MenuItem("2.5D Изометрия", "3", state.viewport_mode == ViewportMode::IsometricIndev, has_world)) {
                 state.set_viewport_mode(ViewportMode::IsometricIndev);
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Командная строка (/tp, /gm, /help)", "/", state.show_command_bar, has_world)) {
+                state.show_command_bar = !state.show_command_bar;
+                if (state.show_command_bar) {
+                    state.focus_command_bar_input = true;
+                    if (state.command_bar_input.empty()) {
+                        state.command_bar_input = "/";
+                    }
+                }
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Загрузить 3D вокруг камеры", nullptr, false, has_world)) {
@@ -1713,29 +2069,40 @@ bool draw_desktop_ui(
     draw_recovery_browser_modal(state, colors);
 
     if (state.show_save_confirm_modal) {
-        ImGui::OpenPopup("Подтверждение сохранения мира");
+        ImGui::OpenPopup("Сохранение изменений мира");
         state.show_save_confirm_modal = false;
     }
+    bool save_modal_open = true;
     if (ImGui::BeginPopupModal(
-            "Подтверждение сохранения мира",
-            nullptr,
+            "Сохранение изменений мира",
+            &save_modal_open,
             ImGuiWindowFlags_AlwaysAutoResize)) {
         const std::size_t dirty = (state.session != nullptr) ? state.session->dirty_chunk_count() : 0;
-        ImGui::Text("Будут перезаписаны измененные чанки: %zu", dirty);
-        ImGui::TextDisabled("Для каждого затронутого .mca региона автоматически создается резервная копия .mmep.bak.");
+        const bool safe_mode = (state.session != nullptr) && state.session->is_safe_copy_mode();
+        ImGui::Text("Изменено чанков: %zu", dirty);
+        if (safe_mode) {
+            ImGui::TextColored(
+                colors.status_ok,
+                "Активен режим безопасной копии: исходный мир защищён от случайной перезаписи.");
+            ImGui::TextDisabled("Рекомендуется сохранить копию мира в новую папку, либо явно подтвердить запись в оригинал.");
+        } else {
+            ImGui::TextDisabled("Для каждого затронутого .mca региона автоматически создаётся резервная копия .mmep.bak.");
+        }
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
 
-        ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.97f, 0.98f, 1.0f, 1.0f));
-        if (ImGui::Button("Сохранить изменения", ImVec2(175.0f, 0.0f))) {
-            state.save_world_changes();
+        if (draw_icon_button(UiIcon::ShieldCopy, "Сохранить как копию мира...", colors, true, ImVec2(235.0f, 0.0f))) {
+            open_native_dialog(window, state, DialogAction::SaveWorldCopyFolder);
             ImGui::CloseCurrentPopup();
         }
-        ImGui::PopStyleColor(2);
         ImGui::SameLine();
-        if (ImGui::Button("Отмена", ImVec2(100.0f, 0.0f))) {
+        if (draw_icon_button(UiIcon::Save, "Записать в исходный мир", colors, !safe_mode, ImVec2(210.0f, 0.0f))) {
+            state.save_world_changes(true);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Отмена", ImVec2(95.0f, 0.0f)) || !save_modal_open) {
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();

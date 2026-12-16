@@ -867,6 +867,127 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
     }
 }
 
+void draw_local_world_assets_tab(SDL_Window* window, AppState& state, const UiColors& colors, float inner_h) {
+    if (state.session == nullptr) {
+        ImGui::TextDisabled("Откройте карту, чтобы управлять её локальными модами и ресурспаками.");
+        ImGui::TextWrapped(
+            "Локальные слои применяются ТОЛЬКО к текущей открытой карте и имеют приоритет выше общих модов/паков. "
+            "При переключении вкладок они автоматически подменяются.");
+        return;
+    }
+
+    const bool non_stream_busy = state.is_job_running() && !state.is_streaming_3d_running();
+    ImGui::TextColored(
+        colors.accent,
+        "Локальные ресурсы карты: %s",
+        mmep::io::path_to_utf8(state.current_world_dir.filename()).c_str());
+    ImGui::TextDisabled("Перекрывают общие ресурсы; не влияют на другие открытые миры.");
+    ImGui::Spacing();
+
+    ImGui::BeginDisabled(non_stream_busy);
+    if (draw_icon_small_button(UiIcon::Plus, "Добавить мод (.jar)...", colors, true)) {
+        open_native_dialog(window, state, DialogAction::AddLocalModFile);
+    }
+    ImGui::SameLine();
+    if (draw_icon_small_button(UiIcon::Folder, "Папка модов карты...", colors)) {
+        open_native_dialog(window, state, DialogAction::AddLocalModsFolder);
+    }
+    ImGui::SameLine();
+    if (draw_icon_small_button(UiIcon::ResourcePack, "Локальный ресурспак...", colors)) {
+        open_native_dialog(window, state, DialogAction::AddLocalResourcePackFile);
+    }
+    if (!state.local_mods.empty()) {
+        ImGui::SameLine();
+        if (draw_icon_small_button(UiIcon::Trash, "Очистить моды карты", colors)) {
+            state.clear_local_mods();
+        }
+    }
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+    const float half_h = std::max(100.0f, (inner_h - 110.0f) * 0.56f);
+
+    ImGui::SeparatorText("Локальные моды этой карты");
+    if (state.local_mods.empty()) {
+        ImGui::TextDisabled("Нет локальных модов (используются только общие + ванила).");
+    } else if (ImGui::BeginTable(
+                   "##LocalModsTbl",
+                   3,
+                   ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
+                       ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                   ImVec2(0.0f, half_h))) {
+        ImGui::TableSetupColumn("Вкл", ImGuiTableColumnFlags_WidthFixed, 40.0f);
+        ImGui::TableSetupColumn("Файл мода", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+        ImGui::TableSetupColumn("Действие", ImGuiTableColumnFlags_WidthFixed, 82.0f);
+        ImGui::TableHeadersRow();
+
+        int remove_idx = -1;
+        for (std::size_t i = 0; i < state.local_mods.size(); ++i) {
+            auto& m = state.local_mods[i];
+            ImGui::TableNextRow();
+            ImGui::PushID(static_cast<int>(i));
+            ImGui::TableSetColumnIndex(0);
+            bool en = m.enabled;
+            if (ImGui::Checkbox("##lmod_en", &en)) {
+                state.set_local_mod_enabled(i, en);
+            }
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(m.display_name.c_str());
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s", mmep::io::path_to_utf8(m.path).c_str());
+            }
+            ImGui::TableSetColumnIndex(2);
+            if (ImGui::SmallButton("Убрать")) {
+                remove_idx = static_cast<int>(i);
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+        if (remove_idx >= 0) {
+            state.remove_local_mod(static_cast<std::size_t>(remove_idx));
+        }
+    }
+
+    ImGui::Spacing();
+    ImGui::SeparatorText("Локальные ресурспаки этой карты");
+    if (state.local_resource_packs.empty()) {
+        ImGui::TextDisabled("Нет локальных ресурспаков.");
+    } else if (ImGui::BeginTable(
+                   "##LocalRpsTbl",
+                   3,
+                   ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
+                       ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
+                   ImVec2(0.0f, 0.0f))) {
+        ImGui::TableSetupColumn("Вкл", ImGuiTableColumnFlags_WidthFixed, 40.0f);
+        ImGui::TableSetupColumn("Ресурспак", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+        ImGui::TableSetupColumn("Действие", ImGuiTableColumnFlags_WidthFixed, 82.0f);
+        ImGui::TableHeadersRow();
+
+        int remove_rp = -1;
+        for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
+            auto& rp = state.local_resource_packs[i];
+            ImGui::TableNextRow();
+            ImGui::PushID(static_cast<int>(i + 1000));
+            ImGui::TableSetColumnIndex(0);
+            bool en = rp.enabled;
+            if (ImGui::Checkbox("##lrp_en", &en)) {
+                state.set_local_resource_pack_enabled(i, en);
+            }
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(rp.display_name.c_str());
+            ImGui::TableSetColumnIndex(2);
+            if (ImGui::SmallButton("Убрать")) {
+                remove_rp = static_cast<int>(i);
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+        if (remove_rp >= 0) {
+            state.remove_local_resource_pack(static_cast<std::size_t>(remove_rp));
+        }
+    }
+}
+
 void draw_instances_tab_prism(SDL_Window* window, AppState& state, const UiColors& colors) {
     const bool non_stream_busy = state.is_job_running() && !state.is_streaming_3d_running();
     ImGui::BeginDisabled(non_stream_busy);
@@ -894,14 +1015,20 @@ void draw_instances_tab_prism(SDL_Window* window, AppState& state, const UiColor
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
             if (ImGui::BeginChild("##InstCard", ImVec2(0.0f, 0.0f),
                                   ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                const std::string_view launcher_sv = mmep::assets::launcher_kind_name(inst.launcher);
                 const ImVec2 ip = ImGui::GetCursorScreenPos();
-                draw_ui_icon(ImGui::GetWindowDrawList(), ip, 22.0f, UiIcon::InstanceBox,
-                             ImGui::ColorConvertFloat4ToU32(colors.accent));
+                draw_ui_icon(
+                    ImGui::GetWindowDrawList(),
+                    ip,
+                    22.0f,
+                    launcher_icon_for_name(launcher_sv),
+                    launcher_tint_for_name(launcher_sv));
                 ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 30.0f);
                 ImGui::Text("%s", inst.name.c_str());
                 ImGui::SameLine();
-                ImGui::TextDisabled("[%s] — модов: %zu | ресурспаков: %zu | миров: %zu",
-                                    mmep::assets::launcher_kind_name(inst.launcher).data(),
+                ImGui::TextDisabled("[%.*s] — модов: %zu | ресурспаков: %zu | миров: %zu",
+                                    static_cast<int>(launcher_sv.size()),
+                                    launcher_sv.data(),
                                     inst.mods.size(),
                                     inst.resource_packs.size(),
                                     inst.worlds.size());
@@ -950,47 +1077,59 @@ void draw_mods_manager_modal(SDL_Window* window, AppState& state, const UiColors
         state.show_mods_manager_modal = false;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(980.0f, 620.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(760.0f, 460.0f), ImVec2(1600.0f, 1024.0f));
-    if (!ImGui::BeginPopupModal("Менеджер модов и ресурсов", nullptr, ImGuiWindowFlags_NoCollapse)) {
+    ImGui::SetNextWindowSize(ImVec2(1000.0f, 640.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(760.0f, 480.0f), ImVec2(1600.0f, 1024.0f));
+    bool modal_open = true;
+    if (!ImGui::BeginPopupModal("Менеджер модов и ресурсов", &modal_open, ImGuiWindowFlags_NoCollapse)) {
+        return;
+    }
+    if (!modal_open) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
         return;
     }
 
-    const float footer_h = ImGui::GetFrameHeight() + 14.0f;
+    const float footer_h = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y * 3.0f + 18.0f;
     const float body_h = std::max(220.0f, ImGui::GetContentRegionAvail().y - footer_h);
 
-    // Левая боковая панель разделов с иконками (как в Prism Launcher!)
+    // Левая боковая панель разделов с иконками (Общие vs Локальные слои ресурсов)
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
-    if (ImGui::BeginChild("##PrismSidebar", ImVec2(196.0f, body_h), ImGuiChildFlags_Borders)) {
+    if (ImGui::BeginChild("##PrismSidebar", ImVec2(204.0f, body_h), ImGuiChildFlags_Borders)) {
         char mods_lbl[48];
+        char local_lbl[48];
         char rp_lbl[48];
         char inst_lbl[48];
-        std::snprintf(mods_lbl, sizeof(mods_lbl), "Моды (%zu)", state.asset_profile.mods.size());
+        std::snprintf(mods_lbl, sizeof(mods_lbl), "Общие моды (%zu)", state.asset_profile.mods.size());
+        std::snprintf(local_lbl, sizeof(local_lbl), "Локальные (%zu)",
+                      state.local_mods.size() + state.local_resource_packs.size());
         std::snprintf(rp_lbl, sizeof(rp_lbl), "Ресурспаки (%zu)", state.asset_profile.resource_packs.size());
         std::snprintf(inst_lbl, sizeof(inst_lbl), "Сборки (%zu)", state.local_instances.size());
 
         if (draw_icon_nav_item(UiIcon::ModPuzzle, mods_lbl, state.mods_manager_tab == 0, 30.0f, colors)) {
             state.mods_manager_tab = 0;
         }
-        if (draw_icon_nav_item(UiIcon::ResourcePack, rp_lbl, state.mods_manager_tab == 1, 30.0f, colors)) {
+        if (draw_icon_nav_item(UiIcon::World, local_lbl, state.mods_manager_tab == 1, 30.0f, colors)) {
             state.mods_manager_tab = 1;
+        }
+        if (draw_icon_nav_item(UiIcon::ResourcePack, rp_lbl, state.mods_manager_tab == 2, 30.0f, colors)) {
+            state.mods_manager_tab = 2;
         }
         if (draw_icon_nav_item(
                 UiIcon::JavaJar,
                 state.has_vanilla_client_loaded() ? "Клиент JAR (OK)" : "Клиент JAR (!)",
-                state.mods_manager_tab == 2,
+                state.mods_manager_tab == 3,
                 30.0f,
                 colors,
                 state.has_vanilla_client_loaded() ? ImGui::ColorConvertFloat4ToU32(colors.status_ok)
                                                   : ImGui::ColorConvertFloat4ToU32(colors.status_warn))) {
-            state.mods_manager_tab = 2;
-        }
-        if (draw_icon_nav_item(UiIcon::DownloadCloud, "Каталог Modrinth", state.mods_manager_tab == 3, 30.0f, colors)) {
             state.mods_manager_tab = 3;
         }
-        if (draw_icon_nav_item(UiIcon::InstanceBox, inst_lbl, state.mods_manager_tab == 4, 30.0f, colors)) {
+        if (draw_icon_nav_item(UiIcon::DownloadCloud, "Каталог Modrinth", state.mods_manager_tab == 4, 30.0f, colors)) {
             state.mods_manager_tab = 4;
+        }
+        if (draw_icon_nav_item(UiIcon::InstanceBox, inst_lbl, state.mods_manager_tab == 5, 30.0f, colors)) {
+            state.mods_manager_tab = 5;
         }
     }
     ImGui::EndChild();
@@ -1005,10 +1144,12 @@ void draw_mods_manager_modal(SDL_Window* window, AppState& state, const UiColors
         if (state.mods_manager_tab == 0) {
             draw_mods_tab_prism(window, state, colors, inner_h);
         } else if (state.mods_manager_tab == 1) {
-            draw_resource_packs_tab_prism(window, state, colors, inner_h);
+            draw_local_world_assets_tab(window, state, colors, inner_h);
         } else if (state.mods_manager_tab == 2) {
-            draw_client_jar_tab_prism(window, state, colors);
+            draw_resource_packs_tab_prism(window, state, colors, inner_h);
         } else if (state.mods_manager_tab == 3) {
+            draw_client_jar_tab_prism(window, state, colors);
+        } else if (state.mods_manager_tab == 4) {
             draw_modrinth_tab_prism(window, state, colors);
         } else {
             draw_instances_tab_prism(window, state, colors);

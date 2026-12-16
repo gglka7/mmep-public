@@ -12,6 +12,7 @@
 
 #include <functional>
 #include <optional>
+#include <set>
 
 namespace mmep::render {
 
@@ -27,6 +28,10 @@ struct RaycastOptions {
     double max_distance = 5000.0;
     bool include_fluids = true;
     int max_steps = 8192;
+    // When true, never triggers disk .mca reads or LRU cache mutations (safe for 60 FPS hover raycast)
+    bool cached_chunks_only = false;
+    // Optional whitelist of currently displayed 3D chunks; skips unloaded chunks cleanly
+    const std::set<world::ChunkPos>* allowed_chunks = nullptr;
 };
 
 using VoxelSolidPredicate = std::function<std::optional<world::RuntimeStateId>(world::BlockPos)>;

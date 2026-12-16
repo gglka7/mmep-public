@@ -15,8 +15,15 @@
 #include "mmep/world/region_file.hpp"
 #include "mmep/world/world_session.hpp"
 
+#include "mmep/nbt/nbt_io.hpp"
+#include "mmep/world/region_file.hpp"
+#include "mmep/world/world_session.hpp"
+
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+
+#include <filesystem>
+#include <set>
 #include <stb_image_write.h>
 
 #include <cmath>
@@ -571,4 +578,70 @@ TEST_CASE("PackedChunkMesh computes exact world-space geometry bounds for tight 
         }
     }
     REQUIRE(max_ndc == Approx(1.0f / 1.04f).margin(1e-3f));
+}
+
+TEST_CASE("raycast_world_box with cached_chunks_only skips disk I/O and respects allowed_chunks", "[render][raycast]") {
+    using namespace mmep::world;
+    using namespace mmep::render;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "mmep_test_raycast_cached";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir / "region", ec);
+
+    {
+        BlockStateInterner b_int;
+        BiomeInterner bm_int;
+        const auto stone = b_int.intern_simple("minecraft:stone");
+        auto make_c = [&](int cx, int cz) {
+            ChunkData c;
+            c.pos = ChunkPos{cx, cz};
+            c.data_version = 4189;
+            c.set_block(4, 64, 4, stone);
+            auto nbt_res = encode_chunk_nbt(c, b_int, bm_int);
+            REQUIRE(nbt_res.ok());
+            auto wire = mmep::nbt::serialize_nbt(nbt_res.value());
+            REQUIRE(wire.ok());
+            return RawChunkPayload{kChunkCompZlib, 1000, std::move(wire.value())};
+        };
+        std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed;
+        seed[{0, 0}] = make_c(0, 0);
+        seed[{1, 0}] = make_c(1, 0);
+        REQUIRE(write_region_chunks_atomic(tmp_dir / "region" / "r.0.0.mca", RegionPos{0, 0}, seed).ok());
+    }
+
+    WorldSessionOptions opts;
+    opts.read_only = true;
+    auto ws_res = WorldSession::open(tmp_dir, "minecraft:overworld", opts);
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+    REQUIRE(ws.loaded_chunk_count() == 0);
+
+    // Ray aiming straight down at (4.5, 64.5, 4.5) in chunk (0,0)
+    Ray64 ray;
+    ray.origin = {4.5, 80.0, 4.5};
+    ray.direction = {0.0, -1.0, 0.0};
+
+    RaycastOptions ropt;
+    ropt.cached_chunks_only = true;
+
+    // Chunk (0,0) is NOT cached yet -> must miss AND perform zero disk loads!
+    auto miss = raycast_world_box(ws, ray, BlockPos{0, 60, 0}, BlockPos{31, 80, 15}, ropt);
+    REQUIRE_FALSE(miss.has_value());
+    REQUIRE(ws.loaded_chunk_count() == 0);
+
+    // Load chunk (0,0) into cache -> now cached_chunks_only hits (4, 64, 4)
+    REQUIRE(ws.get_chunk_shared(ChunkPos{0, 0}).ok());
+    REQUIRE(ws.loaded_chunk_count() == 1);
+    auto hit = raycast_world_box(ws, ray, BlockPos{0, 60, 0}, BlockPos{31, 80, 15}, ropt);
+    REQUIRE(hit.has_value());
+    REQUIRE(hit->block == BlockPos{4, 64, 4});
+
+    // Restrict allowed_chunks to {(1,0)} -> chunk (0,0) is skipped cleanly!
+    std::set<ChunkPos> only_c1 = {ChunkPos{1, 0}};
+    ropt.allowed_chunks = &only_c1;
+    auto filtered = raycast_world_box(ws, ray, BlockPos{0, 60, 0}, BlockPos{31, 80, 15}, ropt);
+    REQUIRE_FALSE(filtered.has_value());
+
+    std::filesystem::remove_all(tmp_dir, ec);
 }

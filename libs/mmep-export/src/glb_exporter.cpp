@@ -78,6 +78,19 @@ bool batch_has_vertex_tint(const mesher::MeshBatch& batch) noexcept {
     return false;
 }
 
+// glTF 2.0 requires COLOR_0 vertex colors in linear RGB space (while MMEP biome tints are sRGB).
+std::uint8_t srgb_u8_to_linear_u8(std::uint8_t c) noexcept {
+    if (c == 0 || c == 255) {
+        return c;
+    }
+    const double s = static_cast<double>(c) / 255.0;
+    const double lin = (s <= 0.04045)
+        ? (s / 12.92)
+        : std::pow((s + 0.055) / 1.055, 2.4);
+    const int q = static_cast<int>(std::lround(std::clamp(lin, 0.0, 1.0) * 255.0));
+    return static_cast<std::uint8_t>(std::clamp(q, 0, 255));
+}
+
 io::Result<PackedAtlas> build_texture_atlas(
     const mesher::MeshResult& mesh,
     assets::TextureRegistry& textures,
@@ -268,13 +281,21 @@ io::Result<GlbExportStats> export_mesh_to_glb(
 
     // 6 clean buckets: separating Opaque / Cutout / Translucent into independent glTF nodes
     // and omitting COLOR_0 on untinted geometry eliminates EEVEE alpha-sort & vertex-color overhead!
-    std::array<SplitBucket, 6> buckets;
-    buckets[0] = SplitBucket{"MMEP_Opaque",             assets::AlphaClass::Opaque,      false};
-    buckets[1] = SplitBucket{"MMEP_Opaque_Tinted",      assets::AlphaClass::Opaque,      true};
-    buckets[2] = SplitBucket{"MMEP_Cutout",             assets::AlphaClass::Cutout,      false};
-    buckets[3] = SplitBucket{"MMEP_Cutout_Tinted",      assets::AlphaClass::Cutout,      true};
-    buckets[4] = SplitBucket{"MMEP_Translucent",        assets::AlphaClass::Translucent, false};
-    buckets[5] = SplitBucket{"MMEP_Translucent_Tinted", assets::AlphaClass::Translucent, true};
+    auto make_bucket = [](std::string name, assets::AlphaClass alpha, bool tinted) {
+        SplitBucket b;
+        b.name = std::move(name);
+        b.alpha = alpha;
+        b.tinted = tinted;
+        return b;
+    };
+    std::array<SplitBucket, 6> buckets = {
+        make_bucket("MMEP_Opaque",             assets::AlphaClass::Opaque,      false),
+        make_bucket("MMEP_Opaque_Tinted",      assets::AlphaClass::Opaque,      true),
+        make_bucket("MMEP_Cutout",             assets::AlphaClass::Cutout,      false),
+        make_bucket("MMEP_Cutout_Tinted",      assets::AlphaClass::Cutout,      true),
+        make_bucket("MMEP_Translucent",        assets::AlphaClass::Translucent, false),
+        make_bucket("MMEP_Translucent_Tinted", assets::AlphaClass::Translucent, true),
+    };
 
     const float inv_aw = 1.0f / static_cast<float>(atlas.width);
     const float inv_ah = 1.0f / static_cast<float>(atlas.height);
@@ -319,9 +340,9 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             dst.uvs.push_back(av);
 
             if (is_tinted) {
-                dst.colors.push_back(v.color[0]);
-                dst.colors.push_back(v.color[1]);
-                dst.colors.push_back(v.color[2]);
+                dst.colors.push_back(srgb_u8_to_linear_u8(v.color[0]));
+                dst.colors.push_back(srgb_u8_to_linear_u8(v.color[1]));
+                dst.colors.push_back(srgb_u8_to_linear_u8(v.color[2]));
                 dst.colors.push_back(v.color[3]);
             }
         }

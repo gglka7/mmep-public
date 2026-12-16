@@ -57,7 +57,22 @@ enum class UiIcon {
     Copy,
     Cut,
     RotateCw,
+    EyeOpen,
+    EyeClosed,
+    Lock,
+    Unlock,
+    ShieldCopy,
+    History,
+    FrameCrop,
+    LauncherPrism,
+    LauncherModrinth,
+    LauncherOfficial,
+    LauncherMultiMC,
 };
+
+// Возвращает подходящую иконку и акцентный цвет для имени лаунчера (Prism / Modrinth / Official / MultiMC)
+[[nodiscard]] UiIcon launcher_icon_for_name(std::string_view launcher) noexcept;
+[[nodiscard]] ImU32 launcher_tint_for_name(std::string_view launcher) noexcept;
 
 // Отрисовка чёткой векторной иконки в квадрате [pos .. pos + (size, size)]
 void draw_ui_icon(ImDrawList* dl, ImVec2 pos, float size, UiIcon icon, ImU32 color);

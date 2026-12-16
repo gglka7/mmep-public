@@ -36,6 +36,7 @@ struct DimensionInfo {
 
 struct WorldSessionOptions {
     bool read_only = false;
+    bool safe_copy_mode = false; // Protects original world directory: avoids session.lock & blocks accidental in-place overwrites
     bool create_region_backup_on_save = true;
     std::size_t max_cache_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB LRU cap
     std::size_t max_undo_steps = 128;
@@ -98,6 +99,8 @@ public:
     [[nodiscard]] const std::filesystem::path& world_dir() const noexcept { return world_dir_; }
     [[nodiscard]] const DimensionInfo& dimension() const noexcept { return dimension_; }
     [[nodiscard]] bool is_read_only() const noexcept { return options_.read_only; }
+    [[nodiscard]] bool is_safe_copy_mode() const noexcept { return options_.safe_copy_mode; }
+    void set_safe_copy_mode(bool enabled) noexcept { options_.safe_copy_mode = enabled; }
     [[nodiscard]] std::int32_t world_data_version() const noexcept { return world_data_version_; }
     [[nodiscard]] std::int32_t min_valid_y() const noexcept { return min_valid_y_; }
     [[nodiscard]] std::int32_t max_valid_y() const noexcept { return max_valid_y_; }
@@ -109,12 +112,21 @@ public:
 
     // Chunk access & cache stats
     [[nodiscard]] io::Result<ChunkData*> get_chunk(ChunkPos pos);
+    [[nodiscard]] io::Result<std::shared_ptr<ChunkData>> get_chunk_shared(ChunkPos pos);
+    // Lock/I/O-free lookup of already loaded chunks (never reads .mca from disk or mutates LRU)
+    [[nodiscard]] std::shared_ptr<const ChunkData> find_loaded_chunk_shared(ChunkPos pos) const noexcept;
     [[nodiscard]] std::shared_ptr<const ChunkSection> get_section_snapshot(
         ChunkPos pos,
         std::int8_t section_y);
-    [[nodiscard]] std::size_t loaded_chunk_count() const noexcept { return chunks_.size(); }
-    [[nodiscard]] std::size_t dirty_chunk_count() const noexcept;
-    [[nodiscard]] std::size_t cached_memory_bytes() const noexcept { return cached_bytes_; }
+    [[nodiscard]] std::size_t loaded_chunk_count() const noexcept {
+        return loaded_chunk_count_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::size_t dirty_chunk_count() const noexcept {
+        return dirty_chunk_count_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::size_t cached_memory_bytes() const noexcept {
+        return cached_bytes_.load(std::memory_order_relaxed);
+    }
     void set_max_cache_bytes(std::size_t bytes);
     void set_max_undo_bytes(std::size_t bytes);
     [[nodiscard]] std::size_t undo_memory_bytes() const noexcept;
@@ -172,8 +184,13 @@ public:
     [[nodiscard]] io::Result<bool> undo();
     [[nodiscard]] io::Result<bool> redo();
 
-    // Persists only dirty chunks atomically (creates one-time .mmep.bak per modified region if enabled)
-    [[nodiscard]] io::Result<SaveStats> save_dirty_chunks();
+    // Persists only dirty chunks atomically (creates one-time .mmep.bak per modified region if enabled).
+    // When safe_copy_mode is enabled, requires allow_overwrite_in_safe_mode=true or use save_as_world_copy().
+    [[nodiscard]] io::Result<SaveStats> save_dirty_chunks(bool allow_overwrite_in_safe_mode = false);
+
+    // Clones the source world directory to dest_world_dir (skipping session.lock and *.mmep.bak)
+    // and writes all dirty chunks atomically into the copy, leaving the original world 100% untouched.
+    [[nodiscard]] io::Result<SaveStats> save_as_world_copy(const std::filesystem::path& dest_world_dir);
 
     // Crash-recovery autosave: writes/restores dirty chunks to an isolated snapshot directory
     // WITHOUT modifying original .mca region files or clearing dirty flags.
@@ -196,15 +213,18 @@ private:
     };
 
     struct CacheEntry {
-        std::unique_ptr<ChunkData> chunk;
+        std::shared_ptr<ChunkData> chunk;
         std::list<ChunkPos>::iterator lru_it;
         std::size_t tracked_bytes = 0;
+        bool tracked_dirty = false;
     };
 
     WorldSession() = default;
 
     void touch_lru(ChunkPos pos);
     void update_cached_bytes(CacheEntry& entry);
+    void sync_dirty_tracking(CacheEntry& entry) noexcept;
+    void ensure_chunk_cached(ChunkPos pos, const std::shared_ptr<ChunkData>& chunk);
     void evict_lru_if_needed(std::optional<ChunkPos> pinned_pos = std::nullopt);
     void trim_undo_stack_to_budget();
     void expand_valid_y_from_chunk(const ChunkData& chunk) noexcept;
@@ -225,7 +245,9 @@ private:
 
     std::map<ChunkPos, CacheEntry> chunks_;
     std::list<ChunkPos> lru_order_; // front = most recently used, back = eviction candidate
-    std::size_t cached_bytes_ = 0;
+    std::atomic<std::size_t> cached_bytes_{0};
+    std::atomic<std::size_t> loaded_chunk_count_{0};
+    std::atomic<std::size_t> dirty_chunk_count_{0};
     std::set<RegionPos> backed_up_regions_;
 
     std::optional<TransactionRecord> active_tx_;

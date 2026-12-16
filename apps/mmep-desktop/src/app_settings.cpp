@@ -15,6 +15,14 @@
 #include <cstdlib>
 #include <fstream>
 #include <set>
+#include <sstream>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace mmep::desktop {
 namespace {
@@ -36,6 +44,39 @@ std::string read_env_str(const char* name) {
 }
 
 } // namespace
+
+const char* key_display_name(int imgui_key_code) noexcept {
+    if (imgui_key_code <= static_cast<int>(ImGuiKey_None) ||
+        imgui_key_code >= static_cast<int>(ImGuiKey_NamedKey_END)) {
+        return "—";
+    }
+    const char* name = ImGui::GetKeyName(static_cast<ImGuiKey>(imgui_key_code));
+    return (name != nullptr && name[0] != '\0') ? name : "?";
+}
+
+std::uint64_t query_total_system_ram_bytes() noexcept {
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        return static_cast<std::uint64_t>(st.ullTotalPhys);
+    }
+    return 8ULL * 1024ULL * 1024ULL * 1024ULL;
+#else
+    std::ifstream in("/proc/meminfo");
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("MemTotal:", 0) == 0) {
+            std::istringstream iss(line.substr(9));
+            std::uint64_t kb = 0;
+            if (iss >> kb && kb > 0) {
+                return kb * 1024ULL;
+            }
+        }
+    }
+    return 8ULL * 1024ULL * 1024ULL * 1024ULL;
+#endif
+}
 
 std::filesystem::path resolve_settings_file_path() {
     if (const std::string custom = read_env_str("MMEP_SETTINGS_FILE"); !custom.empty()) {
@@ -85,14 +126,26 @@ UserSettings load_user_settings() {
             s.theme = static_cast<ThemePreset>(std::clamp(j["theme"].get<int>(), 0, 2));
         }
         if (j.contains("accent") && j["accent"].is_number_integer()) {
-            s.accent = static_cast<AccentPreset>(std::clamp(j["accent"].get<int>(), 0, 2));
+            s.accent = static_cast<AccentPreset>(std::clamp(j["accent"].get<int>(), 0, 3));
         }
         if (j.contains("ui_rounding") && j["ui_rounding"].is_number()) {
             s.ui_rounding = std::clamp(j["ui_rounding"].get<float>(), 0.0f, 8.0f);
         }
 
         if (j.contains("default_camera_speed") && j["default_camera_speed"].is_number()) {
-            s.default_camera_speed = std::clamp(j["default_camera_speed"].get<float>(), 1.0f, 2000.0f);
+            s.default_camera_speed = std::clamp(j["default_camera_speed"].get<float>(), 0.5f, 5000.0f);
+        }
+        if (j.contains("camera_speed_min") && j["camera_speed_min"].is_number()) {
+            s.camera_speed_min = std::clamp(j["camera_speed_min"].get<float>(), 0.5f, 50.0f);
+        }
+        if (j.contains("camera_speed_max") && j["camera_speed_max"].is_number()) {
+            s.camera_speed_max = std::clamp(j["camera_speed_max"].get<float>(), 50.0f, 5000.0f);
+        }
+        if (j.contains("camera_sprint_multiplier") && j["camera_sprint_multiplier"].is_number()) {
+            s.camera_sprint_multiplier = std::clamp(j["camera_sprint_multiplier"].get<float>(), 1.5f, 10.0f);
+        }
+        if (j.contains("camera_slow_multiplier") && j["camera_slow_multiplier"].is_number()) {
+            s.camera_slow_multiplier = std::clamp(j["camera_slow_multiplier"].get<float>(), 0.05f, 0.8f);
         }
         if (j.contains("mouse_sensitivity") && j["mouse_sensitivity"].is_number()) {
             s.mouse_sensitivity = std::clamp(j["mouse_sensitivity"].get<float>(), 0.05f, 1.0f);
@@ -104,26 +157,26 @@ UserSettings load_user_settings() {
             s.swap_qe_vertical = j["swap_qe_vertical"].get<bool>();
         }
         if (j.contains("walk_speed") && j["walk_speed"].is_number()) {
-            s.walk_speed = std::clamp(j["walk_speed"].get<float>(), 2.0f, 20.0f);
+            s.walk_speed = std::clamp(j["walk_speed"].get<float>(), 2.0f, 30.0f);
         }
 
         if (j.contains("default_stream_radius") && j["default_stream_radius"].is_number_integer()) {
             s.default_stream_radius = std::clamp(j["default_stream_radius"].get<int>(), 4, 128);
         }
         if (j.contains("max_gpu_vram_mb") && j["max_gpu_vram_mb"].is_number_integer()) {
-            s.max_gpu_vram_mb = std::clamp(j["max_gpu_vram_mb"].get<int>(), 256, 6144);
+            s.max_gpu_vram_mb = std::clamp(j["max_gpu_vram_mb"].get<int>(), 256, 16384);
         }
         if (j.contains("world_cache_mb") && j["world_cache_mb"].is_number_integer()) {
-            s.world_cache_mb = std::clamp(j["world_cache_mb"].get<int>(), 256, 8192);
+            s.world_cache_mb = std::clamp(j["world_cache_mb"].get<int>(), 256, 16384);
         }
         if (j.contains("worker_threads") && j["worker_threads"].is_number_integer()) {
-            s.worker_threads = std::clamp(j["worker_threads"].get<int>(), 0, 16);
+            s.worker_threads = std::clamp(j["worker_threads"].get<int>(), 0, 32);
         }
         if (j.contains("ram_budget_percent") && j["ram_budget_percent"].is_number_integer()) {
-            s.ram_budget_percent = std::clamp(j["ram_budget_percent"].get<int>(), 30, 75);
+            s.ram_budget_percent = std::clamp(j["ram_budget_percent"].get<int>(), 30, 85);
         }
         if (j.contains("auto_surface_threshold_chunks") && j["auto_surface_threshold_chunks"].is_number_integer()) {
-            s.auto_surface_threshold_chunks = std::clamp(j["auto_surface_threshold_chunks"].get<int>(), 0, 4096);
+            s.auto_surface_threshold_chunks = std::clamp(j["auto_surface_threshold_chunks"].get<int>(), 0, 8192);
         }
         if (j.contains("auto_cull_caves") && j["auto_cull_caves"].is_boolean()) {
             s.auto_cull_caves = j["auto_cull_caves"].get<bool>();
@@ -132,6 +185,12 @@ UserSettings load_user_settings() {
             s.colorize_without_client_jar = j["colorize_without_client_jar"].get<bool>();
         }
 
+        if (j.contains("safe_world_copy_mode") && j["safe_world_copy_mode"].is_boolean()) {
+            s.safe_world_copy_mode = j["safe_world_copy_mode"].get<bool>();
+        }
+        if (j.contains("verbose_debug_logs") && j["verbose_debug_logs"].is_boolean()) {
+            s.verbose_debug_logs = j["verbose_debug_logs"].get<bool>();
+        }
         if (j.contains("autosave_enabled") && j["autosave_enabled"].is_boolean()) {
             s.autosave_enabled = j["autosave_enabled"].get<bool>();
         }
@@ -152,6 +211,30 @@ UserSettings load_user_settings() {
         }
         if (j.contains("remember_mods_on_startup") && j["remember_mods_on_startup"].is_boolean()) {
             s.remember_mods_on_startup = j["remember_mods_on_startup"].get<bool>();
+        }
+        if (j.contains("keybindings") && j["keybindings"].is_object()) {
+            const auto& kb = j["keybindings"];
+            auto read_key = [&](const char* k, int& dst) {
+                if (kb.contains(k) && kb[k].is_number_integer()) {
+                    const int v = kb[k].get<int>();
+                    if (v >= static_cast<int>(ImGuiKey_NamedKey_BEGIN) &&
+                        v < static_cast<int>(ImGuiKey_NamedKey_END)) {
+                        dst = v;
+                    }
+                }
+            };
+            read_key("fly_up", s.keys.fly_up);
+            read_key("fly_down", s.keys.fly_down);
+            read_key("toggle_walk_physics", s.keys.toggle_walk_physics);
+            read_key("focus_selection", s.keys.focus_selection);
+            read_key("cycle_viewport_mode", s.keys.cycle_viewport_mode);
+            read_key("tool_select", s.keys.tool_select);
+            read_key("tool_eyedropper", s.keys.tool_eyedropper);
+            read_key("brush_smaller", s.keys.brush_smaller);
+            read_key("brush_larger", s.keys.brush_larger);
+            read_key("open_command_bar", s.keys.open_command_bar);
+            read_key("toggle_hd_frame", s.keys.toggle_hd_frame);
+            read_key("delete_selection", s.keys.delete_selection);
         }
 
         if (j.contains("recent_worlds") && j["recent_worlds"].is_array()) {
@@ -214,6 +297,10 @@ bool save_user_settings(const UserSettings& s) {
     j["ui_rounding"] = s.ui_rounding;
 
     j["default_camera_speed"] = s.default_camera_speed;
+    j["camera_speed_min"] = s.camera_speed_min;
+    j["camera_speed_max"] = s.camera_speed_max;
+    j["camera_sprint_multiplier"] = s.camera_sprint_multiplier;
+    j["camera_slow_multiplier"] = s.camera_slow_multiplier;
     j["mouse_sensitivity"] = s.mouse_sensitivity;
     j["invert_mouse_y"] = s.invert_mouse_y;
     j["swap_qe_vertical"] = s.swap_qe_vertical;
@@ -228,6 +315,8 @@ bool save_user_settings(const UserSettings& s) {
     j["auto_cull_caves"] = s.auto_cull_caves;
     j["colorize_without_client_jar"] = s.colorize_without_client_jar;
 
+    j["safe_world_copy_mode"] = s.safe_world_copy_mode;
+    j["verbose_debug_logs"] = s.verbose_debug_logs;
     j["autosave_enabled"] = s.autosave_enabled;
     j["autosave_interval_min"] = s.autosave_interval_min;
     j["autosave_max_versions"] = s.autosave_max_versions;
@@ -235,6 +324,21 @@ bool save_user_settings(const UserSettings& s) {
     j["autosave_custom_dir"] = s.autosave_custom_dir;
     j["default_vanilla_client_jar"] = s.default_vanilla_client_jar;
     j["remember_mods_on_startup"] = s.remember_mods_on_startup;
+
+    j["keybindings"] = {
+        {"fly_up", s.keys.fly_up},
+        {"fly_down", s.keys.fly_down},
+        {"toggle_walk_physics", s.keys.toggle_walk_physics},
+        {"focus_selection", s.keys.focus_selection},
+        {"cycle_viewport_mode", s.keys.cycle_viewport_mode},
+        {"tool_select", s.keys.tool_select},
+        {"tool_eyedropper", s.keys.tool_eyedropper},
+        {"brush_smaller", s.keys.brush_smaller},
+        {"brush_larger", s.keys.brush_larger},
+        {"open_command_bar", s.keys.open_command_bar},
+        {"toggle_hd_frame", s.keys.toggle_hd_frame},
+        {"delete_selection", s.keys.delete_selection},
+    };
 
     nlohmann::json recents = nlohmann::json::array();
     for (const auto& r : s.recent_worlds) {

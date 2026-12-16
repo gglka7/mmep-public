@@ -72,6 +72,7 @@ struct UploadedSceneStats {
     int atlas_height = 0;
     std::size_t texture_count = 0;
     std::size_t chunk_count = 0;
+    std::size_t visible_chunks_last_frame = 0;
     std::size_t opaque_triangles = 0;
     std::size_t cutout_triangles = 0;
     std::size_t translucent_triangles = 0;

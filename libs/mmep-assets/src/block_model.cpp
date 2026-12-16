@@ -52,22 +52,27 @@ std::array<float, 4> compute_default_uv(
     return {0.0f, 0.0f, 16.0f, 16.0f};
 }
 
-std::string resolve_texture_ref(
+std::pair<std::string, bool> resolve_texture_ref(
     std::string_view ref,
-    const std::unordered_map<std::string, std::string>& textures) {
+    const std::unordered_map<std::string, std::string>& textures,
+    const std::unordered_set<std::string>& force_translucent_keys) {
     std::string current(ref);
+    bool force_translucent = false;
     for (int hop = 0; hop < kMaxTextureHops; ++hop) {
         if (current.empty() || current.front() != '#') {
-            return current.empty() ? std::string{} : normalize_resource_id(current);
+            return {current.empty() ? std::string{} : normalize_resource_id(current), force_translucent};
         }
         const std::string key = current.substr(1);
+        if (force_translucent_keys.contains(key)) {
+            force_translucent = true;
+        }
         auto it = textures.find(key);
         if (it == textures.end()) {
-            return current; // Unresolved placeholder
+            return {current, force_translucent}; // Unresolved placeholder
         }
         current = it->second;
     }
-    return current;
+    return {current, force_translucent};
 }
 
 bool approx_eq(float a, float b) noexcept {
@@ -383,6 +388,7 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                 const BlockModel& parent = *parent_res.value();
                 model->ambient_occlusion = parent.ambient_occlusion;
                 model->textures = parent.textures;
+                model->force_translucent_textures = parent.force_translucent_textures;
                 model->elements = parent.elements;
                 model->obj_triangles = parent.obj_triangles;
             }
@@ -393,11 +399,22 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
         model->ambient_occlusion = j["ambientocclusion"].get<bool>();
     }
 
-    // 2. Merge child texture definitions
+    // 2. Merge child texture definitions (supports both string and MC 26.x object {sprite, force_translucent})
     if (j.contains("textures") && j["textures"].is_object()) {
         for (auto it = j["textures"].begin(); it != j["textures"].end(); ++it) {
             if (it.value().is_string()) {
                 model->textures[it.key()] = it.value().get<std::string>();
+                model->force_translucent_textures.erase(it.key());
+            } else if (it.value().is_object()) {
+                const auto& tobj = it.value();
+                if (tobj.contains("sprite") && tobj["sprite"].is_string()) {
+                    model->textures[it.key()] = tobj["sprite"].get<std::string>();
+                }
+                if (tobj.value("force_translucent", false)) {
+                    model->force_translucent_textures.insert(it.key());
+                } else {
+                    model->force_translucent_textures.erase(it.key());
+                }
             }
         }
     }
@@ -486,7 +503,10 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     for (auto& elem : model->elements) {
         for (auto& face_opt : elem.faces) {
             if (face_opt.has_value()) {
-                face_opt->texture = resolve_texture_ref(face_opt->texture, model->textures);
+                auto [resolved_tex, is_forced_translucent] = resolve_texture_ref(
+                    face_opt->texture, model->textures, model->force_translucent_textures);
+                face_opt->texture = std::move(resolved_tex);
+                face_opt->force_translucent = face_opt->force_translucent || is_forced_translucent;
             }
         }
     }
@@ -594,9 +614,11 @@ ResolvedBlockAppearance ModelResolver::resolve(
     }
 
     ResolvedBlockAppearance result;
+    bool model_load_failed = false;
     auto attach_variant = [&](const ModelVariantRef& ref) {
         auto model_res = load_model_locked(ref.model_id, 0);
         if (!model_res) {
+            model_load_failed = true;
             return;
         }
         AppliedModelPart part;
@@ -653,7 +675,8 @@ ResolvedBlockAppearance ModelResolver::resolve(
         }
     }
 
-    if (result.parts.empty()) {
+    // Valid multipart blocks (e.g., walls with up=false and all sides=none) legitimately match 0 parts
+    if (result.parts.empty() && (!bs->is_multipart || model_load_failed)) {
         result.is_missing_fallback = true;
     }
 

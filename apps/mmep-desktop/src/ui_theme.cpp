@@ -46,20 +46,21 @@ ImFont* try_load_first_font(
 
 std::string_view theme_preset_name(ThemePreset theme) noexcept {
     switch (theme) {
-        case ThemePreset::BlenderDark:  return "Blender Dark (нейтральная)";
-        case ThemePreset::DarkSlate:    return "Тёмный графит";
+        case ThemePreset::BlenderDark:  return "Графит (нейтральная)";
+        case ThemePreset::DarkSlate:    return "Тёмный сланец";
         case ThemePreset::WarmCharcoal: return "Тёплый антрацит";
     }
-    return "Blender Dark (нейтральная)";
+    return "Графит (нейтральная)";
 }
 
 std::string_view accent_preset_name(AccentPreset preset) noexcept {
     switch (preset) {
-        case AccentPreset::BlenderBlue: return "Blender Синий (#4772B3)";
+        case AccentPreset::BlenderBlue: return "Кобальт (#4772B3)";
         case AccentPreset::AmberCopper: return "Янтарь (#D48535)";
         case AccentPreset::EmeraldTeal: return "Изумруд (#2FA68E)";
+        case AccentPreset::Amethyst:    return "Аметист (#8E6CD8)";
     }
-    return "Blender Синий (#4772B3)";
+    return "Кобальт (#4772B3)";
 }
 
 UiColors make_ui_colors(ThemePreset theme, AccentPreset preset) noexcept {
@@ -136,6 +137,12 @@ UiColors make_ui_colors(ThemePreset theme, AccentPreset preset) noexcept {
             c.accent_active = rgba_hex(0x248B76);
             c.accent_subtle = rgba_hex(0x2FA68E, 0.26f);
             break;
+        case AccentPreset::Amethyst:
+            c.accent        = rgba_hex(0x8E6CD8);
+            c.accent_hover  = rgba_hex(0xA283E5);
+            c.accent_active = rgba_hex(0x7555BD);
+            c.accent_subtle = rgba_hex(0x8E6CD8, 0.28f);
+            break;
     }
 
     return c;
@@ -162,8 +169,8 @@ void init_desktop_style(
     style.WindowBorderSize     = 1.0f;
     style.ChildBorderSize      = 1.0f;
     style.PopupBorderSize      = 1.0f;
-    style.FrameBorderSize      = 0.0f; // Спокойный тональный контраст Blender вместо резкой обводки на каждом контроле
-    style.TabBorderSize        = 0.0f;
+    style.FrameBorderSize      = 1.0f; // Чёткая читаемая обводка кнопок, чекбоксов, слайдеров и полей ввода
+    style.TabBorderSize        = 1.0f;
     style.TabBarBorderSize     = 1.0f;
     style.DockingSeparatorSize = 2.0f;
 
@@ -201,10 +208,15 @@ void apply_desktop_theme(
     col[ImGuiCol_WindowBg]              = c.bg_panel;
     col[ImGuiCol_ChildBg]               = c.bg_panel_alt;
     col[ImGuiCol_PopupBg]               = ImVec4(c.bg_header.x, c.bg_header.y, c.bg_header.z, 0.98f);
-    col[ImGuiCol_Border]                = c.border;
+    col[ImGuiCol_Border]                = c.border_strong;
     col[ImGuiCol_BorderShadow]          = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    col[ImGuiCol_FrameBg]               = c.bg_panel_alt;
+    // Более тёмный углублённый фон контролов, чтобы чекбоксы, инпуты и слайдеры были видны сразу без наведения
+    col[ImGuiCol_FrameBg]               = ImVec4(
+        std::max(0.0f, c.bg_canvas.x * 0.85f),
+        std::max(0.0f, c.bg_canvas.y * 0.85f),
+        std::max(0.0f, c.bg_canvas.z * 0.85f),
+        1.0f);
     col[ImGuiCol_FrameBgHovered]        = c.bg_subpanel;
     col[ImGuiCol_FrameBgActive]         = c.bg_control;
 
@@ -295,19 +307,60 @@ UiFonts load_desktop_fonts(ImGuiIO& io, float base_size_px) {
 #endif
     };
 
+    const std::vector<std::filesystem::path> fallback_symbol_candidates = {
+#ifdef _WIN32
+        "C:/Windows/Fonts/seguisym.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+#else
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+#endif
+    };
+
+    auto merge_symbol_fallback = [&](float size_px) {
+        static const ImWchar kSymbolRanges[] = {
+            0x2010, 0x205E, // Тире, буллиты, кавычки
+            0x2190, 0x21FF, // Стрелки (→ ← ↑ ↓ ↔)
+            0x2200, 0x22FF, // Математические символы (± × ≠ ≤ ≥)
+            0x25A0, 0x25FF, // Геометрические фигуры
+            0x2700, 0x27BF, // Значки (✓ ✕)
+            0,
+        };
+        std::error_code ec;
+        for (const auto& fp : fallback_symbol_candidates) {
+            if (std::filesystem::is_regular_file(fp, ec) && !ec) {
+                ImFontConfig cfg{};
+                cfg.MergeMode = true;
+                cfg.PixelSnapH = true;
+                const std::string utf8 = mmep::io::path_to_utf8(fp);
+                if (io.Fonts->AddFontFromFileTTF(utf8.c_str(), size_px, &cfg, kSymbolRanges) != nullptr) {
+                    spdlog::info("Merged symbol fallback font: {}", utf8);
+                    return;
+                }
+            }
+        }
+    };
+
     fonts.regular = try_load_first_font(io, sans_candidates, base_size_px, "UI sans");
     if (fonts.regular == nullptr) {
         fonts.regular = io.Fonts->AddFontDefault();
+    } else {
+        merge_symbol_fallback(base_size_px);
     }
 
     fonts.heading = try_load_first_font(io, sans_candidates, base_size_px * 1.45f, "UI heading");
     if (fonts.heading == nullptr) {
         fonts.heading = fonts.regular;
+    } else {
+        merge_symbol_fallback(base_size_px * 1.45f);
     }
 
     fonts.mono = try_load_first_font(io, mono_candidates, base_size_px - 1.0f, "UI mono");
     if (fonts.mono == nullptr) {
         fonts.mono = fonts.regular;
+    } else {
+        merge_symbol_fallback(base_size_px - 1.0f);
     }
 
     return fonts;

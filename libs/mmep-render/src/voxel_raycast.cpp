@@ -204,7 +204,7 @@ std::optional<VoxelHit> raycast_world_box(
     world::BlockPos box_max,
     const RaycastOptions& options) {
     world::ChunkPos cached_cpos{std::numeric_limits<std::int32_t>::min(), 0};
-    world::ChunkData* cached_chunk = nullptr;
+    std::shared_ptr<const world::ChunkData> cached_chunk;
     const auto& interner = session.block_interner();
 
     auto probe = [&](world::BlockPos pos) -> std::optional<world::RuntimeStateId> {
@@ -214,10 +214,16 @@ std::optional<VoxelHit> raycast_world_box(
         };
         if (cpos != cached_cpos) {
             cached_cpos = cpos;
-            auto chunk_res = session.get_chunk(cpos);
-            cached_chunk = (chunk_res && chunk_res.value() != nullptr) ? chunk_res.value() : nullptr;
+            if (options.allowed_chunks != nullptr && !options.allowed_chunks->contains(cpos)) {
+                cached_chunk.reset();
+            } else if (options.cached_chunks_only) {
+                cached_chunk = session.find_loaded_chunk_shared(cpos);
+            } else {
+                auto chunk_res = session.get_chunk_shared(cpos);
+                cached_chunk = (chunk_res && chunk_res.value()) ? std::move(chunk_res.value()) : nullptr;
+            }
         }
-        if (cached_chunk == nullptr) {
+        if (!cached_chunk) {
             return std::nullopt;
         }
 

@@ -196,3 +196,66 @@ TEST_CASE("ModelResolver loads Forge/NeoForge OBJ custom block models", "[assets
     REQUIRE(tris[0].material == "copper_plate");
     REQUIRE(tris[1].material == "copper_plate");
 }
+
+TEST_CASE("ModelResolver supports MC 26.x object textures with force_translucent and 0-match multipart walls", "[assets][model][26x]") {
+    using namespace mmep::assets;
+
+    auto zip = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/models/block/template_glass_pane_post.json", to_bytes(R"({
+            "elements": [{
+                "from": [7, 0, 7],
+                "to": [9, 16, 9],
+                "faces": {
+                    "north": { "texture": "#pane" },
+                    "up":    { "texture": "#edge" }
+                }
+            }]
+        })")},
+        {"assets/minecraft/models/block/glass_pane_post.json", to_bytes(R"({
+            "parent": "minecraft:block/template_glass_pane_post",
+            "textures": {
+                "edge": { "force_translucent": true, "sprite": "minecraft:block/glass_pane_top" },
+                "pane": { "force_translucent": true, "sprite": "minecraft:block/glass" }
+            }
+        })")},
+        {"assets/minecraft/blockstates/glass_pane.json", to_bytes(R"({
+            "multipart": [
+                { "apply": { "model": "minecraft:block/glass_pane_post" } }
+            ]
+        })")},
+        {"assets/minecraft/models/block/wall_post.json", to_bytes(R"({
+            "elements": [{ "from": [4, 0, 4], "to": [12, 16, 12], "faces": { "up": { "texture": "minecraft:block/stone" } } }]
+        })")},
+        {"assets/minecraft/blockstates/empty_wall.json", to_bytes(R"({
+            "multipart": [
+                { "when": { "up": "true" }, "apply": { "model": "minecraft:block/wall_post" } }
+            ]
+        })")}
+    });
+    REQUIRE(zip.ok());
+
+    AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"vanilla26", "Vanilla26", SourceLayer::VanillaBase, {}, true, 0},
+                                      zip.value()).ok());
+
+    ModelResolver resolver(vfs);
+
+    // 1. Object texture { "sprite": ..., "force_translucent": true } must resolve cleanly
+    const auto pane = resolver.resolve("minecraft:glass_pane", {});
+    REQUIRE_FALSE(pane.is_missing_fallback);
+    REQUIRE(pane.parts.size() == 1);
+    const auto& elem = pane.parts[0].model->elements[0];
+    const auto& north = elem.faces[static_cast<std::size_t>(Direction::North)];
+    const auto& up = elem.faces[static_cast<std::size_t>(Direction::Up)];
+    REQUIRE(north.has_value());
+    REQUIRE(north->texture == "minecraft:block/glass");
+    REQUIRE(north->force_translucent);
+    REQUIRE(up.has_value());
+    REQUIRE(up->texture == "minecraft:block/glass_pane_top");
+    REQUIRE(up->force_translucent);
+
+    // 2. Valid multipart blockstate whose conditions match 0 parts must be empty, NOT missing fallback
+    const auto wall_empty = resolver.resolve("minecraft:empty_wall", {{"up", "false"}});
+    REQUIRE_FALSE(wall_empty.is_missing_fallback);
+    REQUIRE(wall_empty.parts.empty());
+}

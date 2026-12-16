@@ -298,18 +298,28 @@ void draw_ui_icon(ImDrawList* dl, ImVec2 p, float s, UiIcon icon, ImU32 col) {
             break;
         }
         case UiIcon::SettingsGear: {
+            // Классическая механическая шестерёнка с 8 широкими зубцами и втулкой в центре
             const ImVec2 c = pt(p, s, 0.50f, 0.50f);
-            dl->AddCircle(c, s * 0.18f, col, 14, t);
+            const float r_outer = s * 0.42f;
+            const float r_mid = s * 0.28f;
+            const float r_inner = s * 0.13f;
+            const float tooth_half = kTwoPi / 26.0f;
             for (int i = 0; i < 8; ++i) {
                 const float a = static_cast<float>(i) * (kTwoPi / 8.0f);
-                const float ca = std::cos(a);
-                const float sa = std::sin(a);
-                dl->AddLine(
-                    ImVec2(c.x + ca * s * 0.23f, c.y + sa * s * 0.23f),
-                    ImVec2(c.x + ca * s * 0.37f, c.y + sa * s * 0.37f),
-                    col,
-                    t * 1.15f);
+                ImVec2 q[4] = {
+                    ImVec2(c.x + std::cos(a - tooth_half * 1.15f) * r_mid,
+                           c.y + std::sin(a - tooth_half * 1.15f) * r_mid),
+                    ImVec2(c.x + std::cos(a - tooth_half * 0.80f) * r_outer,
+                           c.y + std::sin(a - tooth_half * 0.80f) * r_outer),
+                    ImVec2(c.x + std::cos(a + tooth_half * 0.80f) * r_outer,
+                           c.y + std::sin(a + tooth_half * 0.80f) * r_outer),
+                    ImVec2(c.x + std::cos(a + tooth_half * 1.15f) * r_mid,
+                           c.y + std::sin(a + tooth_half * 1.15f) * r_mid),
+                };
+                dl->AddConvexPolyFilled(q, 4, col);
             }
+            dl->AddCircle(c, r_mid, col, 16, std::max(t * 1.35f, s * 0.11f));
+            dl->AddCircle(c, r_inner, col, 12, t * 0.85f);
             break;
         }
         case UiIcon::FilterFunnel: {
@@ -456,7 +466,142 @@ void draw_ui_icon(ImDrawList* dl, ImVec2 p, float s, UiIcon icon, ImU32 col) {
                 col);
             break;
         }
+        case UiIcon::EyeOpen: {
+            ImVec2 top[3] = {pt(p, s, 0.12f, 0.50f), pt(p, s, 0.50f, 0.22f), pt(p, s, 0.88f, 0.50f)};
+            ImVec2 bot[3] = {pt(p, s, 0.12f, 0.50f), pt(p, s, 0.50f, 0.78f), pt(p, s, 0.88f, 0.50f)};
+            dl->AddPolyline(top, 3, col, ImDrawFlags_None, t);
+            dl->AddPolyline(bot, 3, col, ImDrawFlags_None, t);
+            dl->AddCircleFilled(pt(p, s, 0.50f, 0.50f), s * 0.13f, col, 12);
+            break;
+        }
+        case UiIcon::EyeClosed: {
+            ImVec2 mid[3] = {pt(p, s, 0.14f, 0.50f), pt(p, s, 0.50f, 0.66f), pt(p, s, 0.86f, 0.50f)};
+            dl->AddPolyline(mid, 3, col, ImDrawFlags_None, t);
+            dl->AddLine(pt(p, s, 0.20f, 0.22f), pt(p, s, 0.80f, 0.78f), col, t * 1.1f);
+            break;
+        }
+        case UiIcon::Lock: {
+            dl->AddRect(pt(p, s, 0.22f, 0.46f), pt(p, s, 0.78f, 0.86f), col, 2.0f, 0, t);
+            dl->PathArcTo(pt(p, s, 0.50f, 0.46f), s * 0.17f, 3.14159f, 6.28318f, 10);
+            dl->PathStroke(col, ImDrawFlags_None, t);
+            dl->AddCircleFilled(pt(p, s, 0.50f, 0.66f), s * 0.06f, col, 8);
+            break;
+        }
+        case UiIcon::Unlock: {
+            dl->AddRect(pt(p, s, 0.22f, 0.46f), pt(p, s, 0.78f, 0.86f), col, 2.0f, 0, t);
+            dl->PathArcTo(pt(p, s, 0.56f, 0.40f), s * 0.17f, 3.14159f, 5.5f, 10);
+            dl->PathStroke(col, ImDrawFlags_None, t);
+            dl->AddCircleFilled(pt(p, s, 0.50f, 0.66f), s * 0.06f, col, 8);
+            break;
+        }
+        case UiIcon::ShieldCopy: {
+            ImVec2 sh2[6] = {
+                pt(p, s, 0.50f, 0.12f),
+                pt(p, s, 0.82f, 0.24f),
+                pt(p, s, 0.78f, 0.62f),
+                pt(p, s, 0.50f, 0.88f),
+                pt(p, s, 0.22f, 0.62f),
+                pt(p, s, 0.18f, 0.24f),
+            };
+            dl->AddPolyline(sh2, 6, col, ImDrawFlags_Closed, t);
+            dl->AddLine(pt(p, s, 0.36f, 0.52f), pt(p, s, 0.47f, 0.64f), col, t * 1.15f);
+            dl->AddLine(pt(p, s, 0.47f, 0.64f), pt(p, s, 0.68f, 0.38f), col, t * 1.15f);
+            break;
+        }
+        case UiIcon::History: {
+            dl->PathArcTo(pt(p, s, 0.52f, 0.50f), s * 0.32f, -2.4f, 2.6f, 16);
+            dl->PathStroke(col, ImDrawFlags_None, t);
+            dl->AddTriangleFilled(
+                pt(p, s, 0.16f, 0.24f),
+                pt(p, s, 0.36f, 0.22f),
+                pt(p, s, 0.22f, 0.42f),
+                col);
+            dl->AddLine(pt(p, s, 0.52f, 0.50f), pt(p, s, 0.52f, 0.32f), col, t);
+            dl->AddLine(pt(p, s, 0.52f, 0.50f), pt(p, s, 0.68f, 0.56f), col, t);
+            break;
+        }
+        case UiIcon::FrameCrop: {
+            const float L = 0.24f;
+            dl->AddLine(pt(p, s, 0.14f, 0.18f), pt(p, s, 0.14f + L, 0.18f), col, t * 1.2f);
+            dl->AddLine(pt(p, s, 0.14f, 0.18f), pt(p, s, 0.14f, 0.18f + L), col, t * 1.2f);
+            dl->AddLine(pt(p, s, 0.86f, 0.18f), pt(p, s, 0.86f - L, 0.18f), col, t * 1.2f);
+            dl->AddLine(pt(p, s, 0.86f, 0.18f), pt(p, s, 0.86f, 0.18f + L), col, t * 1.2f);
+            dl->AddLine(pt(p, s, 0.14f, 0.82f), pt(p, s, 0.14f + L, 0.82f), col, t * 1.2f);
+            dl->AddLine(pt(p, s, 0.14f, 0.82f), pt(p, s, 0.14f, 0.82f - L), col, t * 1.2f);
+            dl->AddLine(pt(p, s, 0.86f, 0.82f), pt(p, s, 0.86f - L, 0.82f), col, t * 1.2f);
+            dl->AddLine(pt(p, s, 0.86f, 0.82f), pt(p, s, 0.86f, 0.82f - L), col, t * 1.2f);
+            dl->AddCircle(pt(p, s, 0.50f, 0.50f), s * 0.11f, col, 12, t);
+            break;
+        }
+        case UiIcon::LauncherPrism: {
+            const ImVec2 top = pt(p, s, 0.50f, 0.12f);
+            const ImVec2 bl = pt(p, s, 0.14f, 0.78f);
+            const ImVec2 br = pt(p, s, 0.86f, 0.78f);
+            const ImVec2 mid = pt(p, s, 0.50f, 0.56f);
+            dl->AddTriangleFilled(top, bl, mid, IM_COL32(72, 185, 245, 220));
+            dl->AddTriangleFilled(top, mid, br, IM_COL32(155, 118, 245, 220));
+            dl->AddTriangleFilled(bl, br, mid, IM_COL32(82, 215, 152, 220));
+            dl->AddTriangle(top, bl, br, col, t);
+            break;
+        }
+        case UiIcon::LauncherModrinth: {
+            dl->AddCircleFilled(pt(p, s, 0.50f, 0.50f), s * 0.38f, IM_COL32(30, 200, 108, 225), 18);
+            dl->AddCircle(pt(p, s, 0.50f, 0.50f), s * 0.20f, IM_COL32(18, 28, 22, 240), 12, t * 1.2f);
+            dl->AddLine(pt(p, s, 0.50f, 0.50f), pt(p, s, 0.72f, 0.72f), IM_COL32(18, 28, 22, 240), t * 1.35f);
+            break;
+        }
+        case UiIcon::LauncherOfficial: {
+            dl->AddRectFilled(pt(p, s, 0.16f, 0.16f), pt(p, s, 0.84f, 0.44f), IM_COL32(94, 182, 74, 235), 1.5f);
+            dl->AddRectFilled(pt(p, s, 0.16f, 0.42f), pt(p, s, 0.84f, 0.84f), IM_COL32(138, 96, 62, 235), 1.5f);
+            dl->AddRect(pt(p, s, 0.16f, 0.16f), pt(p, s, 0.84f, 0.84f), col, 1.5f, 0, t);
+            break;
+        }
+        case UiIcon::LauncherMultiMC: {
+            dl->AddRectFilled(pt(p, s, 0.16f, 0.24f), pt(p, s, 0.62f, 0.78f), IM_COL32(82, 148, 222, 210), 2.0f);
+            dl->AddRectFilled(pt(p, s, 0.38f, 0.16f), pt(p, s, 0.84f, 0.70f), IM_COL32(118, 186, 242, 225), 2.0f);
+            dl->AddRect(pt(p, s, 0.38f, 0.16f), pt(p, s, 0.84f, 0.70f), col, 2.0f, 0, t);
+            break;
+        }
     }
+}
+
+UiIcon launcher_icon_for_name(std::string_view launcher) noexcept {
+    if (launcher.find("Prism") != std::string_view::npos ||
+        launcher.find("prism") != std::string_view::npos) {
+        return UiIcon::LauncherPrism;
+    }
+    if (launcher.find("Modrinth") != std::string_view::npos ||
+        launcher.find("modrinth") != std::string_view::npos) {
+        return UiIcon::LauncherModrinth;
+    }
+    if (launcher.find("Official") != std::string_view::npos ||
+        launcher.find("Minecraft") != std::string_view::npos ||
+        launcher.find(".minecraft") != std::string_view::npos) {
+        return UiIcon::LauncherOfficial;
+    }
+    if (launcher.find("MultiMC") != std::string_view::npos ||
+        launcher.find("PolyMC") != std::string_view::npos) {
+        return UiIcon::LauncherMultiMC;
+    }
+    return UiIcon::InstanceBox;
+}
+
+ImU32 launcher_tint_for_name(std::string_view launcher) noexcept {
+    if (launcher.find("Prism") != std::string_view::npos) {
+        return IM_COL32(130, 200, 255, 255);
+    }
+    if (launcher.find("Modrinth") != std::string_view::npos) {
+        return IM_COL32(60, 218, 128, 255);
+    }
+    if (launcher.find("Official") != std::string_view::npos ||
+        launcher.find("Minecraft") != std::string_view::npos) {
+        return IM_COL32(126, 206, 102, 255);
+    }
+    if (launcher.find("MultiMC") != std::string_view::npos ||
+        launcher.find("PolyMC") != std::string_view::npos) {
+        return IM_COL32(135, 190, 245, 255);
+    }
+    return IM_COL32(200, 205, 215, 255);
 }
 
 bool draw_icon_button(
