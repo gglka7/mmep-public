@@ -48,17 +48,15 @@ bool verify_file_hashes(
     }
     if (!expected_sha512.empty()) {
         auto actual = io::sha512_file_hex(path);
-        if (!actual) {
+        if (!actual || to_lower_ascii(actual.value()) != to_lower_ascii(expected_sha512)) {
             return false;
         }
-        return to_lower_ascii(actual.value()) == to_lower_ascii(expected_sha512);
     }
     if (!expected_sha1.empty()) {
         auto actual = io::sha1_file_hex(path);
-        if (!actual) {
+        if (!actual || to_lower_ascii(actual.value()) != to_lower_ascii(expected_sha1)) {
             return false;
         }
-        return to_lower_ascii(actual.value()) == to_lower_ascii(expected_sha1);
     }
     return true;
 }

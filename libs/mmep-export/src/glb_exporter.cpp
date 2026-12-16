@@ -95,7 +95,7 @@ io::Result<PackedAtlas> build_texture_atlas(
     const mesher::MeshResult& mesh,
     assets::TextureRegistry& textures,
     int gutter_px) {
-    gutter_px = std::clamp(gutter_px, 0, 4);
+    gutter_px = std::clamp(gutter_px, 0, 8);
 
     std::vector<bool> used(mesh.texture_ids.size(), false);
     for (const auto& batch : mesh.batches) {

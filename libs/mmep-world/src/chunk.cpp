@@ -110,6 +110,12 @@ void ChunkData::set_block(int lx, int world_y, int lz, RuntimeStateId state) {
     sec->set_block(lx, block_local_in_section(world_y), lz, state);
     sections[sy8] = std::move(sec);
     dirty = true;
+    ++edit_revision;
+    if (lx == 0)  border_dirty_mask |= kChunkBorderWest;
+    if (lx == 15) border_dirty_mask |= kChunkBorderEast;
+    if (lz == 0)  border_dirty_mask |= kChunkBorderNorth;
+    if (lz == 15) border_dirty_mask |= kChunkBorderSouth;
+    remove_scheduled_ticks_at(BlockPos{pos.x * 16 + lx, world_y, pos.z * 16 + lz});
 }
 
 BiomeId ChunkData::get_biome(int lx, int world_y, int lz) const noexcept {
@@ -135,13 +141,48 @@ void ChunkData::set_biome(int lx, int world_y, int lz, BiomeId biome) {
     }
     sections[sy8] = std::move(sec);
     dirty = true;
+    ++edit_revision;
 }
 
 bool ChunkData::remove_block_entity_at(BlockPos target) {
     const auto prev = block_entities.size();
     std::erase_if(block_entities, [target](const RawBlockEntity& be) { return be.pos == target; });
-    if (block_entities.size() != prev) { dirty = true; return true; }
+    if (block_entities.size() != prev) { dirty = true; ++edit_revision; return true; }
     return false;
+}
+
+std::size_t ChunkData::remove_scheduled_ticks_at(BlockPos target) {
+    return remove_scheduled_ticks_in_box(target, target);
+}
+
+std::size_t ChunkData::remove_scheduled_ticks_in_box(BlockPos min_pos, BlockPos max_pos) {
+    const std::int32_t x0 = std::min(min_pos.x, max_pos.x);
+    const std::int32_t x1 = std::max(min_pos.x, max_pos.x);
+    const std::int32_t y0 = std::min(min_pos.y, max_pos.y);
+    const std::int32_t y1 = std::max(min_pos.y, max_pos.y);
+    const std::int32_t z0 = std::min(min_pos.z, max_pos.z);
+    const std::int32_t z1 = std::max(min_pos.z, max_pos.z);
+
+    std::size_t removed = 0;
+    for (const char* key : {"block_ticks", "fluid_ticks", "TileTicks", "LiquidTicks"}) {
+        auto* tag = passthrough_root.get(key);
+        auto* lst = tag ? tag->as_list() : nullptr;
+        if (lst == nullptr || lst->items.empty()) {
+            continue;
+        }
+        const std::size_t before = lst->items.size();
+        std::erase_if(lst->items, [&](const nbt::NbtTag& item) {
+            const auto* c = item.as_compound();
+            if (!c) return false;
+            const auto tx = c->get_int("x");
+            const auto ty = c->get_int("y");
+            const auto tz = c->get_int("z");
+            if (!tx || !ty || !tz) return false;
+            return *tx >= x0 && *tx <= x1 && *ty >= y0 && *ty <= y1 && *tz >= z0 && *tz <= z1;
+        });
+        removed += (before - lst->items.size());
+    }
+    return removed;
 }
 
 ChunkData::LocalEditResult ChunkData::fill_local_box(
@@ -254,18 +295,26 @@ ChunkData::LocalEditResult ChunkData::fill_local_box(
         }
     }
 
-    if (res.blocks_changed > 0 && !block_entities.empty()) {
+    if (res.blocks_changed > 0) {
+        ++edit_revision;
+        if (lx0 == 0)  border_dirty_mask |= kChunkBorderWest;
+        if (lx1 == 15) border_dirty_mask |= kChunkBorderEast;
+        if (lz0 == 0)  border_dirty_mask |= kChunkBorderNorth;
+        if (lz1 == 15) border_dirty_mask |= kChunkBorderSouth;
         const std::int32_t wx0 = pos.x * 16 + lx0;
         const std::int32_t wx1 = pos.x * 16 + lx1;
         const std::int32_t wz0 = pos.z * 16 + lz0;
         const std::int32_t wz1 = pos.z * 16 + lz1;
-        const std::size_t before_be = block_entities.size();
-        std::erase_if(block_entities, [&](const RawBlockEntity& be) {
-            return be.pos.x >= wx0 && be.pos.x <= wx1 &&
-                   be.pos.y >= y0 && be.pos.y <= y1 &&
-                   be.pos.z >= wz0 && be.pos.z <= wz1;
-        });
-        res.block_entities_removed = before_be - block_entities.size();
+        remove_scheduled_ticks_in_box(BlockPos{wx0, y0, wz0}, BlockPos{wx1, y1, wz1});
+        if (!block_entities.empty()) {
+            const std::size_t before_be = block_entities.size();
+            std::erase_if(block_entities, [&](const RawBlockEntity& be) {
+                return be.pos.x >= wx0 && be.pos.x <= wx1 &&
+                       be.pos.y >= y0 && be.pos.y <= y1 &&
+                       be.pos.z >= wz0 && be.pos.z <= wz1;
+            });
+            res.block_entities_removed = before_be - block_entities.size();
+        }
     }
     return res;
 }
@@ -426,6 +475,16 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
         }
     }
 
+    if (res.blocks_changed > 0) {
+        ++edit_revision;
+        if (lx0 == 0)  border_dirty_mask |= kChunkBorderWest;
+        if (lx1 == 15) border_dirty_mask |= kChunkBorderEast;
+        if (lz0 == 0)  border_dirty_mask |= kChunkBorderNorth;
+        if (lz1 == 15) border_dirty_mask |= kChunkBorderSouth;
+        remove_scheduled_ticks_in_box(
+            BlockPos{pos.x * 16 + lx0, y0, pos.z * 16 + lz0},
+            BlockPos{pos.x * 16 + lx1, y1, pos.z * 16 + lz1});
+    }
     if (!removed_be_positions.empty() && !block_entities.empty()) {
         std::sort(removed_be_positions.begin(), removed_be_positions.end());
         const std::size_t before_be = block_entities.size();
@@ -508,6 +567,9 @@ std::size_t ChunkData::fill_biome_local_box(
             dirty = true;
         }
     }
+    if (changed > 0) {
+        ++edit_revision;
+    }
     return changed;
 }
 
@@ -533,9 +595,17 @@ io::Result<ChunkData> decode_chunk_nbt(
     chunk.data_version = *dv;
     chunk.source_compression_id = source_compression_id;
     chunk.read_only_warning = (*dv > kMaxVerifiedDataVersion);
+    if (*dv >= kMinPerBlockBiomeDataVersion) {
+        chunk.default_biome_resolution = BiomeResolution::PerBlock16x16x16;
+    }
     chunk.pos.x = comp->get_int("xPos").value_or(0);
     chunk.pos.z = comp->get_int("zPos").value_or(0);
     chunk.y_pos = comp->get_int("yPos").value_or(-4);
+    if (const auto* st = comp->get_string("Status")) {
+        chunk.status = *st;
+    } else if (const auto* st_low = comp->get_string("status")) {
+        chunk.status = *st_low;
+    }
 
     for (const auto& [k, v] : comp->entries) {
         if (k != "sections" && k != "block_entities") chunk.passthrough_root.set(k, v);
@@ -644,8 +714,11 @@ io::Result<nbt::NamedTag> encode_chunk_nbt(
     root.set("zPos", nbt::NbtTag(chunk.pos.z));
     root.set("yPos", nbt::NbtTag(chunk.y_pos));
 
+    const bool invalidate_light = chunk.dirty || chunk.light_invalidation_only;
     if (chunk.dirty) {
         root.entries.erase("Heightmaps");
+    }
+    if (invalidate_light) {
         root.set("isLightOn", nbt::NbtTag(static_cast<std::int8_t>(0)));
     }
 
@@ -656,6 +729,11 @@ io::Result<nbt::NamedTag> encode_chunk_nbt(
         if (!sec_ptr) continue;
         const ChunkSection& sec = *sec_ptr;
         nbt::NbtCompound sec_nbt = sec.passthrough_nbt();
+        if (invalidate_light) {
+            // Strip stale 2048-byte lighting nibble arrays so Minecraft recomputes lighting cleanly
+            sec_nbt.entries.erase("BlockLight");
+            sec_nbt.entries.erase("SkyLight");
+        }
         sec_nbt.set("Y", nbt::NbtTag(sy));
 
         if (sec.has_block_states()) {
@@ -699,7 +777,38 @@ io::Result<nbt::NamedTag> encode_chunk_nbt(
             for (BiomeId bid : bpal) pal_list.items.push_back(nbt::NbtTag(biome_interner.get(bid)));
             bm.set("palette", nbt::NbtTag(std::move(pal_list)));
             if (bpal.size() > 1) {
-                auto packed = pack_palette_indices(sec.export_biome_indices(), bpal.size(), 1);
+                std::vector<std::uint16_t> indices = sec.export_biome_indices();
+                // DataVersion guard: never emit 16x16x16 (4096) biome storage into pre-26.4 chunks
+                // (which causes Minecraft ChunkMap.handleChunkLoadFailure to regenerate the chunk),
+                // and upsample 4x4x4 to 16x16x16 when chunk schema requires per-block biomes!
+                const bool target_per_block =
+                    (chunk.data_version >= kMinPerBlockBiomeDataVersion)
+                        ? (chunk.default_biome_resolution == BiomeResolution::PerBlock16x16x16 ||
+                           sec.biome_resolution() == BiomeResolution::PerBlock16x16x16)
+                        : false;
+                if (!target_per_block && indices.size() == ChunkSection::kBlockCount) {
+                    std::vector<std::uint16_t> down(ChunkSection::kBiome4x4x4Count, 0);
+                    for (std::size_t by = 0; by < 4; ++by) {
+                        for (std::size_t bz = 0; bz < 4; ++bz) {
+                            for (std::size_t bx = 0; bx < 4; ++bx) {
+                                const std::size_t src_i = (by * 4) * 256 + (bz * 4) * 16 + (bx * 4);
+                                down[by * 16 + bz * 4 + bx] = indices[src_i];
+                            }
+                        }
+                    }
+                    indices = std::move(down);
+                } else if (target_per_block && indices.size() == ChunkSection::kBiome4x4x4Count) {
+                    std::vector<std::uint16_t> up(ChunkSection::kBlockCount, 0);
+                    for (std::size_t ly = 0; ly < 16; ++ly) {
+                        for (std::size_t lz = 0; lz < 16; ++lz) {
+                            for (std::size_t lx = 0; lx < 16; ++lx) {
+                                up[ly * 256 + lz * 16 + lx] = indices[(ly >> 2U) * 16 + (lz >> 2U) * 4 + (lx >> 2U)];
+                            }
+                        }
+                    }
+                    indices = std::move(up);
+                }
+                auto packed = pack_palette_indices(indices, bpal.size(), 1);
                 if (!packed) return packed.error();
                 bm.set("data", nbt::NbtTag(std::move(packed.value())));
             }

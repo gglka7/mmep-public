@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 MMEP Contributors
 
+#include "cmd_bench.hpp"
 #include "cmd_export.hpp"
 #include "cmd_modrinth.hpp"
 #include "cmd_schem.hpp"
@@ -41,7 +42,8 @@ void print_usage() {
         << "  mmep-cli install-version <id> [--data-dir <dir>]\n"
         << "  mmep-cli modrinth-search <query> [--type mod|resourcepack|modpack] [--mc <ver>] [--loader <loader>] [--limit N]\n"
         << "  mmep-cli modrinth-download <slug-or-id> [--out-dir <dir>] [--mc <ver>] [--loader <loader>]\n"
-        << "  mmep-cli install-mrpack <file.mrpack> [--out-dir <dir>]\n";
+        << "  mmep-cli install-mrpack <file.mrpack> [--out-dir <dir>]\n"
+        << "  mmep-cli bench [--chunks N] [--threads T]\n";
 }
 
 int cmd_inspect_jar(const std::filesystem::path& path) {
@@ -290,6 +292,9 @@ int main(int argc, char** argv) {
     }
     if (cmd == "install-mrpack") {
         return mmep::cli::cmd_install_mrpack(argc, argv);
+    }
+    if (cmd == "bench") {
+        return mmep::cli::cmd_bench(argc, argv);
     }
     if (cmd == "export") {
         return mmep::cli::cmd_export(argc, argv);

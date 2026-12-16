@@ -79,6 +79,8 @@ target_link_libraries(mmep-desktop
 
 if(WIN32)
     target_link_libraries(mmep-desktop PRIVATE psapi)
+elseif(UNIX AND NOT APPLE)
+    target_link_libraries(mmep-desktop PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
 if(MSVC)

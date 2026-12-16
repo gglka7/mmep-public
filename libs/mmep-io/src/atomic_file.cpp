@@ -16,6 +16,10 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/ioctl.h>
+#ifdef __linux__
+#include <linux/fs.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -23,6 +27,7 @@ namespace mmep::io {
 namespace {
 
 std::atomic<std::uint64_t> g_tmp_counter{0};
+std::atomic<std::uint64_t> g_session_bytes_written{0};
 
 std::filesystem::path make_temp_sibling(const std::filesystem::path& target) {
     const std::uint64_t seq = g_tmp_counter.fetch_add(1, std::memory_order_relaxed);
@@ -91,6 +96,7 @@ Result<bool> write_file_atomic_durable(
         DeleteFileW(tmp.c_str());
         return make_error("Atomic MoveFileExW failed (" + std::to_string(err) + ") for " + path_to_utf8(target));
     }
+    add_session_bytes_written(written_total);
     return true;
 #else
     const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -144,8 +150,90 @@ Result<bool> write_file_atomic_durable(
         ::close(dir_fd);
     }
 
+    add_session_bytes_written(written_total);
     return true;
 #endif
+}
+
+Result<bool> clone_or_link_file(
+    const std::filesystem::path& src,
+    const std::filesystem::path& dst,
+    bool allow_hardlink,
+    bool* used_zero_copy) {
+    if (used_zero_copy != nullptr) {
+        *used_zero_copy = false;
+    }
+
+    std::error_code ec;
+    const auto parent = dst.parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            return make_error("Failed creating destination directory: " + ec.message());
+        }
+    }
+
+    // Remove existing destination entry first so reflink/hardlink can replace atomically
+    if (std::filesystem::exists(dst, ec)) {
+        std::filesystem::remove(dst, ec);
+    }
+
+#if defined(__linux__) && defined(FICLONE)
+    {
+        const int src_fd = ::open(src.c_str(), O_RDONLY);
+        if (src_fd >= 0) {
+            const int dst_fd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (dst_fd >= 0) {
+                const int rc = ::ioctl(dst_fd, FICLONE, src_fd);
+                ::close(dst_fd);
+                ::close(src_fd);
+                if (rc == 0) {
+                    if (used_zero_copy != nullptr) {
+                        *used_zero_copy = true;
+                    }
+                    return true;
+                }
+                std::error_code rm_ec;
+                std::filesystem::remove(dst, rm_ec);
+            } else {
+                ::close(src_fd);
+            }
+        }
+    }
+#endif
+
+    if (allow_hardlink) {
+        std::filesystem::create_hard_link(src, dst, ec);
+        if (!ec) {
+            if (used_zero_copy != nullptr) {
+                *used_zero_copy = true;
+            }
+            return true;
+        }
+        ec.clear();
+    }
+
+    std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) {
+        return make_error("Failed copying file '" + path_to_utf8(src) + "': " + ec.message());
+    }
+    const auto sz = std::filesystem::file_size(dst, ec);
+    if (!ec) {
+        add_session_bytes_written(sz);
+    }
+    return true;
+}
+
+std::uint64_t session_bytes_written() noexcept {
+    return g_session_bytes_written.load(std::memory_order_relaxed);
+}
+
+void add_session_bytes_written(std::uint64_t bytes) noexcept {
+    g_session_bytes_written.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+void reset_session_bytes_written() noexcept {
+    g_session_bytes_written.store(0, std::memory_order_relaxed);
 }
 
 } // namespace mmep::io

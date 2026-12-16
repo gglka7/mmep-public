@@ -61,22 +61,33 @@ assets::Direction rotate_direction_y_cw(assets::Direction d) noexcept {
     }
 }
 
-assets::Direction rotate_direction(assets::Direction dir, int rot_x, int rot_y) noexcept {
+assets::Direction rotate_direction_z_cw(assets::Direction d) noexcept {
+    switch (d) {
+        case assets::Direction::Up:   return assets::Direction::East;
+        case assets::Direction::East: return assets::Direction::Down;
+        case assets::Direction::Down: return assets::Direction::West;
+        case assets::Direction::West: return assets::Direction::Up;
+        default: return d;
+    }
+}
+
+assets::Direction rotate_direction(assets::Direction dir, int rot_x, int rot_y, int rot_z = 0) noexcept {
     const int steps_x = ((rot_x / 90) % 4 + 4) % 4;
     const int steps_y = ((rot_y / 90) % 4 + 4) % 4;
+    const int steps_z = ((rot_z / 90) % 4 + 4) % 4;
     for (int i = 0; i < steps_x; ++i) {
         dir = rotate_direction_x_cw(dir);
     }
     for (int i = 0; i < steps_y; ++i) {
         dir = rotate_direction_y_cw(dir);
     }
+    for (int i = 0; i < steps_z; ++i) {
+        dir = rotate_direction_z_cw(dir);
+    }
     return dir;
 }
 
 Vec3 rotate_point_element(Vec3 p, const assets::ElementRotation& rot) noexcept {
-    const float rad = rot.angle * (kPi / 180.0f);
-    const float c = std::cos(rad);
-    const float s = std::sin(rad);
     const float ox = rot.origin[0] * kInv16;
     const float oy = rot.origin[1] * kInv16;
     const float oz = rot.origin[2] * kInv16;
@@ -85,6 +96,41 @@ Vec3 rotate_point_element(Vec3 p, const assets::ElementRotation& rot) noexcept {
     float y = p[1] - oy;
     float z = p[2] - oz;
 
+    if (rot.is_euler) {
+        // MC 1.21.11+/26.x multi-axis Euler rotation (degrees around X, then Y, then Z)
+        if (std::fabs(rot.euler_deg[0]) > 1e-5f) {
+            const float rad = rot.euler_deg[0] * (kPi / 180.0f);
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            const float ny = y * c - z * s;
+            const float nz = y * s + z * c;
+            y = ny;
+            z = nz;
+        }
+        if (std::fabs(rot.euler_deg[1]) > 1e-5f) {
+            const float rad = rot.euler_deg[1] * (kPi / 180.0f);
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            const float nx = x * c + z * s;
+            const float nz = -x * s + z * c;
+            x = nx;
+            z = nz;
+        }
+        if (std::fabs(rot.euler_deg[2]) > 1e-5f) {
+            const float rad = rot.euler_deg[2] * (kPi / 180.0f);
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            const float nx = x * c - y * s;
+            const float ny = x * s + y * c;
+            x = nx;
+            y = ny;
+        }
+        return {x + ox, y + oy, z + oz};
+    }
+
+    const float rad = rot.angle * (kPi / 180.0f);
+    const float c = std::cos(rad);
+    const float s = std::sin(rad);
     const float scale = (rot.rescale && std::fabs(c) > 1e-4f) ? (1.0f / std::fabs(c)) : 1.0f;
 
     float rx = x;
@@ -104,7 +150,7 @@ Vec3 rotate_point_element(Vec3 p, const assets::ElementRotation& rot) noexcept {
     return {rx + ox, ry + oy, rz + oz};
 }
 
-Vec3 rotate_point_variant(Vec3 p, int rot_x, int rot_y) noexcept {
+Vec3 rotate_point_variant(Vec3 p, int rot_x, int rot_y, int rot_z = 0) noexcept {
     float x = p[0] - 0.5f;
     float y = p[1] - 0.5f;
     float z = p[2] - 0.5f;
@@ -123,6 +169,14 @@ Vec3 rotate_point_variant(Vec3 p, int rot_x, int rot_y) noexcept {
         const float nz = x;
         x = nx;
         z = nz;
+    }
+
+    const int steps_z = ((rot_z / 90) % 4 + 4) % 4;
+    for (int i = 0; i < steps_z; ++i) {
+        const float nx = y;
+        const float ny = -x;
+        x = nx;
+        y = ny;
     }
 
     return {x + 0.5f, y + 0.5f, z + 0.5f};
@@ -1102,11 +1156,11 @@ io::Result<MeshResult> mesh_snapshot_box(
                         std::array<Vec3, 3> tp{};
                         std::array<Vec3, 3> tn{};
                         for (std::size_t k = 0; k < 3; ++k) {
-                            Vec3 p = rotate_point_variant(tri.pos[k], part.rot_x, part.rot_y);
+                            Vec3 p = rotate_point_variant(tri.pos[k], part.rot_x, part.rot_y, part.rot_z);
                             tp[k] = {p[0] + bx, p[1] + by, p[2] + bz};
                             Vec3 n = rotate_point_variant(
                                 {tri.normal[k][0] + 0.5f, tri.normal[k][1] + 0.5f, tri.normal[k][2] + 0.5f},
-                                part.rot_x, part.rot_y);
+                                part.rot_x, part.rot_y, part.rot_z);
                             tn[k] = {n[0] - 0.5f, n[1] - 0.5f, n[2] - 0.5f};
                         }
                         std::string tex_id;
@@ -1134,7 +1188,8 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                             // Face culling against rotated neighbor direction
                             if (options.face_culling && face.cullface.has_value()) {
-                                const auto world_cull_dir = rotate_direction(*face.cullface, part.rot_x, part.rot_y);
+                                const auto world_cull_dir = rotate_direction(
+                                    *face.cullface, part.rot_x, part.rot_y, part.rot_z);
                                 const auto off = direction_offset(world_cull_dir);
                                 const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
                                 if (n_sid != world::kAirStateId) {
@@ -1159,10 +1214,23 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 if (elem.rotation.has_value()) {
                                     p = rotate_point_element(p, *elem.rotation);
                                 }
-                                p = rotate_point_variant(p, part.rot_x, part.rot_y);
+                                p = rotate_point_variant(p, part.rot_x, part.rot_y, part.rot_z);
                             }
 
-                            const Vec3 normal = compute_quad_normal(corners[0], corners[1], corners[2]);
+                            Vec3 normal = compute_quad_normal(corners[0], corners[1], corners[2]);
+                            Vec3 shading_normal = normal;
+                            if (elem.shade_direction_override.has_value()) {
+                                const auto ov_dir = rotate_direction(
+                                    *elem.shade_direction_override, part.rot_x, part.rot_y, part.rot_z);
+                                const auto ov = direction_offset(ov_dir);
+                                shading_normal = {
+                                    static_cast<float>(ov.dx),
+                                    static_cast<float>(ov.dy),
+                                    static_cast<float>(ov.dz)
+                                };
+                            } else if (!elem.shade) {
+                                shading_normal = {0.0f, 1.0f, 0.0f};
+                            }
 
                             // Micro-offset coplanar overlay faces (grass side overlay) and zero-thickness decals/posters
                             const bool is_overlay = (elem_idx > 0 && face.tintindex >= 0);
@@ -1186,7 +1254,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 face.force_translucent
                                     ? std::optional<assets::AlphaClass>(assets::AlphaClass::Translucent)
                                     : std::nullopt;
-                            collector.emit_quad(face.texture, alpha_override, corners, normal, uvs, color);
+                            collector.emit_quad(face.texture, alpha_override, corners, shading_normal, uvs, color);
                         }
                     }
                 }

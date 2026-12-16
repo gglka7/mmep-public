@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+schema_version = "1.0.0"
+
+id = "mmep_world_importer"
+version = "0.5.0"
+name = "MMEP World Importer (Minecraft GLB / OBJ)"
+tagline = "Import MMEP .glb/.obj Minecraft world exports with Closest filtering and voxel PBR"
+maintainer = "MMEP Contributors"
+type = "add-on"
+
+website = "https://github.com/mmep-project/mmep"
+tags = ["Import-Export", "Game Engine", "Material"]
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+copyright = [
+  "2026 MMEP Contributors",
+]

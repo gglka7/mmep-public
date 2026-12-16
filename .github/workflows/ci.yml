@@ -47,6 +47,83 @@ jobs:
       - name: Test
         run: ctest --preset linux-debug
 
+      - name: Verify zero LGPL/GPL runtime shared library leaks
+        run: |
+          if ldd build/linux-debug/apps/mmep-desktop/mmep-desktop | grep -iE 'libidn2|libgnutls|libpulse|libqt'; then
+            echo "Unexpected LGPL/GPL shared library linked!" >&2
+            exit 1
+          fi
+
+  build-linux-asan:
+    runs-on: ubuntu-latest
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-archives
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y \
+            ninja-build pkg-config glslang-tools \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols libvulkan-dev
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-linux-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-linux-
+
+      - name: Prepare vcpkg cache directory
+        run: mkdir -p "${VCPKG_DEFAULT_BINARY_CACHE}"
+
+      - name: Configure (ASan + UBSan)
+        run: cmake --preset linux-asan
+
+      - name: Build tests & CLI (ASan + UBSan)
+        run: cmake --build --preset linux-asan --target mmep-tests mmep-cli
+
+      - name: Test (ASan + UBSan)
+        run: ctest --preset linux-asan
+
+  build-linux-tsan:
+    runs-on: ubuntu-latest
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-archives
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y \
+            ninja-build pkg-config glslang-tools \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
+            libxi-dev libxfixes-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols libvulkan-dev
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: vcpkg-linux-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-linux-
+
+      - name: Prepare vcpkg cache directory
+        run: mkdir -p "${VCPKG_DEFAULT_BINARY_CACHE}"
+
+      - name: Configure (TSan)
+        run: cmake --preset linux-tsan
+
+      - name: Build tests (TSan)
+        run: cmake --build --preset linux-tsan --target mmep-tests
+
+      - name: Test (TSan)
+        run: ctest --preset linux-tsan
+
   build-windows:
     runs-on: windows-latest
     env:
