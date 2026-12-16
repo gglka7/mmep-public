@@ -612,6 +612,11 @@ io::Result<bool> WorldSession::set_block(BlockPos pos, RuntimeStateId state) {
             "Refusing to modify chunk with unverified future DataVersion " +
             std::to_string(chunk->data_version));
     }
+    if (!options_.allow_proto_chunk_edits && chunk->is_proto_chunk()) {
+        if (auto_tx) rollback_transaction();
+        return io::make_error(
+            "Refusing to modify ungenerated proto-chunk (Status='" + chunk->status + "')");
+    }
 
     const int lx = block_local_in_section(pos.x);
     const int lz = block_local_in_section(pos.z);
@@ -662,6 +667,11 @@ io::Result<bool> WorldSession::set_block_entity(const RawBlockEntity& be) {
             "Refusing to modify chunk with unverified future DataVersion " +
             std::to_string(chunk->data_version));
     }
+    if (!options_.allow_proto_chunk_edits && chunk->is_proto_chunk()) {
+        if (auto_tx) rollback_transaction();
+        return io::make_error(
+            "Refusing to modify ungenerated proto-chunk (Status='" + chunk->status + "')");
+    }
 
     record_chunk_before_mutation(cpos, *chunk);
     chunk->remove_block_entity_at(be.pos);
@@ -702,6 +712,11 @@ io::Result<bool> WorldSession::set_biome(BlockPos pos, BiomeId biome) {
     if (chunk->read_only_warning) {
         if (auto_tx) rollback_transaction();
         return io::make_error("Refusing to modify chunk with unverified future DataVersion");
+    }
+    if (!options_.allow_proto_chunk_edits && chunk->is_proto_chunk()) {
+        if (auto_tx) rollback_transaction();
+        return io::make_error(
+            "Refusing to modify ungenerated proto-chunk (Status='" + chunk->status + "')");
     }
 
     const int lx = block_local_in_section(pos.x);
@@ -838,6 +853,10 @@ io::Result<EditStats> WorldSession::fill_box_parallel(
             }
             auto chunk = std::move(chunk_res.value());
             if (!chunk || chunk->read_only_warning) {
+                continue;
+            }
+            if (!options_.allow_proto_chunk_edits && chunk->is_proto_chunk()) {
+                ++total_stats.chunks_skipped_proto;
                 continue;
             }
             const std::int32_t bx0 = std::max(x0, cpos.x * 16);
@@ -1020,6 +1039,10 @@ io::Result<EditStats> WorldSession::replace_matching_box_parallel(
             if (!chunk || chunk->read_only_warning) {
                 continue;
             }
+            if (!options_.allow_proto_chunk_edits && chunk->is_proto_chunk()) {
+                ++total_stats.chunks_skipped_proto;
+                continue;
+            }
             const std::int32_t bx0 = std::max(x0, cpos.x * 16);
             const std::int32_t bx1 = std::min(x1, cpos.x * 16 + 15);
             const std::int32_t bz0 = std::max(z0, cpos.z * 16);
@@ -1196,6 +1219,10 @@ io::Result<EditStats> WorldSession::set_biome_box_parallel(
             if (!chunk || chunk->read_only_warning) {
                 continue;
             }
+            if (!options_.allow_proto_chunk_edits && chunk->is_proto_chunk()) {
+                ++total_stats.chunks_skipped_proto;
+                continue;
+            }
             const std::int32_t bx0 = std::max(x0, cpos.x * 16);
             const std::int32_t bx1 = std::min(x1, cpos.x * 16 + 15);
             const std::int32_t bz0 = std::max(z0, cpos.z * 16);
@@ -1357,6 +1384,48 @@ io::Result<bool> WorldSession::redo() {
     return true;
 }
 
+void WorldSession::collect_neighbor_light_invalidations(
+    const std::map<RegionPos, std::vector<ChunkPos>>& dirty_by_region,
+    std::map<RegionPos, std::vector<std::shared_ptr<ChunkData>>>& neighbors_by_region) {
+    if (!options_.invalidate_neighbor_lighting_on_save) {
+        return;
+    }
+
+    std::set<ChunkPos> dirty_set;
+    std::set<ChunkPos> candidate_neighbors;
+    for (const auto& [rpos, clist] : dirty_by_region) {
+        (void)rpos;
+        for (const ChunkPos cpos : clist) {
+            dirty_set.insert(cpos);
+            auto it = chunks_.find(cpos);
+            if (it == chunks_.end() || !it->second.chunk) {
+                continue;
+            }
+            const std::uint8_t mask = it->second.chunk->border_dirty_mask;
+            if ((mask & kChunkBorderWest) != 0U)  candidate_neighbors.insert(ChunkPos{cpos.x - 1, cpos.z});
+            if ((mask & kChunkBorderEast) != 0U)  candidate_neighbors.insert(ChunkPos{cpos.x + 1, cpos.z});
+            if ((mask & kChunkBorderNorth) != 0U) candidate_neighbors.insert(ChunkPos{cpos.x, cpos.z - 1});
+            if ((mask & kChunkBorderSouth) != 0U) candidate_neighbors.insert(ChunkPos{cpos.x, cpos.z + 1});
+        }
+    }
+
+    for (const ChunkPos npos : candidate_neighbors) {
+        if (dirty_set.contains(npos)) {
+            continue;
+        }
+        auto nres = get_chunk_shared(npos);
+        if (!nres || !nres.value()) {
+            continue;
+        }
+        auto& nchunk = nres.value();
+        if (nchunk->read_only_warning || (!options_.allow_proto_chunk_edits && nchunk->is_proto_chunk())) {
+            continue;
+        }
+        const RegionPos nrpos{chunk_to_region(npos.x), chunk_to_region(npos.z)};
+        neighbors_by_region[nrpos].push_back(nchunk);
+    }
+}
+
 io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_safe_mode) {
     if (options_.read_only) {
         return io::make_error("Cannot save world opened in read-only mode");
@@ -1391,43 +1460,84 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
         }
     }
 
+    std::map<RegionPos, std::vector<std::shared_ptr<ChunkData>>> light_neighbors_by_region;
+    collect_neighbor_light_invalidations(dirty_by_region, light_neighbors_by_region);
+
+    std::set<RegionPos> affected_regions;
+    for (const auto& [rpos, _] : dirty_by_region) affected_regions.insert(rpos);
+    for (const auto& [rpos, _] : light_neighbors_by_region) affected_regions.insert(rpos);
+
     SaveStats stats;
-    for (const auto& [rpos, chunk_list] : dirty_by_region) {
+    for (const RegionPos rpos : affected_regions) {
         const auto rpath = region_file_path(dimension_.region_dir, rpos);
 
-        // One-time region backup before first overwrite in this session
+        // One-time region backup before first overwrite (avoids SSD double-writes when .mmep.bak already exists)
         if (options_.create_region_backup_on_save && !backed_up_regions_.contains(rpos)) {
             std::error_code ec;
             if (std::filesystem::is_regular_file(rpath, ec) && !ec) {
                 auto bak = rpath;
                 bak += ".mmep.bak";
-                std::filesystem::copy_file(
-                    rpath, bak, std::filesystem::copy_options::overwrite_existing, ec);
-                if (ec) {
-                    return io::make_error("Failed creating region backup: " + ec.message());
+                const bool bak_exists = std::filesystem::is_regular_file(bak, ec) && !ec;
+                if (!(options_.reuse_existing_region_backup && bak_exists)) {
+                    std::filesystem::copy_file(
+                        rpath, bak, std::filesystem::copy_options::overwrite_existing, ec);
+                    if (ec) {
+                        return io::make_error("Failed creating region backup: " + ec.message());
+                    }
+                    const auto bsz = std::filesystem::file_size(bak, ec);
+                    if (!ec) {
+                        io::add_session_bytes_written(bsz);
+                    }
+                    ++stats.backups_created;
                 }
-                ++stats.backups_created;
             }
             backed_up_regions_.insert(rpos);
         }
 
         std::map<RegionChunkKey, std::optional<RawChunkPayload>> updates;
-        for (ChunkPos cpos : chunk_list) {
-            const ChunkData& chunk = *chunks_.at(cpos).chunk;
-            auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
-            if (!nbt_res) {
-                return nbt_res.error();
-            }
-            auto wire_res = nbt::serialize_nbt(nbt_res.value());
-            if (!wire_res) {
-                return wire_res.error();
-            }
+        const auto dit = dirty_by_region.find(rpos);
+        if (dit != dirty_by_region.end()) {
+            for (ChunkPos cpos : dit->second) {
+                const ChunkData& chunk = *chunks_.at(cpos).chunk;
+                auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
+                if (!nbt_res) {
+                    return nbt_res.error();
+                }
+                auto wire_res = nbt::serialize_nbt(nbt_res.value());
+                if (!wire_res) {
+                    return wire_res.error();
+                }
 
-            RawChunkPayload payload;
-            payload.compression_id = chunk.source_compression_id;
-            payload.timestamp = 0;
-            payload.uncompressed_nbt = std::move(wire_res.value());
-            updates[{chunk_local_in_region(cpos.x), chunk_local_in_region(cpos.z)}] = std::move(payload);
+                RawChunkPayload payload;
+                payload.compression_id = chunk.source_compression_id;
+                payload.timestamp = 0;
+                payload.uncompressed_nbt = std::move(wire_res.value());
+                updates[{chunk_local_in_region(cpos.x), chunk_local_in_region(cpos.z)}] = std::move(payload);
+            }
+        }
+
+        const auto nit = light_neighbors_by_region.find(rpos);
+        if (nit != light_neighbors_by_region.end()) {
+            for (const auto& nchunk : nit->second) {
+                const bool prev_flag = nchunk->light_invalidation_only;
+                nchunk->light_invalidation_only = true;
+                auto nbt_res = encode_chunk_nbt(*nchunk, block_interner_, biome_interner_);
+                nchunk->light_invalidation_only = prev_flag;
+                if (!nbt_res) {
+                    return nbt_res.error();
+                }
+                auto wire_res = nbt::serialize_nbt(nbt_res.value());
+                if (!wire_res) {
+                    return wire_res.error();
+                }
+                RawChunkPayload payload;
+                payload.compression_id = nchunk->source_compression_id;
+                payload.timestamp = 0;
+                payload.uncompressed_nbt = std::move(wire_res.value());
+                updates[{chunk_local_in_region(nchunk->pos.x), chunk_local_in_region(nchunk->pos.z)}] =
+                    std::move(payload);
+                ++stats.neighbor_lighting_chunks_invalidated;
+            }
         }
 
         auto wr = write_region_chunks_atomic(rpath, rpos, updates);
@@ -1435,20 +1545,19 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
             return wr.error();
         }
         ++stats.regions_written;
-        stats.chunks_written += chunk_list.size();
-
-        // Mark saved chunks clean
-        for (ChunkPos cpos : chunk_list) {
-            auto& ce = chunks_.at(cpos);
-            ce.chunk->dirty = false;
-            sync_dirty_tracking(ce);
-        }
-
-        // Invalidate POI sections if poi/ region exists
-        const auto poi_path = region_file_path(dimension_.poi_dir, rpos);
-        auto poi_res = invalidate_poi_region(poi_path, rpos, chunk_list);
-        if (poi_res && poi_res.value()) {
-            ++stats.poi_regions_invalidated;
+        if (dit != dirty_by_region.end()) {
+            stats.chunks_written += dit->second.size();
+            for (ChunkPos cpos : dit->second) {
+                auto& ce = chunks_.at(cpos);
+                ce.chunk->dirty = false;
+                ce.chunk->border_dirty_mask = 0;
+                sync_dirty_tracking(ce);
+            }
+            const auto poi_path = region_file_path(dimension_.poi_dir, rpos);
+            auto poi_res = invalidate_poi_region(poi_path, rpos, dit->second);
+            if (poi_res && poi_res.value()) {
+                ++stats.poi_regions_invalidated;
+            }
         }
     }
 
@@ -1456,7 +1565,9 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
     return stats;
 }
 
-io::Result<SaveStats> WorldSession::save_as_world_copy(const std::filesystem::path& dest_world_dir) {
+io::Result<SaveStats> WorldSession::save_as_world_copy(
+    const std::filesystem::path& dest_world_dir,
+    std::optional<WorldCopyMode> mode_override) {
     if (active_tx_.has_value()) {
         return io::make_error("Cannot save a world copy while a transaction is still open");
     }
@@ -1482,7 +1593,12 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(const std::filesystem::pa
         return io::make_error("Failed creating destination world directory: " + ec.message());
     }
 
-    // Clone source world files safely (skip session.lock and backup files)
+    const WorldCopyMode copy_mode = mode_override.value_or(options_.world_copy_mode);
+    SaveStats stats;
+
+    // Clone source world files safely (skip session.lock and backup files).
+    // HardlinkOrReflink uses zero-copy CoW reflinks / hardlinks for unchanged files (0 bytes SSD write!),
+    // while dirty regions below are written via atomic temp+rename which creates fresh inodes and never mutates source.
     for (auto it = std::filesystem::recursive_directory_iterator(
              world_dir_, std::filesystem::directory_options::skip_permission_denied, ec);
          !ec && it != std::filesystem::recursive_directory_iterator();
@@ -1503,11 +1619,26 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(const std::filesystem::pa
                 return io::make_error("Failed creating directory in world copy: " + ec.message());
             }
         } else if (it->is_regular_file(ec)) {
-            std::filesystem::create_directories(dst_path.parent_path(), ec);
-            std::filesystem::copy_file(
-                it->path(), dst_path, std::filesystem::copy_options::overwrite_existing, ec);
-            if (ec) {
-                return io::make_error("Failed copying file '" + fname + "': " + ec.message());
+            if (copy_mode == WorldCopyMode::HardlinkOrReflink) {
+                bool zero_copy = false;
+                auto cl = io::clone_or_link_file(it->path(), dst_path, true, &zero_copy);
+                if (!cl) {
+                    return cl.error();
+                }
+                if (zero_copy) {
+                    ++stats.zero_copy_files_linked;
+                }
+            } else {
+                std::filesystem::create_directories(dst_path.parent_path(), ec);
+                std::filesystem::copy_file(
+                    it->path(), dst_path, std::filesystem::copy_options::overwrite_existing, ec);
+                if (ec) {
+                    return io::make_error("Failed copying file '" + fname + "': " + ec.message());
+                }
+                const auto fsz = std::filesystem::file_size(dst_path, ec);
+                if (!ec) {
+                    io::add_session_bytes_written(fsz);
+                }
             }
         }
     }
@@ -1531,26 +1662,60 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(const std::filesystem::pa
         }
     }
 
-    SaveStats stats;
-    for (const auto& [rpos, chunk_list] : dirty_by_region) {
+    std::map<RegionPos, std::vector<std::shared_ptr<ChunkData>>> light_neighbors_by_region;
+    collect_neighbor_light_invalidations(dirty_by_region, light_neighbors_by_region);
+
+    std::set<RegionPos> affected_regions;
+    for (const auto& [rpos, _] : dirty_by_region) affected_regions.insert(rpos);
+    for (const auto& [rpos, _] : light_neighbors_by_region) affected_regions.insert(rpos);
+
+    for (const RegionPos rpos : affected_regions) {
         const auto rpath = region_file_path(dest_region_dir, rpos);
         std::map<RegionChunkKey, std::optional<RawChunkPayload>> updates;
-        for (ChunkPos cpos : chunk_list) {
-            const ChunkData& chunk = *chunks_.at(cpos).chunk;
-            auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
-            if (!nbt_res) {
-                return nbt_res.error();
-            }
-            auto wire_res = nbt::serialize_nbt(nbt_res.value());
-            if (!wire_res) {
-                return wire_res.error();
-            }
 
-            RawChunkPayload payload;
-            payload.compression_id = chunk.source_compression_id;
-            payload.timestamp = 0;
-            payload.uncompressed_nbt = std::move(wire_res.value());
-            updates[{chunk_local_in_region(cpos.x), chunk_local_in_region(cpos.z)}] = std::move(payload);
+        const auto dit = dirty_by_region.find(rpos);
+        if (dit != dirty_by_region.end()) {
+            for (ChunkPos cpos : dit->second) {
+                const ChunkData& chunk = *chunks_.at(cpos).chunk;
+                auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
+                if (!nbt_res) {
+                    return nbt_res.error();
+                }
+                auto wire_res = nbt::serialize_nbt(nbt_res.value());
+                if (!wire_res) {
+                    return wire_res.error();
+                }
+
+                RawChunkPayload payload;
+                payload.compression_id = chunk.source_compression_id;
+                payload.timestamp = 0;
+                payload.uncompressed_nbt = std::move(wire_res.value());
+                updates[{chunk_local_in_region(cpos.x), chunk_local_in_region(cpos.z)}] = std::move(payload);
+            }
+        }
+
+        const auto nit = light_neighbors_by_region.find(rpos);
+        if (nit != light_neighbors_by_region.end()) {
+            for (const auto& nchunk : nit->second) {
+                const bool prev_flag = nchunk->light_invalidation_only;
+                nchunk->light_invalidation_only = true;
+                auto nbt_res = encode_chunk_nbt(*nchunk, block_interner_, biome_interner_);
+                nchunk->light_invalidation_only = prev_flag;
+                if (!nbt_res) {
+                    return nbt_res.error();
+                }
+                auto wire_res = nbt::serialize_nbt(nbt_res.value());
+                if (!wire_res) {
+                    return wire_res.error();
+                }
+                RawChunkPayload payload;
+                payload.compression_id = nchunk->source_compression_id;
+                payload.timestamp = 0;
+                payload.uncompressed_nbt = std::move(wire_res.value());
+                updates[{chunk_local_in_region(nchunk->pos.x), chunk_local_in_region(nchunk->pos.z)}] =
+                    std::move(payload);
+                ++stats.neighbor_lighting_chunks_invalidated;
+            }
         }
 
         auto wr = write_region_chunks_atomic(rpath, rpos, updates);
@@ -1558,12 +1723,13 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(const std::filesystem::pa
             return wr.error();
         }
         ++stats.regions_written;
-        stats.chunks_written += chunk_list.size();
-
-        const auto poi_path = region_file_path(dest_poi_dir, rpos);
-        auto poi_res = invalidate_poi_region(poi_path, rpos, chunk_list);
-        if (poi_res && poi_res.value()) {
-            ++stats.poi_regions_invalidated;
+        if (dit != dirty_by_region.end()) {
+            stats.chunks_written += dit->second.size();
+            const auto poi_path = region_file_path(dest_poi_dir, rpos);
+            auto poi_res = invalidate_poi_region(poi_path, rpos, dit->second);
+            if (poi_res && poi_res.value()) {
+                ++stats.poi_regions_invalidated;
+            }
         }
     }
 
@@ -1639,7 +1805,8 @@ void clear_autosave_snapshot(const std::filesystem::path& snapshot_dir) noexcept
 }
 
 io::Result<std::size_t> WorldSession::write_autosave_snapshot(
-    const std::filesystem::path& snapshot_dir) {
+    const std::filesystem::path& snapshot_dir,
+    const std::filesystem::path& prev_snapshot_dir) {
     if (options_.read_only) {
         return io::make_error("Cannot write autosave snapshot in read-only mode");
     }
@@ -1658,31 +1825,94 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
         return std::size_t{0};
     }
 
+    // Load previous chunk edit revisions for incremental zero-write-amplification autosave
+    std::filesystem::path ref_dir = prev_snapshot_dir.empty() ? snapshot_dir : prev_snapshot_dir;
+    std::map<ChunkPos, std::int64_t> prev_revisions;
+    if (options_.incremental_autosave && !ref_dir.empty()) {
+        std::error_code ec;
+        const auto prev_manifest = ref_dir / "manifest.nbt";
+        if (std::filesystem::is_regular_file(prev_manifest, ec) && !ec) {
+            if (auto parsed = nbt::read_nbt_file(prev_manifest)) {
+                if (const auto* root = parsed.value().tag.as_compound()) {
+                    const auto* xs = root->get("chunk_x") ? root->get("chunk_x")->as_int_array() : nullptr;
+                    const auto* zs = root->get("chunk_z") ? root->get("chunk_z")->as_int_array() : nullptr;
+                    const auto* revs = root->get("chunk_rev") ? root->get("chunk_rev")->as_long_array() : nullptr;
+                    if (xs && zs && revs && xs->size() == zs->size() && xs->size() == revs->size()) {
+                        for (std::size_t i = 0; i < xs->size(); ++i) {
+                            prev_revisions[ChunkPos{(*xs)[i], (*zs)[i]}] = (*revs)[i];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     nbt::WriteOptions w_opts{};
     w_opts.compression = nbt::CompressionKind::Zlib;
     w_opts.compression_level = 3; // Быстрое сжатие для незаметного автосохранения
 
     std::vector<std::int32_t> xs;
     std::vector<std::int32_t> zs;
+    nbt::LongArray revs;
     xs.reserve(dirty_list.size());
     zs.reserve(dirty_list.size());
+    revs.reserve(dirty_list.size());
 
+    std::set<std::string> active_chunk_filenames;
     for (const ChunkPos cpos : dirty_list) {
         const ChunkData& chunk = *chunks_.at(cpos).chunk;
-        auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
-        if (!nbt_res) {
-            return nbt_res.error();
+        const std::int64_t cur_rev = static_cast<std::int64_t>(chunk.edit_revision);
+        const auto dst_file = autosave_chunk_file(snapshot_dir, cpos);
+        active_chunk_filenames.insert(io::path_to_utf8(dst_file.filename()));
+
+        bool reused = false;
+        if (options_.incremental_autosave && cur_rev > 0) {
+            auto pit = prev_revisions.find(cpos);
+            if (pit != prev_revisions.end() && pit->second == cur_rev) {
+                const auto src_file = autosave_chunk_file(ref_dir, cpos);
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(src_file, ec) && !ec) {
+                    if (src_file == dst_file) {
+                        reused = true;
+                    } else if (io::clone_or_link_file(src_file, dst_file, true).ok()) {
+                        reused = true;
+                    }
+                }
+            }
         }
-        auto wire = nbt::serialize_nbt(nbt_res.value(), w_opts);
-        if (!wire) {
-            return wire.error();
+
+        if (!reused) {
+            auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
+            if (!nbt_res) {
+                return nbt_res.error();
+            }
+            auto wire = nbt::serialize_nbt(nbt_res.value(), w_opts);
+            if (!wire) {
+                return wire.error();
+            }
+            auto wr = write_file_atomic_bytes(dst_file, wire.value());
+            if (!wr) {
+                return wr.error();
+            }
         }
-        auto wr = write_file_atomic_bytes(autosave_chunk_file(snapshot_dir, cpos), wire.value());
-        if (!wr) {
-            return wr.error();
-        }
+
         xs.push_back(cpos.x);
         zs.push_back(cpos.z);
+        revs.push_back(cur_rev);
+    }
+
+    // Prune stale chunk files that are no longer dirty
+    {
+        std::error_code ec;
+        const auto chunks_dir = snapshot_dir / "chunks";
+        if (std::filesystem::is_directory(chunks_dir, ec) && !ec) {
+            for (const auto& entry : std::filesystem::directory_iterator(chunks_dir, ec)) {
+                if (ec) break;
+                if (entry.is_regular_file(ec) && !active_chunk_filenames.contains(io::path_to_utf8(entry.path().filename()))) {
+                    std::filesystem::remove(entry.path(), ec);
+                }
+            }
+        }
     }
 
     const std::int64_t now_unix = std::chrono::duration_cast<std::chrono::seconds>(
@@ -1690,11 +1920,12 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
                                       .count();
 
     nbt::NbtCompound manifest_compound;
-    manifest_compound.set("format_version", nbt::NbtTag(std::int32_t{1}));
+    manifest_compound.set("format_version", nbt::NbtTag(std::int32_t{2}));
     manifest_compound.set("dimension_id", nbt::NbtTag(dimension_.id));
     manifest_compound.set("saved_at_unix", nbt::NbtTag(now_unix));
     manifest_compound.set("chunk_x", nbt::NbtTag(std::move(xs)));
     manifest_compound.set("chunk_z", nbt::NbtTag(std::move(zs)));
+    manifest_compound.set("chunk_rev", nbt::NbtTag(std::move(revs)));
 
     nbt::NamedTag manifest_root{"MMEPAutosave", nbt::NbtTag(std::move(manifest_compound))};
     auto m_wire = nbt::serialize_nbt(manifest_root, w_opts);

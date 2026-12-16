@@ -1,7 +1,9 @@
-# SPDX-License-Identifier: MPL-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 MMEP Contributors
 #
-# Clean-room Blender 3.6 - 5.x importer & material tuner for MMEP exports (.glb / .obj).
+# Independent Blender 3.6 - 5.x importer & material tuner for MMEP exports (.glb / .obj).
+# Licensed separately under GPL-3.0-or-later for full compatibility with Blender Python API (bpy)
+# and extensions.blender.org. Communicates with MMEP strictly via exported .glb / .obj files.
 # NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 
 bl_info = {

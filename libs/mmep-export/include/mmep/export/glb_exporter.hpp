@@ -14,7 +14,7 @@ namespace mmep::exporter {
 
 struct GlbExportOptions {
     float scale = 1.0f;                  // 1.0 = 1 meter per block (Blender standard)
-    int atlas_gutter_px = 1;             // Extruded border around each tile to prevent seam bleeding
+    int atlas_gutter_px = 4;             // Extruded 4px border around each tile to prevent mipmap/UV seam bleeding
     bool embed_textures = true;          // true = single self-contained .glb; false = external _atlas.png
     bool double_sided_transparent = true; // Double-sided Cutout/Translucent (leaves, water, signs)
 };

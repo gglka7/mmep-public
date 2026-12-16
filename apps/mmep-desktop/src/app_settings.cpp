@@ -18,10 +18,21 @@
 #include <sstream>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <dxgi.h>
+#else
+#include <dlfcn.h>
+#if defined(__has_include) && __has_include(<vulkan/vulkan.h>)
+#define MMEP_HAS_VULKAN_HEADER 1
+#define VK_NO_PROTOTYPES 1
+#include <vulkan/vulkan.h>
+#endif
 #endif
 
 namespace mmep::desktop {
@@ -76,6 +87,187 @@ std::uint64_t query_total_system_ram_bytes() noexcept {
     }
     return 8ULL * 1024ULL * 1024ULL * 1024ULL;
 #endif
+}
+
+namespace {
+
+GpuHardwareInfo probe_gpu_hardware_once() noexcept {
+    GpuHardwareInfo best{};
+#ifdef _WIN32
+    using PfnCreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
+    HMODULE mod = LoadLibraryW(L"dxgi.dll");
+    if (mod != nullptr) {
+        auto create_fn = reinterpret_cast<PfnCreateDXGIFactory1>(
+            GetProcAddress(mod, "CreateDXGIFactory1"));
+        if (create_fn != nullptr) {
+            IDXGIFactory1* factory = nullptr;
+            if (SUCCEEDED(create_fn(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) &&
+                factory != nullptr) {
+                for (UINT i = 0;; ++i) {
+                    IDXGIAdapter1* adapter = nullptr;
+                    if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND) {
+                        break;
+                    }
+                    if (adapter != nullptr) {
+                        DXGI_ADAPTER_DESC1 desc{};
+                        if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+                            const bool is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+                            const std::uint64_t vram = static_cast<std::uint64_t>(desc.DedicatedVideoMemory);
+                            if (!is_sw && vram > best.dedicated_vram_bytes) {
+                                best.dedicated_vram_bytes = vram;
+                                best.detected = true;
+                                char utf8[256] = {};
+                                const int n = WideCharToMultiByte(
+                                    CP_UTF8, 0, desc.Description, -1, utf8, static_cast<int>(sizeof(utf8)), nullptr, nullptr);
+                                if (n > 1) {
+                                    best.device_name.assign(utf8);
+                                }
+                            }
+                        }
+                        adapter->Release();
+                    }
+                }
+                factory->Release();
+            }
+        }
+        FreeLibrary(mod);
+    }
+#else
+#ifdef MMEP_HAS_VULKAN_HEADER
+    void* vk_lib = ::dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (vk_lib != nullptr) {
+        auto get_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(::dlsym(vk_lib, "vkGetInstanceProcAddr"));
+        if (get_proc != nullptr) {
+            auto fn_create = reinterpret_cast<PFN_vkCreateInstance>(get_proc(nullptr, "vkCreateInstance"));
+            if (fn_create != nullptr) {
+                VkApplicationInfo app{};
+                app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+                app.pApplicationName = "MMEP";
+                app.apiVersion = VK_API_VERSION_1_0;
+                VkInstanceCreateInfo ci{};
+                ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+                ci.pApplicationInfo = &app;
+                VkInstance inst = VK_NULL_HANDLE;
+                if (fn_create(&ci, nullptr, &inst) == VK_SUCCESS && inst != VK_NULL_HANDLE) {
+                    auto fn_enum = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+                        get_proc(inst, "vkEnumeratePhysicalDevices"));
+                    auto fn_props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+                        get_proc(inst, "vkGetPhysicalDeviceProperties"));
+                    auto fn_mem = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+                        get_proc(inst, "vkGetPhysicalDeviceMemoryProperties"));
+                    auto fn_destroy = reinterpret_cast<PFN_vkDestroyInstance>(
+                        get_proc(inst, "vkDestroyInstance"));
+                    if (fn_enum && fn_props && fn_mem) {
+                        std::uint32_t dev_count = 0;
+                        if (fn_enum(inst, &dev_count, nullptr) == VK_SUCCESS && dev_count > 0) {
+                            std::vector<VkPhysicalDevice> devs(dev_count);
+                            if (fn_enum(inst, &dev_count, devs.data()) == VK_SUCCESS) {
+                                int best_rank = -1;
+                                for (VkPhysicalDevice pd : devs) {
+                                    VkPhysicalDeviceProperties props{};
+                                    VkPhysicalDeviceMemoryProperties mem{};
+                                    fn_props(pd, &props);
+                                    fn_mem(pd, &mem);
+                                    std::uint64_t sum_local_bytes = 0;
+                                    std::uint64_t max_local_bytes = 0;
+                                    for (std::uint32_t h = 0; h < mem.memoryHeapCount; ++h) {
+                                        if ((mem.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                                            const auto sz = static_cast<std::uint64_t>(mem.memoryHeaps[h].size);
+                                            sum_local_bytes += sz;
+                                            if (sz > max_local_bytes) {
+                                                max_local_bytes = sz;
+                                            }
+                                        }
+                                    }
+                                    // NVIDIA exposes PCIe BAR1 (~246 MiB) as a separate DEVICE_LOCAL heap
+                                    // aliasing the primary VRAM heap, whereas AMD without ReBAR splits VRAM
+                                    // into (total - 256 MiB) + 256 MiB. Avoid double-counting BAR1 aliases.
+                                    std::uint64_t local_bytes = sum_local_bytes;
+                                    constexpr std::uint64_t k512MiB = 512ULL * 1024ULL * 1024ULL;
+                                    const std::uint64_t remainder = sum_local_bytes - max_local_bytes;
+                                    if (props.vendorID == 0x10DEu ||
+                                        (max_local_bytes >= k512MiB &&
+                                         (max_local_bytes % k512MiB) == 0 &&
+                                         remainder > 0 && remainder < k512MiB)) {
+                                        local_bytes = max_local_bytes;
+                                    }
+                                    int rank = 0;
+                                    if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) rank = 3;
+                                    else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) rank = 2;
+                                    else if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU) rank = 1;
+                                    else continue; // Skip CPU software rasterizer (lavapipe) if real GPU exists
+
+                                    if (local_bytes > 0 &&
+                                        (rank > best_rank ||
+                                         (rank == best_rank && local_bytes > best.dedicated_vram_bytes))) {
+                                        best_rank = rank;
+                                        best.device_name = props.deviceName;
+                                        best.dedicated_vram_bytes = local_bytes;
+                                        best.detected = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (fn_destroy) {
+                        fn_destroy(inst, nullptr);
+                    }
+                }
+            }
+        }
+        ::dlclose(vk_lib);
+    }
+#endif
+    // Fallback: Linux DRM sysfs (AMD / Intel / Nouveau)
+    if (!best.detected) {
+        std::error_code ec;
+        const std::filesystem::path drm_dir("/sys/class/drm");
+        if (std::filesystem::is_directory(drm_dir, ec) && !ec) {
+            for (const auto& entry : std::filesystem::directory_iterator(drm_dir, ec)) {
+                if (ec) break;
+                const auto vram_file = entry.path() / "device" / "mem_info_vram_total";
+                if (std::filesystem::is_regular_file(vram_file, ec) && !ec) {
+                    std::ifstream vf(vram_file);
+                    std::uint64_t bytes = 0;
+                    if (vf >> bytes && bytes > best.dedicated_vram_bytes) {
+                        best.dedicated_vram_bytes = bytes;
+                        best.device_name = "GPU (DRM)";
+                        best.detected = true;
+                    }
+                }
+            }
+        }
+    }
+#endif
+    return best;
+}
+
+} // namespace
+
+const GpuHardwareInfo& query_gpu_hardware_info() noexcept {
+    static const GpuHardwareInfo info = probe_gpu_hardware_once();
+    return info;
+}
+
+int compute_recommended_vram_budget_mb() noexcept {
+    const auto& gpu = query_gpu_hardware_info();
+    if (gpu.detected && gpu.dedicated_vram_bytes > 0) {
+        const std::uint64_t total_mb = gpu.dedicated_vram_bytes / (1024ULL * 1024ULL);
+        const std::uint64_t target = (total_mb * 70ULL) / 100ULL;
+        const std::uint64_t rounded = ((target + 128ULL) / 256ULL) * 256ULL;
+        return static_cast<int>(std::clamp<std::uint64_t>(rounded, 512ULL, std::max<std::uint64_t>(512ULL, total_mb)));
+    }
+    return 2048;
+}
+
+int compute_recommended_ram_budget_mb() noexcept {
+    const std::uint64_t total_mb = query_total_system_ram_bytes() / (1024ULL * 1024ULL);
+    if (total_mb == 0) {
+        return 4096;
+    }
+    const std::uint64_t target = (total_mb * 65ULL) / 100ULL;
+    const std::uint64_t rounded = ((target + 128ULL) / 256ULL) * 256ULL;
+    return static_cast<int>(std::max<std::uint64_t>(1024ULL, rounded));
 }
 
 std::filesystem::path resolve_settings_file_path() {
@@ -163,20 +355,32 @@ UserSettings load_user_settings() {
         if (j.contains("default_stream_radius") && j["default_stream_radius"].is_number_integer()) {
             s.default_stream_radius = std::clamp(j["default_stream_radius"].get<int>(), 4, 128);
         }
+        if (j.contains("auto_gpu_vram") && j["auto_gpu_vram"].is_boolean()) {
+            s.auto_gpu_vram = j["auto_gpu_vram"].get<bool>();
+        }
         if (j.contains("max_gpu_vram_mb") && j["max_gpu_vram_mb"].is_number_integer()) {
-            s.max_gpu_vram_mb = std::clamp(j["max_gpu_vram_mb"].get<int>(), 256, 16384);
+            s.max_gpu_vram_mb = std::clamp(j["max_gpu_vram_mb"].get<int>(), 128, 131072);
+        }
+        if (j.contains("auto_ram_budget") && j["auto_ram_budget"].is_boolean()) {
+            s.auto_ram_budget = j["auto_ram_budget"].get<bool>();
+        }
+        if (j.contains("ram_budget_mb") && j["ram_budget_mb"].is_number_integer()) {
+            s.ram_budget_mb = std::clamp(j["ram_budget_mb"].get<int>(), 0, 524288);
         }
         if (j.contains("world_cache_mb") && j["world_cache_mb"].is_number_integer()) {
-            s.world_cache_mb = std::clamp(j["world_cache_mb"].get<int>(), 256, 16384);
+            s.world_cache_mb = std::clamp(j["world_cache_mb"].get<int>(), 128, 262144);
+        }
+        if (j.contains("undo_budget_mb") && j["undo_budget_mb"].is_number_integer()) {
+            s.undo_budget_mb = std::clamp(j["undo_budget_mb"].get<int>(), 0, 131072);
         }
         if (j.contains("worker_threads") && j["worker_threads"].is_number_integer()) {
-            s.worker_threads = std::clamp(j["worker_threads"].get<int>(), 0, 32);
+            s.worker_threads = std::clamp(j["worker_threads"].get<int>(), 0, 128);
         }
         if (j.contains("ram_budget_percent") && j["ram_budget_percent"].is_number_integer()) {
-            s.ram_budget_percent = std::clamp(j["ram_budget_percent"].get<int>(), 30, 85);
+            s.ram_budget_percent = std::clamp(j["ram_budget_percent"].get<int>(), 10, 100);
         }
         if (j.contains("auto_surface_threshold_chunks") && j["auto_surface_threshold_chunks"].is_number_integer()) {
-            s.auto_surface_threshold_chunks = std::clamp(j["auto_surface_threshold_chunks"].get<int>(), 0, 8192);
+            s.auto_surface_threshold_chunks = std::clamp(j["auto_surface_threshold_chunks"].get<int>(), 0, 16384);
         }
         if (j.contains("auto_cull_caves") && j["auto_cull_caves"].is_boolean()) {
             s.auto_cull_caves = j["auto_cull_caves"].get<bool>();
@@ -187,6 +391,15 @@ UserSettings load_user_settings() {
 
         if (j.contains("safe_world_copy_mode") && j["safe_world_copy_mode"].is_boolean()) {
             s.safe_world_copy_mode = j["safe_world_copy_mode"].get<bool>();
+        }
+        if (j.contains("world_copy_zero_write") && j["world_copy_zero_write"].is_boolean()) {
+            s.world_copy_zero_write = j["world_copy_zero_write"].get<bool>();
+        }
+        if (j.contains("incremental_autosave") && j["incremental_autosave"].is_boolean()) {
+            s.incremental_autosave = j["incremental_autosave"].get<bool>();
+        }
+        if (j.contains("reuse_existing_region_backup") && j["reuse_existing_region_backup"].is_boolean()) {
+            s.reuse_existing_region_backup = j["reuse_existing_region_backup"].get<bool>();
         }
         if (j.contains("verbose_debug_logs") && j["verbose_debug_logs"].is_boolean()) {
             s.verbose_debug_logs = j["verbose_debug_logs"].get<bool>();
@@ -307,8 +520,12 @@ bool save_user_settings(const UserSettings& s) {
     j["walk_speed"] = s.walk_speed;
 
     j["default_stream_radius"] = s.default_stream_radius;
+    j["auto_gpu_vram"] = s.auto_gpu_vram;
     j["max_gpu_vram_mb"] = s.max_gpu_vram_mb;
+    j["auto_ram_budget"] = s.auto_ram_budget;
+    j["ram_budget_mb"] = s.ram_budget_mb;
     j["world_cache_mb"] = s.world_cache_mb;
+    j["undo_budget_mb"] = s.undo_budget_mb;
     j["worker_threads"] = s.worker_threads;
     j["ram_budget_percent"] = s.ram_budget_percent;
     j["auto_surface_threshold_chunks"] = s.auto_surface_threshold_chunks;
@@ -316,6 +533,9 @@ bool save_user_settings(const UserSettings& s) {
     j["colorize_without_client_jar"] = s.colorize_without_client_jar;
 
     j["safe_world_copy_mode"] = s.safe_world_copy_mode;
+    j["world_copy_zero_write"] = s.world_copy_zero_write;
+    j["incremental_autosave"] = s.incremental_autosave;
+    j["reuse_existing_region_backup"] = s.reuse_existing_region_backup;
     j["verbose_debug_logs"] = s.verbose_debug_logs;
     j["autosave_enabled"] = s.autosave_enabled;
     j["autosave_interval_min"] = s.autosave_interval_min;

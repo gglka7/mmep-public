@@ -9,6 +9,7 @@
 #include "ui_theme.hpp"
 #include "ui_viewport.hpp"
 
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 
 #include <imgui.h>
@@ -849,31 +850,39 @@ void draw_bottom_status_bar(
             ? (static_cast<double>(state.session->cached_memory_bytes()) / (1024.0 * 1024.0))
             : 0.0;
         const double rss_mb = static_cast<double>(state.cached_rss_bytes) / (1024.0 * 1024.0);
+        const double ssd_mb = static_cast<double>(mmep::io::session_bytes_written()) / (1024.0 * 1024.0);
         const std::size_t dirty_cnt =
             (state.session != nullptr && !state.session->is_read_only())
                 ? state.session->dirty_chunk_count()
                 : 0;
 
-        char right_buf[220];
+        char ssd_part[40] = {};
+        if (ssd_mb >= 0.05) {
+            std::snprintf(ssd_part, sizeof(ssd_part), " | SSD:%.1f МиБ", ssd_mb);
+        }
+
+        char right_buf[260];
         if (!state.last_autosave_label.empty()) {
             std::snprintf(
                 right_buf,
                 sizeof(right_buf),
-                "Автосохр %s | 3D:%zu ч. | VRAM:%.0f МиБ | Кэш:%.0f МиБ | RAM:%.0f МиБ",
+                "Автосохр %s | 3D:%zu ч. | VRAM:%.0f МиБ | Кэш:%.0f МиБ | RAM:%.0f МиБ%s",
                 state.last_autosave_label.c_str(),
                 st.chunk_count,
                 vram_mb,
                 cache_mb,
-                rss_mb);
+                rss_mb,
+                ssd_part);
         } else {
             std::snprintf(
                 right_buf,
                 sizeof(right_buf),
-                "3D:%zu ч. | VRAM:%.0f МиБ | Кэш:%.0f МиБ | RAM:%.0f МиБ",
+                "3D:%zu ч. | VRAM:%.0f МиБ | Кэш:%.0f МиБ | RAM:%.0f МиБ%s",
                 st.chunk_count,
                 vram_mb,
                 cache_mb,
-                rss_mb);
+                rss_mb,
+                ssd_part);
         }
 
         char dirty_badge[48] = {};
@@ -1123,83 +1132,242 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 ImGui::EndTable();
             }
         } else if (state.preferences_tab == 2) {
-            ImGui::SeparatorText("3D-прогрузка, многопоточность и лимиты памяти");
             const std::uint64_t sys_ram_mb = query_total_system_ram_bytes() / (1024ULL * 1024ULL);
+            const auto& gpu_hw = query_gpu_hardware_info();
+            const std::uint64_t gpu_vram_mb = gpu_hw.detected
+                ? (gpu_hw.dedicated_vram_bytes / (1024ULL * 1024ULL))
+                : 0ULL;
             const unsigned int hw_threads = std::max(1U, std::thread::hardware_concurrency());
-            const int max_threads_ui = static_cast<int>(std::clamp(std::max(hw_threads, 16U), 4U, 32U));
 
+            // Шапка обнаруженного железа (как в системной сводке Prism Launcher)
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+            if (ImGui::BeginChild("##PrefHwCard", ImVec2(-1.0f, 0.0f),
+                                  ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                ImGui::Text("Обнаруженное оборудование:");
+                if (gpu_hw.detected) {
+                    ImGui::TextDisabled("GPU: %s (%llu МиБ VRAM)  •  ОЗУ: %llu МиБ  •  CPU: %u потоков",
+                                        gpu_hw.device_name.c_str(),
+                                        static_cast<unsigned long long>(gpu_vram_mb),
+                                        static_cast<unsigned long long>(sys_ram_mb),
+                                        hw_threads);
+                } else {
+                    ImGui::TextDisabled("GPU VRAM: не определена (используется ручной лимит)  •  ОЗУ: %llu МиБ  •  CPU: %u потоков",
+                                        static_cast<unsigned long long>(sys_ram_mb),
+                                        hw_threads);
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+
+            // Раздел 1: Видеопамять (VRAM)
+            ImGui::SeparatorText("Видеопамять (VRAM)");
+            if (begin_pref_table("##PrefVramTbl")) {
+                pref_row("Адаптивный лимит VRAM",
+                         "Автоматически выделяет ~70% от реальной видеопамяти вашей видеокарты.", [&]() {
+                    if (ImGui::Checkbox("Авто (по видеокарте)##PrefAutoVram", &state.settings.auto_gpu_vram)) {
+                        state.apply_settings_to_runtime();
+                    }
+                    if (state.settings.auto_gpu_vram) {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("-> %d МиБ", compute_recommended_vram_budget_mb());
+                    }
+                });
+                pref_row("Предел VRAM под 3D-чанки (МиБ)",
+                         "Свободный ручной ввод в МиБ (без искусственного запрета, с предупреждением при превышении физической VRAM).", [&]() {
+                    ImGui::BeginDisabled(state.settings.auto_gpu_vram);
+                    int vram_val = state.settings.max_gpu_vram_mb;
+                    if (ImGui::InputInt("##PrefVramInput", &vram_val, 256, 1024)) {
+                        state.settings.max_gpu_vram_mb = std::clamp(vram_val, 128, 131072);
+                        state.stream_max_gpu_mb = static_cast<std::size_t>(state.settings.max_gpu_vram_mb);
+                    }
+                    if (gpu_vram_mb > 0) {
+                        if (ImGui::SmallButton("50%##V50")) {
+                            state.settings.max_gpu_vram_mb = std::max(256, static_cast<int>(gpu_vram_mb / 2ULL));
+                            state.stream_max_gpu_mb = static_cast<std::size_t>(state.settings.max_gpu_vram_mb);
+                        }
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (ImGui::SmallButton("75%##V75")) {
+                            state.settings.max_gpu_vram_mb = std::max(256, static_cast<int>((gpu_vram_mb * 3ULL) / 4ULL));
+                            state.stream_max_gpu_mb = static_cast<std::size_t>(state.settings.max_gpu_vram_mb);
+                        }
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (ImGui::SmallButton("100%##V100")) {
+                            state.settings.max_gpu_vram_mb = std::max(256, static_cast<int>(gpu_vram_mb));
+                            state.stream_max_gpu_mb = static_cast<std::size_t>(state.settings.max_gpu_vram_mb);
+                        }
+                    }
+                    ImGui::EndDisabled();
+
+                    const int eff_v = state.settings.auto_gpu_vram
+                        ? compute_recommended_vram_budget_mb()
+                        : state.settings.max_gpu_vram_mb;
+                    if (gpu_vram_mb > 0) {
+                        const float ratio = static_cast<float>(eff_v) / static_cast<float>(gpu_vram_mb);
+                        if (static_cast<std::uint64_t>(eff_v) > gpu_vram_mb) {
+                            ImGui::TextColored(
+                                colors.status_err,
+                                "Внимание: %d МиБ превышает физическую VRAM (%llu МиБ)! Возможны фризы (своп в RAM) или сбой драйвера.",
+                                eff_v,
+                                static_cast<unsigned long long>(gpu_vram_mb));
+                        } else if (ratio > 0.80f) {
+                            ImGui::TextColored(
+                                colors.status_warn,
+                                "Высоко: %d / %llu МиБ (%.0f%%) — оставьте запас системе и композитору.",
+                                eff_v,
+                                static_cast<unsigned long long>(gpu_vram_mb),
+                                ratio * 100.0f);
+                        } else {
+                            ImGui::TextColored(
+                                colors.status_ok,
+                                "Оптимально: %d / %llu МиБ (%.0f%% физической VRAM)",
+                                eff_v,
+                                static_cast<unsigned long long>(gpu_vram_mb),
+                                ratio * 100.0f);
+                        }
+                    } else {
+                        ImGui::TextDisabled("%.2f ГиБ (физический объём GPU не определён ОС)",
+                                            static_cast<double>(eff_v) / 1024.0);
+                    }
+                });
+                ImGui::EndTable();
+            }
+
+            // Раздел 2: Оперативная память (RAM) и кэши
+            ImGui::Spacing();
+            ImGui::SeparatorText("Оперативная память (RAM), кэш и Undo");
+            if (begin_pref_table("##PrefRamTbl")) {
+                pref_row("Адаптивный потолок ОЗУ",
+                         "Автоматически задаёт мягкий предел ~65% от системного ОЗУ (при превышении 3D-стриминг паузится).", [&]() {
+                    if (ImGui::Checkbox("Авто (по ОЗУ системы)##PrefAutoRam", &state.settings.auto_ram_budget)) {
+                        state.apply_settings_to_runtime();
+                    }
+                    if (state.settings.auto_ram_budget) {
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("-> %d МиБ", compute_recommended_ram_budget_mb());
+                    }
+                });
+                pref_row("Мягкий предел ОЗУ (МиБ)",
+                         "Свободный ввод (можно выставить вплоть до 100% ОЗУ и выше — с предупреждением вместо жёсткого запрета).", [&]() {
+                    ImGui::BeginDisabled(state.settings.auto_ram_budget);
+                    if (state.settings.ram_budget_mb <= 0) {
+                        state.settings.ram_budget_mb = compute_recommended_ram_budget_mb();
+                    }
+                    int ram_val = state.settings.ram_budget_mb;
+                    if (ImGui::InputInt("##PrefRamInput", &ram_val, 512, 1024)) {
+                        state.settings.ram_budget_mb = std::clamp(ram_val, 512, 524288);
+                        state.apply_settings_to_runtime();
+                    }
+                    if (sys_ram_mb > 0) {
+                        if (ImGui::SmallButton("50%##R50")) {
+                            state.settings.ram_budget_mb = std::max(1024, static_cast<int>(sys_ram_mb / 2ULL));
+                            state.apply_settings_to_runtime();
+                        }
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (ImGui::SmallButton("75%##R75")) {
+                            state.settings.ram_budget_mb = std::max(1024, static_cast<int>((sys_ram_mb * 3ULL) / 4ULL));
+                            state.apply_settings_to_runtime();
+                        }
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (ImGui::SmallButton("100%##R100")) {
+                            state.settings.ram_budget_mb = std::max(1024, static_cast<int>(sys_ram_mb));
+                            state.apply_settings_to_runtime();
+                        }
+                    }
+                    ImGui::EndDisabled();
+
+                    const int eff_r = state.settings.auto_ram_budget
+                        ? compute_recommended_ram_budget_mb()
+                        : state.settings.ram_budget_mb;
+                    const float r_ratio = (sys_ram_mb > 0) ? (static_cast<float>(eff_r) / static_cast<float>(sys_ram_mb)) : 0.5f;
+                    if (sys_ram_mb > 0 && r_ratio >= 0.88f) {
+                        ImGui::TextColored(
+                            colors.status_err,
+                            "Внимание: %d / %llu МиБ (%.0f%%) — высокий риск срабатывания OOM-killer ОС!",
+                            eff_r, static_cast<unsigned long long>(sys_ram_mb), r_ratio * 100.0f);
+                    } else if (sys_ram_mb > 0 && r_ratio >= 0.72f) {
+                        ImGui::TextColored(
+                            colors.status_warn,
+                            "Повышено: %d / %llu МиБ (%.0f%%) — возможен своп при открытом браузере.",
+                            eff_r, static_cast<unsigned long long>(sys_ram_mb), r_ratio * 100.0f);
+                    } else {
+                        ImGui::TextColored(
+                            colors.status_ok,
+                            "Безопасно: %d / %llu МиБ (%.0f%% ОЗУ системы)",
+                            eff_r, static_cast<unsigned long long>(sys_ram_mb), r_ratio * 100.0f);
+                    }
+                });
+                pref_row("Кэш загруженных чанков (МиБ)",
+                         "Объём оперативной памяти под открытые чанки мира (ручной ввод в МиБ).", [&]() {
+                    int cache_val = state.settings.world_cache_mb;
+                    if (ImGui::InputInt("##PrefCacheInput", &cache_val, 256, 1024)) {
+                        state.settings.world_cache_mb = std::clamp(cache_val, 128, 262144);
+                        state.apply_settings_to_runtime();
+                    }
+                    const float ratio = (sys_ram_mb > 0)
+                        ? (static_cast<float>(state.settings.world_cache_mb) / static_cast<float>(sys_ram_mb))
+                        : 0.2f;
+                    const ImVec4 c_col = (ratio > 0.65f) ? colors.status_err
+                                       : (ratio > 0.45f) ? colors.status_warn : colors.status_ok;
+                    ImGui::TextColored(c_col, "%.2f ГиБ (%.0f%% от ОЗУ системы)",
+                                       static_cast<double>(state.settings.world_cache_mb) / 1024.0,
+                                       ratio * 100.0f);
+                });
+                pref_row("Бюджет истории Undo/Redo (МиБ)",
+                         "0 = автоматически (20% от бюджета ОЗУ). Последний шаг Undo сохраняется всегда.", [&]() {
+                    int undo_val = state.settings.undo_budget_mb;
+                    if (ImGui::InputInt("##PrefUndoInput", &undo_val, 128, 512)) {
+                        state.settings.undo_budget_mb = std::clamp(undo_val, 0, 131072);
+                        state.apply_settings_to_runtime();
+                    }
+                    if (state.settings.undo_budget_mb == 0) {
+                        ImGui::TextDisabled("Авто (~%llu МиБ)",
+                                            static_cast<unsigned long long>(
+                                                std::clamp<std::uint64_t>(state.safe_rss_budget_bytes / 5ULL,
+                                                                          128ULL * 1024ULL * 1024ULL,
+                                                                          2048ULL * 1024ULL * 1024ULL) /
+                                                (1024ULL * 1024ULL)));
+                    } else {
+                        ImGui::TextDisabled("Ручной лимит: %d МиБ", state.settings.undo_budget_mb);
+                    }
+                });
+                ImGui::EndTable();
+            }
+
+            // Раздел 3: Процессор и 3D-стриминг
+            ImGui::Spacing();
+            ImGui::SeparatorText("Процессор (CPU) и параметры 3D-прогрузки");
             if (begin_pref_table("##Pref3dTbl")) {
                 pref_row("Потоки обработки (CPU)",
-                         "Сколько ядер использовать для 3D-мешинга и массовых операций (0 = авто по CPU).", [&]() {
-                    ImGui::SliderInt("##PrefThreads", &state.settings.worker_threads, 0, max_threads_ui,
-                                     state.settings.worker_threads == 0 ? "Авто" : "%d пот.");
-                    ImGui::TextDisabled("Доступно логических ядер CPU: %u (активно: %u)",
-                                        hw_threads, state.resolved_worker_thread_count());
+                         "0 = автоматически по ядрам CPU. Можно ввести любое число потоков вручную.", [&]() {
+                    int thr = state.settings.worker_threads;
+                    if (ImGui::InputInt("##PrefThreadsInput", &thr, 1, 4)) {
+                        state.settings.worker_threads = std::clamp(thr, 0, 128);
+                    }
+                    if (state.settings.worker_threads > static_cast<int>(hw_threads)) {
+                        ImGui::TextColored(colors.status_warn,
+                                           "Больше логических ядер (%u) — может вызывать лишние переключения контекста.",
+                                           hw_threads);
+                    } else {
+                        ImGui::TextDisabled("Логических ядер CPU: %u (активно: %u)",
+                                            hw_threads, state.resolved_worker_thread_count());
+                    }
                 });
                 pref_row("Радиус 3D-прогрузки вокруг камеры",
-                         "Сколько чанков загружать в каждую сторону от камеры (до 128 чанков = 4096×4096 блоков).", [&]() {
-                    if (ImGui::SliderInt("##PrefRadius", &state.settings.default_stream_radius, 4, 128, "%d ч.")) {
+                         "Сколько чанков загружать в каждую сторону от камеры (4..128 чанков).", [&]() {
+                    if (ImGui::InputInt("##PrefRadiusInput", &state.settings.default_stream_radius, 2, 8)) {
+                        state.settings.default_stream_radius = std::clamp(state.settings.default_stream_radius, 4, 128);
                         state.stream_radius_chunks = state.settings.default_stream_radius;
                     }
                 });
-                pref_row("Лимит видеопамяти (VRAM) под 3D-чанки",
-                         "Ограничивает объём 3D-геометрии на видеокарте. Задайте чуть ниже объёма вашей GPU (до 16 ГиБ).", [&]() {
-                    const int v = state.settings.max_gpu_vram_mb;
-                    ImVec4 risk_col = colors.status_ok;
-                    const char* risk_txt = "Безопасно (до 4 ГиБ)";
-                    if (v > 12288) {
-                        risk_col = colors.status_err;
-                        risk_txt = "Высокая нагрузка (нужна GPU 16+ ГиБ)";
-                    } else if (v > 8192) {
-                        risk_col = ImVec4(0.92f, 0.56f, 0.22f, 1.0f);
-                        risk_txt = "Повышенный (нужна GPU 12+ ГиБ)";
-                    } else if (v > 4096) {
-                        risk_col = colors.status_warn;
-                        risk_txt = "Средний (подходит для GPU 8+ ГиБ)";
-                    }
-                    ImGui::PushStyleColor(ImGuiCol_SliderGrab, risk_col);
-                    ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, risk_col);
-                    if (ImGui::SliderInt("##PrefVram", &state.settings.max_gpu_vram_mb, 256, 16384, "%d МиБ")) {
-                        state.stream_max_gpu_mb = static_cast<std::size_t>(state.settings.max_gpu_vram_mb);
-                    }
-                    ImGui::PopStyleColor(2);
-                    ImGui::TextColored(risk_col, "%.2f ГиБ — %s", static_cast<double>(state.settings.max_gpu_vram_mb) / 1024.0, risk_txt);
-                });
-                pref_row("Кэш загруженных чанков (RAM)",
-                         "Сколько оперативной памяти отдать под открытые чанки мира в редакторе.", [&]() {
-                    const int cache_mb = state.settings.world_cache_mb;
-                    const float ratio = (sys_ram_mb > 0) ? (static_cast<float>(cache_mb) / static_cast<float>(sys_ram_mb)) : 0.2f;
-                    const ImVec4 c_col = (ratio > 0.65f) ? colors.status_err
-                                       : (ratio > 0.45f) ? colors.status_warn : colors.status_ok;
-                    ImGui::PushStyleColor(ImGuiCol_SliderGrab, c_col);
-                    if (ImGui::SliderInt("##PrefCache", &state.settings.world_cache_mb, 256, 16384, "%d МиБ")) {
-                        state.apply_settings_to_runtime();
-                    }
-                    ImGui::PopStyleColor();
-                    ImGui::TextColored(c_col, "%.2f ГиБ из %.1f ГиБ ОЗУ системы",
-                                       static_cast<double>(state.settings.world_cache_mb) / 1024.0,
-                                       static_cast<double>(sys_ram_mb) / 1024.0);
-                });
-                pref_row("Мягкий потолок ОЗУ (% от системы)",
-                         "При превышении этого объёма MMEP остановит дальнейшее расширение 3D-сцены, чтобы система не зависла.", [&]() {
-                    const int pct = state.settings.ram_budget_percent;
-                    const ImVec4 r_col = (pct >= 78) ? colors.status_err
-                                       : (pct >= 68) ? colors.status_warn : colors.status_ok;
-                    ImGui::PushStyleColor(ImGuiCol_SliderGrab, r_col);
-                    if (ImGui::SliderInt("##PrefRamPct", &state.settings.ram_budget_percent, 30, 85, "%d%% ОЗУ")) {
-                        state.apply_settings_to_runtime();
-                    }
-                    ImGui::PopStyleColor();
-                    const std::uint64_t budget_mb = (sys_ram_mb * static_cast<std::uint64_t>(state.settings.ram_budget_percent)) / 100ULL;
-                    ImGui::TextColored(r_col, "%llu / %llu МиБ (%.1f ГиБ)",
-                                       static_cast<unsigned long long>(budget_mb),
-                                       static_cast<unsigned long long>(sys_ram_mb),
-                                       static_cast<double>(budget_mb) / 1024.0);
-                });
                 pref_row("Авто-переход в режим «Только поверхность»",
-                         "Если в 3D грузится больше N чанков, пропускать глубокие подземелья ради скорости (0 = всегда полная глубина).", [&]() {
-                    ImGui::SliderInt("##PrefSurfThr", &state.settings.auto_surface_threshold_chunks, 0, 8192,
-                                     state.settings.auto_surface_threshold_chunks == 0 ? "Выключен" : "> %d ч.");
+                         "Если в 3D грузится больше N чанков, пропускать глубокие подземелья ради скорости (0 = выключен).", [&]() {
+                    if (ImGui::InputInt("##PrefSurfThrInput", &state.settings.auto_surface_threshold_chunks, 100, 500)) {
+                        state.settings.auto_surface_threshold_chunks =
+                            std::clamp(state.settings.auto_surface_threshold_chunks, 0, 16384);
+                    }
                 });
                 pref_row("Скрывать закрытые пещеры (> 64 чанков)",
                          "Отсекает замкнутые подземные полости, невидимые снаружи (ускоряет 3D в 3-5 раз).", [&]() {
@@ -1216,34 +1384,72 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 ImGui::EndTable();
             }
         } else if (state.preferences_tab == 3) {
-            ImGui::SeparatorText("Защита миров, автосохранение и журнал");
-            if (begin_pref_table("##PrefFilesTbl")) {
+            ImGui::SeparatorText("Защита миров и ресурса SSD");
+            if (begin_pref_table("##PrefSsdTbl")) {
                 pref_row("Режим безопасной копии мира",
                          "Не ставит session.lock на исходный мир и по умолчанию предлагает сохранять правки в отдельную копию.", [&]() {
                     if (ImGui::Checkbox("Защищать исходный мир##PrefSafeCopy", &state.settings.safe_world_copy_mode)) {
                         state.apply_settings_to_runtime();
                     }
                 });
+                pref_row("Копирование мира без износа SSD",
+                         "Использует CoW Reflink / Hardlink для нетронутых файлов .mca (0 Б записи на SSD; изменённые регионы пишутся атомарно в новые файлы).", [&]() {
+                    if (ImGui::Checkbox("Reflink / Hardlink для нетронутых файлов##PrefZeroCopy",
+                                        &state.settings.world_copy_zero_write)) {
+                        state.apply_settings_to_runtime();
+                    }
+                });
+                pref_row("Инкрементальный автосейв",
+                         "Переиспользует уже сохранённые неизменённые чанки между версиями автосохранения (экономит SSD).", [&]() {
+                    if (ImGui::Checkbox("Писать только изменившиеся чанки##PrefIncAuto",
+                                        &state.settings.incremental_autosave)) {
+                        state.apply_settings_to_runtime();
+                    }
+                });
+                pref_row("Однократный бэкап регионов (.mmep.bak)",
+                         "Создаёт .mmep.bak один раз до первой правки и не перезаписывает его повторно при каждом Ctrl+S.", [&]() {
+                    if (ImGui::Checkbox("Не перезаписывать существующий .mmep.bak##PrefOneBak",
+                                        &state.settings.reuse_existing_region_backup)) {
+                        state.apply_settings_to_runtime();
+                    }
+                });
+                pref_row("Записано на диск за сессию",
+                         "Суммарный объём данных, записанных ядром MMEP на накопитель с момента запуска.", [&]() {
+                    const double mb = static_cast<double>(mmep::io::session_bytes_written()) / (1024.0 * 1024.0);
+                    ImGui::Text("%.2f МиБ", mb);
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Сбросить счётчик##ResetSsd")) {
+                        mmep::io::reset_session_bytes_written();
+                    }
+                });
+                ImGui::EndTable();
+            }
+
+            ImGui::Spacing();
+            ImGui::SeparatorText("Автосохранение, пути и журнал");
+            if (begin_pref_table("##PrefFilesTbl")) {
                 pref_row("Фоновое автосохранение",
                          "Пишет изолированный снимок только если в мире появились новые несохранённые правки.", [&]() {
                     if (ImGui::Checkbox("Включено##PrefAutoEn", &state.autosave_enabled)) {
                         state.settings.autosave_enabled = state.autosave_enabled;
                     }
                 });
-                pref_row("Интервал автосохранения", "Периодичность записи снимка при наличии правок.", [&]() {
+                pref_row("Интервал автосохранения", "Периодичность записи снимка при наличии правок (1..60 мин).", [&]() {
                     int mins = std::max(1, state.autosave_interval_sec / 60);
-                    if (ImGui::SliderInt("##PrefAutoMin", &mins, 1, 30, "%d мин")) {
+                    if (ImGui::InputInt("##PrefAutoMin", &mins, 1, 5)) {
+                        mins = std::clamp(mins, 1, 60);
                         state.autosave_interval_sec = mins * 60;
                         state.settings.autosave_interval_min = mins;
                     }
                 });
                 pref_row("Хранить версий на мир", "Кольцевой буфер снимков для восстановления.", [&]() {
-                    if (ImGui::SliderInt("##PrefAutoVer", &state.autosave_max_versions, 1, 20, "%d верс.")) {
+                    if (ImGui::InputInt("##PrefAutoVer", &state.autosave_max_versions, 1, 2)) {
+                        state.autosave_max_versions = std::clamp(state.autosave_max_versions, 1, 20);
                         state.settings.autosave_max_versions = state.autosave_max_versions;
                     }
                 });
                 pref_row("Подробные отладочные логи",
-                         "Выключено по умолчанию для компактного журнала; включите при диагностике багов.", [&]() {
+                         "Выключено по умолчанию (логи буферизуются раз в 3 сек для экономии SSD).", [&]() {
                     if (ImGui::Checkbox("Расширенное логирование##PrefVerbose", &state.settings.verbose_debug_logs)) {
                         state.apply_settings_to_runtime();
                     }
@@ -2255,9 +2461,15 @@ bool draw_desktop_ui(
         state.show_about_modal = false;
     }
     if (ImGui::BeginPopupModal("О программе MMEP", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        const auto& gpu_hw = query_gpu_hardware_info();
         ImGui::Text("MMEP - 3D World Editor & Exporter (v0.0.1)");
-        ImGui::TextDisabled("Лицензия: MPL-2.0 (Clean-Room C++20)");
+        ImGui::TextDisabled("Лицензия ядра: MPL-2.0 (независимая реализация на C++20) | Blender-аддон: GPL-3.0-or-later");
         ImGui::TextDisabled("Графический бэкенд: SDL3 + SDL_GPU (%s)", state.active_gpu_driver.c_str());
+        if (gpu_hw.detected) {
+            ImGui::TextDisabled("Видеокарта: %s (%llu МиБ VRAM)",
+                                gpu_hw.device_name.c_str(),
+                                static_cast<unsigned long long>(gpu_hw.dedicated_vram_bytes / (1024ULL * 1024ULL)));
+        }
         ImGui::Separator();
         ImGui::TextWrapped(
             "NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.");

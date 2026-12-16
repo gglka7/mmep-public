@@ -10,7 +10,11 @@
     "spdlog",
     "catch2",
     "stb",
-    "curl",
+    {
+      "name": "curl",
+      "default-features": false,
+      "features": ["ssl"]
+    },
     "glm"
   ],
   "builtin-baseline": "d07e37a8b507a250a09696253b41e1a82df0240e"

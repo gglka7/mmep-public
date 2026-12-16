@@ -34,10 +34,20 @@ struct DimensionInfo {
     std::filesystem::path entities_dir;
 };
 
+enum class WorldCopyMode : std::uint8_t {
+    HardlinkOrReflink = 0, // Zero-write-amplification: CoW reflink / hardlink for unchanged files (atomic rename protects source)
+    FullCopy          = 1, // Traditional full byte-for-byte copy of every file
+};
+
 struct WorldSessionOptions {
     bool read_only = false;
     bool safe_copy_mode = false; // Protects original world directory: avoids session.lock & blocks accidental in-place overwrites
     bool create_region_backup_on_save = true;
+    bool reuse_existing_region_backup = true;         // Avoid rewriting existing .mmep.bak on SSD across sessions
+    bool allow_proto_chunk_edits = false;             // Guard ungenerated proto-chunks (Status != minecraft:full)
+    bool invalidate_neighbor_lighting_on_save = true; // Reset lighting on 1-chunk neighbor ring when border blocks change
+    bool incremental_autosave = true;                 // Reuse unchanged dirty chunks in autosave snapshots to reduce SSD wear
+    WorldCopyMode world_copy_mode = WorldCopyMode::HardlinkOrReflink;
     std::size_t max_cache_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB LRU cap
     std::size_t max_undo_steps = 128;
     std::size_t max_undo_bytes = 512ULL * 1024ULL * 1024ULL; // 512 MiB adaptive COW undo memory budget
@@ -48,6 +58,7 @@ struct EditStats {
     std::size_t block_entities_removed = 0;
     std::size_t chunks_touched = 0;
     std::size_t chunks_skipped_errors = 0;
+    std::size_t chunks_skipped_proto = 0;
     std::string first_chunk_error;
     bool cancelled = false;
 };
@@ -64,8 +75,10 @@ struct BulkEditOptions {
 struct SaveStats {
     std::size_t regions_written = 0;
     std::size_t chunks_written = 0;
+    std::size_t neighbor_lighting_chunks_invalidated = 0;
     std::size_t poi_regions_invalidated = 0;
     std::size_t backups_created = 0;
+    std::size_t zero_copy_files_linked = 0;
 };
 
 struct AutosaveSnapshotInfo {
@@ -101,6 +114,9 @@ public:
     [[nodiscard]] bool is_read_only() const noexcept { return options_.read_only; }
     [[nodiscard]] bool is_safe_copy_mode() const noexcept { return options_.safe_copy_mode; }
     void set_safe_copy_mode(bool enabled) noexcept { options_.safe_copy_mode = enabled; }
+    void set_world_copy_mode(WorldCopyMode mode) noexcept { options_.world_copy_mode = mode; }
+    void set_incremental_autosave(bool enabled) noexcept { options_.incremental_autosave = enabled; }
+    void set_reuse_existing_region_backup(bool enabled) noexcept { options_.reuse_existing_region_backup = enabled; }
     [[nodiscard]] std::int32_t world_data_version() const noexcept { return world_data_version_; }
     [[nodiscard]] std::int32_t min_valid_y() const noexcept { return min_valid_y_; }
     [[nodiscard]] std::int32_t max_valid_y() const noexcept { return max_valid_y_; }
@@ -190,12 +206,17 @@ public:
 
     // Clones the source world directory to dest_world_dir (skipping session.lock and *.mmep.bak)
     // and writes all dirty chunks atomically into the copy, leaving the original world 100% untouched.
-    [[nodiscard]] io::Result<SaveStats> save_as_world_copy(const std::filesystem::path& dest_world_dir);
+    [[nodiscard]] io::Result<SaveStats> save_as_world_copy(
+        const std::filesystem::path& dest_world_dir,
+        std::optional<WorldCopyMode> mode_override = std::nullopt);
 
     // Crash-recovery autosave: writes/restores dirty chunks to an isolated snapshot directory
     // WITHOUT modifying original .mca region files or clearing dirty flags.
+    // When prev_snapshot_dir is provided (or snapshot_dir already has a manifest), unchanged dirty
+    // chunks are reused via reflink/hardlink with zero extra SSD writes.
     [[nodiscard]] io::Result<std::size_t> write_autosave_snapshot(
-        const std::filesystem::path& snapshot_dir);
+        const std::filesystem::path& snapshot_dir,
+        const std::filesystem::path& prev_snapshot_dir = {});
     [[nodiscard]] io::Result<std::size_t> restore_autosave_snapshot(
         const std::filesystem::path& snapshot_dir);
 
@@ -229,6 +250,9 @@ private:
     void trim_undo_stack_to_budget();
     void expand_valid_y_from_chunk(const ChunkData& chunk) noexcept;
     void record_chunk_before_mutation(ChunkPos pos, const ChunkData& chunk);
+    void collect_neighbor_light_invalidations(
+        const std::map<RegionPos, std::vector<ChunkPos>>& dirty_by_region,
+        std::map<RegionPos, std::vector<std::shared_ptr<ChunkData>>>& neighbors_by_region);
     [[nodiscard]] static ChunkSnapshot capture_snapshot(const ChunkData& chunk);
     void apply_snapshot(ChunkData& chunk, const ChunkSnapshot& snap);
 

@@ -43,8 +43,10 @@ struct ModelFace {
 
 struct ElementRotation {
     std::array<float, 3> origin = {8.0f, 8.0f, 8.0f};
-    char axis = 'y';                                      // 'x', 'y', 'z'
-    float angle = 0.0f;                                   // typically -45..45
+    char axis = 'y';                                      // 'x', 'y', 'z' (classic single-axis)
+    float angle = 0.0f;                                   // arbitrary angle in degrees (1.21.6+)
+    bool is_euler = false;                                // MC 1.21.11+/26.x multi-axis Euler rotation {x, y, z}
+    std::array<float, 3> euler_deg = {0.0f, 0.0f, 0.0f};
     bool rescale = false;
 };
 
@@ -53,6 +55,8 @@ struct ModelElement {
     std::array<float, 3> to = {16.0f, 16.0f, 16.0f};
     std::optional<ElementRotation> rotation;
     bool shade = true;
+    std::optional<Direction> shade_direction_override;    // MC 26.3+ replacement for shade=false
+    int light_emission = 0;                               // MC 1.21.11+/26.x element light emission (0..15)
     std::array<std::optional<ModelFace>, 6> faces;
 };
 
@@ -78,6 +82,7 @@ struct ModelVariantRef {
     std::string model_id;
     int x = 0;
     int y = 0;
+    int z = 0; // MC 1.21.11+ Z-axis blockstate variant rotation
     bool uvlock = false;
     int weight = 1;
 };
@@ -86,6 +91,7 @@ struct AppliedModelPart {
     std::shared_ptr<const BlockModel> model;
     int rot_x = 0;
     int rot_y = 0;
+    int rot_z = 0;
     bool uvlock = false;
 };
 

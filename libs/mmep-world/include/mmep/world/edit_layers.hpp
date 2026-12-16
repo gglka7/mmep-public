@@ -7,9 +7,11 @@
 #include "mmep/world/block_state.hpp"
 #include "mmep/world/coords.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mmep::world {
@@ -21,15 +23,72 @@ struct BlockLayerDelta {
     RuntimeStateId layer_state = kAirStateId;
 };
 
+// Packs chunk-local (lx: 0..15, lz: 0..15, world_y: -32768..32767) into 24 bits of a uint32_t.
+[[nodiscard]] inline std::uint32_t pack_layer_local_pos(int lx, std::int32_t world_y, int lz) noexcept {
+    const std::uint32_t uy = static_cast<std::uint32_t>(world_y + 32768) & 0xFFFFU;
+    return (static_cast<std::uint32_t>(lx & 15) << 20U) |
+           (static_cast<std::uint32_t>(lz & 15) << 16U) |
+           uy;
+}
+
+[[nodiscard]] inline BlockPos unpack_layer_local_pos(ChunkPos cpos, std::uint32_t packed) noexcept {
+    const int lx = static_cast<int>((packed >> 20U) & 15U);
+    const int lz = static_cast<int>((packed >> 16U) & 15U);
+    const std::int32_t wy = static_cast<std::int32_t>(packed & 0xFFFFU) - 32768;
+    return BlockPos{cpos.x * 16 + lx, wy, cpos.z * 16 + lz};
+}
+
 struct EditLayer {
+    static constexpr std::size_t kDefaultMaxDeltas = 2'000'000ULL;
+
     std::uint64_t id = 0;
     std::string name;
     bool visible = true;
     bool locked = false;
     bool has_clip_box = false;
+    bool hit_delta_limit = false;
     BlockPos clip_min{0, 0, 0};
     BlockPos clip_max{0, 0, 0};
-    std::map<BlockPos, BlockLayerDelta> deltas;
+
+    // Chunk-sparse delta storage: grouped by ChunkPos with 32-bit packed local coordinates
+    std::map<ChunkPos, std::unordered_map<std::uint32_t, BlockLayerDelta>> chunk_deltas;
+    std::size_t total_delta_count = 0;
+
+    [[nodiscard]] bool empty() const noexcept { return total_delta_count == 0; }
+    [[nodiscard]] std::size_t delta_count() const noexcept { return total_delta_count; }
+    [[nodiscard]] std::size_t chunk_count() const noexcept { return chunk_deltas.size(); }
+    [[nodiscard]] std::size_t approximate_memory_bytes() const noexcept {
+        std::size_t bytes = sizeof(EditLayer) + chunk_deltas.size() * 64ULL;
+        for (const auto& [cp, m] : chunk_deltas) {
+            (void)cp;
+            bytes += m.size() * 24ULL + m.bucket_count() * sizeof(void*);
+        }
+        return bytes;
+    }
+
+    [[nodiscard]] const BlockLayerDelta* find_delta(BlockPos pos) const noexcept {
+        const ChunkPos cp{block_to_chunk(pos.x), block_to_chunk(pos.z)};
+        const auto cit = chunk_deltas.find(cp);
+        if (cit == chunk_deltas.end()) {
+            return nullptr;
+        }
+        const std::uint32_t key = pack_layer_local_pos(
+            block_local_in_section(pos.x), pos.y, block_local_in_section(pos.z));
+        const auto dit = cit->second.find(key);
+        return (dit != cit->second.end()) ? &dit->second : nullptr;
+    }
+
+    [[nodiscard]] BlockLayerDelta* find_delta_mut(BlockPos pos) noexcept {
+        const ChunkPos cp{block_to_chunk(pos.x), block_to_chunk(pos.z)};
+        const auto cit = chunk_deltas.find(cp);
+        if (cit == chunk_deltas.end()) {
+            return nullptr;
+        }
+        const std::uint32_t key = pack_layer_local_pos(
+            block_local_in_section(pos.x), pos.y, block_local_in_section(pos.z));
+        const auto dit = cit->second.find(key);
+        return (dit != cit->second.end()) ? &dit->second : nullptr;
+    }
 
     [[nodiscard]] bool allows_pos(BlockPos p) const noexcept {
         if (!has_clip_box) {
