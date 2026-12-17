@@ -109,11 +109,161 @@ namespace {
 
 class Reader {
 public:
-    Reader(std::span<const std::uint8_t> buf, std::uint32_t max_depth)
-        : buf_(buf), max_depth_(max_depth) {}
+    Reader(std::span<const std::uint8_t> buf, const ParseOptions& opts)
+        : buf_(buf),
+          max_depth_(opts.max_depth),
+          max_total_tags_(opts.max_total_tags),
+          max_total_alloc_bytes_(opts.max_total_alloc_bytes),
+          chunk_geometry_only_(opts.chunk_geometry_only) {}
 
     [[nodiscard]] std::size_t remaining() const noexcept {
         return buf_.size() - pos_;
+    }
+
+    [[nodiscard]] io::Result<bool> account_tag() noexcept {
+        ++total_tags_;
+        if (max_total_tags_ > 0 && total_tags_ > max_total_tags_) {
+            return io::make_error("NBT tag count exceeds max_total_tags limit");
+        }
+        return true;
+    }
+
+    [[nodiscard]] io::Result<bool> account_alloc(std::size_t bytes) noexcept {
+        total_alloc_bytes_ += bytes;
+        if (max_total_alloc_bytes_ > 0 && total_alloc_bytes_ > max_total_alloc_bytes_) {
+            return io::make_error("NBT allocated payload exceeds max_total_alloc_bytes limit");
+        }
+        return true;
+    }
+
+    [[nodiscard]] io::Result<bool> skip_bytes(std::size_t n) noexcept {
+        if (remaining() < n) {
+            return io::make_error("Unexpected EOF skipping NBT payload");
+        }
+        pos_ += n;
+        return true;
+    }
+
+    [[nodiscard]] io::Result<bool> skip_string() {
+        auto len_res = read_be16();
+        if (!len_res) return len_res.error();
+        return skip_bytes(len_res.value());
+    }
+
+    [[nodiscard]] io::Result<bool> skip_payload(TagType type, std::uint32_t depth) {
+        if (depth > max_depth_) {
+            return io::make_error("NBT nesting exceeds max_depth limit");
+        }
+        // Cap total skipped compound/list ops generously so malformed cyclic-length buffers cannot spin forever.
+        if (++skipped_nodes_ > 20'000'000ULL) {
+            return io::make_error("NBT skipped node count exceeds safety limit");
+        }
+        switch (type) {
+            case TagType::End:    return true;
+            case TagType::Byte:   return skip_bytes(1);
+            case TagType::Short:  return skip_bytes(2);
+            case TagType::Int:    return skip_bytes(4);
+            case TagType::Long:   return skip_bytes(8);
+            case TagType::Float:  return skip_bytes(4);
+            case TagType::Double: return skip_bytes(8);
+            case TagType::String: return skip_string();
+            case TagType::ByteArray: {
+                auto len_u = read_be32();
+                if (!len_u) return len_u.error();
+                const auto len = static_cast<std::int32_t>(len_u.value());
+                if (len <= 0) return true;
+                return skip_bytes(static_cast<std::size_t>(len));
+            }
+            case TagType::IntArray: {
+                auto len_u = read_be32();
+                if (!len_u) return len_u.error();
+                const auto len = static_cast<std::int32_t>(len_u.value());
+                if (len <= 0) return true;
+                const auto count = static_cast<std::size_t>(len);
+                if (count > remaining() / 4) return io::make_error("Truncated IntArray payload");
+                pos_ += count * 4;
+                return true;
+            }
+            case TagType::LongArray: {
+                auto len_u = read_be32();
+                if (!len_u) return len_u.error();
+                const auto len = static_cast<std::int32_t>(len_u.value());
+                if (len <= 0) return true;
+                const auto count = static_cast<std::size_t>(len);
+                if (count > remaining() / 8) return io::make_error("Truncated LongArray payload");
+                pos_ += count * 8;
+                return true;
+            }
+            case TagType::List: {
+                auto elem_raw = read_u8();
+                if (!elem_raw) return elem_raw.error();
+                if (!is_valid_tag_type(elem_raw.value())) {
+                    return io::make_error("Invalid NBT List element TagType");
+                }
+                const auto elem_type = static_cast<TagType>(elem_raw.value());
+                auto len_u = read_be32();
+                if (!len_u) return len_u.error();
+                const auto len = static_cast<std::int32_t>(len_u.value());
+                if (len <= 0) return true;
+                if (elem_type == TagType::End) {
+                    return io::make_error("Non-empty NBT List cannot have element_type TAG_End");
+                }
+                const auto count = static_cast<std::size_t>(len);
+                // O(1) fast path for fixed-size primitive lists
+                std::size_t fixed_elem = 0;
+                switch (elem_type) {
+                    case TagType::Byte:   fixed_elem = 1; break;
+                    case TagType::Short:  fixed_elem = 2; break;
+                    case TagType::Int:
+                    case TagType::Float:  fixed_elem = 4; break;
+                    case TagType::Long:
+                    case TagType::Double: fixed_elem = 8; break;
+                    default: break;
+                }
+                if (fixed_elem > 0) {
+                    if (count > remaining() / fixed_elem) return io::make_error("Truncated NBT List payload");
+                    pos_ += count * fixed_elem;
+                    return true;
+                }
+                if (count > remaining()) return io::make_error("Truncated NBT List payload");
+                for (std::size_t i = 0; i < count; ++i) {
+                    auto sr = skip_payload(elem_type, depth + 1);
+                    if (!sr) return sr;
+                }
+                return true;
+            }
+            case TagType::Compound: {
+                while (true) {
+                    auto child_raw = read_u8();
+                    if (!child_raw) return child_raw.error();
+                    if (!is_valid_tag_type(child_raw.value())) {
+                        return io::make_error("Invalid NBT Compound child TagType");
+                    }
+                    const auto child_type = static_cast<TagType>(child_raw.value());
+                    if (child_type == TagType::End) {
+                        return true;
+                    }
+                    auto ks = skip_string();
+                    if (!ks) return ks;
+                    auto vs = skip_payload(child_type, depth + 1);
+                    if (!vs) return vs;
+                }
+            }
+        }
+        return io::make_error("Unhandled NBT TagType");
+    }
+
+    static bool is_chunk_geometry_key(std::string_view key) noexcept {
+        return key == "DataVersion" ||
+               key == "xPos" ||
+               key == "zPos" ||
+               key == "yPos" ||
+               key == "Status" ||
+               key == "status" ||
+               key == "sections" ||
+               key == "Sections" ||
+               key == "Level" ||
+               key == "Biomes";
     }
 
     [[nodiscard]] io::Result<std::uint8_t> read_u8() {
@@ -172,6 +322,9 @@ public:
         if (depth > max_depth_) {
             return io::make_error("NBT nesting exceeds max_depth limit");
         }
+        if (auto tc = account_tag(); !tc) {
+            return tc.error();
+        }
 
         switch (type) {
             case TagType::End:
@@ -214,6 +367,7 @@ public:
                 if (len <= 0) return NbtTag(ByteArray{});
                 const auto count = static_cast<std::size_t>(len);
                 if (remaining() < count) return io::make_error("Truncated ByteArray payload");
+                if (auto ac = account_alloc(count); !ac) return ac.error();
                 ByteArray arr(count);
                 std::memcpy(arr.data(), buf_.data() + pos_, count);
                 pos_ += count;
@@ -222,6 +376,7 @@ public:
             case TagType::String: {
                 auto s = read_string();
                 if (!s) return s.error();
+                if (auto ac = account_alloc(s.value().size() + sizeof(std::string)); !ac) return ac.error();
                 return NbtTag(std::move(s.value()));
             }
             case TagType::List: {
@@ -270,6 +425,11 @@ public:
                     }
                     auto key = read_string();
                     if (!key) return key.error();
+                    if (chunk_geometry_only_ && depth == 0 && !is_chunk_geometry_key(key.value())) {
+                        auto sk = skip_payload(child_type, depth + 1);
+                        if (!sk) return sk.error();
+                        continue;
+                    }
                     auto val = read_payload(child_type, depth + 1);
                     if (!val) return val.error();
                     comp.set(std::move(key.value()), std::move(val.value()));
@@ -283,6 +443,7 @@ public:
                 if (len <= 0) return NbtTag(IntArray{});
                 const auto count = static_cast<std::size_t>(len);
                 if (count > remaining() / 4) return io::make_error("Truncated IntArray payload");
+                if (auto ac = account_alloc(count * 4); !ac) return ac.error();
                 IntArray arr(count);
                 for (std::size_t i = 0; i < count; ++i) {
                     auto v = read_be32();
@@ -298,6 +459,7 @@ public:
                 if (len <= 0) return NbtTag(LongArray{});
                 const auto count = static_cast<std::size_t>(len);
                 if (count > remaining() / 8) return io::make_error("Truncated LongArray payload");
+                if (auto ac = account_alloc(count * 8); !ac) return ac.error();
                 LongArray arr(count);
                 for (std::size_t i = 0; i < count; ++i) {
                     auto v = read_be64();
@@ -314,6 +476,12 @@ private:
     std::span<const std::uint8_t> buf_;
     std::size_t pos_ = 0;
     std::uint32_t max_depth_ = 512;
+    std::size_t max_total_tags_ = 2'000'000ULL;
+    std::size_t max_total_alloc_bytes_ = 128ULL * 1024ULL * 1024ULL;
+    std::size_t total_tags_ = 0;
+    std::size_t total_alloc_bytes_ = 0;
+    std::size_t skipped_nodes_ = 0;
+    bool chunk_geometry_only_ = false;
 };
 
 class Writer {
@@ -537,7 +705,7 @@ io::Result<NamedTag> parse_nbt_raw(std::span<const std::uint8_t> data, const Par
     if (data.empty()) {
         return io::make_error("Empty NBT buffer");
     }
-    Reader reader(data, options.max_depth);
+    Reader reader(data, options);
     auto root_type_raw = reader.read_u8();
     if (!root_type_raw) return root_type_raw.error();
 

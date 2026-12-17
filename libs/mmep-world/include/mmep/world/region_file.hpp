@@ -36,6 +36,15 @@ struct RegionChunkKey {
 
 [[nodiscard]] std::optional<RegionPos> parse_region_filename(const std::filesystem::path& path);
 
+struct RegionFileEntry {
+    RegionPos pos;
+    std::filesystem::path path;
+};
+
+// Lists valid r.X.Z.mca files in region_dir without opening them (O(N_regions) directory scan for 1:1 megaworlds).
+[[nodiscard]] std::vector<RegionFileEntry> list_region_files(
+    const std::filesystem::path& region_dir);
+
 [[nodiscard]] io::Result<std::vector<RegionChunkKey>> list_region_chunks(
     const std::filesystem::path& region_path);
 

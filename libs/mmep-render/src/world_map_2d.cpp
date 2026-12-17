@@ -31,6 +31,8 @@ enum class MapTintKind : std::uint8_t {
     Water,
     SpruceFixed,
     BirchFixed,
+    LilyPadFixed,
+    RedstoneFixed,
 };
 
 struct BlockVisualInfo {
@@ -74,21 +76,46 @@ assets::Direction rotate_dir(assets::Direction dir, int rot_x, int rot_y) noexce
 }
 
 MapTintKind classify_tint_kind(std::string_view block_id) noexcept {
+    if (block_id == "minecraft:redstone_wire") {
+        return MapTintKind::RedstoneFixed;
+    }
     if (block_id == "minecraft:spruce_leaves") {
         return MapTintKind::SpruceFixed;
     }
     if (block_id == "minecraft:birch_leaves") {
         return MapTintKind::BirchFixed;
     }
+    if (block_id == "minecraft:lily_pad") {
+        return MapTintKind::LilyPadFixed;
+    }
     if (block_id == "minecraft:water" || block_id == "minecraft:water_cauldron") {
         return MapTintKind::Water;
     }
-    if (block_id.find("leaves") != std::string_view::npos ||
-        block_id == "minecraft:vine" ||
-        block_id == "minecraft:lily_pad") {
+    if (block_id == "minecraft:oak_leaves" ||
+        block_id == "minecraft:jungle_leaves" ||
+        block_id == "minecraft:acacia_leaves" ||
+        block_id == "minecraft:dark_oak_leaves" ||
+        block_id == "minecraft:mangrove_leaves" ||
+        block_id == "minecraft:vine") {
         return MapTintKind::Foliage;
     }
-    return MapTintKind::Grass;
+    if (block_id == "minecraft:grass_block" ||
+        block_id == "minecraft:grass" ||
+        block_id == "minecraft:short_grass" ||
+        block_id == "minecraft:tall_grass" ||
+        block_id == "minecraft:fern" ||
+        block_id == "minecraft:large_fern" ||
+        block_id == "minecraft:sugar_cane" ||
+        block_id == "minecraft:bush") {
+        return MapTintKind::Grass;
+    }
+    if (block_id.starts_with("minecraft:")) {
+        return MapTintKind::None;
+    }
+    if (block_id.find("leaves") != std::string_view::npos || block_id.find("vine") != std::string_view::npos) {
+        return MapTintKind::Foliage;
+    }
+    return MapTintKind::None;
 }
 
 bool is_ignorable_air(const world::BlockState& st) noexcept {
@@ -281,6 +308,10 @@ public:
                 return mul_rgb(info.base_rgb, assets::RgbColor{97, 153, 97});
             case MapTintKind::BirchFixed:
                 return mul_rgb(info.base_rgb, assets::RgbColor{128, 167, 85});
+            case MapTintKind::LilyPadFixed:
+                return mul_rgb(info.base_rgb, assets::RgbColor{32, 128, 48});
+            case MapTintKind::RedstoneFixed:
+                return mul_rgb(info.base_rgb, assets::RgbColor{196, 20, 12});
         }
         return info.base_rgb;
     }
@@ -966,7 +997,9 @@ io::Result<Map2DImage> build_world_map_2d_from_regions(
                 const int lcz = world::chunk_local_in_region(task.cpos.z);
                 if (auto raw = world::read_region_chunk(region_paths[task.region_idx], task.rpos, lcx, lcz);
                     raw && raw.value().has_value()) {
-                    if (auto parsed = nbt::parse_nbt_raw(raw.value()->uncompressed_nbt)) {
+                    nbt::ParseOptions map_nbt_opts{};
+                    map_nbt_opts.chunk_geometry_only = true;
+                    if (auto parsed = nbt::parse_nbt_raw(raw.value()->uncompressed_nbt, map_nbt_opts)) {
                         if (auto decoded = world::decode_chunk_nbt(
                                 parsed.value(), local_blocks, local_biomes, raw.value()->compression_id)) {
                             const ChunkScanSummary s = canvas.scan_chunk(decoded.value(), lookup);

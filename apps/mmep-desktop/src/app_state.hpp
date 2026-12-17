@@ -31,6 +31,7 @@
 #include "mmep/world/clipboard.hpp"
 #include "mmep/world/coords.hpp"
 #include "mmep/world/edit_layers.hpp"
+#include "mmep/world/region_file.hpp"
 #include "mmep/world/world_metadata.hpp"
 #include "mmep/world/world_session.hpp"
 
@@ -343,6 +344,9 @@ struct WorldDocument {
     std::vector<mmep::world::DimensionInfo> dimensions;
     int selected_dimension_idx = 0;
     std::optional<mmep::world::BlockPos> world_spawn;
+    std::vector<mmep::world::RegionFileEntry> world_region_files;
+    std::set<mmep::world::RegionPos> indexed_regions;
+    bool world_is_partial_region_index = false;
     std::vector<mmep::world::ChunkPos> world_existing_chunks;
     std::int32_t world_bounds_min_y = -64;
     std::int32_t world_bounds_max_y = 319;
@@ -411,10 +415,12 @@ public:
     bool request_layout_reset = true;
     WorkspaceMode mode = WorkspaceMode::WorldAndMods;
 
-    // GPU-драйвер (SDL_GPU)
+    // GPU-драйвер (SDL_GPU) и синхронизация Swapchain (VSync)
     std::string active_gpu_driver = "unknown";
+    std::string active_present_mode_label = "VSync";
     GpuBackendPreference gpu_pref = GpuBackendPreference::Auto;
     bool gpu_restart_hint = false;
+    bool request_swapchain_sync = false;
 
     // Модальные окна, панели и лог-файл
     bool show_about_modal = false;
@@ -487,6 +493,9 @@ public:
     bool open_read_only = false;
     std::unique_ptr<mmep::world::WorldSession> session;
     std::optional<mmep::world::BlockPos> world_spawn;
+    std::vector<mmep::world::RegionFileEntry> world_region_files;
+    std::set<mmep::world::RegionPos> indexed_regions;
+    bool world_is_partial_region_index = false;
     std::vector<mmep::world::ChunkPos> world_existing_chunks;
     std::int32_t world_bounds_min_y = -64;
     std::int32_t world_bounds_max_y = 319;
@@ -520,6 +529,12 @@ public:
     bool viewport_dragging_rmb = false;
     bool viewport_dragging_mmb = false;
     bool viewport_brush_dragging = false;
+    // Бесконечное перемещение курсора (SDL Relative Mouse Mode) при вращении/панорамировании во всех режимах
+    bool relative_mouse_active = false;
+    float relative_mouse_anchor_x = 0.0f;
+    float relative_mouse_anchor_y = 0.0f;
+    double relative_mouse_dx = 0.0;
+    double relative_mouse_dy = 0.0;
     std::optional<mmep::world::BlockPos> last_brush_stamp_pos;
 
     // Загруженные границы 3D-сцены, спиральный стриминг и инкрементальные обновления чанков
@@ -697,7 +712,9 @@ public:
     void set_viewport_mode(ViewportMode new_mode) noexcept;
     void cycle_viewport_mode() noexcept;
     void focus_camera_on_selection();
+    void focus_camera_on_block(mmep::world::BlockPos target);
     void focus_map_2d_on_selection(float canvas_w = 800.0f, float canvas_h = 600.0f) noexcept;
+    void ensure_regions_indexed_around(mmep::world::ChunkPos center_chunk, int radius_regions = 8);
     void fit_map_2d_to_world(float canvas_w = 800.0f, float canvas_h = 600.0f) noexcept;
     void pick_eyedropper_at(mmep::world::BlockPos pos);
     void place_single_block_at(mmep::world::BlockPos pos);

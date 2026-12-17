@@ -146,11 +146,46 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    SDL_SetGPUSwapchainParameters(
-        gpu_device,
-        window,
-        SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
-        SDL_GPU_PRESENTMODE_VSYNC);
+    SDL_SetGPUAllowedFramesInFlight(gpu_device, 2);
+
+    auto apply_swapchain_present_mode = [&](int requested_mode, std::string& out_label) -> SDL_GPUPresentMode {
+        SDL_GPUPresentMode desired = SDL_GPU_PRESENTMODE_VSYNC;
+        if (requested_mode == 0) {
+            desired = SDL_GPU_PRESENTMODE_IMMEDIATE;
+        } else if (requested_mode == 2) {
+            desired = SDL_GPU_PRESENTMODE_MAILBOX;
+        }
+        SDL_GPUPresentMode effective = desired;
+        if (!SDL_WindowSupportsGPUPresentMode(gpu_device, window, effective)) {
+            if (effective == SDL_GPU_PRESENTMODE_MAILBOX &&
+                SDL_WindowSupportsGPUPresentMode(gpu_device, window, SDL_GPU_PRESENTMODE_VSYNC)) {
+                effective = SDL_GPU_PRESENTMODE_VSYNC;
+            } else if (effective == SDL_GPU_PRESENTMODE_IMMEDIATE &&
+                       SDL_WindowSupportsGPUPresentMode(gpu_device, window, SDL_GPU_PRESENTMODE_VSYNC)) {
+                effective = SDL_GPU_PRESENTMODE_VSYNC;
+            } else {
+                effective = SDL_GPU_PRESENTMODE_VSYNC;
+            }
+        }
+        const bool ok = SDL_SetGPUSwapchainParameters(
+            gpu_device,
+            window,
+            SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+            effective);
+        if (!ok) {
+            spdlog::warn("SDL_SetGPUSwapchainParameters failed: {}", SDL_GetError());
+        }
+        switch (effective) {
+            case SDL_GPU_PRESENTMODE_IMMEDIATE: out_label = "Без VSync (Immediate)"; break;
+            case SDL_GPU_PRESENTMODE_MAILBOX:   out_label = "Mailbox (без разрывов)"; break;
+            case SDL_GPU_PRESENTMODE_VSYNC:
+            default:                            out_label = "VSync / FIFO (без разрывов)"; break;
+        }
+        return effective;
+    };
+
+    std::string initial_present_label;
+    SDL_GPUPresentMode active_present_mode = apply_swapchain_present_mode(1, initial_present_label);
 
     const char* active_driver = SDL_GetGPUDeviceDriver(gpu_device);
     const auto& gpu_hw = mmep::desktop::query_gpu_hardware_info();
@@ -183,6 +218,9 @@ int main(int argc, char** argv) {
 
     mmep::desktop::AppState state;
     state.active_log_path = active_log_path;
+    active_present_mode = apply_swapchain_present_mode(state.settings.vsync_mode, state.active_present_mode_label);
+    state.request_swapchain_sync = false;
+    spdlog::info("Swapchain PresentMode: {}", state.active_present_mode_label);
     if (state.safe_rss_budget_bytes == 0) {
         state.safe_rss_budget_bytes = mmep::desktop::compute_safe_rss_budget_bytes();
     }
@@ -227,7 +265,7 @@ int main(int argc, char** argv) {
     gpu_init.ColorTargetFormat = SDL_GetGPUSwapchainTextureFormat(gpu_device, window);
     gpu_init.MSAASamples = SDL_GPU_SAMPLECOUNT_1;
     gpu_init.SwapchainComposition = SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
-    gpu_init.PresentMode = SDL_GPU_PRESENTMODE_VSYNC;
+    gpu_init.PresentMode = active_present_mode;
     ImGui_ImplSDLGPU3_Init(&gpu_init);
 
     bool running = true;
@@ -253,7 +291,19 @@ int main(int argc, char** argv) {
             state.map_2d_view.dragging_pan ||
             state.map_2d_view.dragging_select;
 
+        auto release_relative_mouse = [&]() {
+            if (state.relative_mouse_active) {
+                SDL_SetWindowRelativeMouseMode(window, false);
+                SDL_WarpMouseInWindow(window, state.relative_mouse_anchor_x, state.relative_mouse_anchor_y);
+                io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
+                state.relative_mouse_active = false;
+            }
+            state.relative_mouse_dx = 0.0;
+            state.relative_mouse_dy = 0.0;
+        };
+
         auto handle_close_event = [&]() {
+            release_relative_mouse();
             if (state.has_any_unsaved_docs() &&
                 !state.force_exit_confirmed &&
                 !state.hd_screenshot.exit_after_export) {
@@ -264,28 +314,54 @@ int main(int argc, char** argv) {
             }
         };
 
+        state.relative_mouse_dx = 0.0;
+        state.relative_mouse_dy = 0.0;
+        const std::uint64_t frame_start_ns = SDL_GetTicksNS();
+
+        auto dispatch_sdl_event = [&](const SDL_Event& ev) {
+            if (ev.type == SDL_EVENT_MOUSE_MOTION && state.relative_mouse_active) {
+                state.relative_mouse_dx += static_cast<double>(ev.motion.xrel);
+                state.relative_mouse_dy += static_cast<double>(ev.motion.yrel);
+                return;
+            }
+            ImGui_ImplSDL3_ProcessEvent(&ev);
+            if (ev.type == SDL_EVENT_QUIT ||
+                (ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                 ev.window.windowID == SDL_GetWindowID(window))) {
+                handle_close_event();
+            } else if (ev.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
+                       ev.type == SDL_EVENT_WINDOW_MINIMIZED) {
+                state.viewport_dragging_rmb = false;
+                state.viewport_dragging_mmb = false;
+                state.map_2d_view.dragging_pan = false;
+                release_relative_mouse();
+            } else if (ev.type == SDL_EVENT_WINDOW_RESIZED ||
+                       ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                       ev.type == SDL_EVENT_WINDOW_RESTORED) {
+                // Повторно подтверждаем режим VSync после пересоздания swapchain (защита от tearing на X11/NVIDIA)
+                state.request_swapchain_sync = true;
+            }
+        };
+
         if (!keep_awake) {
             if (SDL_WaitEventTimeout(&event, 100)) {
-                ImGui_ImplSDL3_ProcessEvent(&event);
-                if (event.type == SDL_EVENT_QUIT ||
-                    (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-                     event.window.windowID == SDL_GetWindowID(window))) {
-                    handle_close_event();
-                }
+                dispatch_sdl_event(event);
                 active_frames_remaining = std::max(active_frames_remaining, 4);
             }
         }
         while (SDL_PollEvent(&event)) {
-            ImGui_ImplSDL3_ProcessEvent(&event);
-            if (event.type == SDL_EVENT_QUIT ||
-                (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
-                 event.window.windowID == SDL_GetWindowID(window))) {
-                handle_close_event();
-            }
+            dispatch_sdl_event(event);
             active_frames_remaining = std::max(active_frames_remaining, 4);
         }
         if (!running) {
+            release_relative_mouse();
             break;
+        }
+
+        if (state.request_swapchain_sync) {
+            active_present_mode = apply_swapchain_present_mode(
+                state.settings.vsync_mode, state.active_present_mode_label);
+            state.request_swapchain_sync = false;
         }
 
         const std::uint64_t now_counter = SDL_GetPerformanceCounter();
@@ -526,6 +602,28 @@ int main(int argc, char** argv) {
             running = false;
         }
 
+        // Синхронизация бесконечного курсора (SDL Relative Mouse Mode) при вращении/перемещении камеры во всех режимах
+        const bool want_relative_mouse =
+            running &&
+            state.settings.infinite_mouse_drag &&
+            (state.viewport_dragging_rmb ||
+             state.viewport_dragging_mmb ||
+             state.map_2d_view.dragging_pan);
+        if (want_relative_mouse && !state.relative_mouse_active) {
+            float ax = 0.0f;
+            float ay = 0.0f;
+            SDL_GetMouseState(&ax, &ay);
+            state.relative_mouse_anchor_x = ax;
+            state.relative_mouse_anchor_y = ay;
+            if (SDL_SetWindowRelativeMouseMode(window, true)) {
+                SDL_GetRelativeMouseState(nullptr, nullptr);
+                io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+                state.relative_mouse_active = true;
+            }
+        } else if (!want_relative_mouse && state.relative_mouse_active) {
+            release_relative_mouse();
+        }
+
         if (state.camera_interaction_active ||
             voxel_renderer.target_width() != state.viewport_px_w ||
             voxel_renderer.target_height() != state.viewport_px_h) {
@@ -633,9 +731,24 @@ int main(int argc, char** argv) {
         }
         SDL_SubmitGPUCommandBuffer(cmd);
 
+        // Опциональный точный ограничитель FPS (если задан пользователем в Настройках)
+        if (state.settings.max_fps > 0 && !state.hd_screenshot.exit_after_export) {
+            const std::uint64_t target_ns =
+                1'000'000'000ULL / static_cast<std::uint64_t>(std::clamp(state.settings.max_fps, 15, 360));
+            const std::uint64_t elapsed_ns = SDL_GetTicksNS() - frame_start_ns;
+            if (elapsed_ns < target_ns) {
+                SDL_DelayPrecise(target_ns - elapsed_ns);
+            }
+        }
+
         if (active_frames_remaining > 0) {
             --active_frames_remaining;
         }
+    }
+
+    if (state.relative_mouse_active) {
+        SDL_SetWindowRelativeMouseMode(window, false);
+        state.relative_mouse_active = false;
     }
 
     state.flush_emergency_autosave_on_exit();
