@@ -403,6 +403,63 @@ void draw_map_2d_canvas(
         }
     }
 
+    // 2.55 Граница мира (World Border) на 2D-карте
+    if (view.show_world_border && state.world_border.size >= 1.0) {
+        const double wb_x0 = state.world_border.min_x();
+        const double wb_x1 = state.world_border.max_x();
+        const double wb_z0 = state.world_border.min_z();
+        const double wb_z1 = state.world_border.max_z();
+        if (wb_x1 >= vis_x0 && wb_x0 <= vis_x1 && wb_z1 >= vis_z0 && wb_z0 <= vis_z1) {
+            const float sx0 = static_cast<float>(std::clamp(
+                center_sx + (wb_x0 - view.center_x) * view.pixels_per_block,
+                static_cast<double>(canvas_pos.x) - 16.0,
+                static_cast<double>(canvas_end.x) + 16.0));
+            const float sx1 = static_cast<float>(std::clamp(
+                center_sx + (wb_x1 - view.center_x) * view.pixels_per_block,
+                static_cast<double>(canvas_pos.x) - 16.0,
+                static_cast<double>(canvas_end.x) + 16.0));
+            const float sy0 = static_cast<float>(std::clamp(
+                center_sy + (wb_z0 - view.center_z) * view.pixels_per_block,
+                static_cast<double>(canvas_pos.y) - 16.0,
+                static_cast<double>(canvas_end.y) + 16.0));
+            const float sy1 = static_cast<float>(std::clamp(
+                center_sy + (wb_z1 - view.center_z) * view.pixels_per_block,
+                static_cast<double>(canvas_pos.y) - 16.0,
+                static_cast<double>(canvas_end.y) + 16.0));
+            dl->AddRect(ImVec2(sx0, sy0), ImVec2(sx1, sy1), IM_COL32(54, 212, 240, 225), 0.0f, 0, 2.2f);
+        }
+    }
+
+    // 2.56 Маркеры игроков мира на 2D-карте (мини-головы + направление взгляда)
+    if (view.show_players && state.session != nullptr && !state.world_players.empty()) {
+        const std::string& active_dim = state.session->dimension().id;
+        constexpr double kPi = 3.14159265358979323846;
+        for (const auto& p : state.world_players) {
+            if (p.dimension != active_dim) {
+                continue;
+            }
+            if (p.x < vis_x0 - 64.0 || p.x > vis_x1 + 64.0 || p.z < vis_z0 - 64.0 || p.z > vis_z1 + 64.0) {
+                continue;
+            }
+            const ImVec2 pp = world_to_screen(p.x, p.z);
+            const ImU32 col_p = p.is_singleplayer ? IM_COL32(255, 212, 74, 255) : IM_COL32(86, 226, 255, 255);
+            // Стрелка направления взгляда MC yaw (0=+Z, 90=-X, 180=-Z, -90=+X)
+            const double yr = static_cast<double>(p.yaw_deg) * (kPi / 180.0);
+            const float lx = static_cast<float>(-std::sin(yr));
+            const float lz = static_cast<float>(std::cos(yr));
+            dl->AddLine(pp, ImVec2(pp.x + lx * 14.0f, pp.y + lz * 14.0f), IM_COL32(255, 118, 84, 235), 1.8f);
+            // Мини-голова 10x10
+            const ImVec2 h0(pp.x - 5.0f, pp.y - 5.0f);
+            const ImVec2 h1(pp.x + 5.0f, pp.y + 5.0f);
+            dl->AddRectFilled(h0, h1, IM_COL32(204, 158, 122, 255));
+            dl->AddRectFilled(h0, ImVec2(h1.x, h0.y + 3.0f), p.is_singleplayer ? IM_COL32(88, 56, 36, 255) : IM_COL32(52, 78, 112, 255));
+            dl->AddRect(h0, h1, col_p, 0.0f, 0, 1.5f);
+            if (view.pixels_per_block >= 0.2) {
+                dl->AddText(ImVec2(h1.x + 4.0f, pp.y - 7.0f), col_p, p.name.c_str());
+            }
+        }
+    }
+
     // 2.6 Рамка выделения области (min_x, min_z)..(max_x + 1, max_z + 1)
     {
         const auto [lo, hi] = state.normalized_selection();

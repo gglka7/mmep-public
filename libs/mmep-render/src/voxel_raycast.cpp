@@ -12,7 +12,9 @@ namespace mmep::render {
 namespace {
 
 bool is_pure_fluid_id(std::string_view id) noexcept {
-    return id == "minecraft:water" || id == "minecraft:lava";
+    return id == "minecraft:water" ||
+           id == "minecraft:lava" ||
+           id == "minecraft:bubble_column";
 }
 
 glm::ivec3 axis_entry_normal(int axis, const glm::dvec3& dir) noexcept {

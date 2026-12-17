@@ -52,11 +52,35 @@ struct RenderFrameParams {
     bool show_selection_handles = false;
     int highlighted_selection_face = -1; // 0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z
     bool show_cursor_box = true;
-    bool enable_fog = true;
+    bool enable_fog = false;
+    bool use_mipmaps = true;
     float fog_start = 280.0f;
     float fog_end = 1280.0f;
 
     GhostPreviewParams ghost_preview{};
+
+    // Оверлей границы мира (World Border) в 3D (отсекается вокруг камеры для точной double-precision отрисовки даже на ±30M)
+    struct WorldBorderOverlay {
+        bool show = false;
+        double center_x = 0.0;
+        double center_z = 0.0;
+        double size = world::kMinecraftWorldBorderDefaultSize;
+        double min_y = -64.0;
+        double max_y = 320.0;
+    };
+    WorldBorderOverlay world_border_overlay{};
+
+    // Маркеры игроков мира в 3D («летающие головы» + направление взгляда)
+    struct PlayerMarkerOverlay {
+        double x = 0.0;
+        double y = 64.0;
+        double z = 0.0;
+        float yaw_deg = 0.0f;   // Minecraft yaw (0=+Z South, 90=-X West, 180=-Z North, -90=+X East)
+        float pitch_deg = 0.0f;
+        bool is_singleplayer = false;
+    };
+    bool show_player_markers = true;
+    std::vector<PlayerMarkerOverlay> player_markers;
 
     std::array<float, 4> clear_color = {0.098f, 0.110f, 0.133f, 1.0f}; // Студийный графит
     std::array<float, 4> accent_color = {0.851f, 0.510f, 0.169f, 1.0f};
@@ -72,10 +96,12 @@ struct UploadedSceneStats {
     int atlas_height = 0;
     std::size_t texture_count = 0;
     std::size_t chunk_count = 0;
+    std::size_t lod_bucket_count = 0;
     std::size_t visible_chunks_last_frame = 0;
     std::size_t opaque_triangles = 0;
     std::size_t cutout_triangles = 0;
     std::size_t translucent_triangles = 0;
+    std::size_t lod_triangles = 0;
     std::size_t gpu_geometry_bytes = 0;
 };
 
@@ -118,6 +144,10 @@ public:
     // Выгружает указанные дальние чанки из VRAM (для удержания бюджета памяти).
     void remove_chunks(const std::vector<world::ChunkPos>& chunks_to_remove);
     [[nodiscard]] bool has_chunk(world::ChunkPos pos) const noexcept;
+    // Инкрементально обновляет супер-чанки дальнего LOD (4x4 чанков в одном draw call).
+    [[nodiscard]] io::Result<bool> update_lod_chunks(const std::vector<PackedChunkMesh>& updated_lod_chunks);
+    void remove_lod_chunks(const std::vector<world::ChunkPos>& lod_keys_to_remove);
+    void clear_lod_chunks();
     void clear_scene();
 
     // Загружает 2D-карту мира (RGBA8_UNORM) в отдельный GPU-слот для вывода в ImGui (NEAREST).
@@ -225,6 +255,7 @@ private:
     SDL_GPUGraphicsPipeline* pipeline_lines_xray_ = nullptr;
 
     SDL_GPUSampler* nearest_sampler_ = nullptr;
+    SDL_GPUSampler* mipmapped_sampler_ = nullptr;
 
     SDL_GPUTexture* color_target_ = nullptr;
     SDL_GPUTexture* depth_target_ = nullptr;
@@ -232,7 +263,9 @@ private:
     std::uint32_t target_h_ = 0;
 
     SDL_GPUTexture* atlas_texture_ = nullptr;
+    std::uint32_t atlas_mip_levels_ = 1;
     std::map<world::ChunkPos, ChunkGpuBuckets> chunk_buckets_;
+    std::map<world::ChunkPos, ChunkGpuBuckets> lod_super_buckets_;
     UploadedSceneStats scene_stats_{};
 
     SDL_GPUTexture* map_2d_texture_ = nullptr;

@@ -71,6 +71,31 @@ std::vector<std::uint8_t> make_solid_fallback_tile_16x16() {
     return pixels;
 }
 
+// Процедурная иконка барьера 16x16 (красный перечёркнутый круг с альфа-вырезом Cutout, как в Minecraft),
+// используется автоматически, если client.jar не подключён.
+std::vector<std::uint8_t> make_barrier_fallback_tile_16x16() {
+    std::vector<std::uint8_t> pixels(16ULL * 16ULL * 4ULL, 0);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const float dx = static_cast<float>(x) - 7.5f;
+            const float dy = static_cast<float>(y) - 7.5f;
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            const bool in_ring = (dist >= 4.7f && dist <= 7.1f);
+            const bool in_slash = (dist <= 6.2f && std::fabs(dx - dy) <= 1.55f);
+            if (!in_ring && !in_slash) {
+                continue;
+            }
+            const bool highlight = (dist >= 5.4f && dist <= 6.3f) || (in_slash && std::fabs(dx - dy) <= 0.75f);
+            const std::size_t idx = (static_cast<std::size_t>(y) * 16ULL + static_cast<std::size_t>(x)) * 4ULL;
+            pixels[idx + 0] = highlight ? 236 : 196;
+            pixels[idx + 1] = highlight ? 44 : 26;
+            pixels[idx + 2] = highlight ? 38 : 24;
+            pixels[idx + 3] = 255;
+        }
+    }
+    return pixels;
+}
+
 bool try_pack_shelves(
     const std::vector<TileSource>& sorted_tiles,
     int atlas_w,
@@ -161,6 +186,7 @@ io::Result<PackedTextureAtlas> build_texture_atlas_for_ids(
     const int safe_gutter = std::clamp(gutter_px, 0, 4);
     const std::vector<std::uint8_t> fallback_checker = make_fallback_checkerboard_16x16();
     const std::vector<std::uint8_t> solid_fallback = make_solid_fallback_tile_16x16();
+    const std::vector<std::uint8_t> barrier_fallback = make_barrier_fallback_tile_16x16();
     std::vector<std::shared_ptr<const assets::DecodedTexture>> loaded_refs;
     loaded_refs.reserve(texture_ids.size());
 
@@ -174,6 +200,10 @@ io::Result<PackedTextureAtlas> build_texture_atlas_for_ids(
         for (std::size_t i = 0; i < texture_ids.size(); ++i) {
             if (texture_ids[i] == "mmep:solid_fallback") {
                 tiles.push_back(TileSource{i, 16, 16, solid_fallback.data()});
+                continue;
+            }
+            if (texture_ids[i] == "mmep:barrier_fallback") {
+                tiles.push_back(TileSource{i, 16, 16, barrier_fallback.data()});
                 continue;
             }
             auto tex_res = textures.load_texture(texture_ids[i]);
@@ -507,7 +537,8 @@ DynamicTextureAtlas::DynamicTextureAtlas(int width, int height, int gutter_px)
       height_(std::clamp(height, 256, 8192)),
       gutter_px_(std::clamp(gutter_px, 0, 4)),
       fallback_checker_(make_fallback_checkerboard_16x16()),
-      solid_fallback_tile_(make_solid_fallback_tile_16x16()) {
+      solid_fallback_tile_(make_solid_fallback_tile_16x16()),
+      barrier_fallback_tile_(make_barrier_fallback_tile_16x16()) {
     reset();
 }
 
@@ -519,9 +550,10 @@ void DynamicTextureAtlas::reset() {
     dirty_y_max_ = 0;
     rgba_.assign(static_cast<std::size_t>(width_) * static_cast<std::size_t>(height_) * 4ULL, 0);
 
-    // Слот 0 — fallback checkerboard 16x16; слот 1 — чистый светлый воксельный тайл для режима без client.jar
+    // Слот 0 — fallback checkerboard 16x16; слот 1 — чистый светлый тайл; слот 2 — процедурный барьер
     fallback_uv_ = allocate_and_blit(16, 16, fallback_checker_.data());
     solid_fallback_uv_ = allocate_and_blit(16, 16, solid_fallback_tile_.data());
+    barrier_fallback_uv_ = allocate_and_blit(16, 16, barrier_fallback_tile_.data());
 }
 
 void DynamicTextureAtlas::mark_dirty_rows(int y0, int y1) noexcept {
@@ -543,14 +575,16 @@ AtlasUvRect DynamicTextureAtlas::allocate_and_blit(
     int tile_w,
     int tile_h,
     const std::uint8_t* tile_rgba) {
-    const int cell_w = tile_w + gutter_px_ * 2;
-    const int cell_h = tile_h + gutter_px_ * 2;
+    // Выравнивание ячеек по 8 px при gutter >= 4 гарантирует 0% просачивания между тайлами на 4 мип-уровнях (0..3)!
+    const int align_mask = (gutter_px_ >= 4) ? 7 : 0;
+    const int cell_w = (tile_w + gutter_px_ * 2 + align_mask) & ~align_mask;
+    const int cell_h = (tile_h + gutter_px_ * 2 + align_mask) & ~align_mask;
     if (cell_w > width_ || cell_h > height_) {
         return fallback_uv_;
     }
 
     Shelf* chosen = nullptr;
-    // Сначала ищем полку с точным совпадением высоты (максимальная плотность для 16x16 / 32x32)
+    // Сначала ищем полку с точным совпадением высоты (максимальная плотность для 16x16 / 32x32 / 64x64)
     for (auto& s : shelves_) {
         if (s.height == cell_h && s.cursor_x + cell_w <= width_) {
             chosen = &s;
@@ -583,7 +617,28 @@ AtlasUvRect DynamicTextureAtlas::allocate_and_blit(
         tile_w,
         tile_h,
     };
-    blit_tile_with_gutter(rgba_, width_, height_, src, dst, gutter_px_);
+    const int pad_x = std::max(gutter_px_, cell_w - tile_w - gutter_px_);
+    const int pad_y = std::max(gutter_px_, cell_h - tile_h - gutter_px_);
+    // Заливаем всю выровненную ячейку клемпом краёв тайла (чистый bleed-free мипмап)
+    auto sample_src = [&](int sx, int sy) -> const std::uint8_t* {
+        const int cx = std::clamp(sx, 0, src.width - 1);
+        const int cy = std::clamp(sy, 0, src.height - 1);
+        return src.rgba + (static_cast<std::size_t>(cy) * static_cast<std::size_t>(src.width) +
+                           static_cast<std::size_t>(cx)) * 4ULL;
+    };
+    for (int ly = -gutter_px_; ly < src.height + pad_y; ++ly) {
+        const int ay = dst.y + ly;
+        if (ay < 0 || ay >= height_) continue;
+        for (int lx = -gutter_px_; lx < src.width + pad_x; ++lx) {
+            const int ax = dst.x + lx;
+            if (ax < 0 || ax >= width_) continue;
+            const std::uint8_t* px = sample_src(lx, ly);
+            std::uint8_t* out = rgba_.data() +
+                                (static_cast<std::size_t>(ay) * static_cast<std::size_t>(width_) +
+                                 static_cast<std::size_t>(ax)) * 4ULL;
+            std::memcpy(out, px, 4);
+        }
+    }
     mark_dirty_rows(chosen->y, chosen->y + cell_h);
     chosen->cursor_x += cell_w;
 
@@ -607,6 +662,10 @@ AtlasUvRect DynamicTextureAtlas::ensure_texture(
     if (texture_id == "mmep:solid_fallback") {
         uv_by_id_.emplace(texture_id, solid_fallback_uv_);
         return solid_fallback_uv_;
+    }
+    if (texture_id == "mmep:barrier_fallback") {
+        uv_by_id_.emplace(texture_id, barrier_fallback_uv_);
+        return barrier_fallback_uv_;
     }
 
     AtlasUvRect rect = fallback_uv_;
@@ -654,10 +713,74 @@ DynamicTextureAtlas::DirtyRows DynamicTextureAtlas::take_dirty_rows() noexcept {
     if (dirty_y_max_ <= dirty_y_min_) {
         return DirtyRows{0, 0};
     }
-    DirtyRows res{dirty_y_min_, dirty_y_max_ - dirty_y_min_};
+    // Выравниваем грязную полосу по 8 строкам для корректного инкрементального обновления мипов 0..3
+    const int aligned_y0 = dirty_y_min_ & ~7;
+    const int aligned_y1 = std::min(height_, (dirty_y_max_ + 7) & ~7);
+    DirtyRows res{aligned_y0, std::max(0, aligned_y1 - aligned_y0)};
     dirty_y_min_ = height_;
     dirty_y_max_ = 0;
     return res;
+}
+
+std::vector<std::uint8_t> downsample_atlas_mip_rgba(
+    const std::uint8_t* src_rgba,
+    int src_w,
+    int src_h) {
+    const int dst_w = std::max(1, src_w / 2);
+    const int dst_h = std::max(1, src_h / 2);
+    std::vector<std::uint8_t> dst(
+        static_cast<std::size_t>(dst_w) * static_cast<std::size_t>(dst_h) * 4ULL, 0);
+    if (src_rgba == nullptr || src_w <= 0 || src_h <= 0) {
+        return dst;
+    }
+
+    for (int y = 0; y < dst_h; ++y) {
+        const int sy0 = std::min(src_h - 1, y * 2);
+        const int sy1 = std::min(src_h - 1, sy0 + 1);
+        for (int x = 0; x < dst_w; ++x) {
+            const int sx0 = std::min(src_w - 1, x * 2);
+            const int sx1 = std::min(src_w - 1, sx0 + 1);
+
+            const std::uint8_t* p[4] = {
+                src_rgba + (static_cast<std::size_t>(sy0) * static_cast<std::size_t>(src_w) + static_cast<std::size_t>(sx0)) * 4ULL,
+                src_rgba + (static_cast<std::size_t>(sy0) * static_cast<std::size_t>(src_w) + static_cast<std::size_t>(sx1)) * 4ULL,
+                src_rgba + (static_cast<std::size_t>(sy1) * static_cast<std::size_t>(src_w) + static_cast<std::size_t>(sx0)) * 4ULL,
+                src_rgba + (static_cast<std::size_t>(sy1) * static_cast<std::size_t>(src_w) + static_cast<std::size_t>(sx1)) * 4ULL,
+            };
+
+            std::uint32_t sum_a = 0;
+            std::uint32_t w_sum = 0;
+            std::uint32_t sum_r = 0;
+            std::uint32_t sum_g = 0;
+            std::uint32_t sum_b = 0;
+            for (const auto* px : p) {
+                const std::uint32_t a = px[3];
+                sum_a += a;
+                if (a > 0) {
+                    sum_r += static_cast<std::uint32_t>(px[0]) * a;
+                    sum_g += static_cast<std::uint32_t>(px[1]) * a;
+                    sum_b += static_cast<std::uint32_t>(px[2]) * a;
+                    w_sum += a;
+                }
+            }
+
+            std::uint8_t* out = dst.data() +
+                (static_cast<std::size_t>(y) * static_cast<std::size_t>(dst_w) + static_cast<std::size_t>(x)) * 4ULL;
+            if (w_sum > 0) {
+                out[0] = static_cast<std::uint8_t>((sum_r + w_sum / 2U) / w_sum);
+                out[1] = static_cast<std::uint8_t>((sum_g + w_sum / 2U) / w_sum);
+                out[2] = static_cast<std::uint8_t>((sum_b + w_sum / 2U) / w_sum);
+                // Лёгкое сохранение альфа-покрытия для листвы/растений Cutout на дальних мипах
+                const std::uint32_t avg_a = (sum_a + 2U) / 4U;
+                out[3] = (avg_a > 0 && avg_a < 255)
+                    ? static_cast<std::uint8_t>(std::min<std::uint32_t>(255U, (avg_a * 290U) / 256U))
+                    : static_cast<std::uint8_t>(avg_a);
+            } else {
+                out[0] = out[1] = out[2] = out[3] = 0;
+            }
+        }
+    }
+    return dst;
 }
 
 } // namespace mmep::render

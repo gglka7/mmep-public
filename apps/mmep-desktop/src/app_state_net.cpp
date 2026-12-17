@@ -381,6 +381,34 @@ std::filesystem::path AppState::mojang_data_dir() const {
     return std::filesystem::temp_directory_path() / "mmep-mc-data";
 }
 
+std::filesystem::path AppState::bench_worlds_dir() const {
+    if (const std::string custom = get_env_str("MMEP_DATA_DIR"); !custom.empty()) {
+        return mmep::io::path_from_utf8(custom) / "bench-worlds";
+    }
+#ifdef _WIN32
+    if (const std::string local_app = get_env_str("LOCALAPPDATA"); !local_app.empty()) {
+        return mmep::io::path_from_utf8(local_app) / "mmep" / "bench-worlds";
+    }
+#else
+    if (const std::string xdg = get_env_str("XDG_DATA_HOME"); !xdg.empty()) {
+        return mmep::io::path_from_utf8(xdg) / "mmep" / "bench-worlds";
+    }
+    if (const std::string home = get_env_str("HOME"); !home.empty()) {
+        return mmep::io::path_from_utf8(home) / ".local" / "share" / "mmep" / "bench-worlds";
+    }
+#endif
+    return std::filesystem::temp_directory_path() / "mmep-bench-worlds";
+}
+
+void AppState::open_mojang_downloader() {
+    mods_manager_tab = 3;
+    show_mods_manager_modal = true;
+    if (mojang.all_versions.empty() && !is_mojang_job_running()) {
+        mojang.auto_fetch_attempted = true;
+        start_mojang_fetch_manifest();
+    }
+}
+
 void AppState::start_mojang_fetch_manifest() {
     join_mojang_worker_if_needed();
     if (is_mojang_job_running()) {

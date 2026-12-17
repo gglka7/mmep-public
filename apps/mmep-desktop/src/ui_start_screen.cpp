@@ -7,11 +7,14 @@
 #include "ui_panels.hpp"
 
 #include "mmep/io/path_utf8.hpp"
+#include "mmep/world/world_generator.hpp"
 
+#include <SDL3/SDL.h>
 #include <imgui.h>
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -93,11 +96,23 @@ void draw_start_home_workspace(
                     state.show_mods_manager_modal = true;
                 }
                 ImGui::SameLine(0.0f, 6.0f);
-                if (draw_icon_button(UiIcon::JavaJar, "client.jar...", colors, false, ImVec2(132.0f, 32.0f))) {
+                if (draw_icon_button(UiIcon::JavaJar, "client.jar...", colors, false, ImVec2(124.0f, 32.0f))) {
                     open_native_dialog(window, state, DialogAction::SelectVanillaJar);
                 }
                 ImGui::SameLine(0.0f, 6.0f);
-                if (draw_icon_button(UiIcon::SettingsGear, "Настройки", colors, false, ImVec2(124.0f, 32.0f))) {
+                if (draw_icon_button(
+                        UiIcon::DownloadCloud,
+                        "Скачать client.jar",
+                        colors,
+                        !state.has_vanilla_client_loaded(),
+                        ImVec2(168.0f, 32.0f))) {
+                    state.open_mojang_downloader();
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Загрузить официальный client.jar напрямую с серверов Mojang (1.18–26.4+, SHA-1)");
+                }
+                ImGui::SameLine(0.0f, 6.0f);
+                if (draw_icon_button(UiIcon::SettingsGear, "Настройки", colors, false, ImVec2(118.0f, 32.0f))) {
                     state.show_preferences_modal = true;
                 }
 
@@ -142,12 +157,8 @@ void draw_start_home_workspace(
                         open_native_dialog(window, state, DialogAction::SelectVanillaJar);
                     }
                     ImGui::SameLine();
-                    if (draw_icon_small_button(UiIcon::DownloadCloud, "Скачать с Mojang...", colors)) {
-                        state.mods_manager_tab = 3;
-                        state.show_mods_manager_modal = true;
-                        if (state.mojang.all_versions.empty() && !state.is_mojang_job_running()) {
-                            state.start_mojang_fetch_manifest();
-                        }
+                    if (draw_icon_small_button(UiIcon::DownloadCloud, "Скачать с Mojang...", colors, true)) {
+                        state.open_mojang_downloader();
                     }
                 }
                 ImGui::EndChild();
@@ -377,6 +388,14 @@ void draw_start_home_workspace(
                     state.mods_manager_tab = 0;
                     state.show_mods_manager_modal = true;
                 }
+                if (draw_icon_button(
+                        UiIcon::DownloadCloud,
+                        "Скачать client.jar (Mojang)...",
+                        colors,
+                        !state.has_vanilla_client_loaded(),
+                        ImVec2(-1.0f, 26.0f))) {
+                    state.open_mojang_downloader();
+                }
                 if (draw_icon_button(UiIcon::Folder, "Добавить папку модов...", colors, false, ImVec2(-1.0f, 26.0f))) {
                     open_native_dialog(window, state, DialogAction::AddModsFolder);
                 }
@@ -386,6 +405,51 @@ void draw_start_home_workspace(
                 }
                 if (draw_icon_button(UiIcon::InstanceBox, "Установить модпак (.mrpack)...", colors, false, ImVec2(-1.0f, 26.0f))) {
                     open_native_dialog(window, state, DialogAction::ImportMrpackFile);
+                }
+
+                ImGui::Spacing();
+                ImGui::SeparatorText("Тестовые и бенчмарк-миры");
+                static bool s_force_regen_bench = false;
+                const auto& bench_presets = mmep::world::bench_world_presets();
+                const std::filesystem::path bench_root = state.bench_worlds_dir();
+                const float col_w = std::max(100.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f);
+                std::error_code bec;
+                for (std::size_t bi = 0; bi < bench_presets.size(); ++bi) {
+                    const auto& p = bench_presets[bi];
+                    if ((bi % 2) == 1) {
+                        ImGui::SameLine(0.0f, 6.0f);
+                    }
+                    const std::filesystem::path pdir = bench_root / mmep::io::path_from_utf8(p.folder_name);
+                    const bool exists = std::filesystem::is_regular_file(pdir / "level.dat", bec) && !bec;
+                    std::string btn_lbl = std::string(p.display_name) + "##BenchPreset_" + std::string(p.id);
+                    if (draw_icon_button(
+                            exists ? UiIcon::World : UiIcon::Plus,
+                            btn_lbl.c_str(),
+                            colors,
+                            false,
+                            ImVec2((bi % 2) == 0 ? col_w : -1.0f, 25.0f),
+                            exists ? ImGui::ColorConvertFloat4ToU32(colors.status_ok) : 0U)) {
+                        state.generate_and_open_bench_world(p.id, s_force_regen_bench);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip(
+                            "%.*s\n%s\nПапка: %s",
+                            static_cast<int>(p.description.size()),
+                            p.description.data(),
+                            exists ? "Уже создан (нажмите, чтобы открыть)" : "Будет создан и открыт автоматически",
+                            mmep::io::path_to_utf8(pdir).c_str());
+                    }
+                }
+                ImGui::Checkbox("Пересоздать заново##BenchForceRegen", &s_force_regen_bench);
+                ImGui::SameLine();
+                if (draw_icon_small_button(UiIcon::Folder, "Папка##OpenBenchDir", colors)) {
+                    std::filesystem::create_directories(bench_root, bec);
+                    const std::string url = "file://" + mmep::io::path_to_utf8(bench_root);
+                    if (!SDL_OpenURL(url.c_str())) {
+                        state.log_status(
+                            StatusSeverity::Info,
+                            "Папка тестовых миров: " + mmep::io::path_to_utf8(bench_root));
+                    }
                 }
 
                 ImGui::Spacing();

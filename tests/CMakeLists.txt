@@ -20,6 +20,7 @@ add_executable(mmep-tests
     test_export.cpp
     test_net.cpp
     test_render_math.cpp
+    test_step_r_features.cpp
 )
 
 target_include_directories(mmep-tests
