@@ -8,6 +8,7 @@ add_library(mmep-assets STATIC
     src/instance_scanner.cpp
     src/obj_loader.cpp
     src/block_model.cpp
+    src/block_visuals.cpp
     src/texture_registry.cpp
     src/biome_colors.cpp
 )
