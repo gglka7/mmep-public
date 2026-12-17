@@ -755,6 +755,10 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
         {"Sponge Schematic (.schem)", "schem"},
         {"Все файлы", "*"},
     };
+    static const SDL_DialogFileFilter kStructureImportFilters[] = {
+        {"Схематики и структуры (.schem, .litematic, .nbt)", "schem;litematic;nbt"},
+        {"Все файлы", "*"},
+    };
     static const SDL_DialogFileFilter kPngFilters[] = {
         {"PNG Image (HD Render)", "png"},
     };
@@ -823,7 +827,7 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
             break;
 
         case DialogAction::ImportSchemFile:
-            SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kSchemFilters, 2, nullptr, false);
+            SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kStructureImportFilters, 2, nullptr, false);
             break;
 
         case DialogAction::None:
@@ -994,7 +998,7 @@ bool draw_desktop_ui(
                                 !non_stream_busy && !state.is_modrinth_job_running())) {
                 open_native_dialog(window, state, DialogAction::ImportMrpackFile);
             }
-            if (ImGui::MenuItem("Импортировать схематику (.schem)...", nullptr, false, !non_stream_busy)) {
+            if (ImGui::MenuItem("Импортировать структуру (.schem/.litematic/.nbt)...", nullptr, false, !non_stream_busy)) {
                 open_native_dialog(window, state, DialogAction::ImportSchemFile);
             }
             ImGui::Separator();
@@ -1043,7 +1047,7 @@ bool draw_desktop_ui(
             if (ImGui::MenuItem("Повернуть штамп +90°", "R", false, has_clip)) {
                 state.rotate_clipboard_90(+1);
             }
-            if (ImGui::MenuItem("Импортировать схематику (.schem)...", nullptr, false, !non_stream_busy)) {
+            if (ImGui::MenuItem("Импортировать структуру (.schem/.litematic/.nbt)...", nullptr, false, !non_stream_busy)) {
                 open_native_dialog(window, state, DialogAction::ImportSchemFile);
             }
             ImGui::Separator();

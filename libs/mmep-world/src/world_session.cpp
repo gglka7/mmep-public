@@ -186,13 +186,17 @@ io::Result<std::unique_ptr<WorldSession>> WorldSession::open(
         session->session_lock_ = std::move(lock.value());
     }
 
-    // Read optional world-level DataVersion from level.dat
+    // Read optional world-level DataVersion (or pre-1.9 Anvil 'version' == 19133) from level.dat
+    bool detected_pre_118_anvil = false;
     const auto level_dat = world_dir / "level.dat";
     if (std::filesystem::is_regular_file(level_dat, ec) && !ec) {
         if (auto nbt = nbt::read_nbt_file(level_dat)) {
             if (const auto* root = nbt.value().tag.as_compound()) {
                 if (const auto* data = root->get_compound("Data")) {
                     session->world_data_version_ = data->get_int("DataVersion").value_or(0);
+                    if (session->world_data_version_ == 0 && data->get_int("version").value_or(0) == 19133) {
+                        detected_pre_118_anvil = true;
+                    }
                 }
             }
         }
@@ -203,7 +207,8 @@ io::Result<std::unique_ptr<WorldSession>> WorldSession::open(
         session->dimension_.id == "minecraft:the_end") {
         session->min_valid_y_ = 0;
         session->max_valid_y_ = 255;
-    } else if (session->world_data_version_ > 0 && session->world_data_version_ < 2860) {
+    } else if (detected_pre_118_anvil ||
+               (session->world_data_version_ > 0 && session->world_data_version_ < 2860)) {
         session->min_valid_y_ = 0;
         session->max_valid_y_ = 255;
     } else {

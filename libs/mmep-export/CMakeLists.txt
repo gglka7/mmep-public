@@ -9,6 +9,7 @@ add_library(mmep-export STATIC
     src/glb_exporter.cpp
     src/schem_exporter.cpp
     src/schem_importer.cpp
+    src/structure_importer.cpp
 )
 add_library(mmep::export ALIAS mmep-export)
 

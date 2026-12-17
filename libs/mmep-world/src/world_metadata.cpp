@@ -39,7 +39,14 @@ std::string data_version_to_mc_label(std::int32_t dv) {
     if (dv >= 2860) return "1.18 – 1.18.1";
     if (dv >= 2724) return "1.17.x";
     if (dv >= 2566) return "1.16.x";
-    return "Legacy (< 1.16)";
+    if (dv >= 2225) return "1.15.x";
+    if (dv >= 1952) return "1.14.x";
+    if (dv >= 1519) return "1.13.x";
+    if (dv >= 1139) return "1.12.x";
+    if (dv >= 819)  return "1.11.x";
+    if (dv >= 510)  return "1.10.x";
+    if (dv >= 169)  return "1.9.x";
+    return "1.2 – 1.8.9 (Anvil)";
 }
 
 WorldSummary inspect_world_summary(
@@ -99,6 +106,9 @@ WorldSummary inspect_world_summary(
             if (const auto* root = parsed.value().tag.as_compound()) {
                 if (const auto* data = root->get_compound("Data")) {
                     s.data_version = data->get_int("DataVersion").value_or(0);
+                    if (s.data_version == 0 && data->get_int("version").value_or(0) == 19133) {
+                        s.mc_version_label = "1.2 – 1.8.9 (Anvil)";
+                    }
                     if (const auto* lv = data->get_string("LevelName")) {
                         s.level_name = *lv;
                     }

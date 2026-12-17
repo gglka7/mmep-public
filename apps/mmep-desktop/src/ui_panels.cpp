@@ -220,11 +220,11 @@ void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColor
         ImGui::TableSetColumnIndex(1);
         const bool non_stream_busy_btn = busy && !state.is_streaming_3d_running();
         ImGui::BeginDisabled(non_stream_busy_btn);
-        if (draw_icon_button(UiIcon::Folder, "Импорт .schem", colors, false, ImVec2(-1.0f, 0.0f))) {
+        if (draw_icon_button(UiIcon::Folder, "Импорт структ.", colors, false, ImVec2(-1.0f, 0.0f))) {
             open_native_dialog(window, state, DialogAction::ImportSchemFile);
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Загрузить Sponge Schematic (.schem v1/v2/v3) в штамп вставки");
+            ImGui::SetTooltip("Загрузить Sponge (.schem), Litematica (.litematic) или Structure (.nbt) в штамп");
         }
         ImGui::EndDisabled();
         ImGui::EndTable();
@@ -249,7 +249,7 @@ void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColor
         (state.editor_tool == EditorTool::PasteStamp || state.clipboard.has_value());
     if (show_clipboard_panel) {
         ImGui::Spacing();
-        ImGui::SeparatorText("Буфер обмена и Штамп (.schem)");
+        ImGui::SeparatorText("Буфер обмена и Штамп (.schem / .litematic / .nbt)");
 
         const bool non_stream_busy_cb = busy && !state.is_streaming_3d_running();
         const bool has_w = (state.session != nullptr && !non_stream_busy_cb);
@@ -268,8 +268,11 @@ void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColor
         ImGui::EndDisabled();
         ImGui::SameLine(0.0f, 4.0f);
         ImGui::BeginDisabled(non_stream_busy_cb);
-        if (draw_icon_small_button(UiIcon::Folder, ".schem...", colors)) {
+        if (draw_icon_small_button(UiIcon::Folder, "Файл...", colors)) {
             open_native_dialog(window, state, DialogAction::ImportSchemFile);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Загрузить .schem, .litematic или .nbt структуру");
         }
         ImGui::EndDisabled();
 

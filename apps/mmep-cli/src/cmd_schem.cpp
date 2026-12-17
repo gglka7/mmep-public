@@ -2,7 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_schem.hpp"
-#include "mmep/export/schem_importer.hpp"
+#include "mmep/export/structure_importer.hpp"
 #include "mmep/world/clipboard.hpp"
 #include "mmep/world/world_session.hpp"
 
@@ -27,12 +27,12 @@ bool parse_int(std::string_view sv, int& out) noexcept {
 
 int cmd_schem_info(int argc, char** argv) {
     if (argc < 3) {
-        spdlog::error("Usage: mmep-cli schem-info <file.schem>");
+        spdlog::error("Usage: mmep-cli schem-info <file.schem|litematic|nbt>");
         return 1;
     }
 
     const std::filesystem::path schem_path = argv[2];
-    auto imp = mmep::exporter::import_schem_file(schem_path);
+    auto imp = mmep::exporter::import_any_structure_file(schem_path);
     if (!imp) {
         spdlog::error("schem-info failed: {}", imp.error().message);
         return 1;
@@ -41,9 +41,11 @@ int cmd_schem_info(int argc, char** argv) {
     const auto& clip = imp.value().clipboard;
     nlohmann::json out = {
         {"file", schem_path.filename().string()},
+        {"format", mmep::exporter::structure_format_name(imp.value().format)},
+        {"format_version", imp.value().format_version},
+        {"regions", imp.value().region_count},
         {"name", clip.name},
         {"author", imp.value().author},
-        {"schem_version", imp.value().schem_version},
         {"DataVersion", clip.data_version},
         {"width", clip.width},
         {"height", clip.height},
@@ -123,9 +125,9 @@ int cmd_paste_schem(int argc, char** argv) {
         return 1;
     }
 
-    auto imp = mmep::exporter::import_schem_file(schem_path);
+    auto imp = mmep::exporter::import_any_structure_file(schem_path);
     if (!imp) {
-        spdlog::error("Failed loading schematic: {}", imp.error().message);
+        spdlog::error("Failed loading structure/schematic: {}", imp.error().message);
         return 1;
     }
 
