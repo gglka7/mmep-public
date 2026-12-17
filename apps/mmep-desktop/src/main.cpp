@@ -104,6 +104,10 @@ LaunchOptions parse_launch_options(int argc, char** argv) {
 int main(int argc, char** argv) {
     const LaunchOptions launch = parse_launch_options(argc, argv);
 
+    // КРИТИЧНО для Linux X11 (KDE Plasma / KWin + NVIDIA): не отключаем композитор рабочего стола
+    // (SDL3 по умолчанию ставит _NET_WM_BYPASS_COMPOSITOR=1, что вызывает полосу сдвига / screen tearing даже при VSync/FIFO!).
+    SDL_SetHint(SDL_HINT_VIDEO_X11_NET_WM_BYPASS_COMPOSITOR, "0");
+
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         spdlog::error("SDL_Init failed: {}", SDL_GetError());
         return 1;
@@ -146,9 +150,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    SDL_SetGPUAllowedFramesInFlight(gpu_device, 2);
-
-    auto apply_swapchain_present_mode = [&](int requested_mode, std::string& out_label) -> SDL_GPUPresentMode {
+    auto apply_swapchain_present_mode = [&](int requested_mode, std::string& out_label, bool wait_idle = false) -> SDL_GPUPresentMode {
         SDL_GPUPresentMode desired = SDL_GPU_PRESENTMODE_VSYNC;
         if (requested_mode == 0) {
             desired = SDL_GPU_PRESENTMODE_IMMEDIATE;
@@ -167,6 +169,11 @@ int main(int argc, char** argv) {
                 effective = SDL_GPU_PRESENTMODE_VSYNC;
             }
         }
+        if (wait_idle) {
+            SDL_WaitForGPUIdle(gpu_device);
+        }
+        // Строгий 1 кадр в очереди для VSync/FIFO исключает рассинхронизацию present-очереди и микро-сдвиги на X11/NVIDIA
+        SDL_SetGPUAllowedFramesInFlight(gpu_device, (effective == SDL_GPU_PRESENTMODE_VSYNC) ? 1 : 2);
         const bool ok = SDL_SetGPUSwapchainParameters(
             gpu_device,
             window,
@@ -179,24 +186,35 @@ int main(int argc, char** argv) {
             case SDL_GPU_PRESENTMODE_IMMEDIATE: out_label = "Без VSync (Immediate)"; break;
             case SDL_GPU_PRESENTMODE_MAILBOX:   out_label = "Mailbox (без разрывов)"; break;
             case SDL_GPU_PRESENTMODE_VSYNC:
-            default:                            out_label = "VSync / FIFO (без разрывов)"; break;
+            default:                            out_label = "VSync / FIFO (1 кадр, без разрывов)"; break;
         }
         return effective;
     };
 
     std::string initial_present_label;
-    SDL_GPUPresentMode active_present_mode = apply_swapchain_present_mode(1, initial_present_label);
+    SDL_GPUPresentMode active_present_mode = apply_swapchain_present_mode(1, initial_present_label, false);
 
     const char* active_driver = SDL_GetGPUDeviceDriver(gpu_device);
+    const char* video_driver = SDL_GetCurrentVideoDriver();
+    float refresh_hz = 0.0f;
+    if (const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)); dm != nullptr) {
+        refresh_hz = dm->refresh_rate;
+    }
     const auto& gpu_hw = mmep::desktop::query_gpu_hardware_info();
     if (gpu_hw.detected) {
         spdlog::info(
-            "SDL_GPU initialized using backend: {} | GPU: {} ({} MiB VRAM)",
+            "SDL_GPU initialized using backend: {} (video: {}, {:.1f} Hz) | GPU: {} ({} MiB VRAM)",
             active_driver ? active_driver : "unknown",
+            video_driver ? video_driver : "unknown",
+            refresh_hz,
             gpu_hw.device_name,
             gpu_hw.dedicated_vram_bytes / (1024ULL * 1024ULL));
     } else {
-        spdlog::info("SDL_GPU initialized using backend: {}", active_driver ? active_driver : "unknown");
+        spdlog::info(
+            "SDL_GPU initialized using backend: {} (video: {}, {:.1f} Hz)",
+            active_driver ? active_driver : "unknown",
+            video_driver ? video_driver : "unknown",
+            refresh_hz);
     }
 
     mmep::render::VoxelRenderer voxel_renderer;
@@ -360,7 +378,7 @@ int main(int argc, char** argv) {
 
         if (state.request_swapchain_sync) {
             active_present_mode = apply_swapchain_present_mode(
-                state.settings.vsync_mode, state.active_present_mode_label);
+                state.settings.vsync_mode, state.active_present_mode_label, true);
             state.request_swapchain_sync = false;
         }
 
@@ -414,6 +432,9 @@ int main(int argc, char** argv) {
             if (!batch.evict_chunks.empty()) {
                 voxel_renderer.remove_chunks(batch.evict_chunks);
             }
+            if (!batch.evict_lod_chunks.empty()) {
+                voxel_renderer.remove_lod_chunks(batch.evict_lod_chunks);
+            }
             if (!batch.reset_scene && batch.dirty_y_height > 0 && !batch.atlas_rgba_slice.empty()) {
                 auto patch_res = voxel_renderer.update_atlas_rows(
                     batch.dirty_y_start,
@@ -432,6 +453,14 @@ int main(int argc, char** argv) {
                     state.log_status(
                         mmep::desktop::StatusSeverity::Error,
                         "Ошибка загрузки чанков на GPU: " + up_res.error().message);
+                }
+            }
+            if (!batch.lod_chunks.empty()) {
+                auto lod_res = voxel_renderer.update_lod_chunks(batch.lod_chunks);
+                if (!lod_res) {
+                    state.log_status(
+                        mmep::desktop::StatusSeverity::Error,
+                        "Ошибка загрузки LOD супер-чанков на GPU: " + lod_res.error().message);
                 }
             }
             state.apply_stream_batch_metadata(batch);
@@ -527,6 +556,7 @@ int main(int argc, char** argv) {
             shot_params.enable_fog =
                 (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::CurrentView) &&
                 state.viewport_enable_fog;
+            shot_params.use_mipmaps = state.settings.use_atlas_mipmaps;
             shot_params.clear_color = state.hd_screenshot.transparent_bg
                 ? std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}
                 : std::array<float, 4>{
@@ -686,10 +716,30 @@ int main(int argc, char** argv) {
                         : state.hovered_selection_face;
                 frame_params.show_cursor_box = state.viewport_show_cursor_box;
                 const float view_blocks = static_cast<float>(std::max(16, state.stream_radius_chunks * 16));
-                frame_params.fog_start = std::max(280.0f, view_blocks * 0.90f);
-                frame_params.fog_end = std::max(1280.0f, view_blocks * 2.60f);
+                const float alt_bonus = std::max(0.0f, static_cast<float>(viewport_cam.position().y) - 100.0f) * 1.8f;
+                frame_params.fog_start = std::max(320.0f, view_blocks * 1.15f) + alt_bonus;
+                frame_params.fog_end = std::max(1440.0f, view_blocks * 3.00f) + alt_bonus * 2.2f;
                 frame_params.enable_fog = state.viewport_enable_fog;
+                frame_params.use_mipmaps = state.settings.use_atlas_mipmaps;
                 frame_params.ghost_preview = state.ghost_preview;
+                frame_params.world_border_overlay.show = state.show_world_border_overlay;
+                frame_params.world_border_overlay.center_x = state.world_border.center_x;
+                frame_params.world_border_overlay.center_z = state.world_border.center_z;
+                frame_params.world_border_overlay.size = state.world_border.size;
+                frame_params.world_border_overlay.min_y = static_cast<double>(state.world_bounds_min_y);
+                frame_params.world_border_overlay.max_y = static_cast<double>(state.world_bounds_max_y);
+                frame_params.show_player_markers = state.show_world_players;
+                if (state.show_world_players && state.session != nullptr && !state.world_players.empty()) {
+                    const std::string& active_dim = state.session->dimension().id;
+                    frame_params.player_markers.reserve(state.world_players.size());
+                    for (const auto& p : state.world_players) {
+                        if (p.dimension == active_dim) {
+                            frame_params.player_markers.push_back(
+                                mmep::render::RenderFrameParams::PlayerMarkerOverlay{
+                                    p.x, p.y, p.z, p.yaw_deg, p.pitch_deg, p.is_singleplayer});
+                        }
+                    }
+                }
                 frame_params.clear_color = {
                     ui_colors.bg_canvas.x,
                     ui_colors.bg_canvas.y,

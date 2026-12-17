@@ -12,6 +12,7 @@ add_library(mmep-world STATIC
     src/edit_layers.cpp
     src/region_file.cpp
     src/session_lock.cpp
+    src/world_generator.cpp
     src/world_metadata.cpp
     src/world_session.cpp
 )

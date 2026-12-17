@@ -388,6 +388,24 @@ UserSettings load_user_settings() {
         if (j.contains("colorize_without_client_jar") && j["colorize_without_client_jar"].is_boolean()) {
             s.colorize_without_client_jar = j["colorize_without_client_jar"].get<bool>();
         }
+        if (j.contains("enable_fog") && j["enable_fog"].is_boolean()) {
+            s.enable_fog = j["enable_fog"].get<bool>();
+        }
+        if (j.contains("use_atlas_mipmaps") && j["use_atlas_mipmaps"].is_boolean()) {
+            s.use_atlas_mipmaps = j["use_atlas_mipmaps"].get<bool>();
+        }
+        if (j.contains("enable_distant_lod") && j["enable_distant_lod"].is_boolean()) {
+            s.enable_distant_lod = j["enable_distant_lod"].get<bool>();
+        }
+        if (j.contains("lod_distance_chunks") && j["lod_distance_chunks"].is_number_integer()) {
+            s.lod_distance_chunks = std::clamp(j["lod_distance_chunks"].get<int>(), 8, 64);
+        }
+        if (j.contains("raycast_select_fluids") && j["raycast_select_fluids"].is_boolean()) {
+            s.raycast_select_fluids = j["raycast_select_fluids"].get<bool>();
+        }
+        if (j.contains("show_barrier_blocks") && j["show_barrier_blocks"].is_boolean()) {
+            s.show_barrier_blocks = j["show_barrier_blocks"].get<bool>();
+        }
         if (j.contains("infinite_mouse_drag") && j["infinite_mouse_drag"].is_boolean()) {
             s.infinite_mouse_drag = j["infinite_mouse_drag"].get<bool>();
         }
@@ -548,6 +566,12 @@ bool save_user_settings(const UserSettings& s) {
     j["auto_surface_threshold_chunks"] = s.auto_surface_threshold_chunks;
     j["auto_cull_caves"] = s.auto_cull_caves;
     j["colorize_without_client_jar"] = s.colorize_without_client_jar;
+    j["enable_fog"] = s.enable_fog;
+    j["use_atlas_mipmaps"] = s.use_atlas_mipmaps;
+    j["enable_distant_lod"] = s.enable_distant_lod;
+    j["lod_distance_chunks"] = s.lod_distance_chunks;
+    j["raycast_select_fluids"] = s.raycast_select_fluids;
+    j["show_barrier_blocks"] = s.show_barrier_blocks;
 
     j["safe_world_copy_mode"] = s.safe_world_copy_mode;
     j["world_copy_zero_write"] = s.world_copy_zero_write;

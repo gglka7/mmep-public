@@ -11,6 +11,7 @@
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/region_file.hpp"
+#include "mmep/world/world_generator.hpp"
 
 #include <SDL3/SDL.h>
 #include <nlohmann/json.hpp>
@@ -885,6 +886,8 @@ void AppState::apply_settings_to_runtime() {
     }
     stream_cull_caves_auto = settings.auto_cull_caves;
     mesh_options.colorize_missing_blocks = settings.colorize_without_client_jar;
+    mesh_options.show_barrier_blocks = settings.show_barrier_blocks;
+    viewport_enable_fog = settings.enable_fog;
 
     // Адаптивный или полностью свободный ручной лимит ОЗУ в МиБ (как в Prism Launcher)
     const std::uint64_t total_ram = get_system_total_ram_bytes();
@@ -943,6 +946,8 @@ void AppState::save_settings() {
     settings.max_gpu_vram_mb = static_cast<int>(stream_max_gpu_mb);
     settings.auto_cull_caves = stream_cull_caves_auto;
     settings.colorize_without_client_jar = mesh_options.colorize_missing_blocks;
+    settings.show_barrier_blocks = mesh_options.show_barrier_blocks;
+    settings.enable_fog = viewport_enable_fog;
     settings.autosave_enabled = autosave_enabled;
     settings.autosave_interval_min = std::max(1, autosave_interval_sec / 60);
     settings.autosave_max_versions = autosave_max_versions;
@@ -1035,6 +1040,9 @@ void AppState::clear_active_world_fields() {
     indexed_regions.clear();
     world_is_partial_region_index = false;
     world_existing_chunks.clear();
+    world_border = mmep::world::WorldBorderInfo{};
+    world_border_modified = false;
+    world_players.clear();
     map_2d_meta = ActiveMap2DMetadata{};
     {
         std::lock_guard lock(job.mutex);
@@ -1103,6 +1111,9 @@ void AppState::stash_active_doc() {
     doc.world_bounds_min_y = world_bounds_min_y;
     doc.world_bounds_max_y = world_bounds_max_y;
     doc.world_summary = world_summary;
+    doc.world_border = world_border;
+    doc.world_border_modified = world_border_modified;
+    doc.world_players = world_players;
     doc.mmep_metadata = mmep_metadata;
     doc.edit_layers = std::move(edit_layers);
     doc.local_mods = local_mods;
@@ -1144,6 +1155,9 @@ void AppState::restore_doc_to_active(int doc_index) {
     world_bounds_min_y = doc.world_bounds_min_y;
     world_bounds_max_y = doc.world_bounds_max_y;
     world_summary = doc.world_summary;
+    world_border = doc.world_border;
+    world_border_modified = doc.world_border_modified;
+    world_players = doc.world_players;
     mmep_metadata = doc.mmep_metadata;
     edit_layers = std::move(doc.edit_layers);
     local_mods = doc.local_mods;
@@ -1706,8 +1720,11 @@ bool AppState::open_world(
                 : (session->is_safe_copy_mode() ? " [Безопасная копия]" : " [Прямая запись]"));
     log_status(StatusSeverity::Success, oss.str());
 
-    // 3b. Сводка мира и метаданные .mmep (история изменений)
+    // 3b. Сводка мира, World Border, игроки и метаданные .mmep (история изменений)
     refresh_world_summary();
+    world_border = mmep::world::read_world_border(world_dir);
+    world_border_modified = false;
+    refresh_world_players();
     mmep_metadata.world_name = world_summary.level_name.empty()
         ? mmep::io::path_to_utf8(world_dir.filename())
         : world_summary.level_name;
@@ -1738,6 +1755,59 @@ bool AppState::open_world(
         start_map_2d_job();
     }
     return true;
+}
+
+void AppState::generate_and_open_bench_world(std::string_view preset, bool force_regenerate) {
+    const auto* info = mmep::world::find_bench_world_preset(preset);
+    if (info == nullptr) {
+        log_status(StatusSeverity::Error, "Неизвестный пресет тестового мира: " + std::string(preset));
+        return;
+    }
+
+    const std::filesystem::path target_dir = bench_worlds_dir() / mmep::io::path_from_utf8(info->folder_name);
+    std::error_code ec;
+    const bool already_exists =
+        std::filesystem::is_regular_file(target_dir / "level.dat", ec) && !ec;
+
+    if (force_regenerate && std::filesystem::exists(target_dir, ec)) {
+        // Если мир сейчас открыт во вкладке, закрываем его до пересоздания
+        for (int i = static_cast<int>(open_docs.size()) - 1; i >= 0; --i) {
+            if (open_docs[static_cast<std::size_t>(i)]->world_dir == target_dir) {
+                close_doc_tab(i);
+            }
+        }
+        std::filesystem::remove_all(target_dir, ec);
+    }
+
+    if (force_regenerate || !already_exists) {
+        mmep::world::BenchWorldOptions opts{};
+        opts.output_dir = target_dir;
+        opts.preset = std::string(info->id);
+        auto res = mmep::world::generate_bench_world(opts);
+        if (!res) {
+            log_status(
+                StatusSeverity::Error,
+                "Ошибка генерации тестового мира (" + std::string(info->display_name) + "): " +
+                    res.error().message);
+            return;
+        }
+        const auto& r = res.value();
+        char msg[256];
+        std::snprintf(
+            msg,
+            sizeof(msg),
+            "Создан тестовый мир «%.*s»: %zu ч. (%zu рег., MC %s) за %.0f мс -> %s",
+            static_cast<int>(info->display_name.size()),
+            info->display_name.data(),
+            r.chunks_written,
+            r.regions_written,
+            r.mc_version.c_str(),
+            r.elapsed_ms,
+            mmep::io::path_to_utf8(target_dir).c_str());
+        log_status(StatusSeverity::Success, msg);
+    }
+
+    open_world(target_dir);
 }
 
 bool AppState::switch_dimension(int dimension_index) {
@@ -1978,6 +2048,11 @@ void AppState::save_world_as_copy(const std::filesystem::path& dest_world_dir) {
     if (!res) {
         log_status(StatusSeverity::Error, "Ошибка сохранения копии мира: " + res.error().message);
         return;
+    }
+    if (world_border_modified) {
+        if (auto wb_res = mmep::world::write_world_border(dest_world_dir, world_border); !wb_res) {
+            log_status(StatusSeverity::Warning, "Не удалось записать World Border в копию: " + wb_res.error().message);
+        }
     }
     const auto& s = res.value();
     record_world_history(
@@ -2335,6 +2410,96 @@ void AppState::refresh_world_summary() {
         current_world_dir, active_dim, world_existing_chunks.size());
 }
 
+void AppState::refresh_world_players() {
+    if (current_world_dir.empty()) {
+        world_players.clear();
+        return;
+    }
+    world_players = mmep::world::scan_world_players(current_world_dir);
+}
+
+void AppState::apply_world_border_to_disk() {
+    if (session == nullptr || current_world_dir.empty()) {
+        return;
+    }
+    if (session->is_read_only()) {
+        log_status(StatusSeverity::Warning, "Мир открыт в режиме Read-Only: запись World Border невозможна.");
+        return;
+    }
+    if (session->is_safe_copy_mode()) {
+        world_border_modified = true;
+        log_status(
+            StatusSeverity::Info,
+            "Режим безопасной копии: изменения World Border будут записаны при «Сохранить копию мира...». "
+            "Исходный level.dat защищён.");
+        return;
+    }
+    auto wr = mmep::world::write_world_border(current_world_dir, world_border);
+    if (!wr) {
+        log_status(StatusSeverity::Error, "Ошибка записи World Border в level.dat: " + wr.error().message);
+        return;
+    }
+    world_border.present_in_level_dat = true;
+    world_border_modified = false;
+    record_world_history(
+        "Изменение World Border",
+        "Центр (" + std::to_string(static_cast<long long>(std::llround(world_border.center_x))) + ", " +
+            std::to_string(static_cast<long long>(std::llround(world_border.center_z))) +
+            "), размер " + std::to_string(static_cast<long long>(std::llround(world_border.size))));
+    log_status(StatusSeverity::Success, "Граница мира (World Border) сохранена в level.dat.");
+}
+
+void AppState::teleport_to_player(std::size_t player_index) {
+    if (player_index >= world_players.size() || session == nullptr) {
+        return;
+    }
+    const mmep::world::WorldPlayerInfo p = world_players[player_index];
+    // Автоматически переключаем измерение, если игрок находится в Nether/End
+    if (!p.dimension.empty() && session->dimension().id != p.dimension) {
+        for (int i = 0; i < static_cast<int>(dimensions.size()); ++i) {
+            if (dimensions[static_cast<std::size_t>(i)].id == p.dimension) {
+                if (!switch_dimension(i)) {
+                    log_status(
+                        StatusSeverity::Warning,
+                        "Не удалось переключить измерение на " + p.dimension +
+                            " (сначала сохраните правки или закройте несохранённые изменения).");
+                    return;
+                }
+                break;
+            }
+        }
+    }
+
+    const double tx = mmep::world::clamp_to_packed_pos_limit_d(p.x);
+    const double ty = p.y + 2.2;
+    const double tz = mmep::world::clamp_to_packed_pos_limit_d(p.z);
+    camera.set_position(glm::dvec3(tx, ty, tz));
+    map_2d_view.center_x = tx;
+    map_2d_view.center_z = tz;
+    ensure_regions_indexed_around(
+        mmep::world::ChunkPos{
+            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(tx))),
+            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(tz))),
+        },
+        6);
+    cursor_block = mmep::world::BlockPos{
+        static_cast<std::int32_t>(std::floor(tx)),
+        static_cast<std::int32_t>(std::floor(p.y)),
+        static_cast<std::int32_t>(std::floor(tz)),
+    };
+    camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+    log_status(
+        StatusSeverity::Info,
+        "Телепорт к игроку " + p.name + " (" +
+            std::to_string(static_cast<long long>(std::llround(p.x))) + ", " +
+            std::to_string(static_cast<long long>(std::llround(p.y))) + ", " +
+            std::to_string(static_cast<long long>(std::llround(p.z))) +
+            ", " + p.dimension + ")");
+    if (viewport_mode != ViewportMode::Map2D && session != nullptr && stream_auto_follow_camera) {
+        start_viewport_mesh_around_camera(false);
+    }
+}
+
 void AppState::record_world_history(
     std::string action,
     std::string detail,
@@ -2479,18 +2644,30 @@ void AppState::execute_console_command(std::string_view raw_cmd) {
 
     if (cmd == "help" || cmd == "?") {
         push_out("Команды MMEP:");
-        push_out("  /tp <x> <y> <z>     — телепорт камеры на точные координаты");
+        push_out("  /tp <x> <y> <z>     — телепорт камеры (учёт ±30M и ±33.5M лимитов MC)");
         push_out("  /tp <x> <z>         — телепорт на поверхность в точке (X, Z)");
-        push_out("  /tp spawn           — телепорт на точку спавна мира");
-        push_out("  /gm <fly|walk|1|0>  — переключить полёт (Creative/Spectator) или ходьбу");
+        push_out("  /tp spawn | @p | <игрок> — к спавну или к игроку мира");
+        push_out("  /border             — показать параметры World Border");
+        push_out("  /gm <fly|walk|1|0>  — переключить полёт или ходьбу с физикой");
         push_out("  /load               — загрузить 3D-область вокруг текущей камеры");
+        return;
+    }
+
+    if (cmd == "border" || cmd == "worldborder") {
+        push_out("World Border: центр (" +
+                 std::to_string(static_cast<long long>(std::llround(world_border.center_x))) + ", " +
+                 std::to_string(static_cast<long long>(std::llround(world_border.center_z))) +
+                 "), размер " + std::to_string(static_cast<long long>(std::llround(world_border.size))) +
+                 " бл. (границы X:[" +
+                 std::to_string(static_cast<long long>(std::llround(world_border.min_x()))) + ".." +
+                 std::to_string(static_cast<long long>(std::llround(world_border.max_x()))) + "])");
         return;
     }
 
     if (cmd == "tp" || cmd == "teleport") {
         std::string arg1;
         if (!(iss >> arg1)) {
-            push_out("Использование: /tp <x> <y> <z> | /tp <x> <z> | /tp spawn");
+            push_out("Использование: /tp <x> <y> <z> | /tp <x> <z> | /tp spawn | /tp @p | /tp <игрок>");
             return;
         }
         std::string low1 = arg1;
@@ -2516,13 +2693,44 @@ void AppState::execute_console_command(std::string_view raw_cmd) {
             log_status(StatusSeverity::Info, "Телепорт на спавн выполнен.");
             return;
         }
+        if (low1 == "@p") {
+            if (world_players.empty()) {
+                push_out("Игроки в мире не найдены (нет level.dat/Player и playerdata/*.dat).");
+                return;
+            }
+            teleport_to_player(0);
+            push_out("Телепорт к игроку: " + world_players[0].name);
+            return;
+        }
+        // Проверяем совпадение с именем игрока (без учёта регистра, точное или префиксное)
+        if (!world_players.empty() && !(arg1[0] == '-' || (arg1[0] >= '0' && arg1[0] <= '9') || arg1[0] == '+')) {
+            int match_idx = -1;
+            for (std::size_t pi = 0; pi < world_players.size(); ++pi) {
+                std::string pn = world_players[pi].name;
+                std::transform(pn.begin(), pn.end(), pn.begin(), [](unsigned char c) {
+                    return static_cast<char>(std::tolower(c));
+                });
+                if (pn == low1) {
+                    match_idx = static_cast<int>(pi);
+                    break;
+                }
+                if (match_idx < 0 && pn.starts_with(low1)) {
+                    match_idx = static_cast<int>(pi);
+                }
+            }
+            if (match_idx >= 0) {
+                teleport_to_player(static_cast<std::size_t>(match_idx));
+                push_out("Телепорт к игроку: " + world_players[static_cast<std::size_t>(match_idx)].name);
+                return;
+            }
+        }
 
         try {
             const double a = std::stod(arg1);
             double b = 0.0;
             double c = 0.0;
             if (!(iss >> b)) {
-                push_out("Недостаточно координат. Пример: /tp 120 72 -45 или /tp 120 -45");
+                push_out("Недостаточно координат. Пример: /tp 120 72 -45 или /tp 120 -45 или /tp @p");
                 return;
             }
             double tx = a;
@@ -2533,10 +2741,24 @@ void AppState::execute_console_command(std::string_view raw_cmd) {
                 tz = c;
             } else {
                 const auto sy = probe_surface_y_at(
-                    static_cast<std::int32_t>(std::floor(tx)),
-                    static_cast<std::int32_t>(std::floor(tz)));
+                    static_cast<std::int32_t>(std::floor(mmep::world::clamp_to_packed_pos_limit_d(tx))),
+                    static_cast<std::int32_t>(std::floor(mmep::world::clamp_to_packed_pos_limit_d(tz))));
                 ty = sy.has_value() ? static_cast<double>(*sy + 3) : static_cast<double>(world_bounds_max_y);
             }
+
+            // Проверка всех 3 уровней координатных лимитов Minecraft (±29,999,984 / ±30,000,000 / ±33,554,432)
+            const auto tier = mmep::world::classify_coordinate_xz(
+                tx, tz, world_border.center_x, world_border.center_z, world_border.size);
+            if (tier == mmep::world::CoordinateTier::BeyondPackedPosLimit) {
+                tx = mmep::world::clamp_to_packed_pos_limit_d(tx);
+                tz = mmep::world::clamp_to_packed_pos_limit_d(tz);
+                push_out("Предупреждение: координаты ограничены аппаратным 26-бит пределом MC (±33,554,432).");
+            } else if (tier == mmep::world::CoordinateTier::BeyondHardBuildLimit) {
+                push_out("Примечание: точка за жёстким пределом строительства Minecraft (±30,000,000) — только просмотр.");
+            } else if (tier == mmep::world::CoordinateTier::OutsideBorderWithinBuild) {
+                push_out("Примечание: точка находится за активной границей World Border.");
+            }
+
             camera.set_position(glm::dvec3(tx, ty, tz));
             map_2d_view.center_x = tx;
             map_2d_view.center_z = tz;
@@ -2552,14 +2774,14 @@ void AppState::execute_console_command(std::string_view raw_cmd) {
                 static_cast<std::int32_t>(std::floor(tz)),
             };
             camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
-            push_out("Телепорт: (" + std::to_string(static_cast<int>(std::round(tx))) + ", " +
-                     std::to_string(static_cast<int>(std::round(ty))) + ", " +
-                     std::to_string(static_cast<int>(std::round(tz))) + ")");
+            push_out("Телепорт: (" + std::to_string(static_cast<long long>(std::llround(tx))) + ", " +
+                     std::to_string(static_cast<long long>(std::llround(ty))) + ", " +
+                     std::to_string(static_cast<long long>(std::llround(tz))) + ")");
             if (viewport_mode != ViewportMode::Map2D && session != nullptr && stream_auto_follow_camera) {
                 start_viewport_mesh_around_camera(false);
             }
         } catch (...) {
-            push_out("Некорректные числа в /tp. Пример: /tp 0 80 0");
+            push_out("Некорректные координаты или игрок не найден. Пример: /tp 0 80 0 или /tp @p");
         }
         return;
     }

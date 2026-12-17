@@ -4,6 +4,7 @@
 #pragma once
 
 #include "mmep/io/result.hpp"
+#include "mmep/world/coords.hpp"
 
 #include <cstdint>
 #include <filesystem>
@@ -12,6 +13,41 @@
 #include <vector>
 
 namespace mmep::world {
+
+// Граница мира (World Border) из level.dat (поддержка классического Border* и 1.21.9+/26.x world_border).
+struct WorldBorderInfo {
+    bool present_in_level_dat = false;
+    double center_x = 0.0;
+    double center_z = 0.0;
+    double size = kMinecraftWorldBorderDefaultSize; // По умолчанию 59,999,968 (±29,999,984)
+    double damage_per_block = 0.2;
+    double safe_zone = 5.0;
+    double warning_blocks = 5.0;
+    double warning_time = 15.0;
+
+    [[nodiscard]] double min_x() const noexcept { return center_x - size * 0.5; }
+    [[nodiscard]] double max_x() const noexcept { return center_x + size * 0.5; }
+    [[nodiscard]] double min_z() const noexcept { return center_z - size * 0.5; }
+    [[nodiscard]] double max_z() const noexcept { return center_z + size * 0.5; }
+    [[nodiscard]] bool contains_xz(double x, double z) const noexcept {
+        return x >= min_x() && x <= max_x() && z >= min_z() && z <= max_z();
+    }
+};
+
+// Позиция и данные игрока мира (одиночная игра level.dat/Data/Player и серверные playerdata/*.dat).
+struct WorldPlayerInfo {
+    std::string uuid;
+    std::string name;
+    bool is_singleplayer = false;
+    double x = 0.0;
+    double y = 64.0;
+    double z = 0.0;
+    float yaw_deg = 0.0f;
+    float pitch_deg = 0.0f;
+    std::string dimension = "minecraft:overworld";
+    int game_type = -1; // 0=Survival, 1=Creative, 2=Adventure, 3=Spectator
+    std::int64_t last_modified_unix = 0;
+};
 
 // Краткая сводка по миру Minecraft (для панели информации и метаданных .mmep).
 struct WorldSummary {
@@ -71,6 +107,15 @@ struct MmepProjectMetadata {
     const std::filesystem::path& world_dir,
     std::string_view active_dimension_id = "minecraft:overworld",
     std::size_t known_chunk_count = 0);
+
+// Чтение и атомарная запись World Border в level.dat.
+[[nodiscard]] WorldBorderInfo read_world_border(const std::filesystem::path& world_dir);
+[[nodiscard]] io::Result<bool> write_world_border(
+    const std::filesystem::path& world_dir,
+    const WorldBorderInfo& border);
+
+// Сканирует игроков одиночного и серверного мира (level.dat/Data/Player, playerdata/*.dat, usercache.json). Read-only!
+[[nodiscard]] std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& world_dir);
 
 // Сериализует и читает файл метаданных .mmep (атомарная запись).
 [[nodiscard]] io::Result<std::string> serialize_mmep_metadata(const MmepProjectMetadata& meta);

@@ -450,6 +450,38 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                         state.mesh_options.colorize_missing_blocks = state.settings.colorize_without_client_jar;
                     }
                 });
+                pref_row("Мипмапы текстур (сглаживание вдали)",
+                         "4-уровневая пирамида текстур + 4× анизотропная фильтрация: чёткие пиксели вблизи, ноль ряби и выше FPS вдали.", [&]() {
+                    ImGui::Checkbox("Включены (рекомендуется)##PrefMipmaps", &state.settings.use_atlas_mipmaps);
+                });
+                pref_row("Оптимизация дальних чанков (LOD)",
+                         "Объединяет дальние чанки в лёгкие 4×4 супер-чанки (50× меньше полигонов и 16× меньше draw calls — вся карта 20k+ чанков в 60+ FPS).", [&]() {
+                    ImGui::Checkbox("Включён дальний LOD##PrefDistantLod", &state.settings.enable_distant_lod);
+                });
+                pref_row("Дистанция детальной прорисовки (до LOD)",
+                         "Ближе N чанков от камеры строятся все блоки 1:1, дальше автоматически включается быстрый LOD (8..64 чанков).", [&]() {
+                    ImGui::BeginDisabled(!state.settings.enable_distant_lod);
+                    if (ImGui::InputInt("##PrefLodDist", &state.settings.lod_distance_chunks, 2, 8)) {
+                        state.settings.lod_distance_chunks = std::clamp(state.settings.lod_distance_chunks, 8, 64);
+                    }
+                    ImGui::EndDisabled();
+                });
+                pref_row("Атмосферный туман в 3D",
+                         "Выключен по умолчанию (редакторский режим без дымки). При включении автоматически подстраивается под высоту камеры.", [&]() {
+                    if (ImGui::Checkbox("Включить туман##PrefFog", &state.settings.enable_fog)) {
+                        state.viewport_enable_fog = state.settings.enable_fog;
+                    }
+                });
+                pref_row("Отображать блоки барьеров",
+                         "Показывает minecraft:barrier в 3D в виде красного перечёркнутого знака (как в Minecraft).", [&]() {
+                    if (ImGui::Checkbox("Показывать барьеры##PrefBarriers", &state.settings.show_barrier_blocks)) {
+                        state.mesh_options.show_barrier_blocks = state.settings.show_barrier_blocks;
+                    }
+                });
+                pref_row("Выделять жидкости лучом (вода/лава)",
+                         "Выключено по умолчанию: клик и выделение в 3D проходят сквозь воду прямо к блокам на дне (гравий/песок).", [&]() {
+                    ImGui::Checkbox("Выбирать воду/лаву лучом##PrefRayFluid", &state.settings.raycast_select_fluids);
+                });
                 ImGui::EndTable();
             }
 
@@ -570,13 +602,19 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                         state.apply_settings_to_runtime();
                     }
                 });
-                pref_row("client.jar по умолчанию", "Автоматически подключается при запуске программы.", [&]() {
-                    const float btn_w = 88.0f;
-                    ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - btn_w - 6.0f));
+                pref_row("client.jar по умолчанию", "Автоматически подключается при запуске программы. Можно выбрать на диске или скачать с серверов Mojang.", [&]() {
+                    const float browse_w = 84.0f;
+                    const float dl_w = 104.0f;
+                    ImGui::SetNextItemWidth(std::max(72.0f, ImGui::GetContentRegionAvail().x - browse_w - dl_w - 12.0f));
                     input_text_std("##PrefClientJar", state.settings.default_vanilla_client_jar);
-                    ImGui::SameLine();
-                    if (ImGui::Button("Обзор...##PrefJarBtn", ImVec2(btn_w, 0.0f))) {
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ImGui::Button("Обзор...##PrefJarBtn", ImVec2(browse_w, 0.0f))) {
                         open_native_dialog(window, state, DialogAction::SelectVanillaJar);
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (draw_icon_button(UiIcon::DownloadCloud, "Скачать...##PrefMojangBtn", colors, false, ImVec2(dl_w, 0.0f))) {
+                        ImGui::CloseCurrentPopup();
+                        state.open_mojang_downloader();
                     }
                 });
                 pref_row("Папка автосохранений", "Оставьте пустым для стандартной системной папки.", [&]() {

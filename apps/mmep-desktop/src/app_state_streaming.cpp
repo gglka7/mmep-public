@@ -484,9 +484,14 @@ void AppState::start_viewport_mesh_whole_world_surface() {
             static_cast<std::int64_t>(b.z - center_chunk.z) * (b.z - center_chunk.z);
         return (da != db) ? (da < db) : (a < b);
     };
-    if (targets.size() > 8192) {
-        std::nth_element(targets.begin(), targets.begin() + 8192, targets.end(), dist_cmp);
-        targets.resize(8192);
+    const std::size_t whole_world_cap = settings.enable_distant_lod ? 32768ULL : 8192ULL;
+    if (targets.size() > whole_world_cap) {
+        std::nth_element(
+            targets.begin(),
+            targets.begin() + static_cast<std::ptrdiff_t>(whole_world_cap),
+            targets.end(),
+            dist_cmp);
+        targets.resize(whole_world_cap);
     }
     std::sort(targets.begin(), targets.end(), dist_cmp);
 
@@ -680,12 +685,18 @@ void AppState::start_streaming_3d_chunks(
     const bool auto_surface =
         (settings.auto_surface_threshold_chunks > 0 &&
          total_targets > static_cast<std::size_t>(settings.auto_surface_threshold_chunks));
-    m_opts.surface_only =
-        force_surface_only || stream_surface_only_override || mesh_options.surface_only ||
-        (reset_scene ? auto_surface : active_scene_surface_only);
+    if (surface_render_mode == SurfaceRenderMode::ForceFullCaves) {
+        m_opts.surface_only = false;
+    } else if (surface_render_mode == SurfaceRenderMode::ForceSurface) {
+        m_opts.surface_only = true;
+    } else {
+        m_opts.surface_only =
+            force_surface_only || mesh_options.surface_only ||
+            (reset_scene ? auto_surface : active_scene_surface_only);
+    }
     m_opts.surface_skip_nether_ceiling = is_nether;
     if (m_opts.surface_only) {
-        m_opts.surface_margin_below = std::max(m_opts.surface_margin_below, 6);
+        m_opts.surface_margin_below = std::max(m_opts.surface_margin_below, 8);
     }
     if (reset_scene) {
         active_scene_surface_only = m_opts.surface_only;
@@ -693,10 +704,19 @@ void AppState::start_streaming_3d_chunks(
         active_scene_clip_lo = clip_lo;
         active_scene_clip_hi = clip_hi;
     }
-    // Для небольших участков (<= 64 чанков) отключаем cull_caves, чтобы видеть интерьеры/пещеры при правках.
-    // Для крупных сцен без surface_only включаем cull_caves (экономия 4-6x RAM/VRAM!).
-    m_opts.cull_caves = !m_opts.surface_only && (stream_cull_caves_auto && total_targets > 64);
+    // В режиме «Полн. (пещеры)» НЕ вырезаем замкнутые пещеры, чтобы подземелья всегда были видны полностью!
+    // В режиме Авто — отключаем cull_caves для <=64 чанков и включаем для крупных сцен без surface_only.
+    m_opts.cull_caves =
+        !m_opts.surface_only &&
+        (surface_render_mode != SurfaceRenderMode::ForceFullCaves) &&
+        (stream_cull_caves_auto && total_targets > 64);
     m_opts.center_xz_origin = false;
+
+    const bool use_distant_lod =
+        reset_scene && !clip_xz_to_box && settings.enable_distant_lod &&
+        (surface_render_mode != SurfaceRenderMode::ForceFullCaves) &&
+        (total_targets > 64);
+    const int lod_dist_chunks = std::clamp(settings.lod_distance_chunks, 8, 64);
 
     const unsigned int workers = resolved_worker_thread_count();
     const std::size_t max_gpu_bytes =
@@ -753,6 +773,9 @@ void AppState::start_streaming_3d_chunks(
                                   clip_hi,
                                   clip_xz_to_box,
                                   reset_scene,
+                                  center_chunk,
+                                  use_distant_lod,
+                                  lod_dist_chunks,
                                   quiet_log,
                                   m_opts,
                                   workers,
@@ -760,6 +783,28 @@ void AppState::start_streaming_3d_chunks(
                                   soft_rss_budget]() mutable {
         const auto t0 = std::chrono::steady_clock::now();
         mmep::assets::TextureRegistry textures(*vfs_snap);
+
+        // Разделяем чанки на детальные (ближние к камере) и дальние LOD (группируются в супер-чанки 4x4)
+        std::vector<mmep::world::ChunkPos> near_targets;
+        std::vector<mmep::world::ChunkPos> far_targets;
+        if (use_distant_lod) {
+            const std::int64_t lod_r2 =
+                static_cast<std::int64_t>(lod_dist_chunks) * static_cast<std::int64_t>(lod_dist_chunks);
+            near_targets.reserve(std::min<std::size_t>(targets.size(), 4096ULL));
+            far_targets.reserve(targets.size());
+            for (const auto& c : targets) {
+                const std::int64_t dx = static_cast<std::int64_t>(c.x) - center_chunk.x;
+                const std::int64_t dz = static_cast<std::int64_t>(c.z) - center_chunk.z;
+                if (dx * dx + dz * dz <= lod_r2) {
+                    near_targets.push_back(c);
+                } else {
+                    far_targets.push_back(c);
+                }
+            }
+        } else {
+            near_targets = std::move(targets);
+        }
+        const std::size_t total_chunk_count = near_targets.size() + far_targets.size();
 
         // По одному кэширующему ModelResolver + BiomeColorRegistry на поток (0 блокировок при мешинге!)
         const std::size_t n_threads = std::max<std::size_t>(1ULL, static_cast<std::size_t>(workers));
@@ -783,6 +828,10 @@ void AppState::start_streaming_3d_chunks(
 
         std::vector<mmep::render::PackedChunkMesh> batch_chunks;
         batch_chunks.reserve(32);
+        std::vector<mmep::render::PackedChunkMesh> batch_lod_chunks;
+        batch_lod_chunks.reserve(16);
+        std::vector<mmep::world::ChunkPos> batch_lod_covered;
+        batch_lod_covered.reserve(256);
         bool batch_has_y = false;
         std::int32_t batch_min_y = std::numeric_limits<std::int32_t>::max();
         std::int32_t batch_max_y = std::numeric_limits<std::int32_t>::min();
@@ -790,7 +839,7 @@ void AppState::start_streaming_3d_chunks(
         auto flush_batch = [&](bool force_reset_if_first) {
             const bool is_reset = force_reset_if_first && !sent_first_batch && reset_scene;
             const bool has_evict = !sent_first_batch && !evict.empty();
-            if (!is_reset && !has_evict && batch_chunks.empty()) {
+            if (!is_reset && !has_evict && batch_chunks.empty() && batch_lod_chunks.empty()) {
                 return;
             }
 
@@ -826,6 +875,10 @@ void AppState::start_streaming_3d_chunks(
             }
             sb.chunks = std::move(batch_chunks);
             batch_chunks.clear();
+            sb.lod_chunks = std::move(batch_lod_chunks);
+            batch_lod_chunks.clear();
+            sb.lod_covered_chunks = std::move(batch_lod_covered);
+            batch_lod_covered.clear();
             batch_has_y = false;
             batch_min_y = std::numeric_limits<std::int32_t>::max();
             batch_max_y = std::numeric_limits<std::int32_t>::min();
@@ -848,15 +901,15 @@ void AppState::start_streaming_3d_chunks(
                 std::lock_guard lock(job.mutex);
                 job.stream_batches.push_back(std::move(sb));
                 job.progress_done = done_chunks;
-                job.stage = std::string(m_opts.surface_only ? "3D (Поверхность, " : "3D-прогрузка (") +
+                job.stage = std::string(use_distant_lod ? "3D+LOD (" : (m_opts.surface_only ? "3D (Поверхность, " : "3D-прогрузка (")) +
                             std::to_string(n_threads) + " пот.): " +
-                            std::to_string(done_chunks) + " / " + std::to_string(targets.size()) +
+                            std::to_string(done_chunks) + " / " + std::to_string(total_chunk_count) +
                             " ч. (" + std::to_string(accumulated_gpu_bytes / (1024ULL * 1024ULL)) + " МиБ VRAM)";
             }
             wake_ui_loop();
         };
 
-        if (targets.empty() && !evict.empty()) {
+        if (near_targets.empty() && far_targets.empty() && !evict.empty()) {
             flush_batch(false);
         }
 
@@ -870,7 +923,7 @@ void AppState::start_streaming_3d_chunks(
         };
 
         std::size_t cursor = 0;
-        while (cursor < targets.size()) {
+        while (cursor < near_targets.size()) {
             if (job.cancel_requested.load(std::memory_order_relaxed)) {
                 stopped_by_cancel = true;
                 break;
@@ -887,7 +940,7 @@ void AppState::start_streaming_3d_chunks(
 
             // Первая волна маленькая (4 чанка) для мгновенного отклика, далее крупные многопоточные волны
             const std::size_t wave_cap = sent_first_batch ? std::max<std::size_t>(12ULL, n_threads * 3ULL) : 4ULL;
-            const std::size_t wave_end = std::min(targets.size(), cursor + wave_cap);
+            const std::size_t wave_end = std::min(near_targets.size(), cursor + wave_cap);
 
             std::vector<WaveTask> wave;
             wave.reserve(wave_end - cursor);
@@ -898,7 +951,7 @@ void AppState::start_streaming_3d_chunks(
             snap.biome_interner = &session_ptr->biome_interner();
 
             for (std::size_t i = cursor; i < wave_end; ++i) {
-                const mmep::world::ChunkPos cpos = targets[i];
+                const mmep::world::ChunkPos cpos = near_targets[i];
                 std::int32_t y_lo = clip_lo.y;
                 std::int32_t y_hi = clip_hi.y;
                 if (!clip_xz_to_box) {
@@ -1041,6 +1094,214 @@ void AppState::start_streaming_3d_chunks(
             flush_batch(true);
         }
 
+        // Фаза 2: Дальние LOD супер-чанки (группируем 4x4 чанка в один GPU draw call -> 16x меньше draw calls, 50x меньше VRAM!)
+        if (!far_targets.empty() && error_msg.empty() &&
+            !stopped_by_cancel && !stopped_by_vram_guard && !stopped_by_ram_guard) {
+            auto floor_div_4 = [](std::int32_t v) noexcept -> std::int32_t {
+                return (v >= 0) ? (v / 4) : ((v - 3) / 4);
+            };
+
+            std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>> super_groups;
+            for (const auto& c : far_targets) {
+                super_groups[mmep::world::ChunkPos{floor_div_4(c.x), floor_div_4(c.z)}].push_back(c);
+            }
+
+            std::vector<mmep::world::ChunkPos> super_keys;
+            super_keys.reserve(super_groups.size());
+            for (const auto& [sk, list] : super_groups) {
+                (void)list;
+                super_keys.push_back(sk);
+            }
+            const mmep::world::ChunkPos center_super{floor_div_4(center_chunk.x), floor_div_4(center_chunk.z)};
+            std::sort(super_keys.begin(), super_keys.end(), [&](const auto& a, const auto& b) {
+                const std::int64_t da =
+                    static_cast<std::int64_t>(a.x - center_super.x) * (a.x - center_super.x) +
+                    static_cast<std::int64_t>(a.z - center_super.z) * (a.z - center_super.z);
+                const std::int64_t db =
+                    static_cast<std::int64_t>(b.x - center_super.x) * (b.x - center_super.x) +
+                    static_cast<std::int64_t>(b.z - center_super.z) * (b.z - center_super.z);
+                return (da != db) ? (da < db) : (a < b);
+            });
+
+            const std::int64_t lod2_r2 =
+                static_cast<std::int64_t>(lod_dist_chunks * 5 / 2) *
+                static_cast<std::int64_t>(lod_dist_chunks * 5 / 2);
+
+            struct LodWorkItem {
+                mmep::world::ChunkPos cpos{};
+                mmep::world::ChunkPos super_key{};
+                int cell_size = 4;
+                mmep::mesher::MeshResult mesh{};
+                bool ok = false;
+            };
+
+            std::size_t sk_cursor = 0;
+            while (sk_cursor < super_keys.size()) {
+                if (job.cancel_requested.load(std::memory_order_relaxed)) {
+                    stopped_by_cancel = true;
+                    break;
+                }
+                if (accumulated_gpu_bytes >= max_gpu_bytes) {
+                    stopped_by_vram_guard = true;
+                    break;
+                }
+                const std::uint64_t rss_now = get_process_rss_bytes();
+                if (rss_now > 0 && rss_now >= soft_rss_budget) {
+                    stopped_by_ram_guard = true;
+                    break;
+                }
+
+                // Берём по 4..8 супер-чанков (64..128 обычных чанков) за волну для параллельного LOD-мешинга
+                const std::size_t sk_wave = std::max<std::size_t>(4ULL, n_threads);
+                const std::size_t sk_end = std::min(super_keys.size(), sk_cursor + sk_wave);
+
+                mmep::mesher::ChunkGridSnapshot snap{};
+                snap.block_interner = &session_ptr->block_interner();
+                snap.biome_interner = &session_ptr->biome_interner();
+
+                std::vector<LodWorkItem> lod_wave;
+                lod_wave.reserve((sk_end - sk_cursor) * 16ULL);
+
+                for (std::size_t si = sk_cursor; si < sk_end; ++si) {
+                    const mmep::world::ChunkPos sk = super_keys[si];
+                    for (const auto& cpos : super_groups[sk]) {
+                        // Загружаем сам чанк и 4 ортогональных соседа для бесшовных склонов
+                        static constexpr int kDx[5] = {0, -1, 1, 0, 0};
+                        static constexpr int kDz[5] = {0, 0, 0, -1, 1};
+                        for (int k = 0; k < 5; ++k) {
+                            const mmep::world::ChunkPos np{cpos.x + kDx[k], cpos.z + kDz[k]};
+                            if (snap.chunks.contains(np)) continue;
+                            auto c_res = session_ptr->get_chunk_shared(np);
+                            if (c_res && c_res.value()) {
+                                snap.chunks.emplace(np, std::move(c_res.value()));
+                            }
+                        }
+                        const std::int64_t dx = static_cast<std::int64_t>(cpos.x) - center_chunk.x;
+                        const std::int64_t dz = static_cast<std::int64_t>(cpos.z) - center_chunk.z;
+                        LodWorkItem item{};
+                        item.cpos = cpos;
+                        item.super_key = sk;
+                        item.cell_size = (dx * dx + dz * dz <= lod2_r2) ? 2 : 4;
+                        lod_wave.push_back(std::move(item));
+                    }
+                }
+                sk_cursor = sk_end;
+
+                if (lod_wave.empty()) {
+                    continue;
+                }
+
+                const std::size_t active_threads =
+                    (lod_wave.size() >= 2 && n_threads > 1) ? std::min(n_threads, lod_wave.size()) : 1ULL;
+                if (active_threads <= 1) {
+                    for (auto& item : lod_wave) {
+                        if (job.cancel_requested.load(std::memory_order_relaxed)) break;
+                        auto m_res = mmep::mesher::mesh_snapshot_chunk_lod(
+                            snap, *worker_models[0], textures, *worker_biomes[0],
+                            item.cpos, item.cell_size, clip_lo.y, clip_hi.y, m_opts);
+                        if (m_res) {
+                            item.mesh = std::move(m_res.value());
+                            item.ok = true;
+                        }
+                    }
+                } else {
+                    std::atomic<std::size_t> next_item{0};
+                    std::vector<std::thread> pool;
+                    pool.reserve(active_threads);
+                    for (std::size_t tid = 0; tid < active_threads; ++tid) {
+                        pool.emplace_back([&, tid]() {
+                            auto& loc_models = *worker_models[tid];
+                            auto& loc_biomes = *worker_biomes[tid];
+                            while (!job.cancel_requested.load(std::memory_order_relaxed)) {
+                                const std::size_t idx = next_item.fetch_add(1, std::memory_order_relaxed);
+                                if (idx >= lod_wave.size()) break;
+                                auto& item = lod_wave[idx];
+                                auto m_res = mmep::mesher::mesh_snapshot_chunk_lod(
+                                    snap, loc_models, textures, loc_biomes,
+                                    item.cpos, item.cell_size, clip_lo.y, clip_hi.y, m_opts);
+                                if (m_res) {
+                                    item.mesh = std::move(m_res.value());
+                                    item.ok = true;
+                                }
+                            }
+                        });
+                    }
+                    for (auto& th : pool) {
+                        th.join();
+                    }
+                }
+
+                // Склеиваем готовые LOD-чанки каждого супер-чанка 4x4 в один PackedChunkMesh (1 draw call!)
+                std::map<mmep::world::ChunkPos, mmep::render::PackedChunkMesh> merged_supers;
+                for (auto& item : lod_wave) {
+                    if (!item.ok) continue;
+                    const auto& st = item.mesh.stats;
+                    agg_stats.blocks_visited += st.blocks_visited;
+                    agg_stats.non_air_blocks += st.non_air_blocks;
+                    agg_stats.faces_emitted += st.faces_emitted;
+                    agg_stats.total_triangles += st.total_triangles;
+
+                    auto packed = atlas_ptr->pack_chunk_mesh(item.cpos, item.mesh, textures);
+                    item.mesh = mmep::mesher::MeshResult{};
+                    batch_lod_covered.push_back(item.cpos);
+                    ++done_chunks;
+
+                    if (packed.opaque.empty()) {
+                        continue;
+                    }
+                    auto& super_out = merged_supers[item.super_key];
+                    if (super_out.opaque.empty() && !super_out.has_bounds) {
+                        super_out.chunk_pos = item.super_key;
+                        super_out.origin = {item.super_key.x * 64, 0, item.super_key.z * 64};
+                    }
+                    const float ox = static_cast<float>(packed.origin.x - super_out.origin.x);
+                    const float oy = static_cast<float>(packed.origin.y - super_out.origin.y);
+                    const float oz = static_cast<float>(packed.origin.z - super_out.origin.z);
+                    const auto base_v = static_cast<std::uint32_t>(super_out.opaque.vertices.size());
+                    super_out.opaque.vertices.reserve(super_out.opaque.vertices.size() + packed.opaque.vertices.size());
+                    for (auto v : packed.opaque.vertices) {
+                        v.pos[0] += ox;
+                        v.pos[1] += oy;
+                        v.pos[2] += oz;
+                        super_out.opaque.vertices.push_back(v);
+                    }
+                    super_out.opaque.indices.reserve(super_out.opaque.indices.size() + packed.opaque.indices.size());
+                    for (const auto idx : packed.opaque.indices) {
+                        super_out.opaque.indices.push_back(base_v + idx);
+                    }
+                    super_out.total_triangles += packed.total_triangles;
+                    if (packed.has_bounds) {
+                        if (!super_out.has_bounds) {
+                            super_out.has_bounds = true;
+                            super_out.bounds_min = packed.bounds_min;
+                            super_out.bounds_max = packed.bounds_max;
+                        } else {
+                            super_out.bounds_min.x = std::min(super_out.bounds_min.x, packed.bounds_min.x);
+                            super_out.bounds_min.y = std::min(super_out.bounds_min.y, packed.bounds_min.y);
+                            super_out.bounds_min.z = std::min(super_out.bounds_min.z, packed.bounds_min.z);
+                            super_out.bounds_max.x = std::max(super_out.bounds_max.x, packed.bounds_max.x);
+                            super_out.bounds_max.y = std::max(super_out.bounds_max.y, packed.bounds_max.y);
+                            super_out.bounds_max.z = std::max(super_out.bounds_max.z, packed.bounds_max.z);
+                        }
+                        batch_min_y = std::min(batch_min_y, packed.bounds_min.y);
+                        batch_max_y = std::max(batch_max_y, packed.bounds_max.y);
+                        batch_has_y = true;
+                    }
+                }
+
+                for (auto& [sk, sm] : merged_supers) {
+                    (void)sk;
+                    accumulated_gpu_bytes += sm.estimated_gpu_bytes();
+                    batch_lod_chunks.push_back(std::move(sm));
+                    if (accumulated_gpu_bytes >= max_gpu_bytes) {
+                        stopped_by_vram_guard = true;
+                        break;
+                    }
+                }
+                flush_batch(true);
+            }
+        }
+
         if (error_msg.empty()) {
             flush_batch(true);
         }
@@ -1060,24 +1321,25 @@ void AppState::start_streaming_3d_chunks(
             sev = StatusSeverity::Warning;
             notice = "3D-прогрузка остановлена защитой RAM (" + std::to_string(rss_mb) +
                      " МиБ): загружено " + std::to_string(done_chunks) + " / " +
-                     std::to_string(targets.size()) + " ближайших чанков (" +
+                     std::to_string(total_chunk_count) + " ближайших чанков (" +
                      std::to_string(agg_stats.total_triangles) + " треуг.). Уменьшите радиус или выделение.";
         } else if (stopped_by_vram_guard) {
             sev = StatusSeverity::Warning;
             notice = "3D-прогрузка остановлена лимитом VRAM (" + std::to_string(vram_mb) +
                      " МиБ): загружено " + std::to_string(done_chunks) + " / " +
-                     std::to_string(targets.size()) + " ближайших чанков (" +
+                     std::to_string(total_chunk_count) + " ближайших чанков (" +
                      std::to_string(agg_stats.total_triangles) + " треуг.).";
         } else if (stopped_by_cancel) {
             sev = StatusSeverity::Info;
             notice = "3D-прогрузка остановлена пользователем: " + std::to_string(done_chunks) +
-                     " / " + std::to_string(targets.size()) + " чанков (" +
+                     " / " + std::to_string(total_chunk_count) + " чанков (" +
                      std::to_string(ms) + " мс, RAM " + std::to_string(rss_mb) + " МиБ).";
         } else {
             sev = StatusSeverity::Success;
             notice = "3D-сцена готова за " + std::to_string(ms) + " мс: " +
-                     std::to_string(done_chunks) + " чанков, " +
-                     std::to_string(agg_stats.total_triangles) + " треуг., VRAM " +
+                     std::to_string(done_chunks) + " чанков" +
+                     (far_targets.empty() ? "" : (" (вкл. " + std::to_string(far_targets.size()) + " LOD)")) +
+                     ", " + std::to_string(agg_stats.total_triangles) + " треуг., VRAM " +
                      std::to_string(vram_mb) + " МиБ, RAM " + std::to_string(rss_mb) +
                      " МиБ, атлас " + std::to_string(atlas_ptr->width()) + "x" +
                      std::to_string(atlas_ptr->height()) + " (" +
@@ -1153,6 +1415,25 @@ void AppState::apply_stream_batch_metadata(const Stream3DBatch& batch) {
                 loaded_3d_max.x = std::max(loaded_3d_max.x, c.bounds_max.x);
                 loaded_3d_max.y = std::max(loaded_3d_max.y, c.bounds_max.y);
                 loaded_3d_max.z = std::max(loaded_3d_max.z, c.bounds_max.z);
+            }
+        }
+    }
+    for (const auto& lc : batch.lod_covered_chunks) {
+        loaded_3d_chunks.insert(lc);
+    }
+    for (const auto& lm : batch.lod_chunks) {
+        if (lm.has_bounds) {
+            if (!has_loaded_3d_bounds) {
+                has_loaded_3d_bounds = true;
+                loaded_3d_min = lm.bounds_min;
+                loaded_3d_max = lm.bounds_max;
+            } else {
+                loaded_3d_min.x = std::min(loaded_3d_min.x, lm.bounds_min.x);
+                loaded_3d_min.y = std::min(loaded_3d_min.y, lm.bounds_min.y);
+                loaded_3d_min.z = std::min(loaded_3d_min.z, lm.bounds_min.z);
+                loaded_3d_max.x = std::max(loaded_3d_max.x, lm.bounds_max.x);
+                loaded_3d_max.y = std::max(loaded_3d_max.y, lm.bounds_max.y);
+                loaded_3d_max.z = std::max(loaded_3d_max.z, lm.bounds_max.z);
             }
         }
     }

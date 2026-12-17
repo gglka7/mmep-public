@@ -807,7 +807,8 @@ void handle_viewport_3d_editing(
     mmep::render::RaycastOptions ray_opts{};
     ray_opts.max_distance = state.camera.is_ortho() ? 8192.0 : 512.0;
     ray_opts.max_steps = state.camera.is_ortho() ? 4096 : 1024;
-    ray_opts.include_fluids = state.mesh_options.include_fluids;
+    // По умолчанию луч проходит сквозь воду/лаву, чтобы можно было легко выделять гравий/блоки на дне!
+    ray_opts.include_fluids = state.settings.raycast_select_fluids && state.mesh_options.include_fluids;
     // КРИТИЧНО: никогда не читаем .mca с диска на ховере 60 FPS (исправляет просадку FPS после Stop!)
     ray_opts.cached_chunks_only = true;
     ray_opts.allowed_chunks = state.loaded_3d_chunks.empty() ? nullptr : &state.loaded_3d_chunks;
@@ -1099,6 +1100,16 @@ void draw_center_viewport(
                 if (draw_viewport_toggle_chip("Камера", state.map_2d_view.show_camera_marker, colors)) {
                     state.map_2d_view.show_camera_marker = !state.map_2d_view.show_camera_marker;
                 }
+                ImGui::SameLine();
+                if (draw_viewport_toggle_chip("Граница", state.map_2d_view.show_world_border, colors)) {
+                    state.map_2d_view.show_world_border = !state.map_2d_view.show_world_border;
+                    state.show_world_border_overlay = state.map_2d_view.show_world_border;
+                }
+                ImGui::SameLine();
+                if (draw_viewport_toggle_chip("Игроки", state.map_2d_view.show_players, colors)) {
+                    state.map_2d_view.show_players = !state.map_2d_view.show_players;
+                    state.show_world_players = state.map_2d_view.show_players;
+                }
             } else {
                 // 3D / Орто / 2.5D: многопоточная прогрузка больших областей, режим поверхности и лимиты
                 static constexpr int kRadiusOptions[] = {8, 12, 16, 24, 32, 48, 64, 96, 128};
@@ -1146,24 +1157,35 @@ void draw_center_viewport(
                     state.start_viewport_mesh_whole_world_surface();
                 }
                 if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Загрузить до 8192 чанков мира целиком в быстром режиме поверхности");
+                    ImGui::SetTooltip(
+                        state.settings.enable_distant_lod
+                            ? "Загрузить весь мир целиком (до 32 768 чанков: вблизи детали, вдали быстрые 4×4 LOD)"
+                            : "Загрузить до 8 192 чанков мира целиком в быстром режиме поверхности");
                 }
                 ImGui::EndDisabled();
 
                 ImGui::SameLine();
                 const bool surface_effective =
-                    state.stream_surface_only_override || state.active_scene_surface_only;
+                    (state.surface_render_mode == SurfaceRenderMode::ForceSurface) ||
+                    (state.surface_render_mode == SurfaceRenderMode::Auto && state.active_scene_surface_only);
                 const char* surf_label =
-                    (!state.stream_surface_only_override && state.active_scene_surface_only)
-                        ? "Поверхн. (авто)"
-                        : "Поверхн.";
+                    (state.surface_render_mode == SurfaceRenderMode::ForceFullCaves)
+                        ? "Пещеры: ВКЛ"
+                        : ((state.surface_render_mode == SurfaceRenderMode::Auto && state.active_scene_surface_only)
+                               ? "Поверхн. (авто)"
+                               : "Поверхн.");
                 if (draw_viewport_toggle_chip(surf_label, surface_effective, colors)) {
                     if (surface_effective) {
-                        state.stream_surface_only_override = false;
+                        // Явно фиксируем «Полная геометрия + пещеры», чтобы авто-порог не включал Поверхность обратно!
+                        state.surface_render_mode = SurfaceRenderMode::ForceFullCaves;
                         state.mesh_options.surface_only = false;
                         state.active_scene_surface_only = false;
+                    } else if (state.surface_render_mode == SurfaceRenderMode::ForceFullCaves) {
+                        state.surface_render_mode = SurfaceRenderMode::ForceSurface;
+                        state.mesh_options.surface_only = true;
                     } else {
-                        state.stream_surface_only_override = true;
+                        state.surface_render_mode = SurfaceRenderMode::ForceSurface;
+                        state.mesh_options.surface_only = true;
                     }
                     if (state.session != nullptr && !non_stream_busy) {
                         if (state.active_scene_clip_xz) {
@@ -1175,8 +1197,9 @@ void draw_center_viewport(
                 }
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip(
-                        "Режим «Только поверхность» (экономия VRAM в 5-10x для огромных карт).\n"
-                        "Отключите, если нужны интерьеры, полы под крышами и нижние грани летающих островов.");
+                        "Переключение геометрии: «Только поверхность» <-> «Полная (с пещерами)».\n"
+                        "• Поверхн. — экономия VRAM в 5-10× для огромных карт.\n"
+                        "• Пещеры: ВКЛ — строит все пещеры, подземелья и интерьеры без авто-обрезки.");
                 }
 
                 ImGui::SameLine();
@@ -1275,13 +1298,43 @@ void draw_center_viewport(
                     ImGui::Separator();
                     ImGui::Checkbox("Сетка осей", &state.viewport_show_grid);
                     ImGui::Checkbox("Рамка выделения (редактирование)", &state.viewport_show_selection_box);
+                    if (ImGui::Checkbox("Граница мира (World Border)", &state.show_world_border_overlay)) {
+                        state.map_2d_view.show_world_border = state.show_world_border_overlay;
+                    }
+                    if (ImGui::Checkbox("Игроки мира (летающие головы)", &state.show_world_players)) {
+                        state.map_2d_view.show_players = state.show_world_players;
+                    }
                     if (is_persp) {
-                        ImGui::Checkbox("Атмосферный туман", &state.viewport_enable_fog);
+                        if (ImGui::Checkbox("Атмосферный туман", &state.viewport_enable_fog)) {
+                            state.settings.enable_fog = state.viewport_enable_fog;
+                        }
+                    }
+                    if (ImGui::Checkbox("Мипмапы текстур (сглаживание вдали)", &state.settings.use_atlas_mipmaps)) {
+                        state.save_settings();
+                    }
+                    if (ImGui::Checkbox("Оптимизация дальних чанков (LOD)", &state.settings.enable_distant_lod)) {
+                        state.save_settings();
+                    }
+                    if (ImGui::Checkbox("Показывать барьеры (minecraft:barrier)", &state.mesh_options.show_barrier_blocks)) {
+                        state.settings.show_barrier_blocks = state.mesh_options.show_barrier_blocks;
+                    }
+                    if (ImGui::Checkbox("Выделять жидкости лучом (вода/лава)", &state.settings.raycast_select_fluids)) {
+                        state.save_settings();
                     }
                     ImGui::Checkbox("Рамка кадра HD PNG (WYSIWYG)", &state.hd_screenshot.show_frame_overlay);
                     ImGui::Separator();
-                    ImGui::Checkbox("Режим «Только поверхность»", &state.stream_surface_only_override);
-                    ImGui::Checkbox("Авто-скрытие пещер (>64 чанков)", &state.stream_cull_caves_auto);
+                    static constexpr const char* kSurfModes[] = {
+                        "Поверхность: Авто",
+                        "Только поверхность",
+                        "Полная геометрия (пещеры)",
+                    };
+                    int sm = static_cast<int>(state.surface_render_mode);
+                    ImGui::SetNextItemWidth(220.0f);
+                    if (ImGui::Combo("Геометрия##ViewSurfMode", &sm, kSurfModes, 3)) {
+                        state.surface_render_mode = static_cast<SurfaceRenderMode>(sm);
+                        state.mesh_options.surface_only = (state.surface_render_mode == SurfaceRenderMode::ForceSurface);
+                    }
+                    ImGui::Checkbox("Авто-скрытие закрытых пещер (>64 ч.)", &state.stream_cull_caves_auto);
                     int max_vram = static_cast<int>(state.stream_max_gpu_mb);
                     if (ImGui::SliderInt("Лимит VRAM (МиБ)", &max_vram, 256, 16384)) {
                         state.stream_max_gpu_mb = static_cast<std::size_t>(max_vram);
@@ -1388,11 +1441,7 @@ void draw_center_viewport(
                 }
                 ImGui::SameLine(0.0f, 4.0f);
                 if (ImGui::SmallButton("Скачать с Mojang...")) {
-                    state.mods_manager_tab = 3;
-                    state.show_mods_manager_modal = true;
-                    if (state.mojang.all_versions.empty() && !state.is_mojang_job_running()) {
-                        state.start_mojang_fetch_manifest();
-                    }
+                    state.open_mojang_downloader();
                 }
                 ImGui::SameLine(0.0f, 8.0f);
                 if (ImGui::SmallButton("Скрыть##HideJarBanner")) {
@@ -1572,6 +1621,65 @@ void draw_center_viewport(
                         canvas_pos,
                         canvas_end,
                         ImGui::ColorConvertFloat4ToU32(colors.bg_canvas));
+                }
+
+                // 2.05 Имена и мини-головы игроков мира поверх 3D-вьюпорта (проекция из double camera-relative)
+                if (state.show_world_players && state.session != nullptr && !state.world_players.empty() &&
+                    canvas_size.x > 64.0f && canvas_size.y > 64.0f) {
+                    const std::string& active_dim = state.session->dimension().id;
+                    const glm::dvec3 ref_orig = state.camera.reference_origin();
+                    const float vp_aspect = canvas_size.x / std::max(1.0f, canvas_size.y);
+                    const glm::mat4 vp_mat = state.camera.view_projection_relative(vp_aspect);
+                    dl->PushClipRect(canvas_pos, canvas_end, true);
+                    for (const auto& p : state.world_players) {
+                        if (p.dimension != active_dim) {
+                            continue;
+                        }
+                        const double dx = p.x - ref_orig.x;
+                        const double dy = (p.y + 2.25) - ref_orig.y;
+                        const double dz = p.z - ref_orig.z;
+                        if (std::fabs(dx) > 16384.0 || std::fabs(dz) > 16384.0) {
+                            continue;
+                        }
+                        const glm::vec4 clip = vp_mat * glm::vec4(
+                            static_cast<float>(dx), static_cast<float>(dy), static_cast<float>(dz), 1.0f);
+                        if (clip.w <= 1e-4f) {
+                            continue;
+                        }
+                        const float ndc_x = clip.x / clip.w;
+                        const float ndc_y = clip.y / clip.w;
+                        const float ndc_z = clip.z / clip.w;
+                        if (ndc_x < -1.05f || ndc_x > 1.05f || ndc_y < -1.05f || ndc_y > 1.05f || ndc_z < 0.0f) {
+                            continue;
+                        }
+                        const float sx = canvas_pos.x + (ndc_x * 0.5f + 0.5f) * canvas_size.x;
+                        const float sy = canvas_pos.y + (0.5f - ndc_y * 0.5f) * canvas_size.y;
+
+                        const ImVec2 ts = ImGui::CalcTextSize(p.name.c_str());
+                        constexpr float kHeadSz = 12.0f;
+                        const float pill_w = kHeadSz + 6.0f + ts.x + 10.0f;
+                        const float pill_h = std::max(kHeadSz + 4.0f, ts.y + 4.0f);
+                        const ImVec2 bp0(sx - pill_w * 0.5f, sy - pill_h);
+                        const ImVec2 bp1(bp0.x + pill_w, bp0.y + pill_h);
+                        const ImU32 accent_col = p.is_singleplayer
+                            ? IM_COL32(255, 212, 74, 240)
+                            : IM_COL32(86, 226, 255, 240);
+
+                        dl->AddRectFilled(bp0, bp1, IM_COL32(14, 17, 24, 210), 3.0f);
+                        dl->AddRect(bp0, bp1, accent_col, 3.0f, 0, 1.0f);
+
+                        // Стилизованная мини-голова Minecraft (волосы, лицо, глаза)
+                        const ImVec2 h0(bp0.x + 4.0f, bp0.y + (pill_h - kHeadSz) * 0.5f);
+                        const ImVec2 h1(h0.x + kHeadSz, h0.y + kHeadSz);
+                        dl->AddRectFilled(h0, h1, IM_COL32(204, 158, 122, 255));
+                        dl->AddRectFilled(h0, ImVec2(h1.x, h0.y + 3.5f), p.is_singleplayer ? IM_COL32(88, 56, 36, 255) : IM_COL32(52, 78, 112, 255));
+                        dl->AddRectFilled(ImVec2(h0.x + 2.0f, h0.y + 5.0f), ImVec2(h0.x + 4.5f, h0.y + 7.2f), IM_COL32(42, 48, 72, 255));
+                        dl->AddRectFilled(ImVec2(h1.x - 4.5f, h0.y + 5.0f), ImVec2(h1.x - 2.0f, h0.y + 7.2f), IM_COL32(42, 48, 72, 255));
+                        dl->AddRect(h0, h1, IM_COL32(24, 24, 28, 220), 0.0f, 0, 1.0f);
+
+                        dl->AddText(ImVec2(h1.x + 5.0f, bp0.y + (pill_h - ts.y) * 0.5f), IM_COL32(240, 244, 252, 255), p.name.c_str());
+                    }
+                    dl->PopClipRect();
                 }
 
                 // 2.1 Точная WYSIWYG рамка-паспарту кадра HD PNG (100% совпадает с итоговым файлом!)
@@ -1775,12 +1883,22 @@ void draw_center_viewport(
                             scene_stats.translucent_triangles;
                         const double vram_mb =
                             static_cast<double>(scene_stats.gpu_geometry_bytes) / (1024.0 * 1024.0);
-                        ImGui::TextDisabled(
-                            "Сцена: %zu/%zu ч. | %.1fk треуг. | VRAM %.1f МиБ",
-                            scene_stats.visible_chunks_last_frame,
-                            scene_stats.chunk_count,
-                            static_cast<double>(total_tris) / 1000.0,
-                            vram_mb);
+                        if (scene_stats.lod_bucket_count > 0) {
+                            ImGui::TextDisabled(
+                                "Сцена: %zu дет. + %zu LOD(4×4) [%zu ч.] | %.1fk треуг. | VRAM %.1f МиБ",
+                                scene_stats.chunk_count,
+                                scene_stats.lod_bucket_count,
+                                state.loaded_3d_chunks.size(),
+                                static_cast<double>(total_tris) / 1000.0,
+                                vram_mb);
+                        } else {
+                            ImGui::TextDisabled(
+                                "Сцена: %zu/%zu ч. | %.1fk треуг. | VRAM %.1f МиБ",
+                                scene_stats.visible_chunks_last_frame,
+                                scene_stats.chunk_count,
+                                static_cast<double>(total_tris) / 1000.0,
+                                vram_mb);
+                        }
                     } else {
                         ImGui::TextDisabled("Нажмите «Вокруг камеры» для прогрузки 3D");
                     }

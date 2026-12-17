@@ -125,7 +125,7 @@ public:
         [[nodiscard]] bool valid() const noexcept { return y_height > 0; }
     };
 
-    explicit DynamicTextureAtlas(int width = 2048, int height = 2048, int gutter_px = 1);
+    explicit DynamicTextureAtlas(int width = 2048, int height = 2048, int gutter_px = 4);
 
     void reset();
 
@@ -167,12 +167,21 @@ private:
     std::vector<std::uint8_t> rgba_;
     std::vector<std::uint8_t> fallback_checker_;
     std::vector<std::uint8_t> solid_fallback_tile_;
+    std::vector<std::uint8_t> barrier_fallback_tile_;
     AtlasUvRect fallback_uv_{};
     AtlasUvRect solid_fallback_uv_{};
+    AtlasUvRect barrier_fallback_uv_{};
     std::unordered_map<std::string, AtlasUvRect> uv_by_id_;
 
     int dirty_y_min_ = 0;
     int dirty_y_max_ = 0;
 };
+
+// Генерирует следующий мип-уровень (w/2 x h/2) с alpha-взвешенным усреднением цвета
+// (сохраняет насыщенный цвет листвы/растений Cutout без потемнения к чёрному фону).
+[[nodiscard]] std::vector<std::uint8_t> downsample_atlas_mip_rgba(
+    const std::uint8_t* src_rgba,
+    int src_w,
+    int src_h);
 
 } // namespace mmep::render

@@ -178,6 +178,12 @@ struct BlockPropertyDraft {
     std::string value;
 };
 
+enum class SurfaceRenderMode {
+    Auto           = 0, // Авто (переходит в «Поверхность» при > N чанков)
+    ForceSurface   = 1, // Всегда только поверхность и обрывы
+    ForceFullCaves = 2, // Всегда полная геометрия с пещерами и подземельями
+};
+
 struct Stream3DBatch {
     bool reset_scene = false;
     bool has_y_bounds = false;
@@ -192,6 +198,9 @@ struct Stream3DBatch {
     std::size_t atlas_texture_count = 0;
     std::vector<mmep::render::PackedChunkMesh> chunks;
     std::vector<mmep::world::ChunkPos> evict_chunks;
+    std::vector<mmep::render::PackedChunkMesh> lod_chunks;
+    std::vector<mmep::world::ChunkPos> evict_lod_chunks;
+    std::vector<mmep::world::ChunkPos> lod_covered_chunks;
 };
 
 struct BackgroundJobState {
@@ -275,6 +284,7 @@ struct MojangDownloaderState {
     // UI-поток
     std::string search_query;
     bool show_snapshots = false;
+    bool auto_fetch_attempted = false;
     std::vector<mmep::net::MojangVersionEntry> all_versions;
     std::string selected_version_id;
 
@@ -302,6 +312,8 @@ struct Map2DViewState {
     bool show_chunk_grid = true;
     bool show_region_grid = true;
     bool show_camera_marker = true;
+    bool show_world_border = true;
+    bool show_players = true;
 
     bool dragging_pan = false;
     bool dragging_select = false;
@@ -344,8 +356,11 @@ struct WorldDocument {
     std::int32_t world_bounds_min_y = -64;
     std::int32_t world_bounds_max_y = 319;
 
-    // Сводка мира, метаданные проекта .mmep, локальные ресурсы и слои правок
+    // Сводка мира, границы мира, игроки, метаданные проекта .mmep, локальные ресурсы и слои правок
     mmep::world::WorldSummary world_summary;
+    mmep::world::WorldBorderInfo world_border;
+    bool world_border_modified = false;
+    std::vector<mmep::world::WorldPlayerInfo> world_players;
     mmep::world::MmepProjectMetadata mmep_metadata;
     mmep::world::EditLayerStack edit_layers;
     std::vector<mmep::assets::SourceDescriptor> local_mods;
@@ -467,8 +482,13 @@ public:
     std::vector<AutosaveVersionEntry> recovery_versions;
     std::vector<GlobalAutosaveEntry> global_autosaves;
 
-    // Сводка активного мира, .mmep метаданные, слои правок и локальные ресурсы мира
+    // Сводка активного мира, World Border, игроки, .mmep метаданные, слои правок и локальные ресурсы мира
     mmep::world::WorldSummary world_summary;
+    mmep::world::WorldBorderInfo world_border;
+    bool world_border_modified = false;
+    bool show_world_border_overlay = true;
+    std::vector<mmep::world::WorldPlayerInfo> world_players;
+    bool show_world_players = true;
     mmep::world::MmepProjectMetadata mmep_metadata;
     mmep::world::EditLayerStack edit_layers;
     std::vector<mmep::assets::SourceDescriptor> local_mods;
@@ -506,7 +526,7 @@ public:
     bool viewport_show_grid = true;
     bool viewport_show_selection_box = true;
     bool viewport_show_cursor_box = true;
-    bool viewport_enable_fog = true;
+    bool viewport_enable_fog = false;
 
     // Желаемый размер оффскрин-буфера 3D-вьюпорта в физических пикселях
     std::uint32_t viewport_px_w = 1280;
@@ -544,7 +564,7 @@ public:
     int stream_radius_chunks = 16;
     bool stream_auto_follow_camera = false;
     bool stream_cull_caves_auto = true;
-    bool stream_surface_only_override = false;
+    SurfaceRenderMode surface_render_mode = SurfaceRenderMode::Auto;
     std::size_t stream_max_gpu_mb = 1024;
     mmep::world::ChunkPos last_stream_center_chunk{0, 0};
     bool has_stream_center = false;
@@ -680,8 +700,11 @@ public:
     void flatten_edit_layer(std::uint64_t layer_id);
     void delete_edit_layer(std::uint64_t layer_id);
 
-    // Сводка карты, метаданные .mmep и история изменений
+    // Сводка карты, границы мира, игроки, метаданные .mmep и история изменений
     void refresh_world_summary();
+    void refresh_world_players();
+    void apply_world_border_to_disk();
+    void teleport_to_player(std::size_t player_index);
     void record_world_history(
         std::string action,
         std::string detail,
@@ -792,6 +815,9 @@ public:
     void start_mrpack_install_and_mount(const std::filesystem::path& mrpack_path);
     [[nodiscard]] bool is_mojang_job_running() const;
     [[nodiscard]] std::filesystem::path mojang_data_dir() const;
+    [[nodiscard]] std::filesystem::path bench_worlds_dir() const;
+    void open_mojang_downloader();
+    void generate_and_open_bench_world(std::string_view preset, bool force_regenerate = false);
     void start_mojang_fetch_manifest();
     void start_mojang_install_version(const mmep::net::MojangVersionEntry& entry);
     void poll_background_job();

@@ -4,6 +4,7 @@
 #include "mmep/world/world_metadata.hpp"
 
 #include "mmep/io/atomic_file.hpp"
+#include "mmep/io/compression.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/world_session.hpp"
@@ -11,10 +12,164 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 
 namespace mmep::world {
+namespace {
+
+std::string to_lower_ascii_str(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+std::string format_uuid_from_int_array(const std::vector<std::int32_t>& arr) {
+    if (arr.size() < 4) {
+        return {};
+    }
+    const auto a = static_cast<std::uint32_t>(arr[0]);
+    const auto b = static_cast<std::uint32_t>(arr[1]);
+    const auto c = static_cast<std::uint32_t>(arr[2]);
+    const auto d = static_cast<std::uint32_t>(arr[3]);
+    char buf[40];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "%08x-%04x-%04x-%04x-%04x%08x",
+        a,
+        (b >> 16U) & 0xFFFFU,
+        b & 0xFFFFU,
+        (c >> 16U) & 0xFFFFU,
+        c & 0xFFFFU,
+        d);
+    return buf;
+}
+
+std::string normalize_player_dimension(const nbt::NbtCompound& comp) {
+    if (const auto* dim_str = comp.get_string("Dimension"); dim_str != nullptr && !dim_str->empty()) {
+        if (dim_str->find(':') == std::string::npos) {
+            return "minecraft:" + *dim_str;
+        }
+        return *dim_str;
+    }
+    if (auto dim_int = comp.get_int("Dimension")) {
+        if (*dim_int == -1) return "minecraft:the_nether";
+        if (*dim_int == 1)  return "minecraft:the_end";
+        return "minecraft:overworld";
+    }
+    return "minecraft:overworld";
+}
+
+bool parse_player_compound(
+    const nbt::NbtCompound& comp,
+    WorldPlayerInfo& out,
+    const std::unordered_map<std::string, std::string>& uuid_to_name) {
+    const auto* pos = comp.get_list("Pos");
+    if (pos == nullptr || pos->size() < 3) {
+        return false;
+    }
+    auto read_num = [](const nbt::NbtTag& t) -> std::optional<double> {
+        if (auto d = t.as_double()) return *d;
+        if (auto f = t.as_float())  return static_cast<double>(*f);
+        if (auto i = t.as_int())    return static_cast<double>(*i);
+        return std::nullopt;
+    };
+    const auto px = read_num(pos->items[0]);
+    const auto py = read_num(pos->items[1]);
+    const auto pz = read_num(pos->items[2]);
+    if (!px || !py || !pz) {
+        return false;
+    }
+    out.x = *px;
+    out.y = *py;
+    out.z = *pz;
+
+    if (const auto* rot = comp.get_list("Rotation"); rot != nullptr && rot->size() >= 2) {
+        if (auto yaw = read_num(rot->items[0])) out.yaw_deg = static_cast<float>(*yaw);
+        if (auto pitch = read_num(rot->items[1])) out.pitch_deg = static_cast<float>(*pitch);
+    }
+
+    out.dimension = normalize_player_dimension(comp);
+    if (auto gt = comp.get_int("playerGameType")) {
+        out.game_type = *gt;
+    }
+
+    if (out.uuid.empty()) {
+        if (const auto* uuid_tag = comp.get("UUID")) {
+            if (const auto* arr = uuid_tag->as_int_array()) {
+                out.uuid = format_uuid_from_int_array(*arr);
+            } else if (const auto* str = uuid_tag->as_string()) {
+                out.uuid = *str;
+            }
+        }
+    }
+
+    // Приоритет имени: usercache.json -> bukkit.lastKnownName -> короткий UUID
+    const std::string low_uuid = to_lower_ascii_str(out.uuid);
+    if (!low_uuid.empty()) {
+        if (auto it = uuid_to_name.find(low_uuid); it != uuid_to_name.end()) {
+            out.name = it->second;
+        }
+    }
+    if (out.name.empty()) {
+        if (const auto* bukkit = comp.get_compound("bukkit")) {
+            if (const auto* lkn = bukkit->get_string("lastKnownName"); lkn != nullptr && !lkn->empty()) {
+                out.name = *lkn;
+            }
+        }
+    }
+    if (out.name.empty()) {
+        if (out.is_singleplayer) {
+            out.name = "Игрок (одиночная)";
+        } else if (out.uuid.size() >= 8) {
+            out.name = "Игрок " + out.uuid.substr(0, 8);
+        } else {
+            out.name = "Игрок";
+        }
+    }
+    return true;
+}
+
+void load_usercache_file(
+    const std::filesystem::path& path,
+    std::unordered_map<std::string, std::string>& out_map) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return;
+    }
+    try {
+        const auto j = nlohmann::json::parse(in, nullptr, false);
+        if (!j.is_array()) {
+            return;
+        }
+        for (const auto& item : j) {
+            if (!item.is_object()) continue;
+            if (!item.contains("uuid") || !item["uuid"].is_string()) continue;
+            if (!item.contains("name") || !item["name"].is_string()) continue;
+            const std::string u = to_lower_ascii_str(item["uuid"].get<std::string>());
+            const std::string n = item["name"].get<std::string>();
+            if (!u.empty() && !n.empty()) {
+                out_map[u] = n;
+            }
+        }
+    } catch (...) {
+        // Ignore malformed usercache.json
+    }
+}
+
+} // namespace
 
 std::string data_version_to_mc_label(std::int32_t dv) {
     if (dv <= 0) {
@@ -147,6 +302,249 @@ WorldSummary inspect_world_summary(
         s.level_name = s.folder_name;
     }
     return s;
+}
+
+WorldBorderInfo read_world_border(const std::filesystem::path& world_dir) {
+    WorldBorderInfo info{};
+    const auto level_dat = world_dir / "level.dat";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(level_dat, ec) || ec) {
+        return info;
+    }
+    auto parsed = nbt::read_nbt_file(level_dat);
+    if (!parsed) {
+        return info;
+    }
+    const auto* root = parsed.value().tag.as_compound();
+    if (root == nullptr) {
+        return info;
+    }
+    const auto* data = root->get_compound("Data");
+    if (data == nullptr) {
+        return info;
+    }
+
+    auto read_double_or_float = [](const nbt::NbtCompound& c, std::string_view key) -> std::optional<double> {
+        if (const auto* t = c.get(key)) {
+            if (auto d = t->as_double()) return *d;
+            if (auto f = t->as_float())  return static_cast<double>(*f);
+            if (auto i = t->as_int())    return static_cast<double>(*i);
+            if (auto l = t->as_long())   return static_cast<double>(*l);
+        }
+        return std::nullopt;
+    };
+
+    // 1. Современный формат 1.21.9+ / 26.x: Data/world_border
+    if (const auto* wb = data->get_compound("world_border")) {
+        if (auto v = read_double_or_float(*wb, "center_x"))        { info.center_x = *v; info.present_in_level_dat = true; }
+        if (auto v = read_double_or_float(*wb, "center_z"))        { info.center_z = *v; info.present_in_level_dat = true; }
+        if (auto v = read_double_or_float(*wb, "size"))            { info.size = *v; info.present_in_level_dat = true; }
+        if (auto v = read_double_or_float(*wb, "damage_per_block")) info.damage_per_block = *v;
+        if (auto v = read_double_or_float(*wb, "safe_zone"))        info.safe_zone = *v;
+        if (auto v = read_double_or_float(*wb, "warning_blocks"))   info.warning_blocks = *v;
+        if (auto v = read_double_or_float(*wb, "warning_time"))     info.warning_time = *v;
+    }
+
+    // 2. Классический формат 1.8 – 1.21.8: Data/Border*
+    if (!info.present_in_level_dat) {
+        if (auto v = read_double_or_float(*data, "BorderCenterX"))        { info.center_x = *v; info.present_in_level_dat = true; }
+        if (auto v = read_double_or_float(*data, "BorderCenterZ"))        { info.center_z = *v; info.present_in_level_dat = true; }
+        if (auto v = read_double_or_float(*data, "BorderSize"))           { info.size = *v; info.present_in_level_dat = true; }
+        if (auto v = read_double_or_float(*data, "BorderDamagePerBlock")) info.damage_per_block = *v;
+        if (auto v = read_double_or_float(*data, "BorderSafeZone"))       info.safe_zone = *v;
+        if (auto v = read_double_or_float(*data, "BorderWarningBlocks"))  info.warning_blocks = *v;
+        if (auto v = read_double_or_float(*data, "BorderWarningTime"))    info.warning_time = *v;
+    }
+
+    info.center_x = std::clamp(
+        info.center_x,
+        static_cast<double>(-kMinecraftWorldBorderDefaultHalf),
+        static_cast<double>(kMinecraftWorldBorderDefaultHalf));
+    info.center_z = std::clamp(
+        info.center_z,
+        static_cast<double>(-kMinecraftWorldBorderDefaultHalf),
+        static_cast<double>(kMinecraftWorldBorderDefaultHalf));
+    info.size = std::clamp(info.size, 1.0, kMinecraftWorldBorderDefaultSize);
+    return info;
+}
+
+io::Result<bool> write_world_border(
+    const std::filesystem::path& world_dir,
+    const WorldBorderInfo& raw_border) {
+    const auto level_dat = world_dir / "level.dat";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(level_dat, ec) || ec) {
+        return io::make_error("level.dat not found in " + io::path_to_utf8(world_dir));
+    }
+
+    auto parsed = nbt::read_nbt_file(level_dat);
+    if (!parsed) {
+        return parsed.error();
+    }
+    auto* root = parsed.value().tag.as_compound();
+    if (root == nullptr) {
+        return io::make_error("Invalid level.dat root compound");
+    }
+    auto* data_tag = root->get("Data");
+    auto* data = (data_tag != nullptr) ? data_tag->as_compound() : nullptr;
+    if (data == nullptr) {
+        return io::make_error("level.dat missing Data compound");
+    }
+
+    WorldBorderInfo b = raw_border;
+    b.center_x = std::clamp(
+        b.center_x,
+        static_cast<double>(-kMinecraftWorldBorderDefaultHalf),
+        static_cast<double>(kMinecraftWorldBorderDefaultHalf));
+    b.center_z = std::clamp(
+        b.center_z,
+        static_cast<double>(-kMinecraftWorldBorderDefaultHalf),
+        static_cast<double>(kMinecraftWorldBorderDefaultHalf));
+    b.size = std::clamp(b.size, 1.0, kMinecraftWorldBorderDefaultSize);
+    b.damage_per_block = std::max(0.0, b.damage_per_block);
+    b.safe_zone = std::max(0.0, b.safe_zone);
+    b.warning_blocks = std::max(0.0, b.warning_blocks);
+    b.warning_time = std::max(0.0, b.warning_time);
+
+    // Обновляем классические поля Data/Border*
+    data->set("BorderCenterX", nbt::NbtTag(b.center_x));
+    data->set("BorderCenterZ", nbt::NbtTag(b.center_z));
+    data->set("BorderSize", nbt::NbtTag(b.size));
+    data->set("BorderSizeLerpTarget", nbt::NbtTag(b.size));
+    data->set("BorderSizeLerpTime", nbt::NbtTag(static_cast<std::int64_t>(0)));
+    data->set("BorderDamagePerBlock", nbt::NbtTag(b.damage_per_block));
+    data->set("BorderSafeZone", nbt::NbtTag(b.safe_zone));
+    data->set("BorderWarningBlocks", nbt::NbtTag(b.warning_blocks));
+    data->set("BorderWarningTime", nbt::NbtTag(b.warning_time));
+
+    // Если в мире 1.21.9+/26.x уже есть compound world_border — синхронно обновляем и его
+    if (auto* wb_tag = data->get("world_border"); wb_tag != nullptr) {
+        if (auto* wb = wb_tag->as_compound(); wb != nullptr) {
+            wb->set("center_x", nbt::NbtTag(b.center_x));
+            wb->set("center_z", nbt::NbtTag(b.center_z));
+            wb->set("size", nbt::NbtTag(b.size));
+            wb->set("lerp_target", nbt::NbtTag(b.size));
+            wb->set("lerp_time", nbt::NbtTag(static_cast<std::int64_t>(0)));
+            wb->set("damage_per_block", nbt::NbtTag(b.damage_per_block));
+            wb->set("safe_zone", nbt::NbtTag(b.safe_zone));
+            wb->set("warning_blocks", nbt::NbtTag(b.warning_blocks));
+            wb->set("warning_time", nbt::NbtTag(b.warning_time));
+        }
+    }
+
+    auto raw_nbt = nbt::serialize_nbt(parsed.value());
+    if (!raw_nbt) {
+        return raw_nbt.error();
+    }
+    auto gz = io::gzip_compress(raw_nbt.value());
+    if (!gz) {
+        return gz.error();
+    }
+    auto wr = io::write_file_atomic_durable(level_dat, gz.value());
+    if (!wr) {
+        return wr.error();
+    }
+    return true;
+}
+
+std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& world_dir) {
+    std::vector<WorldPlayerInfo> players;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(world_dir, ec) || ec) {
+        return players;
+    }
+
+    // 1. Загружаем имена игроков из usercache.json (рядом с папкой мира на серверах Paper/Spigot/Vanilla и внутри мира)
+    std::unordered_map<std::string, std::string> uuid_to_name;
+    if (world_dir.has_parent_path()) {
+        load_usercache_file(world_dir.parent_path() / "usercache.json", uuid_to_name);
+    }
+    load_usercache_file(world_dir / "usercache.json", uuid_to_name);
+
+    std::unordered_map<std::string, std::size_t> seen_uuid_index;
+
+    // 2. Одиночный игрок из level.dat/Data/Player
+    const auto level_dat = world_dir / "level.dat";
+    if (std::filesystem::is_regular_file(level_dat, ec) && !ec) {
+        if (auto parsed = nbt::read_nbt_file(level_dat)) {
+            if (const auto* root = parsed.value().tag.as_compound()) {
+                if (const auto* data = root->get_compound("Data")) {
+                    if (const auto* sp = data->get_compound("Player")) {
+                        WorldPlayerInfo p{};
+                        p.is_singleplayer = true;
+                        if (parse_player_compound(*sp, p, uuid_to_name)) {
+                            const std::string key = to_lower_ascii_str(p.uuid);
+                            if (!key.empty()) {
+                                seen_uuid_index[key] = players.size();
+                            }
+                            players.push_back(std::move(p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Серверные/мультиплеерные игроки из playerdata/*.dat (пропускаем *.dat_old)
+    const auto pdata_dir = world_dir / "playerdata";
+    if (std::filesystem::is_directory(pdata_dir, ec) && !ec) {
+        constexpr std::size_t kMaxPlayersScan = 512;
+        for (const auto& entry : std::filesystem::directory_iterator(pdata_dir, ec)) {
+            if (ec || players.size() >= kMaxPlayersScan) {
+                break;
+            }
+            std::error_code fec;
+            if (!entry.is_regular_file(fec) || fec) {
+                continue;
+            }
+            if (entry.path().extension() != ".dat") {
+                continue;
+            }
+            const std::string stem = io::path_to_utf8(entry.path().stem());
+            const std::string low_stem = to_lower_ascii_str(stem);
+            if (seen_uuid_index.contains(low_stem)) {
+                continue;
+            }
+            auto parsed = nbt::read_nbt_file(entry.path());
+            if (!parsed) {
+                continue;
+            }
+            const auto* root = parsed.value().tag.as_compound();
+            if (root == nullptr) {
+                continue;
+            }
+            WorldPlayerInfo p{};
+            p.uuid = stem;
+            p.is_singleplayer = false;
+            if (!parse_player_compound(*root, p, uuid_to_name)) {
+                continue;
+            }
+            const auto lwt = entry.last_write_time(fec);
+            if (!fec) {
+                const auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                    lwt - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
+                p.last_modified_unix = std::chrono::duration_cast<std::chrono::seconds>(
+                    sctp.time_since_epoch()).count();
+            }
+            const std::string final_key = to_lower_ascii_str(p.uuid);
+            if (!final_key.empty() && seen_uuid_index.contains(final_key)) {
+                continue;
+            }
+            if (!final_key.empty()) {
+                seen_uuid_index[final_key] = players.size();
+            }
+            players.push_back(std::move(p));
+        }
+    }
+
+    // Сортируем: сначала одиночный игрок, затем по имени
+    std::sort(players.begin(), players.end(), [](const WorldPlayerInfo& a, const WorldPlayerInfo& b) {
+        if (a.is_singleplayer != b.is_singleplayer) {
+            return a.is_singleplayer;
+        }
+        return to_lower_ascii_str(a.name) < to_lower_ascii_str(b.name);
+    });
+    return players;
 }
 
 io::Result<std::string> serialize_mmep_metadata(const MmepProjectMetadata& meta) {
