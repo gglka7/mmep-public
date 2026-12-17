@@ -34,6 +34,12 @@ struct ParseOptions {
     bool nameless_root = false; // true for 1.20.2+ network NBT
     std::uint32_t max_depth = 512;
     std::size_t max_decompressed_bytes = 256ULL * 1024ULL * 1024ULL;
+    // Guards against NBT bombs / book-ban chunks with millions of nested tags or huge text strings.
+    std::size_t max_total_tags = 2'000'000ULL;
+    std::size_t max_total_alloc_bytes = 128ULL * 1024ULL * 1024ULL;
+    // Fast zero-allocation skip mode for chunk rendering / 2D maps: parses only block/biome/header keys
+    // and skips block_entities, entities, ticks, structures, and heightmaps in-place.
+    bool chunk_geometry_only = false;
 };
 
 struct WriteOptions {

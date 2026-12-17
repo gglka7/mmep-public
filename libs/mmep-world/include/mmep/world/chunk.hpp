@@ -46,6 +46,7 @@ struct ChunkData {
 
     bool dirty = false;
     bool read_only_warning = false;
+    bool oversized_nbt_skipped = false;   // Book-ban / NBT-bomb chunk loaded geometry-only (protected from overwrites)
     bool light_invalidation_only = false; // Neighbor chunk touched only to reset lighting cache
     std::uint8_t border_dirty_mask = 0;   // Bitmask of kChunkBorder* edges modified
     std::uint64_t edit_revision = 0;      // Monotonic per-chunk mutation counter (for incremental autosave)

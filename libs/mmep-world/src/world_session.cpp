@@ -355,7 +355,26 @@ io::Result<std::shared_ptr<ChunkData>> WorldSession::get_chunk_shared(ChunkPos p
         return std::shared_ptr<ChunkData>{};
     }
 
-    auto parsed = nbt::parse_nbt_raw(raw.value()->uncompressed_nbt);
+    bool used_geometry_only_fallback = false;
+    nbt::ParseOptions parse_opts{};
+    if (options_.oversized_chunk_nbt_threshold_bytes > 0 &&
+        raw.value()->uncompressed_nbt.size() > options_.oversized_chunk_nbt_threshold_bytes) {
+        parse_opts.chunk_geometry_only = true;
+        used_geometry_only_fallback = true;
+    }
+
+    auto parsed = nbt::parse_nbt_raw(raw.value()->uncompressed_nbt, parse_opts);
+    if (!parsed && !used_geometry_only_fallback) {
+        // Fallback for NBT-bomb / book-ban chunks that hit tag-count or allocation caps:
+        // skip block_entities/entities/ticks so rendering still succeeds and protect chunk from edits.
+        nbt::ParseOptions geom_opts{};
+        geom_opts.chunk_geometry_only = true;
+        auto geom_parsed = nbt::parse_nbt_raw(raw.value()->uncompressed_nbt, geom_opts);
+        if (geom_parsed) {
+            parsed = std::move(geom_parsed);
+            used_geometry_only_fallback = true;
+        }
+    }
     if (!parsed) {
         return parsed.error();
     }
@@ -367,6 +386,11 @@ io::Result<std::shared_ptr<ChunkData>> WorldSession::get_chunk_shared(ChunkPos p
     }
 
     auto chunk_ptr = std::make_shared<ChunkData>(std::move(decoded.value()));
+    if (used_geometry_only_fallback) {
+        chunk_ptr->oversized_nbt_skipped = true;
+        chunk_ptr->read_only_warning = true;
+        oversized_chunks_protected_.fetch_add(1, std::memory_order_relaxed);
+    }
     expand_valid_y_from_chunk(*chunk_ptr);
     const std::size_t bytes = chunk_ptr->approximate_memory_bytes();
 
@@ -608,6 +632,11 @@ io::Result<bool> WorldSession::set_block(BlockPos pos, RuntimeStateId state) {
     }
     if (chunk->read_only_warning) {
         if (auto_tx) rollback_transaction();
+        if (chunk->oversized_nbt_skipped) {
+            return io::make_error(
+                "Refusing to modify oversized/book-ban chunk (" + std::to_string(cpos.x) + ", " +
+                std::to_string(cpos.z) + ") loaded in geometry-only mode to preserve its block entities");
+        }
         return io::make_error(
             "Refusing to modify chunk with unverified future DataVersion " +
             std::to_string(chunk->data_version));
@@ -663,6 +692,11 @@ io::Result<bool> WorldSession::set_block_entity(const RawBlockEntity& be) {
     }
     if (chunk->read_only_warning) {
         if (auto_tx) rollback_transaction();
+        if (chunk->oversized_nbt_skipped) {
+            return io::make_error(
+                "Refusing to modify oversized/book-ban chunk (" + std::to_string(cpos.x) + ", " +
+                std::to_string(cpos.z) + ") loaded in geometry-only mode to preserve its block entities");
+        }
         return io::make_error(
             "Refusing to modify chunk with unverified future DataVersion " +
             std::to_string(chunk->data_version));

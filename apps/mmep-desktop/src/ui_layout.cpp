@@ -1122,6 +1122,11 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 pref_row("Инверсия оси Y мыши", "Отразить вертикальное движение обзора.", [&]() {
                     ImGui::Checkbox("Включена##PrefInvY", &state.settings.invert_mouse_y);
                 });
+                pref_row("Бесконечный курсор при вращении камеры",
+                         "Скрывает курсор и позволяет бесконечно вращать/двигать камеру в 3D, 2.5D и 2D без упора в край монитора.", [&]() {
+                    ImGui::Checkbox("Убирать курсор в бесконечное пространство##PrefInfMouse",
+                                    &state.settings.infinite_mouse_drag);
+                });
                 pref_row("Поменять E и Q местами",
                          "По умолчанию E вверх, Q вниз. Можно также назначить любые клавиши в разделе «Горячие клавиши».", [&]() {
                     ImGui::Checkbox("Q вверх / E вниз##PrefSwapQE", &state.settings.swap_qe_vertical);
@@ -1383,6 +1388,53 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 });
                 ImGui::EndTable();
             }
+
+            // Раздел 4: Дисплей, VSync и загрузка мира
+            ImGui::Spacing();
+            ImGui::SeparatorText("Дисплей (VSync / FPS) и открытие миров");
+            if (begin_pref_table("##PrefDisplayTbl")) {
+                pref_row("Вертикальная синхронизация (VSync)",
+                         "Устраняет горизонтальные полосы и разрывы кадров (screen tearing) при движении камеры.", [&]() {
+                    static constexpr const char* kVsyncLabels[] = {
+                        "Выкл (Immediate — возможны разрывы)",
+                        "VSync / FIFO (без разрывов — рекомендуется)",
+                        "Mailbox (тройная буферизация, низкая задержка)",
+                    };
+                    const int cur = std::clamp(state.settings.vsync_mode, 0, 2);
+                    if (ImGui::BeginCombo("##PrefVsyncCombo", kVsyncLabels[cur])) {
+                        for (int i = 0; i < 3; ++i) {
+                            const bool sel = (cur == i);
+                            if (ImGui::Selectable(kVsyncLabels[i], sel)) {
+                                state.settings.vsync_mode = i;
+                                state.request_swapchain_sync = true;
+                            }
+                            if (sel) ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    ImGui::TextDisabled("Активный режим Swapchain: %s", state.active_present_mode_label.c_str());
+                });
+                pref_row("Ограничение FPS",
+                         "0 = автоматически по частоте монитора (при VSync). Можно задать ручной лимит (30..360 FPS).", [&]() {
+                    int fps = state.settings.max_fps;
+                    if (ImGui::InputInt("##PrefMaxFps", &fps, 15, 60)) {
+                        state.settings.max_fps = std::clamp(fps, 0, 360);
+                    }
+                    if (ImGui::SmallButton("Авто##Fps0")) state.settings.max_fps = 0;
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ImGui::SmallButton("60##Fps60")) state.settings.max_fps = 60;
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ImGui::SmallButton("120##Fps120")) state.settings.max_fps = 120;
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ImGui::SmallButton("144##Fps144")) state.settings.max_fps = 144;
+                });
+                pref_row("Автозагрузка 2D/3D при открытии мира",
+                         "Выключено по умолчанию: не запускает холостой рендер сразу при открытии, чтобы огромные карты открывались мгновенно.", [&]() {
+                    ImGui::Checkbox("Сразу запускать рендер 2D/3D при открытии##PrefAutoLoadView",
+                                    &state.settings.auto_load_view_on_open);
+                });
+                ImGui::EndTable();
+            }
         } else if (state.preferences_tab == 3) {
             ImGui::SeparatorText("Защита миров и ресурса SSD");
             if (begin_pref_table("##PrefSsdTbl")) {
@@ -1488,7 +1540,7 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 {"Подъём камеры вверх (+Y)", &state.settings.keys.fly_up},
                 {"Спуск камеры вниз (-Y)", &state.settings.keys.fly_down},
                 {"Переключить режим ходьбы / полёта", &state.settings.keys.toggle_walk_physics},
-                {"Фокус камеры на выделенной области", &state.settings.keys.focus_selection},
+                {"Фокус камеры (блок под курсором / Shift — выделение)", &state.settings.keys.focus_selection},
                 {"Переключить режим вьюпорта (2D / 3D / 2.5D)", &state.settings.keys.cycle_viewport_mode},
                 {"Инструмент «Выделение»", &state.settings.keys.tool_select},
                 {"Пипетка (взять блок и биом под курсором)", &state.settings.keys.tool_eyedropper},
@@ -1554,8 +1606,17 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                     } else {
                         char btn_lbl[64];
                         std::snprintf(btn_lbl, sizeof(btn_lbl), "%s##KeyBtn", key_display_name(*rows[i].target));
-                        if (ImGui::Button(btn_lbl, ImVec2(-1.0f, 0.0f))) {
+                        const float clear_w = 26.0f;
+                        if (ImGui::Button(btn_lbl, ImVec2(std::max(60.0f, ImGui::GetContentRegionAvail().x - clear_w - 4.0f), 0.0f))) {
                             state.rebinding_key_action = i;
+                        }
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (ImGui::Button("×##ClearKey", ImVec2(clear_w, 0.0f))) {
+                            *rows[i].target = static_cast<int>(ImGuiKey_None);
+                            state.save_settings();
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Отключить эту горячую клавишу");
                         }
                     }
                     ImGui::PopID();

@@ -65,9 +65,13 @@ struct UserSettings {
     float mouse_sensitivity = 0.22f;
     bool invert_mouse_y = false;
     bool swap_qe_vertical = false;
+    bool infinite_mouse_drag = true;          // Убирать курсор в бесконечное пространство при вращении/перемещении камеры
     float walk_speed = 5.6f;
 
-    // 3. 3D и Производительность (адаптивно по железу + свободный ручной ввод в МиБ как в Prism)
+    // 3. 3D, Дисплей и Производительность (адаптивно по железу + свободный ручной ввод в МиБ как в Prism)
+    int vsync_mode = 1;                       // 0 = выкл (Immediate), 1 = VSync/FIFO (без разрывов), 2 = Mailbox (низкая задержка)
+    int max_fps = 0;                          // 0 = авто (по VSync/монитору), иначе ручной лимит 30..360 FPS
+    bool auto_load_view_on_open = false;      // Не начинать холостой рендер 2D/3D при открытии мира (по умолчанию по запросу)
     int default_stream_radius = 16;           // 4..128 чанков
     bool auto_gpu_vram = true;                // Авто-адаптация (~70% от реальной VRAM GPU)
     int max_gpu_vram_mb = 2048;               // Ручной предел VRAM в МиБ (свободный ввод, предупреждение > физ. VRAM)

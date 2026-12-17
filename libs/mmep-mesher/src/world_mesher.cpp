@@ -259,24 +259,135 @@ FluidKind detect_fluid_kind(const world::BlockState& st) noexcept {
     return FluidKind::None;
 }
 
-enum class TintKind : std::uint8_t { Grass, Foliage, Water, SpruceFixed, BirchFixed };
+enum class TintKind : std::uint8_t {
+    None = 0,
+    Grass,
+    Foliage,
+    Water,
+    SpruceFixed,
+    BirchFixed,
+    LilyPadFixed,
+    DryFoliage,
+    RedstoneWire,
+    Stem,
+    AttachedStem,
+    FlowerbedStemOnly, // pink_petals / wildflowers: tintindex == 1 -> grass, 0 -> untinted
+};
 
 TintKind classify_block_tint(std::string_view block_id) noexcept {
+    if (block_id == "minecraft:redstone_wire") {
+        return TintKind::RedstoneWire;
+    }
+    if (block_id == "minecraft:melon_stem" || block_id == "minecraft:pumpkin_stem") {
+        return TintKind::Stem;
+    }
+    if (block_id == "minecraft:attached_melon_stem" || block_id == "minecraft:attached_pumpkin_stem") {
+        return TintKind::AttachedStem;
+    }
     if (block_id == "minecraft:spruce_leaves") {
         return TintKind::SpruceFixed;
     }
     if (block_id == "minecraft:birch_leaves") {
         return TintKind::BirchFixed;
     }
-    if (block_id == "minecraft:water" || block_id == "minecraft:water_cauldron") {
+    if (block_id == "minecraft:lily_pad") {
+        return TintKind::LilyPadFixed;
+    }
+    if (block_id == "minecraft:leaf_litter") {
+        return TintKind::DryFoliage;
+    }
+    if (block_id == "minecraft:pink_petals" || block_id == "minecraft:wildflowers") {
+        return TintKind::FlowerbedStemOnly;
+    }
+    if (block_id == "minecraft:water" || block_id == "minecraft:water_cauldron" ||
+        block_id == "minecraft:bubble_column") {
         return TintKind::Water;
     }
-    if (block_id.find("leaves") != std::string_view::npos ||
-        block_id == "minecraft:vine" ||
-        block_id == "minecraft:lily_pad") {
+    if (block_id == "minecraft:oak_leaves" ||
+        block_id == "minecraft:jungle_leaves" ||
+        block_id == "minecraft:acacia_leaves" ||
+        block_id == "minecraft:dark_oak_leaves" ||
+        block_id == "minecraft:mangrove_leaves" ||
+        block_id == "minecraft:vine") {
         return TintKind::Foliage;
     }
-    return TintKind::Grass;
+    if (block_id == "minecraft:grass_block" ||
+        block_id == "minecraft:grass" ||
+        block_id == "minecraft:short_grass" ||
+        block_id == "minecraft:tall_grass" ||
+        block_id == "minecraft:fern" ||
+        block_id == "minecraft:large_fern" ||
+        block_id == "minecraft:potted_fern" ||
+        block_id == "minecraft:sugar_cane" ||
+        block_id == "minecraft:bush") {
+        return TintKind::Grass;
+    }
+    // Untinted vanilla blocks that still carry tintindex in JSON (e.g. stonecutter saw, cherry_leaves,
+    // pale_oak_leaves, bamboo, cauldrons) MUST stay white (untinted), matching Minecraft BlockColors!
+    if (block_id.starts_with("minecraft:")) {
+        return TintKind::None;
+    }
+    // Heuristic for modded blocks that define tintindex in their JSON models
+    if (block_id.find("leaves") != std::string_view::npos || block_id.find("vine") != std::string_view::npos) {
+        return TintKind::Foliage;
+    }
+    if (block_id.find("grass") != std::string_view::npos || block_id.find("fern") != std::string_view::npos) {
+        return TintKind::Grass;
+    }
+    return TintKind::None;
+}
+
+int parse_small_int_prop(const world::BlockState& st, std::string_view key, int fallback = 0) noexcept {
+    auto it = st.properties.find(std::string(key));
+    if (it == st.properties.end() || it->second.empty()) {
+        return fallback;
+    }
+    int val = 0;
+    for (char ch : it->second) {
+        if (ch < '0' || ch > '9') {
+            return fallback;
+        }
+        val = val * 10 + (ch - '0');
+        if (val > 255) {
+            return fallback;
+        }
+    }
+    return val;
+}
+
+std::array<std::uint8_t, 4> redstone_power_tint(int power) noexcept {
+    const int p = std::clamp(power, 0, 15);
+    const float f = static_cast<float>(p) / 15.0f;
+    const float r = f * 0.6f + ((p > 0) ? 0.4f : 0.3f);
+    const float g = std::clamp(f * f * 0.7f - 0.5f, 0.0f, 1.0f);
+    const float b = std::clamp(f * f * 0.6f - 0.7f, 0.0f, 1.0f);
+    return {
+        static_cast<std::uint8_t>(std::clamp(std::lround(r * 255.0f), 0L, 255L)),
+        static_cast<std::uint8_t>(std::clamp(std::lround(g * 255.0f), 0L, 255L)),
+        static_cast<std::uint8_t>(std::clamp(std::lround(b * 255.0f), 0L, 255L)),
+        255
+    };
+}
+
+std::array<std::uint8_t, 4> stem_age_tint(int age) noexcept {
+    const int a = std::clamp(age, 0, 7);
+    return {
+        static_cast<std::uint8_t>(std::clamp(a * 32, 0, 255)),
+        static_cast<std::uint8_t>(std::clamp(255 - a * 8, 0, 255)),
+        static_cast<std::uint8_t>(std::clamp(a * 4, 0, 255)),
+        255
+    };
+}
+
+int facing_rot_y_deg(const world::BlockState& st) noexcept {
+    auto it = st.properties.find("facing");
+    if (it == st.properties.end()) {
+        return 0;
+    }
+    if (it->second == "east")  return 90;
+    if (it->second == "south") return 180;
+    if (it->second == "west")  return 270;
+    return 0;
 }
 
 bool contains_ci_ascii(std::string_view haystack, std::string_view needle) noexcept {
@@ -734,10 +845,31 @@ io::Result<MeshResult> mesh_snapshot_box(
         return opaque;
     };
 
-    auto sample_blended_tint = [&](std::int32_t wx, std::int32_t wy, std::int32_t wz, TintKind kind)
+    auto sample_blended_tint = [&](std::int32_t wx,
+                                   std::int32_t wy,
+                                   std::int32_t wz,
+                                   TintKind kind,
+                                   const world::BlockState* st_opt = nullptr,
+                                   int face_tintindex = 0)
         -> std::array<std::uint8_t, 4> {
-        if (kind == TintKind::SpruceFixed) return {0x61, 0x99, 0x61, 255};
-        if (kind == TintKind::BirchFixed)  return {0x80, 0xA7, 0x55, 255};
+        if (kind == TintKind::None)         return {255, 255, 255, 255};
+        if (kind == TintKind::SpruceFixed)  return {0x61, 0x99, 0x61, 255};
+        if (kind == TintKind::BirchFixed)   return {0x80, 0xA7, 0x55, 255};
+        if (kind == TintKind::LilyPadFixed) return {0x20, 0x80, 0x30, 255};
+        if (kind == TintKind::DryFoliage)   return {0xA3, 0x75, 0x46, 255};
+        if (kind == TintKind::AttachedStem) return {0xE0, 0xC7, 0x1C, 255};
+        if (kind == TintKind::RedstoneWire) {
+            return redstone_power_tint(st_opt ? parse_small_int_prop(*st_opt, "power", 0) : 0);
+        }
+        if (kind == TintKind::Stem) {
+            return stem_age_tint(st_opt ? parse_small_int_prop(*st_opt, "age", 0) : 0);
+        }
+        if (kind == TintKind::FlowerbedStemOnly) {
+            if (face_tintindex != 1) {
+                return {255, 255, 255, 255};
+            }
+            kind = TintKind::Grass;
+        }
 
         const int r = std::max(0, options.biome_blend_radius);
         std::uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
@@ -1056,8 +1188,11 @@ io::Result<MeshResult> mesh_snapshot_box(
                         }
                     }
 
-                    const Vec3 lo{0.0f, 0.0f, 0.0f};
-                    const Vec3 hi{1.0f, top_y, 1.0f};
+                    // Micro-inset water inside waterlogged blocks so translucent water faces never
+                    // Z-fight ("shimmer") against coplanar copper_grate/trapdoor/slab/wall faces.
+                    const float inset = pure_fluid ? 0.0f : 0.003f;
+                    const Vec3 lo{inset, inset, inset};
+                    const Vec3 hi{1.0f - inset, same_above ? (1.0f - inset) : top_y, 1.0f - inset};
                     const std::array<Vec2, 4> full_uv = {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
 
                     for (int di = 0; di < 6; ++di) {
@@ -1145,14 +1280,23 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                 const TintKind tint_kind = classify_block_tint(st.id);
 
+                bool emitted_any_model_geo = false;
+                std::string builtin_particle_tex;
+
                 for (const auto& part : app.parts) {
                     if (!part.model) {
                         continue;
                     }
                     const auto& model = *part.model;
+                    if (builtin_particle_tex.empty()) {
+                        if (auto pit = model.textures.find("particle"); pit != model.textures.end()) {
+                            builtin_particle_tex = pit->second;
+                        }
+                    }
 
                     // 2a. Custom Forge/NeoForge OBJ triangles
                     for (const auto& tri : model.obj_triangles) {
+                        emitted_any_model_geo = true;
                         std::array<Vec3, 3> tp{};
                         std::array<Vec3, 3> tn{};
                         for (std::size_t k = 0; k < 3; ++k) {
@@ -1174,6 +1318,7 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                     // 2b. Standard cuboid elements
                     for (std::size_t elem_idx = 0; elem_idx < model.elements.size(); ++elem_idx) {
+                        emitted_any_model_geo = true;
                         const auto& elem = model.elements[elem_idx];
                         const Vec3 lo{elem.from[0] * kInv16, elem.from[1] * kInv16, elem.from[2] * kInv16};
                         const Vec3 hi{elem.to[0] * kInv16, elem.to[1] * kInv16, elem.to[2] * kInv16};
@@ -1233,7 +1378,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             }
 
                             // Micro-offset coplanar overlay faces (grass side overlay) and zero-thickness decals/posters
-                            const bool is_overlay = (elem_idx > 0 && face.tintindex >= 0);
+                            const bool is_overlay = (elem_idx > 0 && face.tintindex >= 0 && tint_kind != TintKind::None);
                             const bool is_zero_thick_plane =
                                 (std::fabs(hi[0] - lo[0]) < 1e-4f) ||
                                 (std::fabs(hi[1] - lo[1]) < 1e-4f) ||
@@ -1246,8 +1391,8 @@ io::Result<MeshResult> mesh_snapshot_box(
                             }
 
                             const auto uvs = build_face_uvs(face.uv, face.rotation);
-                            const auto color = (face.tintindex >= 0)
-                                ? sample_blended_tint(wx, wy, wz, tint_kind)
+                            const auto color = (face.tintindex >= 0 && tint_kind != TintKind::None)
+                                ? sample_blended_tint(wx, wy, wz, tint_kind, &st, face.tintindex)
                                 : std::array<std::uint8_t, 4>{255, 255, 255, 255};
 
                             const std::optional<assets::AlphaClass> alpha_override =
@@ -1256,6 +1401,72 @@ io::Result<MeshResult> mesh_snapshot_box(
                                     : std::nullopt;
                             collector.emit_quad(face.texture, alpha_override, corners, shading_normal, uvs, color);
                         }
+                    }
+                }
+
+                // 2c. Builtin BlockEntity-rendered blocks whose JSON model has only a particle texture
+                // (chests, copper chests, copper golem statues, shulker boxes, decorated pots, conduits, signs, banners, heads).
+                if (!emitted_any_model_geo &&
+                    !is_invisible_technical_block(st.id) &&
+                    !builtin_particle_tex.empty()) {
+                    const std::string_view bid = st.id;
+                    const int rot_y = facing_rot_y_deg(st);
+                    auto emit_builtin_box = [&](std::array<float, 3> from16,
+                                                std::array<float, 3> to16,
+                                                const std::string& tex,
+                                                std::array<std::uint8_t, 4> col = {255, 255, 255, 255}) {
+                        const Vec3 blo{from16[0] * kInv16, from16[1] * kInv16, from16[2] * kInv16};
+                        const Vec3 bhi{to16[0] * kInv16, to16[1] * kInv16, to16[2] * kInv16};
+                        for (int di = 0; di < 6; ++di) {
+                            const auto dir = static_cast<assets::Direction>(di);
+                            auto corners = build_face_corners(blo, bhi, dir);
+                            for (auto& p : corners) {
+                                if (rot_y != 0) {
+                                    p = rotate_point_variant(p, 0, rot_y, 0);
+                                }
+                                p[0] += bx;
+                                p[1] += by;
+                                p[2] += bz;
+                            }
+                            const Vec3 n = compute_quad_normal(corners[0], corners[1], corners[2]);
+                            const std::array<Vec2, 4> uvs = {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
+                            collector.emit_quad(tex, std::nullopt, corners, n, uvs, col);
+                        }
+                    };
+
+                    if (bid.find("chest") != std::string_view::npos) {
+                        emit_builtin_box({1.0f, 0.0f, 1.0f}, {15.0f, 14.0f, 15.0f}, builtin_particle_tex);
+                        emit_builtin_box({7.0f, 7.0f, 0.0f}, {9.0f, 11.0f, 1.0f}, builtin_particle_tex, {220, 210, 170, 255});
+                    } else if (bid.find("shulker_box") != std::string_view::npos) {
+                        emit_builtin_box({0.0f, 0.0f, 0.0f}, {16.0f, 16.0f, 16.0f}, builtin_particle_tex);
+                    } else if (bid.find("copper_golem_statue") != std::string_view::npos) {
+                        emit_builtin_box({3.0f, 0.0f, 3.0f}, {13.0f, 10.0f, 13.0f}, builtin_particle_tex);
+                        emit_builtin_box({4.5f, 10.0f, 4.5f}, {11.5f, 15.5f, 11.5f}, builtin_particle_tex);
+                        emit_builtin_box({7.0f, 15.5f, 7.0f}, {9.0f, 18.0f, 9.0f}, builtin_particle_tex);
+                    } else if (bid == "minecraft:decorated_pot") {
+                        emit_builtin_box({1.0f, 0.0f, 1.0f}, {15.0f, 14.0f, 15.0f}, builtin_particle_tex);
+                        emit_builtin_box({4.0f, 14.0f, 4.0f}, {12.0f, 16.0f, 12.0f}, builtin_particle_tex);
+                    } else if (bid == "minecraft:conduit") {
+                        emit_builtin_box({5.0f, 5.0f, 5.0f}, {11.0f, 11.0f, 11.0f}, builtin_particle_tex);
+                    } else if (bid.find("hanging_sign") != std::string_view::npos) {
+                        emit_builtin_box({1.0f, 2.0f, 7.0f}, {15.0f, 12.0f, 9.0f}, builtin_particle_tex);
+                    } else if (bid.find("wall_sign") != std::string_view::npos) {
+                        emit_builtin_box({0.0f, 4.5f, 14.5f}, {16.0f, 12.5f, 16.0f}, builtin_particle_tex);
+                    } else if (bid.find("sign") != std::string_view::npos) {
+                        emit_builtin_box({7.0f, 0.0f, 7.0f}, {9.0f, 9.0f, 9.0f}, builtin_particle_tex);
+                        emit_builtin_box({0.0f, 9.0f, 7.0f}, {16.0f, 17.0f, 9.0f}, builtin_particle_tex);
+                    } else if (bid.find("banner") != std::string_view::npos) {
+                        emit_builtin_box({1.0f, 0.0f, 7.0f}, {15.0f, 16.0f, 9.0f}, builtin_particle_tex);
+                    } else if (bid.find("wall_skull") != std::string_view::npos ||
+                               bid.find("wall_head") != std::string_view::npos) {
+                        emit_builtin_box({4.0f, 4.0f, 8.0f}, {12.0f, 12.0f, 16.0f}, builtin_particle_tex);
+                    } else if (bid.find("skull") != std::string_view::npos ||
+                               bid.find("head") != std::string_view::npos) {
+                        emit_builtin_box({4.0f, 0.0f, 4.0f}, {12.0f, 8.0f, 12.0f}, builtin_particle_tex);
+                    } else if (bid == "minecraft:end_portal") {
+                        emit_builtin_box({0.0f, 4.0f, 0.0f}, {16.0f, 12.0f, 16.0f}, builtin_particle_tex, {28, 36, 56, 255});
+                    } else if (bid == "minecraft:end_gateway") {
+                        emit_builtin_box({0.0f, 0.0f, 0.0f}, {16.0f, 16.0f, 16.0f}, builtin_particle_tex, {28, 36, 56, 255});
                     }
                 }
             }

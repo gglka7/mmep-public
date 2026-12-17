@@ -51,6 +51,9 @@ struct WorldSessionOptions {
     std::size_t max_cache_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB LRU cap
     std::size_t max_undo_steps = 128;
     std::size_t max_undo_bytes = 512ULL * 1024ULL * 1024ULL; // 512 MiB adaptive COW undo memory budget
+    // Chunks exceeding this uncompressed NBT size (e.g., book-ban chests) fall back to fast geometry-only decode
+    // and are write-protected so MMEP never freezes/OOMs or loses their block entities.
+    std::size_t oversized_chunk_nbt_threshold_bytes = 8ULL * 1024ULL * 1024ULL;
 };
 
 struct EditStats {
@@ -117,6 +120,9 @@ public:
     void set_world_copy_mode(WorldCopyMode mode) noexcept { options_.world_copy_mode = mode; }
     void set_incremental_autosave(bool enabled) noexcept { options_.incremental_autosave = enabled; }
     void set_reuse_existing_region_backup(bool enabled) noexcept { options_.reuse_existing_region_backup = enabled; }
+    [[nodiscard]] std::size_t oversized_chunks_protected() const noexcept {
+        return oversized_chunks_protected_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] std::int32_t world_data_version() const noexcept { return world_data_version_; }
     [[nodiscard]] std::int32_t min_valid_y() const noexcept { return min_valid_y_; }
     [[nodiscard]] std::int32_t max_valid_y() const noexcept { return max_valid_y_; }
@@ -272,6 +278,7 @@ private:
     std::atomic<std::size_t> cached_bytes_{0};
     std::atomic<std::size_t> loaded_chunk_count_{0};
     std::atomic<std::size_t> dirty_chunk_count_{0};
+    std::atomic<std::size_t> oversized_chunks_protected_{0};
     std::set<RegionPos> backed_up_regions_;
 
     std::optional<TransactionRecord> active_tx_;

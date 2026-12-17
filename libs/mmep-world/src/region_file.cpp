@@ -5,6 +5,7 @@
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/compression.hpp"
 #include "mmep/io/hash.hpp"
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstring>
@@ -16,6 +17,8 @@ namespace {
 
 constexpr std::size_t kSectorBytes = 4096;
 constexpr std::size_t kHeaderBytes = 8192;
+constexpr std::size_t kMaxExternalMccBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr std::size_t kMaxUncompressedChunkBytes = 128ULL * 1024ULL * 1024ULL;
 
 std::uint32_t read_be32(const std::uint8_t* p) noexcept {
     return (static_cast<std::uint32_t>(p[0]) << 24U) | (static_cast<std::uint32_t>(p[1]) << 16U) |
@@ -31,10 +34,14 @@ void write_be32(std::uint8_t* p, std::uint32_t v) noexcept {
 
 io::Result<std::vector<std::uint8_t>> decompress_chunk_bytes(std::uint8_t base_comp, std::span<const std::uint8_t> in) {
     switch (base_comp) {
-        case kChunkCompGzip:         return io::gzip_decompress(in);
-        case kChunkCompZlib:         return io::zlib_decompress(in);
-        case kChunkCompUncompressed: return std::vector<std::uint8_t>(in.begin(), in.end());
-        case kChunkCompLz4:          return io::lz4_java_decompress(in);
+        case kChunkCompGzip:         return io::gzip_decompress(in, kMaxUncompressedChunkBytes);
+        case kChunkCompZlib:         return io::zlib_decompress(in, kMaxUncompressedChunkBytes);
+        case kChunkCompUncompressed:
+            if (in.size() > kMaxUncompressedChunkBytes) {
+                return io::make_error("Uncompressed chunk exceeds safety limit");
+            }
+            return std::vector<std::uint8_t>(in.begin(), in.end());
+        case kChunkCompLz4:          return io::lz4_java_decompress(in, kMaxUncompressedChunkBytes);
         default: return io::make_error("Unsupported chunk compression ID: " + std::to_string(base_comp));
     }
 }
@@ -76,15 +83,55 @@ std::optional<RegionPos> parse_region_filename(const std::filesystem::path& path
     return RegionPos{rx, rz};
 }
 
+std::vector<RegionFileEntry> list_region_files(const std::filesystem::path& region_dir) {
+    std::vector<RegionFileEntry> out;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(region_dir, ec) || ec) {
+        return out;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(region_dir, ec)) {
+        if (ec) {
+            break;
+        }
+        std::error_code fec;
+        if (!entry.is_regular_file(fec) || fec) {
+            continue;
+        }
+        if (const auto rpos = parse_region_filename(entry.path())) {
+            out.push_back(RegionFileEntry{*rpos, entry.path()});
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const RegionFileEntry& a, const RegionFileEntry& b) {
+        return a.pos < b.pos;
+    });
+    return out;
+}
+
 io::Result<std::vector<RegionChunkKey>> list_region_chunks(const std::filesystem::path& region_path) {
-    auto bytes = io::read_file_bytes(region_path);
-    if (!bytes) return bytes.error();
-    const auto& buf = bytes.value();
-    if (buf.size() < kHeaderBytes) return io::make_error("Region file < 8 KiB");
+    std::error_code ec;
+    const auto fsize = std::filesystem::file_size(region_path, ec);
+    if (ec) {
+        return io::make_error("Failed to stat region file: " + region_path.string());
+    }
+    if (fsize < kHeaderBytes) {
+        return io::make_error("Region file < 8 KiB");
+    }
+
+    std::ifstream in(region_path, std::ios::binary);
+    if (!in) {
+        return io::make_error("Failed to open region file: " + region_path.string());
+    }
+    std::array<std::uint8_t, kSectorBytes> loc_table{};
+    in.read(reinterpret_cast<char*>(loc_table.data()), static_cast<std::streamsize>(loc_table.size()));
+    if (!in || in.gcount() != static_cast<std::streamsize>(loc_table.size())) {
+        return io::make_error("Failed to read 4 KiB region header");
+    }
+
     std::vector<RegionChunkKey> keys;
+    keys.reserve(256);
     for (int cz = 0; cz < 32; ++cz) {
         for (int cx = 0; cx < 32; ++cx) {
-            const std::uint32_t loc = read_be32(buf.data() + static_cast<std::size_t>(cx + cz * 32) * 4);
+            const std::uint32_t loc = read_be32(loc_table.data() + static_cast<std::size_t>(cx + cz * 32) * 4);
             if ((loc >> 8U) >= 2 && (loc & 0xFFU) > 0) keys.push_back({cx, cz});
         }
     }
@@ -94,32 +141,69 @@ io::Result<std::vector<RegionChunkKey>> list_region_chunks(const std::filesystem
 io::Result<std::optional<RawChunkPayload>> read_region_chunk(
     const std::filesystem::path& region_path, RegionPos rpos, int lcx, int lcz) {
     if (lcx < 0 || lcx >= 32 || lcz < 0 || lcz >= 32) return io::make_error("Chunk coords out of [0..31]");
-    auto bytes = io::read_file_bytes(region_path);
-    if (!bytes) return bytes.error();
-    const auto& buf = bytes.value();
-    if (buf.size() < kHeaderBytes) return io::make_error("Region file < 8 KiB");
+
+    std::error_code ec;
+    const auto fsize = std::filesystem::file_size(region_path, ec);
+    if (ec) {
+        return io::make_error("Failed to stat region file: " + region_path.string());
+    }
+    if (fsize < kHeaderBytes) {
+        return io::make_error("Region file < 8 KiB");
+    }
+
+    std::ifstream in(region_path, std::ios::binary);
+    if (!in) {
+        return io::make_error("Failed to open region file: " + region_path.string());
+    }
+
+    // Read only the 8 KiB header (1 syscall) instead of loading the entire multi-MB .mca file.
+    std::array<std::uint8_t, kHeaderBytes> header{};
+    in.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    if (!in || in.gcount() != static_cast<std::streamsize>(header.size())) {
+        return io::make_error("Failed to read 8 KiB region header");
+    }
 
     const std::size_t slot = static_cast<std::size_t>(lcx + lcz * 32);
-    const std::uint32_t loc = read_be32(buf.data() + slot * 4);
-    const std::uint32_t ts = read_be32(buf.data() + kSectorBytes + slot * 4);
+    const std::uint32_t loc = read_be32(header.data() + slot * 4);
+    const std::uint32_t ts = read_be32(header.data() + kSectorBytes + slot * 4);
     if ((loc >> 8U) < 2 || (loc & 0xFFU) == 0) return std::optional<RawChunkPayload>{std::nullopt};
 
-    const std::size_t off = static_cast<std::size_t>(loc >> 8U) * kSectorBytes;
-    if (off + 5 > buf.size()) return io::make_error("Chunk sector points past EOF");
-    const std::uint32_t plen = read_be32(buf.data() + off);
-    const std::uint8_t raw_c = buf[off + 4];
+    const std::uint64_t off = static_cast<std::uint64_t>(loc >> 8U) * kSectorBytes;
+    if (off + 5 > fsize) return io::make_error("Chunk sector points past EOF");
+
+    in.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+    if (!in) return io::make_error("Failed to seek to chunk sector");
+
+    std::array<std::uint8_t, 5> chdr{};
+    in.read(reinterpret_cast<char*>(chdr.data()), 5);
+    if (!in || in.gcount() != 5) return io::make_error("Failed to read chunk length header");
+
+    const std::uint32_t plen = read_be32(chdr.data());
+    const std::uint8_t raw_c = chdr[4];
     const std::uint8_t base_c = raw_c & static_cast<std::uint8_t>(~kChunkCompExternalFlag);
 
     if ((raw_c & kChunkCompExternalFlag) != 0) {
         const auto mcc = external_mcc_path(region_path, rpos, lcx, lcz);
-        auto mcc_bytes = io::read_file_bytes(mcc);
-        if (!mcc_bytes) return io::make_error("Missing external .mcc: " + mcc.string());
+        auto mcc_bytes = io::read_file_bytes(mcc, kMaxExternalMccBytes);
+        if (!mcc_bytes) return io::make_error("Missing or oversized external .mcc: " + mcc.string());
         auto dec = decompress_chunk_bytes(base_c, mcc_bytes.value());
         if (!dec) return dec.error();
         return std::optional<RawChunkPayload>(RawChunkPayload{base_c, ts, std::move(dec.value())});
     }
-    if (plen < 1 || off + 4 + static_cast<std::size_t>(plen) > buf.size()) return io::make_error("Truncated chunk payload");
-    auto dec = decompress_chunk_bytes(base_c, std::span<const std::uint8_t>(buf.data() + off + 5, plen - 1));
+    if (plen < 1 || off + 4ULL + static_cast<std::uint64_t>(plen) > fsize) {
+        return io::make_error("Truncated chunk payload");
+    }
+    if (plen - 1 > kMaxExternalMccBytes) {
+        return io::make_error("Inline chunk compressed payload exceeds safety limit");
+    }
+    std::vector<std::uint8_t> comp_buf(static_cast<std::size_t>(plen - 1));
+    if (!comp_buf.empty()) {
+        in.read(reinterpret_cast<char*>(comp_buf.data()), static_cast<std::streamsize>(comp_buf.size()));
+        if (!in || in.gcount() != static_cast<std::streamsize>(comp_buf.size())) {
+            return io::make_error("Truncated chunk payload read");
+        }
+    }
+    auto dec = decompress_chunk_bytes(base_c, comp_buf);
     if (!dec) return dec.error();
     return std::optional<RawChunkPayload>(RawChunkPayload{base_c, ts, std::move(dec.value())});
 }
