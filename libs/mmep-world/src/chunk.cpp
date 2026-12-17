@@ -3,8 +3,10 @@
 
 #include "mmep/world/chunk.hpp"
 #include "mmep/nbt/nbt_io.hpp"
+#include "mmep/world/legacy_flattening.hpp"
 #include "mmep/world/palette_codec.hpp"
 #include <algorithm>
+#include <unordered_map>
 #include <utility>
 
 namespace mmep::world {
@@ -580,6 +582,417 @@ std::size_t ChunkData::approximate_memory_bytes() const noexcept {
     return total;
 }
 
+io::Result<ChunkData> decode_legacy_level_chunk(
+    const nbt::NbtCompound& root_comp,
+    const nbt::NbtCompound& level,
+    std::optional<std::int32_t> dv,
+    BlockStateInterner& block_interner,
+    BiomeInterner& biome_interner,
+    std::uint8_t source_compression_id) {
+    (void)root_comp;
+    ChunkData chunk;
+    chunk.has_data_version = dv.has_value();
+    chunk.data_version = dv.value_or(0);
+    chunk.source_compression_id = source_compression_id;
+    chunk.pos.x = level.get_int("xPos").value_or(0);
+    chunk.pos.z = level.get_int("zPos").value_or(0);
+    chunk.y_pos = 0;
+    chunk.palette_schema = PaletteSchema::LegacyNameProperties;
+    chunk.default_biome_resolution = BiomeResolution::Grid4x4x4;
+
+    if (const auto* st = level.get_string("Status")) {
+        chunk.status = *st;
+    } else if (const auto* st_low = level.get_string("status")) {
+        chunk.status = *st_low;
+    }
+
+    for (const auto& [k, v] : level.entries) {
+        if (k != "Sections" && k != "TileEntities" && k != "Biomes") {
+            chunk.passthrough_root.set(k, v);
+        }
+    }
+
+    // Detect pre-flattening (1.2-1.12.2) vs flattening 1.13-1.15 vs 1.16-1.17
+    const auto* sec_list = level.get_list("Sections");
+    bool has_blocks_byte_array = false;
+    bool has_palette_list = false;
+    if (sec_list != nullptr) {
+        for (const auto& item : sec_list->items) {
+            if (const auto* sc = item.as_compound()) {
+                if (const auto* b = sc->get("Blocks"); b && b->as_byte_array()) {
+                    has_blocks_byte_array = true;
+                }
+                if (sc->get_list("Palette") != nullptr) {
+                    has_palette_list = true;
+                }
+            }
+        }
+    }
+
+    if (has_blocks_byte_array || (!has_palette_list && (!dv.has_value() || *dv < kMinFlatteningDataVersion))) {
+        chunk.storage_format = ChunkStorageFormat::AnvilPreFlattening;
+    } else if (chunk.data_version >= kMinPaddedLongsDataVersion) {
+        chunk.storage_format = ChunkStorageFormat::Anvil116To117;
+    } else {
+        chunk.storage_format = ChunkStorageFormat::Anvil113To115;
+    }
+
+    // Extract chunk-level Biomes (ByteArray 256 in 1.2-1.12.2, IntArray 256 in 1.13-1.14, IntArray 1024 in 1.15-1.17)
+    const nbt::IntArray* biomes_i32 = nullptr;
+    const nbt::ByteArray* biomes_u8 = nullptr;
+    if (const auto* btag = level.get("Biomes")) {
+        biomes_i32 = btag->as_int_array();
+        biomes_u8 = btag->as_byte_array();
+    }
+    if (biomes_i32 != nullptr && biomes_i32->size() >= 1024) {
+        chunk.legacy_biomes_3d = true;
+    }
+
+    auto populate_section_biomes = [&](ChunkSection& sec, std::int8_t sy) {
+        if (biomes_i32 == nullptr && biomes_u8 == nullptr) {
+            return;
+        }
+        std::vector<BiomeId> pal;
+        std::vector<std::uint16_t> idx(ChunkSection::kBiome4x4x4Count, 0);
+        auto intern_local = [&](std::int32_t raw_id) -> std::uint16_t {
+            const BiomeId bid = biome_interner.intern(legacy_biome_id_to_name(raw_id));
+            for (std::size_t i = 0; i < pal.size(); ++i) {
+                if (pal[i] == bid) return static_cast<std::uint16_t>(i);
+            }
+            pal.push_back(bid);
+            return static_cast<std::uint16_t>(pal.size() - 1);
+        };
+
+        if (biomes_i32 != nullptr && biomes_i32->size() >= 1024) {
+            const int base_by = std::clamp(static_cast<int>(sy) * 4, 0, 60);
+            for (int ly = 0; ly < 4; ++ly) {
+                const int by = std::clamp(base_by + ly, 0, 63);
+                for (int lz = 0; lz < 4; ++lz) {
+                    for (int lx = 0; lx < 4; ++lx) {
+                        const std::size_t src = static_cast<std::size_t>(by * 16 + lz * 4 + lx);
+                        const std::size_t dst = static_cast<std::size_t>(ly * 16 + lz * 4 + lx);
+                        idx[dst] = intern_local((*biomes_i32)[src]);
+                    }
+                }
+            }
+        } else if (biomes_i32 != nullptr && biomes_i32->size() >= 256) {
+            for (int lz = 0; lz < 4; ++lz) {
+                for (int lx = 0; lx < 4; ++lx) {
+                    const std::int32_t raw_id = (*biomes_i32)[static_cast<std::size_t>((lz * 4) * 16 + (lx * 4))];
+                    const std::uint16_t pi = intern_local(raw_id);
+                    for (int ly = 0; ly < 4; ++ly) {
+                        idx[static_cast<std::size_t>(ly * 16 + lz * 4 + lx)] = pi;
+                    }
+                }
+            }
+        } else if (biomes_u8 != nullptr && biomes_u8->size() >= 256) {
+            for (int lz = 0; lz < 4; ++lz) {
+                for (int lx = 0; lx < 4; ++lx) {
+                    const auto raw_id = static_cast<std::int32_t>(
+                        static_cast<std::uint8_t>((*biomes_u8)[static_cast<std::size_t>((lz * 4) * 16 + (lx * 4))]));
+                    const std::uint16_t pi = intern_local(raw_id);
+                    for (int ly = 0; ly < 4; ++ly) {
+                        idx[static_cast<std::size_t>(ly * 16 + lz * 4 + lx)] = pi;
+                    }
+                }
+            }
+        }
+        if (!pal.empty()) {
+            sec.load_biomes_from_palette(BiomeResolution::Grid4x4x4, std::move(pal), idx);
+        }
+    };
+
+    if (sec_list != nullptr) {
+        for (const auto& item : sec_list->items) {
+            const auto* sec_nbt = item.as_compound();
+            if (!sec_nbt) return io::make_error("Legacy section entry is not Compound");
+            const auto y_opt = sec_nbt->get_byte("Y");
+            if (!y_opt) return io::make_error("Legacy section missing byte Y");
+
+            auto sec = std::make_shared<ChunkSection>();
+            sec->set_has_block_states(false);
+            sec->set_has_biomes(false);
+            for (const auto& [sk, sv] : sec_nbt->entries) {
+                if (sk != "Y" && sk != "Palette" && sk != "BlockStates" &&
+                    sk != "Blocks" && sk != "Add" && sk != "Data") {
+                    sec->passthrough_nbt().set(sk, sv);
+                }
+            }
+
+            if (chunk.storage_format == ChunkStorageFormat::AnvilPreFlattening) {
+                const auto* blocks_tag = sec_nbt->get("Blocks");
+                const auto* blocks_arr = blocks_tag ? blocks_tag->as_byte_array() : nullptr;
+                if (blocks_arr != nullptr && blocks_arr->size() >= ChunkSection::kBlockCount) {
+                    const auto* data_tag = sec_nbt->get("Data");
+                    const auto* data_arr = data_tag ? data_tag->as_byte_array() : nullptr;
+                    const auto* add_tag = sec_nbt->get("Add");
+                    const auto* add_arr = add_tag ? add_tag->as_byte_array() : nullptr;
+                    const bool has_data = (data_arr != nullptr && data_arr->size() >= 2048);
+                    const bool has_add = (add_arr != nullptr && add_arr->size() >= 2048);
+
+                    std::vector<RuntimeStateId> palette;
+                    std::unordered_map<std::uint32_t, std::uint16_t> key_to_pal;
+                    std::vector<std::uint16_t> indices(ChunkSection::kBlockCount, 0);
+
+                    for (std::size_t i = 0; i < ChunkSection::kBlockCount; ++i) {
+                        std::uint16_t bid = static_cast<std::uint8_t>((*blocks_arr)[i]);
+                        if (has_add) {
+                            const auto ab = static_cast<std::uint8_t>((*add_arr)[i >> 1U]);
+                            const std::uint16_t nibble = (i & 1U) ? ((ab >> 4U) & 0x0FU) : (ab & 0x0FU);
+                            bid |= static_cast<std::uint16_t>(nibble << 8U);
+                        }
+                        std::uint8_t meta = 0;
+                        if (has_data) {
+                            const auto db = static_cast<std::uint8_t>((*data_arr)[i >> 1U]);
+                            meta = static_cast<std::uint8_t>((i & 1U) ? ((db >> 4U) & 0x0FU) : (db & 0x0FU));
+                        }
+                        const std::uint32_t packed_key = (static_cast<std::uint32_t>(bid) << 4U) | meta;
+                        auto [it, inserted] = key_to_pal.emplace(packed_key, static_cast<std::uint16_t>(palette.size()));
+                        if (inserted) {
+                            palette.push_back(block_interner.intern(legacy_block_to_modern(bid, meta)));
+                        }
+                        indices[i] = it->second;
+                    }
+                    sec->load_blocks_from_palette(std::move(palette), indices);
+                }
+            } else {
+                if (const auto* pal_list = sec_nbt->get_list("Palette"); pal_list && !pal_list->empty()) {
+                    std::vector<RuntimeStateId> palette;
+                    palette.reserve(pal_list->size());
+                    for (const auto& p : pal_list->items) {
+                        auto dec = decode_palette_entry(p, chunk.palette_schema);
+                        if (!dec) return dec.error();
+                        palette.push_back(block_interner.intern(std::move(dec.value())));
+                    }
+                    std::vector<std::uint16_t> indices;
+                    if (palette.size() > 1) {
+                        const auto* dt = sec_nbt->get("BlockStates");
+                        const auto* longs = dt ? dt->as_long_array() : nullptr;
+                        if (!longs) return io::make_error("Legacy section Palette > 1 missing BlockStates");
+
+                        const int bits = compute_palette_bits(palette.size(), 4);
+                        const std::size_t padded_len = compute_packed_long_count(ChunkSection::kBlockCount, bits);
+                        const std::size_t spanning_len = compute_spanning_long_count(ChunkSection::kBlockCount, bits);
+
+                        const bool use_spanning =
+                            (chunk.storage_format == ChunkStorageFormat::Anvil113To115) ||
+                            (longs->size() == spanning_len && longs->size() < padded_len);
+
+                        auto unp = use_spanning
+                            ? unpack_palette_indices_spanning(*longs, ChunkSection::kBlockCount, palette.size(), 4)
+                            : unpack_palette_indices(*longs, ChunkSection::kBlockCount, palette.size(), 4);
+                        if (!unp) return unp.error();
+                        indices = std::move(unp.value());
+                    }
+                    sec->load_blocks_from_palette(std::move(palette), indices);
+                }
+            }
+
+            populate_section_biomes(*sec, *y_opt);
+            chunk.sections.emplace(*y_opt, std::move(sec));
+        }
+    }
+
+    if (const auto* te_list = level.get_list("TileEntities")) {
+        chunk.block_entities.reserve(te_list->size());
+        for (const auto& item : te_list->items) {
+            const auto* be = item.as_compound();
+            if (!be) continue;
+            RawBlockEntity raw;
+            raw.pos = BlockPos{be->get_int("x").value_or(0), be->get_int("y").value_or(0), be->get_int("z").value_or(0)};
+            if (const auto* id_str = be->get_string("id")) raw.id = *id_str;
+            auto bytes = nbt::serialize_nbt(nbt::NamedTag{"", item});
+            if (!bytes) return bytes.error();
+            raw.raw_nbt = std::move(bytes.value());
+            chunk.block_entities.push_back(std::move(raw));
+        }
+    }
+
+    return chunk;
+}
+
+io::Result<nbt::NamedTag> encode_legacy_level_chunk(
+    const ChunkData& chunk,
+    const BlockStateInterner& block_interner,
+    const BiomeInterner& biome_interner) {
+    nbt::NbtCompound level = chunk.passthrough_root;
+    level.set("xPos", nbt::NbtTag(chunk.pos.x));
+    level.set("zPos", nbt::NbtTag(chunk.pos.z));
+
+    const bool invalidate_light = chunk.dirty || chunk.light_invalidation_only;
+    if (chunk.dirty) {
+        level.entries.erase("Heightmaps");
+        level.entries.erase("HeightMap");
+    }
+    if (invalidate_light) {
+        if (chunk.storage_format == ChunkStorageFormat::AnvilPreFlattening) {
+            level.set("LightPopulated", nbt::NbtTag(static_cast<std::int8_t>(0)));
+        } else {
+            level.set("isLightOn", nbt::NbtTag(static_cast<std::int8_t>(0)));
+        }
+    }
+
+    nbt::NbtList sec_list;
+    sec_list.element_type = nbt::TagType::Compound;
+    sec_list.items.reserve(chunk.sections.size());
+
+    for (const auto& [sy, sec_ptr] : chunk.sections) {
+        if (!sec_ptr) continue;
+        const ChunkSection& sec = *sec_ptr;
+        nbt::NbtCompound sec_nbt = sec.passthrough_nbt();
+        if (invalidate_light) {
+            sec_nbt.entries.erase("BlockLight");
+            sec_nbt.entries.erase("SkyLight");
+        }
+        sec_nbt.set("Y", nbt::NbtTag(sy));
+
+        if (sec.has_block_states()) {
+            if (chunk.storage_format == ChunkStorageFormat::AnvilPreFlattening) {
+                nbt::ByteArray blocks(ChunkSection::kBlockCount, 0);
+                nbt::ByteArray data(2048, 0);
+                nbt::ByteArray add(2048, 0);
+                bool any_add = false;
+
+                for (int ly = 0; ly < 16; ++ly) {
+                    for (int lz = 0; lz < 16; ++lz) {
+                        for (int lx = 0; lx < 16; ++lx) {
+                            const std::size_t idx = static_cast<std::size_t>(ly * 256 + lz * 16 + lx);
+                            const RuntimeStateId sid = sec.get_block(lx, ly, lz);
+                            const auto& st = block_interner.get(sid);
+                            const LegacyBlockIdMeta lm = modern_block_to_legacy(st)
+                                .value_or(st.is_air() ? LegacyBlockIdMeta{0, 0} : LegacyBlockIdMeta{1, 0});
+
+                            blocks[idx] = static_cast<std::int8_t>(lm.id & 0xFFU);
+                            if (lm.id >= 256U) {
+                                any_add = true;
+                                const auto hi4 = static_cast<std::uint8_t>((lm.id >> 8U) & 0x0FU);
+                                auto& ab = reinterpret_cast<std::uint8_t&>(add[idx >> 1U]);
+                                ab = (idx & 1U) ? static_cast<std::uint8_t>((ab & 0x0FU) | (hi4 << 4U))
+                                                : static_cast<std::uint8_t>((ab & 0xF0U) | hi4);
+                            }
+                            if (lm.meta != 0U) {
+                                const auto m4 = static_cast<std::uint8_t>(lm.meta & 0x0FU);
+                                auto& db = reinterpret_cast<std::uint8_t&>(data[idx >> 1U]);
+                                db = (idx & 1U) ? static_cast<std::uint8_t>((db & 0x0FU) | (m4 << 4U))
+                                                : static_cast<std::uint8_t>((db & 0xF0U) | m4);
+                            }
+                        }
+                    }
+                }
+                sec_nbt.set("Blocks", nbt::NbtTag(std::move(blocks)));
+                sec_nbt.set("Data", nbt::NbtTag(std::move(data)));
+                if (any_add) {
+                    sec_nbt.set("Add", nbt::NbtTag(std::move(add)));
+                }
+            } else {
+                nbt::NbtList pal_list;
+                pal_list.element_type = nbt::TagType::Compound;
+                const auto& pal = sec.block_palette();
+                pal_list.items.reserve(pal.size());
+                for (RuntimeStateId sid : pal) {
+                    pal_list.items.push_back(encode_palette_entry(block_interner.get(sid), PaletteSchema::LegacyNameProperties));
+                }
+                sec_nbt.set("Palette", nbt::NbtTag(std::move(pal_list)));
+
+                const auto indices = sec.export_block_indices();
+                if (chunk.storage_format == ChunkStorageFormat::Anvil113To115) {
+                    auto packed = pack_palette_indices_spanning(indices, pal.size(), 4, true);
+                    if (!packed) return packed.error();
+                    sec_nbt.set("BlockStates", nbt::NbtTag(std::move(packed.value())));
+                } else {
+                    if (pal.size() == 1) {
+                        sec_nbt.set("BlockStates", nbt::NbtTag(nbt::LongArray(256, 0)));
+                    } else {
+                        auto packed = pack_palette_indices(indices, pal.size(), 4);
+                        if (!packed) return packed.error();
+                        sec_nbt.set("BlockStates", nbt::NbtTag(std::move(packed.value())));
+                    }
+                }
+            }
+        }
+
+        sec_list.items.push_back(nbt::NbtTag(std::move(sec_nbt)));
+    }
+    level.set("Sections", nbt::NbtTag(std::move(sec_list)));
+
+    // Re-encode Level.Biomes (falls back to nearest section with biomes if Y=0/target section is absent)
+    auto sample_legacy_biome = [&](int lx, std::int32_t wy, int lz) -> BiomeId {
+        const std::int32_t target_sy = block_to_section_y(wy);
+        if (target_sy >= -128 && target_sy <= 127) {
+            if (auto it = chunk.sections.find(static_cast<std::int8_t>(target_sy));
+                it != chunk.sections.end() && it->second && it->second->has_biomes()) {
+                return it->second->get_biome(lx, block_local_in_section(wy), lz);
+            }
+        }
+        const ChunkSection* nearest = nullptr;
+        int best_dist = 10000;
+        for (const auto& [sy, sec_ptr] : chunk.sections) {
+            if (!sec_ptr || !sec_ptr->has_biomes()) continue;
+            const int d = std::abs(static_cast<int>(sy) - static_cast<int>(target_sy));
+            if (d < best_dist) {
+                best_dist = d;
+                nearest = sec_ptr.get();
+            }
+        }
+        if (nearest != nullptr) {
+            return nearest->get_biome(lx, 0, lz);
+        }
+        return kDefaultBiomeId;
+    };
+
+    if (chunk.storage_format == ChunkStorageFormat::AnvilPreFlattening) {
+        nbt::ByteArray b256(256, 1);
+        for (int lz = 0; lz < 16; ++lz) {
+            for (int lx = 0; lx < 16; ++lx) {
+                const BiomeId bid = sample_legacy_biome(lx, 0, lz);
+                const std::int32_t lid = biome_name_to_legacy_id(biome_interner.get(bid));
+                b256[static_cast<std::size_t>(lz * 16 + lx)] = static_cast<std::int8_t>(lid & 0xFF);
+            }
+        }
+        level.set("Biomes", nbt::NbtTag(std::move(b256)));
+    } else if (chunk.legacy_biomes_3d || chunk.data_version >= kMin3DBiomeDataVersion) {
+        nbt::IntArray b1024(1024, 1);
+        for (int by = 0; by < 64; ++by) {
+            const std::int32_t wy = by * 4;
+            for (int bz = 0; bz < 4; ++bz) {
+                for (int bx = 0; bx < 4; ++bx) {
+                    const BiomeId bid = sample_legacy_biome(bx * 4, wy, bz * 4);
+                    b1024[static_cast<std::size_t>(by * 16 + bz * 4 + bx)] =
+                        biome_name_to_legacy_id(biome_interner.get(bid));
+                }
+            }
+        }
+        level.set("Biomes", nbt::NbtTag(std::move(b1024)));
+    } else {
+        nbt::IntArray b256(256, 1);
+        for (int lz = 0; lz < 16; ++lz) {
+            for (int lx = 0; lx < 16; ++lx) {
+                const BiomeId bid = sample_legacy_biome(lx, 0, lz);
+                b256[static_cast<std::size_t>(lz * 16 + lx)] =
+                    biome_name_to_legacy_id(biome_interner.get(bid));
+            }
+        }
+        level.set("Biomes", nbt::NbtTag(std::move(b256)));
+    }
+
+    nbt::NbtList te_list;
+    te_list.element_type = chunk.block_entities.empty() ? nbt::TagType::End : nbt::TagType::Compound;
+    te_list.items.reserve(chunk.block_entities.size());
+    for (const auto& raw : chunk.block_entities) {
+        auto parsed = nbt::parse_nbt_raw(raw.raw_nbt);
+        if (!parsed) return parsed.error();
+        te_list.items.push_back(std::move(parsed.value().tag));
+    }
+    level.set("TileEntities", nbt::NbtTag(std::move(te_list)));
+
+    nbt::NbtCompound root;
+    if (chunk.has_data_version && chunk.data_version > 0) {
+        root.set("DataVersion", nbt::NbtTag(chunk.data_version));
+    }
+    root.set("Level", nbt::NbtTag(std::move(level)));
+    return nbt::NamedTag{"", nbt::NbtTag(std::move(root))};
+}
+
 io::Result<ChunkData> decode_chunk_nbt(
     const nbt::NamedTag& root,
     BlockStateInterner& block_interner,
@@ -589,6 +1002,12 @@ io::Result<ChunkData> decode_chunk_nbt(
     if (!comp) return io::make_error("Chunk NBT root is not Compound");
 
     const auto dv = comp->get_int("DataVersion");
+
+    // Pre-1.18 Anvil chunks wrap payload inside root "Level" compound (1.2 - 1.17.1)
+    if (const auto* level = comp->get_compound("Level"); level != nullptr && comp->get_list("sections") == nullptr) {
+        return decode_legacy_level_chunk(*comp, *level, dv, block_interner, biome_interner, source_compression_id);
+    }
+
     if (!dv || *dv < kMinTier1DataVersion) return io::make_error("Chunk DataVersion outside Tier 1 (1.18+)");
 
     ChunkData chunk;
@@ -708,6 +1127,10 @@ io::Result<nbt::NamedTag> encode_chunk_nbt(
     const ChunkData& chunk,
     const BlockStateInterner& block_interner,
     const BiomeInterner& biome_interner) {
+    if (chunk.storage_format != ChunkStorageFormat::Modern118Plus) {
+        return encode_legacy_level_chunk(chunk, block_interner, biome_interner);
+    }
+
     nbt::NbtCompound root = chunk.passthrough_root;
     root.set("DataVersion", nbt::NbtTag(chunk.data_version));
     root.set("xPos", nbt::NbtTag(chunk.pos.x));

@@ -7,6 +7,7 @@
 #include "mmep/assets/biome_colors.hpp"
 #include "mmep/assets/block_model.hpp"
 #include "mmep/assets/texture_registry.hpp"
+#include "mmep/export/structure_importer.hpp"
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
@@ -343,26 +344,32 @@ void AppState::cut_selection_to_clipboard() {
 }
 
 void AppState::import_schem_to_clipboard(const std::filesystem::path& path) {
-    auto imp = mmep::exporter::import_schem_file(path);
+    auto imp = mmep::exporter::import_any_structure_file(path);
     if (!imp) {
-        log_status(StatusSeverity::Error, "Ошибка импорта .schem: " + imp.error().message);
+        log_status(StatusSeverity::Error, "Ошибка импорта структуры: " + imp.error().message);
         return;
     }
 
-    const int ver = imp.value().schem_version;
+    const std::string fmt_label(mmep::exporter::structure_format_name(imp.value().format));
+    const std::size_t reg_cnt = imp.value().region_count;
     clipboard = std::move(imp.value().clipboard);
     clipboard_rotation_turns = 0;
     editor_tool = EditorTool::PasteStamp;
     if (session != nullptr && viewport_mode == ViewportMode::Map2D) {
         set_viewport_mode(ViewportMode::Perspective3D);
     }
+    std::string reg_info;
+    if (reg_cnt > 1) {
+        reg_info = ", регионов: " + std::to_string(reg_cnt);
+    }
     log_status(
         StatusSeverity::Success,
-        "Схематика «" + clipboard->name + "» (Sponge v" + std::to_string(ver) + ") загружена в штамп: " +
+        "Структура «" + clipboard->name + "» [" + fmt_label + "] загружена в штамп: " +
             std::to_string(clipboard->width) + "x" + std::to_string(clipboard->height) + "x" +
             std::to_string(clipboard->length) + " (блоков: " +
             std::to_string(clipboard->non_air_count()) + ", BE: " +
-            std::to_string(clipboard->block_entities.size()) + "). ЛКМ в 3D — вставить, R — поворот.");
+            std::to_string(clipboard->block_entities.size()) + reg_info +
+            "). ЛКМ в 3D — вставить, R — поворот.");
 }
 
 void AppState::rotate_clipboard_90(int quarter_turns_cw) {

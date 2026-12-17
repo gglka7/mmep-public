@@ -16,9 +16,19 @@
 
 namespace mmep::world {
 
-inline constexpr std::int32_t kMinTier1DataVersion = 2825;
+inline constexpr std::int32_t kMinFlatteningDataVersion = 1451;    // Minecraft 1.13 (17w47a)
+inline constexpr std::int32_t kMin3DBiomeDataVersion = 2203;       // Minecraft 1.15 (19w36a)
+inline constexpr std::int32_t kMinPaddedLongsDataVersion = 2529;   // Minecraft 1.16 (20w17a)
+inline constexpr std::int32_t kMinTier1DataVersion = 2825;         // Minecraft 1.18 (21w37a)
 inline constexpr std::int32_t kMinPerBlockBiomeDataVersion = 5136; // Minecraft 26.4 16x16x16 per-block biomes
 inline constexpr std::int32_t kMaxVerifiedDataVersion = 5200;
+
+enum class ChunkStorageFormat : std::uint8_t {
+    Modern118Plus      = 0, // 1.18+: root sections, padded longs, paletted biomes
+    Anvil116To117      = 1, // 1.16 - 1.17.1: Level wrapper, padded BlockStates, IntArray Biomes
+    Anvil113To115      = 2, // 1.13 - 1.15.2: Level wrapper, spanning unpadded BlockStates, IntArray Biomes
+    AnvilPreFlattening = 3, // 1.2 - 1.12.2: Level wrapper, Blocks/Add/Data nibbles, ByteArray Biomes
+};
 
 inline constexpr std::uint8_t kChunkBorderWest  = 1U << 0U; // lx == 0  (neighbor cx - 1)
 inline constexpr std::uint8_t kChunkBorderEast  = 1U << 1U; // lx == 15 (neighbor cx + 1)
@@ -41,8 +51,11 @@ struct ChunkData {
     std::int32_t data_version = 0;
     std::int32_t y_pos = -4;
     std::uint8_t source_compression_id = 2;
+    ChunkStorageFormat storage_format = ChunkStorageFormat::Modern118Plus;
     PaletteSchema palette_schema = PaletteSchema::LegacyNameProperties;
     BiomeResolution default_biome_resolution = BiomeResolution::Grid4x4x4;
+    bool has_data_version = true;
+    bool legacy_biomes_3d = false; // true for 1.15-1.17 IntArray(1024), false for 2D(256)
 
     bool dirty = false;
     bool read_only_warning = false;

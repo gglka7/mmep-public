@@ -260,6 +260,7 @@ public:
                key == "yPos" ||
                key == "Status" ||
                key == "status" ||
+               key == "TerrainPopulated" ||
                key == "sections" ||
                key == "Sections" ||
                key == "Level" ||
@@ -425,12 +426,20 @@ public:
                     }
                     auto key = read_string();
                     if (!key) return key.error();
-                    if (chunk_geometry_only_ && depth == 0 && !is_chunk_geometry_key(key.value())) {
+                    const bool filter_this_level =
+                        chunk_geometry_only_ &&
+                        (depth == 0 || (depth == 1 && inside_level_));
+                    if (filter_this_level && !is_chunk_geometry_key(key.value())) {
                         auto sk = skip_payload(child_type, depth + 1);
                         if (!sk) return sk.error();
                         continue;
                     }
+                    const bool enter_level =
+                        chunk_geometry_only_ && depth == 0 &&
+                        child_type == TagType::Compound && key.value() == "Level";
+                    if (enter_level) inside_level_ = true;
                     auto val = read_payload(child_type, depth + 1);
+                    if (enter_level) inside_level_ = false;
                     if (!val) return val.error();
                     comp.set(std::move(key.value()), std::move(val.value()));
                 }
@@ -482,6 +491,7 @@ private:
     std::size_t total_alloc_bytes_ = 0;
     std::size_t skipped_nodes_ = 0;
     bool chunk_geometry_only_ = false;
+    bool inside_level_ = false;
 };
 
 class Writer {
