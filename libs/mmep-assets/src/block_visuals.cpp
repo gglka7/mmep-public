@@ -175,6 +175,10 @@ bool is_known_non_opaque_fallback(std::string_view id) noexcept {
         id.find("pressure_plate") != std::string_view::npos ||
         id.find("bed") != std::string_view::npos ||
         id.find("chest") != std::string_view::npos ||
+        id.find("golem_statue") != std::string_view::npos ||
+        id.find("lightning_rod") != std::string_view::npos ||
+        id.find("skull") != std::string_view::npos ||
+        id.find("head") != std::string_view::npos ||
         id.find("candle") != std::string_view::npos ||
         id.find("chain") != std::string_view::npos ||
         id.find("anvil") != std::string_view::npos ||

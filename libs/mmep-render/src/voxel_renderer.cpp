@@ -258,14 +258,36 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     sampler_info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     sampler_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    sampler_info.min_lod = 0.0f;
+    sampler_info.max_lod = 0.0f;
     nearest_sampler_ = SDL_CreateGPUSampler(device_, &sampler_info);
+
+    // Чёткие пиксели вблизи (mag = NEAREST) + гладкие мипмапы и анизотропия вдали (min/mip = LINEAR)
+    SDL_GPUSamplerCreateInfo mip_sampler_info{};
+    mip_sampler_info.min_filter = SDL_GPU_FILTER_LINEAR;
+    mip_sampler_info.mag_filter = SDL_GPU_FILTER_NEAREST;
+    mip_sampler_info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+    mip_sampler_info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    mip_sampler_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    mip_sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+    mip_sampler_info.min_lod = 0.0f;
+    mip_sampler_info.max_lod = 3.0f;
+    mip_sampler_info.enable_anisotropy = true;
+    mip_sampler_info.max_anisotropy = 4.0f;
+    mipmapped_sampler_ = SDL_CreateGPUSampler(device_, &mip_sampler_info);
+    if (mipmapped_sampler_ == nullptr) {
+        mip_sampler_info.enable_anisotropy = false;
+        mip_sampler_info.max_anisotropy = 1.0f;
+        mipmapped_sampler_ = SDL_CreateGPUSampler(device_, &mip_sampler_info);
+    }
 
     if (pipeline_opaque_ == nullptr ||
         pipeline_cutout_ == nullptr ||
         pipeline_translucent_ == nullptr ||
         pipeline_lines_ == nullptr ||
         pipeline_lines_xray_ == nullptr ||
-        nearest_sampler_ == nullptr) {
+        nearest_sampler_ == nullptr ||
+        mipmapped_sampler_ == nullptr) {
         shutdown();
         return io::make_error(
             std::string("Failed to create SDL_GPU pipelines/sampler: ") + SDL_GetError());
@@ -297,6 +319,10 @@ void VoxelRenderer::shutdown() {
     if (nearest_sampler_ != nullptr) {
         SDL_ReleaseGPUSampler(device_, nearest_sampler_);
         nearest_sampler_ = nullptr;
+    }
+    if (mipmapped_sampler_ != nullptr) {
+        SDL_ReleaseGPUSampler(device_, mipmapped_sampler_);
+        mipmapped_sampler_ = nullptr;
     }
     if (pipeline_opaque_ != nullptr) {
         SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_opaque_);
@@ -347,22 +373,17 @@ void VoxelRenderer::release_chunk_buckets(ChunkGpuBuckets& chunk) {
 
 void VoxelRenderer::recompute_scene_triangle_stats() noexcept {
     scene_stats_.chunk_count = chunk_buckets_.size();
+    scene_stats_.lod_bucket_count = lod_super_buckets_.size();
     scene_stats_.opaque_triangles = 0;
     scene_stats_.cutout_triangles = 0;
     scene_stats_.translucent_triangles = 0;
+    scene_stats_.lod_triangles = 0;
     scene_stats_.gpu_geometry_bytes = 0;
     scene_stats_.has_geometry_bounds = false;
     scene_stats_.geometry_min = {0, 0, 0};
     scene_stats_.geometry_max = {0, 0, 0};
-    for (const auto& [cpos, cb] : chunk_buckets_) {
-        (void)cpos;
-        const std::size_t chunk_tris =
-            (cb.opaque.index_count + cb.cutout.index_count + cb.translucent.index_count) / 3;
-        scene_stats_.opaque_triangles += cb.opaque.index_count / 3;
-        scene_stats_.cutout_triangles += cb.cutout.index_count / 3;
-        scene_stats_.translucent_triangles += cb.translucent.index_count / 3;
-        scene_stats_.gpu_geometry_bytes +=
-            cb.opaque.gpu_bytes + cb.cutout.gpu_bytes + cb.translucent.gpu_bytes;
+
+    auto accumulate_bounds = [&](const ChunkGpuBuckets& cb, std::size_t chunk_tris) {
         if (cb.has_bounds && chunk_tris > 0) {
             if (!scene_stats_.has_geometry_bounds) {
                 scene_stats_.has_geometry_bounds = true;
@@ -377,6 +398,30 @@ void VoxelRenderer::recompute_scene_triangle_stats() noexcept {
                 scene_stats_.geometry_max.z = std::max(scene_stats_.geometry_max.z, cb.bounds_max.z);
             }
         }
+    };
+
+    for (const auto& [cpos, cb] : chunk_buckets_) {
+        (void)cpos;
+        const std::size_t chunk_tris =
+            (cb.opaque.index_count + cb.cutout.index_count + cb.translucent.index_count) / 3;
+        scene_stats_.opaque_triangles += cb.opaque.index_count / 3;
+        scene_stats_.cutout_triangles += cb.cutout.index_count / 3;
+        scene_stats_.translucent_triangles += cb.translucent.index_count / 3;
+        scene_stats_.gpu_geometry_bytes +=
+            cb.opaque.gpu_bytes + cb.cutout.gpu_bytes + cb.translucent.gpu_bytes;
+        accumulate_bounds(cb, chunk_tris);
+    }
+    for (const auto& [lpos, cb] : lod_super_buckets_) {
+        (void)lpos;
+        const std::size_t lod_tris =
+            (cb.opaque.index_count + cb.cutout.index_count + cb.translucent.index_count) / 3;
+        scene_stats_.opaque_triangles += cb.opaque.index_count / 3;
+        scene_stats_.cutout_triangles += cb.cutout.index_count / 3;
+        scene_stats_.translucent_triangles += cb.translucent.index_count / 3;
+        scene_stats_.lod_triangles += lod_tris;
+        scene_stats_.gpu_geometry_bytes +=
+            cb.opaque.gpu_bytes + cb.cutout.gpu_bytes + cb.translucent.gpu_bytes;
+        accumulate_bounds(cb, lod_tris);
     }
 }
 
@@ -581,6 +626,9 @@ io::Result<bool> VoxelRenderer::init_streaming_scene(
         return io::make_error("Streaming atlas initial RGBA buffer too small");
     }
 
+    const std::uint32_t mip_levels =
+        (atlas_w >= 8 && atlas_h >= 8 && (atlas_w % 8) == 0 && (atlas_h % 8) == 0) ? 4U : 1U;
+
     SDL_GPUTextureCreateInfo tex_info{};
     tex_info.type = SDL_GPU_TEXTURETYPE_2D;
     tex_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
@@ -588,7 +636,7 @@ io::Result<bool> VoxelRenderer::init_streaming_scene(
     tex_info.width = static_cast<std::uint32_t>(atlas_w);
     tex_info.height = static_cast<std::uint32_t>(atlas_h);
     tex_info.layer_count_or_depth = 1;
-    tex_info.num_levels = 1;
+    tex_info.num_levels = mip_levels;
     tex_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
 
     SDL_GPUTexture* new_atlas = SDL_CreateGPUTexture(device_, &tex_info);
@@ -597,9 +645,37 @@ io::Result<bool> VoxelRenderer::init_streaming_scene(
             std::string("Failed to create streaming GPU atlas: ") + SDL_GetError());
     }
 
+    // Строим пирамиду мип-уровней 0..mip_levels-1 с альфа-взвешенным бокс-фильтром (без просачивания тайлов)
+    struct MipUpload {
+        std::uint32_t level = 0;
+        int w = 0;
+        int h = 0;
+        std::size_t offset = 0;
+        std::vector<std::uint8_t> owned_bytes;
+    };
+    std::vector<MipUpload> mips;
+    mips.reserve(mip_levels);
+    std::size_t total_tb_bytes = expected;
+    mips.push_back(MipUpload{0U, atlas_w, atlas_h, 0ULL, {}});
+
+    const std::uint8_t* prev_ptr = initial_rgba.data();
+    int prev_w = atlas_w;
+    int prev_h = atlas_h;
+    for (std::uint32_t lvl = 1; lvl < mip_levels; ++lvl) {
+        auto down = downsample_atlas_mip_rgba(prev_ptr, prev_w, prev_h);
+        const int mw = std::max(1, prev_w / 2);
+        const int mh = std::max(1, prev_h / 2);
+        const std::size_t off = total_tb_bytes;
+        total_tb_bytes += down.size();
+        mips.push_back(MipUpload{lvl, mw, mh, off, std::move(down)});
+        prev_ptr = mips.back().owned_bytes.data();
+        prev_w = mw;
+        prev_h = mh;
+    }
+
     SDL_GPUTransferBufferCreateInfo tb_info{};
     tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    tb_info.size = static_cast<std::uint32_t>(expected);
+    tb_info.size = static_cast<std::uint32_t>(total_tb_bytes);
     SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device_, &tb_info);
     if (tb == nullptr) {
         SDL_ReleaseGPUTexture(device_, new_atlas);
@@ -607,35 +683,42 @@ io::Result<bool> VoxelRenderer::init_streaming_scene(
             std::string("Failed to create streaming atlas transfer buffer: ") + SDL_GetError());
     }
 
-    void* mapped = SDL_MapGPUTransferBuffer(device_, tb, false);
+    auto* mapped = static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(device_, tb, false));
     if (mapped == nullptr) {
         SDL_ReleaseGPUTransferBuffer(device_, tb);
         SDL_ReleaseGPUTexture(device_, new_atlas);
         return io::make_error("Failed to map streaming atlas transfer buffer");
     }
     std::memcpy(mapped, initial_rgba.data(), expected);
+    for (std::size_t i = 1; i < mips.size(); ++i) {
+        std::memcpy(mapped + mips[i].offset, mips[i].owned_bytes.data(), mips[i].owned_bytes.size());
+    }
     SDL_UnmapGPUTransferBuffer(device_, tb);
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTextureTransferInfo tex_src{};
-    tex_src.transfer_buffer = tb;
-    tex_src.offset = 0;
-    tex_src.pixels_per_row = static_cast<std::uint32_t>(atlas_w);
-    tex_src.rows_per_layer = static_cast<std::uint32_t>(atlas_h);
+    for (const auto& m : mips) {
+        SDL_GPUTextureTransferInfo tex_src{};
+        tex_src.transfer_buffer = tb;
+        tex_src.offset = static_cast<std::uint32_t>(m.offset);
+        tex_src.pixels_per_row = static_cast<std::uint32_t>(m.w);
+        tex_src.rows_per_layer = static_cast<std::uint32_t>(m.h);
 
-    SDL_GPUTextureRegion tex_dst{};
-    tex_dst.texture = new_atlas;
-    tex_dst.w = static_cast<std::uint32_t>(atlas_w);
-    tex_dst.h = static_cast<std::uint32_t>(atlas_h);
-    tex_dst.d = 1;
-    SDL_UploadToGPUTexture(copy_pass, &tex_src, &tex_dst, false);
+        SDL_GPUTextureRegion tex_dst{};
+        tex_dst.texture = new_atlas;
+        tex_dst.mip_level = m.level;
+        tex_dst.w = static_cast<std::uint32_t>(m.w);
+        tex_dst.h = static_cast<std::uint32_t>(m.h);
+        tex_dst.d = 1;
+        SDL_UploadToGPUTexture(copy_pass, &tex_src, &tex_dst, false);
+    }
     SDL_EndGPUCopyPass(copy_pass);
     SDL_SubmitGPUCommandBuffer(cmd);
     SDL_ReleaseGPUTransferBuffer(device_, tb);
 
     clear_scene();
     atlas_texture_ = new_atlas;
+    atlas_mip_levels_ = mip_levels;
     scene_stats_.has_scene = true;
     scene_stats_.origin = bounds_origin;
     scene_stats_.atlas_width = atlas_w;
@@ -663,40 +746,83 @@ io::Result<bool> VoxelRenderer::update_atlas_rows(
         return io::make_error("Atlas row update buffer too small");
     }
 
+    struct MipRowUpload {
+        std::uint32_t level = 0;
+        int w = 0;
+        int y = 0;
+        int h = 0;
+        std::size_t offset = 0;
+        std::vector<std::uint8_t> owned_bytes;
+    };
+    std::vector<MipRowUpload> mips;
+    mips.reserve(atlas_mip_levels_);
+    std::size_t total_tb_bytes = expected;
+    mips.push_back(MipRowUpload{0U, scene_stats_.atlas_width, y_start, y_height, 0ULL, {}});
+
+    const bool can_mip_slice =
+        (atlas_mip_levels_ > 1U &&
+         (y_start % 8) == 0 && (y_height % 8) == 0 &&
+         (scene_stats_.atlas_width % 8) == 0);
+    if (can_mip_slice) {
+        const std::uint8_t* prev_ptr = rgba_rows.data();
+        int prev_w = scene_stats_.atlas_width;
+        int prev_y = y_start;
+        int prev_h = y_height;
+        for (std::uint32_t lvl = 1; lvl < atlas_mip_levels_; ++lvl) {
+            auto down = downsample_atlas_mip_rgba(prev_ptr, prev_w, prev_h);
+            const int mw = std::max(1, prev_w / 2);
+            const int my = prev_y / 2;
+            const int mh = std::max(1, prev_h / 2);
+            const std::size_t off = total_tb_bytes;
+            total_tb_bytes += down.size();
+            mips.push_back(MipRowUpload{lvl, mw, my, mh, off, std::move(down)});
+            prev_ptr = mips.back().owned_bytes.data();
+            prev_w = mw;
+            prev_y = my;
+            prev_h = mh;
+        }
+    }
+
     SDL_GPUTransferBufferCreateInfo tb_info{};
     tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    tb_info.size = static_cast<std::uint32_t>(expected);
+    tb_info.size = static_cast<std::uint32_t>(total_tb_bytes);
     SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device_, &tb_info);
     if (tb == nullptr) {
         return io::make_error(
             std::string("Failed to create atlas row transfer buffer: ") + SDL_GetError());
     }
 
-    void* mapped = SDL_MapGPUTransferBuffer(device_, tb, false);
+    auto* mapped = static_cast<std::uint8_t*>(SDL_MapGPUTransferBuffer(device_, tb, false));
     if (mapped == nullptr) {
         SDL_ReleaseGPUTransferBuffer(device_, tb);
         return io::make_error("Failed to map atlas row transfer buffer");
     }
     std::memcpy(mapped, rgba_rows.data(), expected);
+    for (std::size_t i = 1; i < mips.size(); ++i) {
+        std::memcpy(mapped + mips[i].offset, mips[i].owned_bytes.data(), mips[i].owned_bytes.size());
+    }
     SDL_UnmapGPUTransferBuffer(device_, tb);
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
 
-    SDL_GPUTextureTransferInfo tex_src{};
-    tex_src.transfer_buffer = tb;
-    tex_src.offset = 0;
-    tex_src.pixels_per_row = static_cast<std::uint32_t>(scene_stats_.atlas_width);
-    tex_src.rows_per_layer = static_cast<std::uint32_t>(y_height);
+    for (const auto& m : mips) {
+        SDL_GPUTextureTransferInfo tex_src{};
+        tex_src.transfer_buffer = tb;
+        tex_src.offset = static_cast<std::uint32_t>(m.offset);
+        tex_src.pixels_per_row = static_cast<std::uint32_t>(m.w);
+        tex_src.rows_per_layer = static_cast<std::uint32_t>(m.h);
 
-    SDL_GPUTextureRegion tex_dst{};
-    tex_dst.texture = atlas_texture_;
-    tex_dst.x = 0;
-    tex_dst.y = static_cast<std::uint32_t>(y_start);
-    tex_dst.w = static_cast<std::uint32_t>(scene_stats_.atlas_width);
-    tex_dst.h = static_cast<std::uint32_t>(y_height);
-    tex_dst.d = 1;
-    SDL_UploadToGPUTexture(copy_pass, &tex_src, &tex_dst, false);
+        SDL_GPUTextureRegion tex_dst{};
+        tex_dst.texture = atlas_texture_;
+        tex_dst.mip_level = m.level;
+        tex_dst.x = 0;
+        tex_dst.y = static_cast<std::uint32_t>(m.y);
+        tex_dst.w = static_cast<std::uint32_t>(m.w);
+        tex_dst.h = static_cast<std::uint32_t>(m.h);
+        tex_dst.d = 1;
+        SDL_UploadToGPUTexture(copy_pass, &tex_src, &tex_dst, false);
+    }
 
     SDL_EndGPUCopyPass(copy_pass);
     SDL_SubmitGPUCommandBuffer(cmd);
@@ -727,16 +853,114 @@ bool VoxelRenderer::has_chunk(world::ChunkPos pos) const noexcept {
     return chunk_buckets_.find(pos) != chunk_buckets_.end();
 }
 
+io::Result<bool> VoxelRenderer::update_lod_chunks(const std::vector<PackedChunkMesh>& updated_lod_chunks) {
+    if (!initialized_ || device_ == nullptr) {
+        return io::make_error("VoxelRenderer is not initialized");
+    }
+    if (!scene_stats_.has_scene || atlas_texture_ == nullptr) {
+        return io::make_error("Cannot update LOD chunks before initial scene upload");
+    }
+    if (updated_lod_chunks.empty()) {
+        return true;
+    }
+
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+
+    std::vector<SDL_GPUTransferBuffer*> temp_transfers;
+    std::vector<std::pair<world::ChunkPos, ChunkGpuBuckets>> staged;
+    staged.reserve(updated_lod_chunks.size());
+
+    bool ok = true;
+    for (const auto& cm : updated_lod_chunks) {
+        ChunkGpuBuckets gpu_chunk{};
+        gpu_chunk.origin = cm.origin;
+        gpu_chunk.has_bounds = cm.has_bounds;
+        gpu_chunk.bounds_min = cm.bounds_min;
+        gpu_chunk.bounds_max = cm.bounds_max;
+        ok = upload_bucket(cmd, copy_pass, cm.opaque, gpu_chunk.opaque, temp_transfers) &&
+             upload_bucket(cmd, copy_pass, cm.cutout, gpu_chunk.cutout, temp_transfers) &&
+             upload_bucket(cmd, copy_pass, cm.translucent, gpu_chunk.translucent, temp_transfers);
+        if (!ok) {
+            release_chunk_buckets(gpu_chunk);
+            break;
+        }
+        staged.emplace_back(cm.chunk_pos, gpu_chunk);
+    }
+
+    SDL_EndGPUCopyPass(copy_pass);
+    SDL_SubmitGPUCommandBuffer(cmd);
+
+    for (SDL_GPUTransferBuffer* tb : temp_transfers) {
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+    }
+
+    if (!ok) {
+        for (auto& [lpos, cb] : staged) {
+            (void)lpos;
+            release_chunk_buckets(cb);
+        }
+        return io::make_error("Failed to upload LOD super-chunk buffers to GPU");
+    }
+
+    for (auto& [lpos, cb] : staged) {
+        if (auto it = lod_super_buckets_.find(lpos); it != lod_super_buckets_.end()) {
+            release_chunk_buckets(it->second);
+            it->second = cb;
+        } else {
+            lod_super_buckets_.emplace(lpos, cb);
+        }
+    }
+
+    recompute_scene_triangle_stats();
+    return true;
+}
+
+void VoxelRenderer::remove_lod_chunks(const std::vector<world::ChunkPos>& lod_keys_to_remove) {
+    if (lod_keys_to_remove.empty()) {
+        return;
+    }
+    bool changed = false;
+    for (const auto& pos : lod_keys_to_remove) {
+        if (auto it = lod_super_buckets_.find(pos); it != lod_super_buckets_.end()) {
+            release_chunk_buckets(it->second);
+            lod_super_buckets_.erase(it);
+            changed = true;
+        }
+    }
+    if (changed) {
+        recompute_scene_triangle_stats();
+    }
+}
+
+void VoxelRenderer::clear_lod_chunks() {
+    if (lod_super_buckets_.empty()) {
+        return;
+    }
+    for (auto& [lpos, cb] : lod_super_buckets_) {
+        (void)lpos;
+        release_chunk_buckets(cb);
+    }
+    lod_super_buckets_.clear();
+    recompute_scene_triangle_stats();
+}
+
 void VoxelRenderer::clear_scene() {
     if (device_ != nullptr && atlas_texture_ != nullptr) {
         SDL_ReleaseGPUTexture(device_, atlas_texture_);
         atlas_texture_ = nullptr;
     }
+    atlas_mip_levels_ = 1;
     for (auto& [cpos, cb] : chunk_buckets_) {
         (void)cpos;
         release_chunk_buckets(cb);
     }
     chunk_buckets_.clear();
+    for (auto& [lpos, cb] : lod_super_buckets_) {
+        (void)lpos;
+        release_chunk_buckets(cb);
+    }
+    lod_super_buckets_.clear();
     scene_stats_ = UploadedSceneStats{};
 }
 
@@ -1365,6 +1589,142 @@ void VoxelRenderer::render_into_targets(
         }
     }
 
+    // 1.6 Граница мира (World Border) в 3D — клипирована в double-precision вокруг камеры (работает без дрожания даже на ±30M!)
+    if (params.world_border_overlay.show && params.world_border_overlay.size >= 1.0) {
+        const auto& wb = params.world_border_overlay;
+        const double half = wb.size * 0.5;
+        const double bx0 = wb.center_x - half;
+        const double bx1 = wb.center_x + half;
+        const double bz0 = wb.center_z - half;
+        const double bz1 = wb.center_z + half;
+        constexpr double kClipRadius = 2048.0;
+        const double wy0 = std::max(wb.min_y, ref_origin.y - 256.0);
+        const double wy1 = std::min(wb.max_y, ref_origin.y + 256.0);
+        const std::array<std::uint8_t, 4> col_wb{54, 212, 240, 220};
+        const std::array<std::uint8_t, 4> col_wb_xray{54, 212, 240, 95};
+
+        auto push_wb_seg = [&](const glm::vec3& a, const glm::vec3& b) {
+            depth_lines.push_back(LineVertex{{a.x, a.y, a.z}, {col_wb[0], col_wb[1], col_wb[2], col_wb[3]}});
+            depth_lines.push_back(LineVertex{{b.x, b.y, b.z}, {col_wb[0], col_wb[1], col_wb[2], col_wb[3]}});
+            xray_lines.push_back(LineVertex{{a.x, a.y, a.z}, {col_wb_xray[0], col_wb_xray[1], col_wb_xray[2], col_wb_xray[3]}});
+            xray_lines.push_back(LineVertex{{b.x, b.y, b.z}, {col_wb_xray[0], col_wb_xray[1], col_wb_xray[2], col_wb_xray[3]}});
+        };
+
+        auto emit_border_wall_x = [&](double wall_x) {
+            if (std::fabs(wall_x - ref_origin.x) > kClipRadius) {
+                return;
+            }
+            const double z_lo = std::max(bz0, ref_origin.z - kClipRadius);
+            const double z_hi = std::min(bz1, ref_origin.z + kClipRadius);
+            if (z_hi <= z_lo) return;
+            const float rx = static_cast<float>(wall_x - ref_origin.x);
+            const float rz0 = static_cast<float>(z_lo - ref_origin.z);
+            const float rz1 = static_cast<float>(z_hi - ref_origin.z);
+            const float ry0 = static_cast<float>(wy0 - ref_origin.y);
+            const float ry1 = static_cast<float>(wy1 - ref_origin.y);
+            // Горизонтальные полосы каждые 32 блока по высоте
+            const double y_step = 32.0;
+            for (double y = std::floor(wy0 / y_step) * y_step; y <= wy1 + 0.1; y += y_step) {
+                const float ry = static_cast<float>(std::clamp(y, wy0, wy1) - ref_origin.y);
+                push_wb_seg({rx, ry, rz0}, {rx, ry, rz1});
+            }
+            // Вертикальные столбы каждые 32 блока вдоль видимого участка стены
+            const double z_step = std::max(16.0, std::min(64.0, (z_hi - z_lo) / 32.0));
+            const double z_start = std::ceil(z_lo / z_step) * z_step;
+            push_wb_seg({rx, ry0, rz0}, {rx, ry1, rz0});
+            for (double z = z_start; z < z_hi; z += z_step) {
+                const float rz = static_cast<float>(z - ref_origin.z);
+                push_wb_seg({rx, ry0, rz}, {rx, ry1, rz});
+            }
+            push_wb_seg({rx, ry0, rz1}, {rx, ry1, rz1});
+        };
+
+        auto emit_border_wall_z = [&](double wall_z) {
+            if (std::fabs(wall_z - ref_origin.z) > kClipRadius) {
+                return;
+            }
+            const double x_lo = std::max(bx0, ref_origin.x - kClipRadius);
+            const double x_hi = std::min(bx1, ref_origin.x + kClipRadius);
+            if (x_hi <= x_lo) return;
+            const float rz = static_cast<float>(wall_z - ref_origin.z);
+            const float rx0 = static_cast<float>(x_lo - ref_origin.x);
+            const float rx1 = static_cast<float>(x_hi - ref_origin.x);
+            const float ry0 = static_cast<float>(wy0 - ref_origin.y);
+            const float ry1 = static_cast<float>(wy1 - ref_origin.y);
+            const double y_step = 32.0;
+            for (double y = std::floor(wy0 / y_step) * y_step; y <= wy1 + 0.1; y += y_step) {
+                const float ry = static_cast<float>(std::clamp(y, wy0, wy1) - ref_origin.y);
+                push_wb_seg({rx0, ry, rz}, {rx1, ry, rz});
+            }
+            const double x_step = std::max(16.0, std::min(64.0, (x_hi - x_lo) / 32.0));
+            const double x_start = std::ceil(x_lo / x_step) * x_step;
+            push_wb_seg({rx0, ry0, rz}, {rx0, ry1, rz});
+            for (double x = x_start; x < x_hi; x += x_step) {
+                const float rx = static_cast<float>(x - ref_origin.x);
+                push_wb_seg({rx, ry0, rz}, {rx, ry1, rz});
+            }
+            push_wb_seg({rx1, ry0, rz}, {rx1, ry1, rz});
+        };
+
+        emit_border_wall_x(bx0);
+        emit_border_wall_x(bx1);
+        emit_border_wall_z(bz0);
+        emit_border_wall_z(bz1);
+    }
+
+    // 1.7 Игроки мира в 3D («летающие головы» на высоте глаз + луч взгляда + X-Ray контур)
+    if (params.show_player_markers && !params.player_markers.empty()) {
+        constexpr double kPi = 3.14159265358979323846;
+        for (const auto& pm : params.player_markers) {
+            const double dx = pm.x - ref_origin.x;
+            const double dy_feet = pm.y - ref_origin.y;
+            const double dz = pm.z - ref_origin.z;
+            if (std::fabs(dx) > 16384.0 || std::fabs(dz) > 16384.0) {
+                continue;
+            }
+            const glm::vec3 eye_rel(
+                static_cast<float>(dx),
+                static_cast<float>(dy_feet + 1.62),
+                static_cast<float>(dz));
+            const glm::vec3 feet_rel(
+                static_cast<float>(dx),
+                static_cast<float>(dy_feet),
+                static_cast<float>(dz));
+
+            const std::array<std::uint8_t, 4> col_head = pm.is_singleplayer
+                ? std::array<std::uint8_t, 4>{255, 212, 74, 255}
+                : std::array<std::uint8_t, 4>{86, 226, 255, 255};
+            const std::array<std::uint8_t, 4> col_xray{col_head[0], col_head[1], col_head[2], 135};
+
+            // Куб «летающей головы» 0.56 x 0.56 x 0.56 вокруг глаз игрока
+            const glm::vec3 h_lo = eye_rel - glm::vec3(0.28f, 0.28f, 0.28f);
+            const glm::vec3 h_hi = eye_rel + glm::vec3(0.28f, 0.28f, 0.28f);
+            append_box_edges(depth_lines, h_lo, h_hi, col_head);
+            append_box_edges(xray_lines, h_lo, h_hi, col_xray);
+
+            // Вертикальный маркер к ногам (показывает точный блок под игроком)
+            depth_lines.push_back(LineVertex{{feet_rel.x, feet_rel.y, feet_rel.z}, {col_head[0], col_head[1], col_head[2], 190}});
+            depth_lines.push_back(LineVertex{{eye_rel.x, eye_rel.y - 0.28f, eye_rel.z}, {col_head[0], col_head[1], col_head[2], 190}});
+            xray_lines.push_back(LineVertex{{feet_rel.x, feet_rel.y, feet_rel.z}, {col_head[0], col_head[1], col_head[2], 90}});
+            xray_lines.push_back(LineVertex{{eye_rel.x, eye_rel.y - 0.28f, eye_rel.z}, {col_head[0], col_head[1], col_head[2], 90}});
+
+            // Стрелка направления взгляда игрока (по Minecraft yaw/pitch)
+            const double yaw_r = static_cast<double>(pm.yaw_deg) * (kPi / 180.0);
+            const double pitch_r = static_cast<double>(pm.pitch_deg) * (kPi / 180.0);
+            const glm::vec3 look_dir(
+                static_cast<float>(-std::sin(yaw_r) * std::cos(pitch_r)),
+                static_cast<float>(-std::sin(pitch_r)),
+                static_cast<float>(std::cos(yaw_r) * std::cos(pitch_r)));
+            const glm::vec3 arrow_start = eye_rel + look_dir * 0.30f;
+            const glm::vec3 arrow_tip = eye_rel + look_dir * 1.45f;
+            const std::array<std::uint8_t, 4> col_look{255, 118, 84, 255};
+            depth_lines.push_back(LineVertex{{arrow_start.x, arrow_start.y, arrow_start.z}, {col_look[0], col_look[1], col_look[2], 255}});
+            depth_lines.push_back(LineVertex{{arrow_tip.x, arrow_tip.y, arrow_tip.z}, {col_look[0], col_look[1], col_look[2], 255}});
+            xray_lines.push_back(LineVertex{{arrow_start.x, arrow_start.y, arrow_start.z}, {col_look[0], col_look[1], col_look[2], 165}});
+            xray_lines.push_back(LineVertex{{arrow_tip.x, arrow_tip.y, arrow_tip.z}, {col_look[0], col_look[1], col_look[2], 165}});
+        }
+    }
+
     const std::size_t depth_count = depth_lines.size();
     const std::size_t xray_count = xray_lines.size();
     const std::size_t total_line_verts = depth_count + xray_count;
@@ -1429,9 +1789,10 @@ void VoxelRenderer::render_into_targets(
     SDL_Rect scissor{0, 0, static_cast<int>(width), static_cast<int>(height)};
     SDL_SetGPUScissor(pass, &scissor);
 
-    // 3. Отрисовка 3D воксельных бакетов по чанкам (Frustum Culling + Opaque -> Cutout -> Translucent)
+    // 3. Отрисовка 3D воксельных бакетов по чанкам и LOD супер-чанкам (единый Frustum Culling + Opaque -> Cutout -> Translucent)
     scene_stats_.visible_chunks_last_frame = 0;
-    if (scene_stats_.has_scene && atlas_texture_ != nullptr && !chunk_buckets_.empty()) {
+    if (scene_stats_.has_scene && atlas_texture_ != nullptr &&
+        (!chunk_buckets_.empty() || !lod_super_buckets_.empty())) {
         // 6-плоскостной clip-space Frustum Culling по AABB каждого чанка (совместим с Reverse-Z и ортографией)
         auto is_chunk_in_frustum = [&](const ChunkGpuBuckets& ch) noexcept -> bool {
             if (!ch.has_bounds) {
@@ -1463,17 +1824,40 @@ void VoxelRenderer::render_into_targets(
                      out_top == 8 || out_far == 8 || out_near == 8);
         };
 
-        std::vector<const ChunkGpuBuckets*> visible_chunks;
-        visible_chunks.reserve(chunk_buckets_.size());
-        for (const auto& [cpos, chunk] : chunk_buckets_) {
-            (void)cpos;
-            if (is_chunk_in_frustum(chunk)) {
-                visible_chunks.push_back(&chunk);
-            }
-        }
-        scene_stats_.visible_chunks_last_frame = visible_chunks.size();
+        const std::size_t total_buckets = chunk_buckets_.size() + lod_super_buckets_.size();
+        std::vector<const ChunkGpuBuckets*> vis_opaque;
+        std::vector<const ChunkGpuBuckets*> vis_cutout;
+        std::vector<const ChunkGpuBuckets*> vis_translucent;
+        vis_opaque.reserve(total_buckets);
+        vis_cutout.reserve(chunk_buckets_.size() / 2 + 16);
+        vis_translucent.reserve(chunk_buckets_.size() / 4 + 16);
 
-        SDL_GPUTextureSamplerBinding tex_binding{atlas_texture_, nearest_sampler_};
+        auto collect_visible = [&](const std::map<world::ChunkPos, ChunkGpuBuckets>& map_ref) {
+            for (const auto& [cpos, chunk] : map_ref) {
+                (void)cpos;
+                if (!is_chunk_in_frustum(chunk)) {
+                    continue;
+                }
+                ++scene_stats_.visible_chunks_last_frame;
+                if (chunk.opaque.index_count > 0 && chunk.opaque.vertex_buffer != nullptr) {
+                    vis_opaque.push_back(&chunk);
+                }
+                if (chunk.cutout.index_count > 0 && chunk.cutout.vertex_buffer != nullptr) {
+                    vis_cutout.push_back(&chunk);
+                }
+                if (chunk.translucent.index_count > 0 && chunk.translucent.vertex_buffer != nullptr) {
+                    vis_translucent.push_back(&chunk);
+                }
+            }
+        };
+        collect_visible(chunk_buckets_);
+        collect_visible(lod_super_buckets_);
+
+        SDL_GPUSampler* active_sampler =
+            (params.use_mipmaps && atlas_mip_levels_ > 1U && mipmapped_sampler_ != nullptr)
+                ? mipmapped_sampler_
+                : nearest_sampler_;
+        SDL_GPUTextureSamplerBinding tex_binding{atlas_texture_, active_sampler};
         SDL_BindGPUFragmentSamplers(pass, 0, &tex_binding, 1);
 
         const float fog_enabled =
@@ -1481,34 +1865,31 @@ void VoxelRenderer::render_into_targets(
 
         auto draw_pass = [&](
                              SDL_GPUGraphicsPipeline* pipe,
+                             const std::vector<const ChunkGpuBuckets*>& list,
                              auto bucket_getter,
                              float alpha_cutoff,
                              float force_opaque) {
-            bool bound_pipe = false;
-            for (const ChunkGpuBuckets* chunk_ptr : visible_chunks) {
+            if (list.empty()) {
+                return;
+            }
+            SDL_BindGPUGraphicsPipeline(pass, pipe);
+            VoxelFragUniforms fu{};
+            fu.sun_dir = glm::vec4(0.45f, 0.82f, 0.35f, alpha_cutoff);
+            fu.fog_color = glm::vec4(
+                params.clear_color[0],
+                params.clear_color[1],
+                params.clear_color[2],
+                fog_enabled);
+            fu.fog_params = glm::vec4(
+                params.fog_start,
+                std::max(params.fog_start + 32.0f, params.fog_end),
+                force_opaque,
+                0.0f);
+            SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof(fu));
+
+            for (const ChunkGpuBuckets* chunk_ptr : list) {
                 const ChunkGpuBuckets& chunk = *chunk_ptr;
                 const GpuBucketBuffers& bucket = bucket_getter(chunk);
-                if (bucket.vertex_buffer == nullptr || bucket.index_buffer == nullptr || bucket.index_count == 0) {
-                    continue;
-                }
-                if (!bound_pipe) {
-                    SDL_BindGPUGraphicsPipeline(pass, pipe);
-                    VoxelFragUniforms fu{};
-                    fu.sun_dir = glm::vec4(0.45f, 0.82f, 0.35f, alpha_cutoff);
-                    fu.fog_color = glm::vec4(
-                        params.clear_color[0],
-                        params.clear_color[1],
-                        params.clear_color[2],
-                        fog_enabled);
-                    fu.fog_params = glm::vec4(
-                        params.fog_start,
-                        std::max(params.fog_start + 32.0f, params.fog_end),
-                        force_opaque,
-                        0.0f);
-                    SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof(fu));
-                    bound_pipe = true;
-                }
-
                 const glm::vec3 mesh_offset(
                     static_cast<float>(static_cast<double>(chunk.origin.x) - ref_origin.x),
                     static_cast<float>(static_cast<double>(chunk.origin.y) - ref_origin.y),
@@ -1529,16 +1910,19 @@ void VoxelRenderer::render_into_targets(
 
         draw_pass(
             pipeline_opaque_,
+            vis_opaque,
             [](const ChunkGpuBuckets& c) -> const GpuBucketBuffers& { return c.opaque; },
             0.0f,
             1.0f);
         draw_pass(
             pipeline_cutout_,
+            vis_cutout,
             [](const ChunkGpuBuckets& c) -> const GpuBucketBuffers& { return c.cutout; },
             0.5f,
             0.0f);
         draw_pass(
             pipeline_translucent_,
+            vis_translucent,
             [](const ChunkGpuBuckets& c) -> const GpuBucketBuffers& { return c.translucent; },
             0.0f,
             0.0f);

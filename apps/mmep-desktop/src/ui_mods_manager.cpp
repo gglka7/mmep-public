@@ -286,7 +286,7 @@ void draw_mods_tab_prism(SDL_Window* window, AppState& state, const UiColors& co
             open_native_dialog(window, state, DialogAction::AddModsFolder);
         }
         if (draw_icon_button(UiIcon::DownloadCloud, "Скачать с Modrinth", colors, false, ImVec2(-1.0f, 28.0f))) {
-            state.mods_manager_tab = 3;
+            state.mods_manager_tab = 4;
         }
         if (draw_icon_button(UiIcon::InstanceBox, "Установить .mrpack", colors, false, ImVec2(-1.0f, 28.0f))) {
             open_native_dialog(window, state, DialogAction::ImportMrpackFile);
@@ -560,6 +560,11 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
     }
 
     // 2. Встроенный загрузчик официальных client.jar Mojang (Piston Meta + SHA-1 + кэш)
+    if (state.mojang.all_versions.empty() && !mj_busy && !state.mojang.auto_fetch_attempted) {
+        state.mojang.auto_fetch_attempted = true;
+        state.start_mojang_fetch_manifest();
+        mj_busy = true;
+    }
     ImGui::Spacing();
     ImGui::SeparatorText("Скачать официальный client.jar с серверов Mojang");
     ImGui::TextDisabled("Источник: piston-meta.mojang.com | Проверка SHA-1 | Автоустановка ru_ru.json | Кэш: %s",

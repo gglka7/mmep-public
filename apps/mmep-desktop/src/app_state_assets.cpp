@@ -530,7 +530,7 @@ void AppState::ensure_editor_asset_caches() {
 
 void AppState::ensure_streaming_atlas() {
     if (!streaming_atlas_) {
-        streaming_atlas_ = std::make_unique<mmep::render::DynamicTextureAtlas>(2048, 2048, 1);
+        streaming_atlas_ = std::make_unique<mmep::render::DynamicTextureAtlas>(2048, 2048, 4);
     }
 }
 

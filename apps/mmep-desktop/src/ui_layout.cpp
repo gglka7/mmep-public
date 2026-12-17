@@ -12,6 +12,7 @@
 
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
+#include "mmep/world/world_generator.hpp"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -947,6 +948,33 @@ bool draw_desktop_ui(
             }
             if (ImGui::MenuItem("Выбрать client.jar...", nullptr, false, !non_stream_busy)) {
                 open_native_dialog(window, state, DialogAction::SelectVanillaJar);
+            }
+            if (ImGui::MenuItem("Скачать client.jar (Mojang)...", nullptr, false, !non_stream_busy)) {
+                state.open_mojang_downloader();
+            }
+            if (ImGui::BeginMenu("Создать тестовый / бенчмарк-мир", !non_stream_busy)) {
+                for (const auto& p : mmep::world::bench_world_presets()) {
+                    const std::string item_lbl = std::string(p.display_name) + "##MenuBench_" + std::string(p.id);
+                    if (ImGui::MenuItem(item_lbl.c_str())) {
+                        state.generate_and_open_bench_world(p.id, false);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%.*s", static_cast<int>(p.description.size()), p.description.data());
+                    }
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Открыть папку тестовых миров")) {
+                    std::error_code ec;
+                    const std::filesystem::path bdir = state.bench_worlds_dir();
+                    std::filesystem::create_directories(bdir, ec);
+                    const std::string url = "file://" + mmep::io::path_to_utf8(bdir);
+                    if (!SDL_OpenURL(url.c_str())) {
+                        state.log_status(
+                            StatusSeverity::Info,
+                            "Папка тестовых миров: " + mmep::io::path_to_utf8(bdir));
+                    }
+                }
+                ImGui::EndMenu();
             }
             ImGui::Separator();
 

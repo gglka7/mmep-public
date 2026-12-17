@@ -140,6 +140,16 @@ std::vector<DimensionInfo> discover_dimensions(const std::filesystem::path& worl
     add_if_valid("minecraft:the_nether", world_dir / "DIM-1");
     add_if_valid("minecraft:the_end", world_dir / "DIM1");
 
+    // 3. Paper / Spigot / Bukkit server sibling folders (<world>_nether/DIM-1, <world>_the_end/DIM1)
+    if (world_dir.has_parent_path()) {
+        const std::string base_name = world_dir.filename().string();
+        if (!base_name.empty()) {
+            const auto parent = world_dir.parent_path();
+            add_if_valid("minecraft:the_nether", parent / (base_name + "_nether") / "DIM-1");
+            add_if_valid("minecraft:the_end", parent / (base_name + "_the_end") / "DIM1");
+        }
+    }
+
     std::sort(result.begin(), result.end(), [](const DimensionInfo& a, const DimensionInfo& b) {
         if (a.id == "minecraft:overworld") return true;
         if (b.id == "minecraft:overworld") return false;

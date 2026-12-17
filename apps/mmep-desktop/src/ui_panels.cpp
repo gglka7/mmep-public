@@ -676,6 +676,12 @@ void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColor
             state.camera_on_ground = false;
             state.camera_smooth_step_y = 0.0;
         }
+        if (ImGui::Checkbox("Выделять жидкости лучом (вода/лава)", &state.settings.raycast_select_fluids)) {
+            state.save_settings();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Выключено по умолчанию: луч проходит сквозь воду и выделяет гравий/блоки на дне");
+        }
         int cursor_arr[3] = {state.cursor_block.x, state.cursor_block.y, state.cursor_block.z};
         if (ImGui::DragInt3("Курсор (X Y Z)", cursor_arr, 1.0f)) {
             state.cursor_block = mmep::world::BlockPos{cursor_arr[0], cursor_arr[1], cursor_arr[2]};
@@ -715,11 +721,27 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     ImGui::SeparatorText("Категории отображения");
     const float half_w = std::max(90.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f);
 
-    if (draw_icon_button(UiIcon::Layers, "Только верх", colors, state.mesh_options.surface_only, ImVec2(half_w, 28.0f))) {
-        state.mesh_options.surface_only = !state.mesh_options.surface_only;
+    const bool filter_surface_on =
+        (state.surface_render_mode == SurfaceRenderMode::ForceSurface) ||
+        (state.surface_render_mode == SurfaceRenderMode::Auto && state.active_scene_surface_only);
+    const char* filter_surf_lbl =
+        (state.surface_render_mode == SurfaceRenderMode::ForceFullCaves)
+            ? "Пещеры: ВКЛ"
+            : ((state.surface_render_mode == SurfaceRenderMode::Auto && state.active_scene_surface_only)
+                   ? "Только верх (авто)"
+                   : "Только верх");
+    if (draw_icon_button(UiIcon::Layers, filter_surf_lbl, colors, filter_surface_on, ImVec2(half_w, 28.0f))) {
+        if (filter_surface_on) {
+            state.surface_render_mode = SurfaceRenderMode::ForceFullCaves;
+            state.mesh_options.surface_only = false;
+        } else {
+            state.surface_render_mode = SurfaceRenderMode::ForceSurface;
+            state.mesh_options.surface_only = true;
+        }
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Только верхний слой и обрывы — ускоряет гигантские области в 5-10x");
+        ImGui::SetTooltip(
+            "Переключить: «Только верх» <-> «Пещеры: ВКЛ» (полная подземная геометрия без авто-обрезки)");
     }
     ImGui::SameLine(0.0f, 6.0f);
     const bool hide_fluids = !state.mesh_options.include_fluids;
@@ -741,10 +763,25 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         ImGui::SetTooltip("Скрыть камень, глубинный сланец, гранит, андезит и диорит");
     }
 
-    if (state.mesh_options.surface_only) {
+    if (draw_icon_button(UiIcon::Stop, "Барьеры", colors, state.mesh_options.show_barrier_blocks, ImVec2(half_w, 26.0f))) {
+        state.mesh_options.show_barrier_blocks = !state.mesh_options.show_barrier_blocks;
+        state.settings.show_barrier_blocks = state.mesh_options.show_barrier_blocks;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Отображать блоки барьеров (minecraft:barrier) красным знаком запрета");
+    }
+    ImGui::SameLine(0.0f, 6.0f);
+    if (draw_icon_button(UiIcon::Cube3D, "Дальний LOD", colors, state.settings.enable_distant_lod, ImVec2(-1.0f, 26.0f))) {
+        state.settings.enable_distant_lod = !state.settings.enable_distant_lod;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Оптимизация дальних чанков (4×4 супер-чанки LOD) — огромный прирост FPS на больших картах");
+    }
+
+    if (filter_surface_on) {
         ImGui::Spacing();
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::SliderInt("##SurfMargin", &state.mesh_options.surface_margin_below, 2, 24, "Глубина обрывов: %d бл.");
+        ImGui::SliderInt("##SurfMargin", &state.mesh_options.surface_margin_below, 2, 32, "Глубина обрывов: %d бл.");
     }
 
     // 2. Показать только совпадающие (с быстрыми тегами-примерами)
@@ -842,8 +879,9 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
 
     if (draw_icon_button(UiIcon::Refresh, "Сбросить все фильтры", colors, false, ImVec2(-1.0f, 26.0f))) {
         state.mesh_options.surface_only = false;
-        state.stream_surface_only_override = false;
+        state.surface_render_mode = SurfaceRenderMode::Auto;
         state.mesh_options.include_fluids = true;
+        state.mesh_options.show_barrier_blocks = true;
         state.mesh_options.hide_plants = false;
         state.mesh_options.hide_stone_and_deepslate = false;
         state.mesh_options.only_block_substring.clear();
@@ -1307,6 +1345,124 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         }
                     }
 
+                    // Границы мира (World Border) и проверка 3 уровней координатных лимитов Minecraft
+                    if (ImGui::CollapsingHeader("Границы мира (World Border)")) {
+                        auto& wb = state.world_border;
+                        if (ImGui::Checkbox("Показывать границу в 2D и 3D##WbShow", &state.show_world_border_overlay)) {
+                            state.map_2d_view.show_world_border = state.show_world_border_overlay;
+                        }
+
+                        double cx_d = wb.center_x;
+                        double cz_d = wb.center_z;
+                        double sz_d = wb.size;
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::InputDouble("Центр X##WbCx", &cx_d, 16.0, 256.0, "%.1f")) {
+                            wb.center_x = std::clamp(
+                                cx_d,
+                                static_cast<double>(-mmep::world::kMinecraftWorldBorderDefaultHalf),
+                                static_cast<double>(mmep::world::kMinecraftWorldBorderDefaultHalf));
+                            state.world_border_modified = true;
+                        }
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::InputDouble("Центр Z##WbCz", &cz_d, 16.0, 256.0, "%.1f")) {
+                            wb.center_z = std::clamp(
+                                cz_d,
+                                static_cast<double>(-mmep::world::kMinecraftWorldBorderDefaultHalf),
+                                static_cast<double>(mmep::world::kMinecraftWorldBorderDefaultHalf));
+                            state.world_border_modified = true;
+                        }
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::InputDouble("Размер (диаметр)##WbSz", &sz_d, 64.0, 1024.0, "%.1f")) {
+                            wb.size = std::clamp(sz_d, 1.0, mmep::world::kMinecraftWorldBorderDefaultSize);
+                            state.world_border_modified = true;
+                        }
+
+                        if (ImGui::SmallButton("512")) { wb.size = 512.0; state.world_border_modified = true; }
+                        ImGui::SameLine(0.0f, 3.0f);
+                        if (ImGui::SmallButton("4096")) { wb.size = 4096.0; state.world_border_modified = true; }
+                        ImGui::SameLine(0.0f, 3.0f);
+                        if (ImGui::SmallButton("10000")) { wb.size = 10000.0; state.world_border_modified = true; }
+                        ImGui::SameLine(0.0f, 3.0f);
+                        if (ImGui::SmallButton("Ванила ±30M")) {
+                            wb.center_x = 0.0;
+                            wb.center_z = 0.0;
+                            wb.size = mmep::world::kMinecraftWorldBorderDefaultSize;
+                            state.world_border_modified = true;
+                        }
+
+                        // Статус текущей позиции камеры по 3 координатным уровням MC
+                        const double cur_x = (state.viewport_mode == ViewportMode::Map2D)
+                            ? state.map_2d_view.center_x
+                            : (state.camera.is_ortho() ? state.camera.iso_target().x : state.camera.position().x);
+                        const double cur_z = (state.viewport_mode == ViewportMode::Map2D)
+                            ? state.map_2d_view.center_z
+                            : (state.camera.is_ortho() ? state.camera.iso_target().z : state.camera.position().z);
+                        const auto tier = mmep::world::classify_coordinate_xz(
+                            cur_x, cur_z, wb.center_x, wb.center_z, wb.size);
+                        if (tier == mmep::world::CoordinateTier::InsideWorldBorder) {
+                            ImGui::TextColored(colors.status_ok, "Камера: внутри World Border");
+                        } else if (tier == mmep::world::CoordinateTier::OutsideBorderWithinBuild) {
+                            ImGui::TextColored(colors.status_warn, "Камера: за World Border (до ±30M)");
+                        } else if (tier == mmep::world::CoordinateTier::BeyondHardBuildLimit) {
+                            ImGui::TextColored(colors.status_err, "Камера: за пределом строительства (±30M)");
+                        } else {
+                            ImGui::TextColored(colors.status_err, "Камера: за пределом BlockPos (±33.5M)");
+                        }
+                        ImGui::TextDisabled("Пределы MC: ±29.99M (граница) / ±30M / ±33.55M");
+
+                        ImGui::BeginDisabled(state.session->is_read_only() || non_stream_busy);
+                        if (draw_icon_small_button(UiIcon::Save, "Сохранить границу в level.dat", colors, state.world_border_modified)) {
+                            state.apply_world_border_to_disk();
+                        }
+                        ImGui::EndDisabled();
+                    }
+
+                    // Игроки одиночного и серверного мира (playerdata/*.dat + level.dat/Data/Player)
+                    char players_hdr[64];
+                    std::snprintf(players_hdr, sizeof(players_hdr),
+                                  "Игроки мира (%zu)###WorldPlayersHdr",
+                                  state.world_players.size());
+                    if (ImGui::CollapsingHeader(players_hdr,
+                                                state.world_players.empty() ? 0 : ImGuiTreeNodeFlags_DefaultOpen)) {
+                        if (ImGui::Checkbox("Показывать головы в 2D/3D##ShowPlayersChk", &state.show_world_players)) {
+                            state.map_2d_view.show_players = state.show_world_players;
+                        }
+                        ImGui::SameLine();
+                        if (draw_icon_small_button(UiIcon::Refresh, "Обн.##RefPlayers", colors)) {
+                            state.refresh_world_players();
+                        }
+                        if (state.world_players.empty()) {
+                            ImGui::TextDisabled("Игроки не найдены (нет Data/Player и playerdata/*.dat).");
+                        } else {
+                            const float plist_h = std::min(150.0f, static_cast<float>(state.world_players.size()) * 28.0f + 12.0f);
+                            int tp_idx = -1;
+                            if (ImGui::BeginChild("##WorldPlayersList", ImVec2(0.0f, plist_h), ImGuiChildFlags_Borders)) {
+                                for (std::size_t pi = 0; pi < state.world_players.size(); ++pi) {
+                                    const auto& p = state.world_players[pi];
+                                    ImGui::PushID(static_cast<int>(pi + 9000));
+                                    if (ImGui::SmallButton("ТП")) {
+                                        tp_idx = static_cast<int>(pi);
+                                    }
+                                    ImGui::SameLine(0.0f, 6.0f);
+                                    const ImVec4 pcol = p.is_singleplayer ? colors.status_warn : colors.accent_hover;
+                                    ImGui::TextColored(pcol, "%s", p.name.c_str());
+                                    if (ImGui::IsItemHovered()) {
+                                        ImGui::SetTooltip(
+                                            "%s\nКоординаты: %.1f, %.1f, %.1f\nИзмерение: %s\nUUID: %s",
+                                            p.name.c_str(), p.x, p.y, p.z, p.dimension.c_str(), p.uuid.c_str());
+                                    }
+                                    ImGui::SameLine();
+                                    ImGui::TextDisabled("(%.0f, %.0f, %.0f)", p.x, p.y, p.z);
+                                    ImGui::PopID();
+                                }
+                            }
+                            ImGui::EndChild();
+                            if (tp_idx >= 0) {
+                                state.teleport_to_player(static_cast<std::size_t>(tp_idx));
+                            }
+                        }
+                    }
+
                     // Метаданные .mmep и журнал истории изменений мира
                     ImGui::Spacing();
                     ImGui::SeparatorText("История мира (.mmep)");
@@ -1521,6 +1677,14 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                 }
                 if (draw_icon_small_button(UiIcon::JavaJar, "client.jar...", colors)) {
                     open_native_dialog(window, state, DialogAction::SelectVanillaJar);
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                if (draw_icon_small_button(
+                        UiIcon::DownloadCloud,
+                        "Скачать (Mojang)",
+                        colors,
+                        !state.has_vanilla_client_loaded())) {
+                    state.open_mojang_downloader();
                 }
                 ImGui::SameLine(0.0f, 4.0f);
                 if (draw_icon_small_button(UiIcon::Plus, "+ Общие моды", colors)) {
