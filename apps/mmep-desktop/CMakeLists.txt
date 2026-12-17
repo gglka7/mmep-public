@@ -47,14 +47,26 @@ add_executable(mmep-desktop
     src/ui_theme.cpp
     src/ui_icons.hpp
     src/ui_icons.cpp
+    src/workspace_interfaces.hpp
     src/app_state.hpp
-    src/app_state.cpp
+    src/app_state_internal.hpp
+    src/app_state_core.cpp
+    src/app_state_assets.cpp
+    src/app_state_editing.cpp
+    src/app_state_streaming.cpp
+    src/app_state_autosave.cpp
+    src/app_state_export.cpp
+    src/app_state_net.cpp
     src/ui_layout.hpp
+    src/ui_layout_internal.hpp
     src/ui_layout.cpp
+    src/ui_start_screen.cpp
+    src/ui_preferences.cpp
     src/ui_mods_manager.hpp
     src/ui_mods_manager.cpp
     src/ui_viewport.hpp
     src/ui_viewport.cpp
+    src/ui_viewport_2d.cpp
     src/ui_panels.hpp
     src/ui_panels.cpp
 )

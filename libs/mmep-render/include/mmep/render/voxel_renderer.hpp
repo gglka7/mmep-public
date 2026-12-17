@@ -101,10 +101,6 @@ public:
     [[nodiscard]] std::uint32_t target_width() const noexcept { return target_w_; }
     [[nodiscard]] std::uint32_t target_height() const noexcept { return target_h_; }
 
-    // Загружает упакованную сцену (атлас + 3 бакета) в VRAM.
-    [[nodiscard]] io::Result<bool> upload_scene(const PackedVoxelScene& scene);
-    // Загружает почанковую сцену (общий атлас + отдельные GPU-буферы по чанкам).
-    [[nodiscard]] io::Result<bool> upload_chunked_scene(const PackedChunkedScene& scene);
     // Инициализирует пустую стриминговую сцену с фиксированным динамическим атласом (2048x2048).
     [[nodiscard]] io::Result<bool> init_streaming_scene(
         int atlas_w,

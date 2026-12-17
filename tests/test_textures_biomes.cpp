@@ -3,6 +3,7 @@
 
 #include "mmep/assets/asset_vfs.hpp"
 #include "mmep/assets/biome_colors.hpp"
+#include "mmep/assets/block_visuals.hpp"
 #include "mmep/assets/instance_scanner.hpp"
 #include "mmep/assets/texture_registry.hpp"
 #include "mmep/io/path_utf8.hpp"
@@ -188,4 +189,91 @@ TEST_CASE("Unicode / Cyrillic paths work cleanly across ZipArchive, AssetVfs, an
     REQUIRE(lang.value().find("Кирпич города") != std::string::npos);
 
     std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST_CASE("block_visuals single source of truth classifies tints, redstone, stems, and fallback colors", "[assets][visuals]") {
+    using namespace mmep::assets;
+
+    // 1. Vanilla tint classification (including 1.21.5+ dry foliage and untinted default guard)
+    REQUIRE(classify_block_tint("minecraft:grass_block") == BlockTintKind::Grass);
+    REQUIRE(classify_block_tint("minecraft:short_grass") == BlockTintKind::Grass);
+    REQUIRE(classify_block_tint("minecraft:bush") == BlockTintKind::Grass);
+    REQUIRE(classify_block_tint("minecraft:oak_leaves") == BlockTintKind::Foliage);
+    REQUIRE(classify_block_tint("minecraft:spruce_leaves") == BlockTintKind::SpruceFixed);
+    REQUIRE(classify_block_tint("minecraft:birch_leaves") == BlockTintKind::BirchFixed);
+    REQUIRE(classify_block_tint("minecraft:cherry_leaves") == BlockTintKind::None);
+    REQUIRE(classify_block_tint("minecraft:pale_oak_leaves") == BlockTintKind::None);
+    REQUIRE(classify_block_tint("minecraft:azalea_leaves") == BlockTintKind::None);
+    REQUIRE(classify_block_tint("minecraft:lily_pad") == BlockTintKind::LilyPadFixed);
+    REQUIRE(classify_block_tint("minecraft:leaf_litter") == BlockTintKind::DryFoliage);
+    REQUIRE(classify_block_tint("minecraft:pink_petals") == BlockTintKind::FlowerbedStemOnly);
+    REQUIRE(classify_block_tint("minecraft:wildflowers") == BlockTintKind::FlowerbedStemOnly);
+    REQUIRE(classify_block_tint("minecraft:water") == BlockTintKind::Water);
+    REQUIRE(classify_block_tint("minecraft:water_cauldron") == BlockTintKind::Water);
+    REQUIRE(classify_block_tint("minecraft:redstone_wire") == BlockTintKind::RedstoneWire);
+    REQUIRE(classify_block_tint("minecraft:melon_stem") == BlockTintKind::Stem);
+    REQUIRE(classify_block_tint("minecraft:attached_pumpkin_stem") == BlockTintKind::AttachedStem);
+    REQUIRE(classify_block_tint("minecraft:stonecutter") == BlockTintKind::None);
+    REQUIRE(classify_block_tint("minecraft:lightning_rod") == BlockTintKind::None);
+    REQUIRE(classify_block_tint("examplemod:custom_block") == BlockTintKind::None);
+
+    // 2. Redstone power 0..15 tint (authentic dark crimson -> bright red, never green!)
+    const auto rs0 = redstone_power_tint(0);
+    const auto rs15 = redstone_power_tint(15);
+    REQUIRE(rs0[0] > rs0[1]);
+    REQUIRE(rs0[1] == 0);
+    REQUIRE(rs15[0] == 255);
+    REQUIRE(rs15[1] < 64);
+    REQUIRE(rs15[0] > rs0[0]);
+    // Out-of-range clamp safety
+    REQUIRE(redstone_power_tint(-5) == rs0);
+    REQUIRE(redstone_power_tint(99) == rs15);
+
+    // 3. Stem age tint 0..7 (green -> yellowish-orange)
+    const auto st0 = stem_age_tint(0);
+    const auto st7 = stem_age_tint(7);
+    REQUIRE(st0[1] > st0[0]);
+    REQUIRE(st7[0] > st7[1]);
+    REQUIRE(stem_age_tint(-1) == st0);
+    REQUIRE(stem_age_tint(20) == st7);
+
+    // 4. Shared classification helpers
+    REQUIRE(is_invisible_technical_block("minecraft:barrier"));
+    REQUIRE(is_invisible_technical_block("minecraft:light"));
+    REQUIRE_FALSE(is_invisible_technical_block("minecraft:stone"));
+    REQUIRE(is_leaves_block_id("minecraft:oak_leaves"));
+    REQUIRE(is_leaves_block_id("biomesoplenty:maple_leaves"));
+    REQUIRE_FALSE(is_leaves_block_id("minecraft:leaf_litter"));
+    REQUIRE(is_plant_or_foliage_block("minecraft:oak_leaves"));
+    REQUIRE(is_plant_or_foliage_block("minecraft:poppy"));
+    REQUIRE(is_known_non_opaque_fallback("minecraft:water"));
+    REQUIRE(is_known_non_opaque_fallback("minecraft:glass"));
+    REQUIRE(is_known_non_opaque_fallback("minecraft:oak_slab"));
+    REQUIRE(is_known_non_opaque_fallback("minecraft:oak_fence"));
+    REQUIRE(is_known_non_opaque_fallback("minecraft:cobweb"));
+    REQUIRE_FALSE(is_known_non_opaque_fallback("minecraft:stone"));
+
+    // 5. Procedural fallback colors (snowy grass, cherry leaves, deterministic modded block)
+    bool use_biome = false;
+    BlockTintKind tint = BlockTintKind::None;
+    const auto grass_c = procedural_fallback_block_color("minecraft:grass_block", false, use_biome, tint);
+    REQUIRE(use_biome);
+    REQUIRE(tint == BlockTintKind::Grass);
+    REQUIRE(grass_c[3] == 255);
+
+    const auto snowy_c = procedural_fallback_block_color("minecraft:grass_block", true, use_biome, tint);
+    REQUIRE_FALSE(use_biome);
+    REQUIRE(tint == BlockTintKind::None);
+    REQUIRE(snowy_c[0] >= 230);
+    REQUIRE(snowy_c[1] >= 230);
+    REQUIRE(snowy_c[2] >= 230);
+
+    const auto cherry_c = procedural_fallback_block_color("minecraft:cherry_leaves", false, use_biome, tint);
+    REQUIRE_FALSE(use_biome);
+    REQUIRE(cherry_c[0] > cherry_c[1]); // pink petals, not green
+
+    const auto mod_c1 = procedural_fallback_block_color("examplemod:custom_brick", false, use_biome, tint);
+    const auto mod_c2 = procedural_fallback_block_color("examplemod:custom_brick", false, use_biome, tint);
+    REQUIRE(mod_c1 == mod_c2);
+    REQUIRE(mod_c1[3] == 255);
 }

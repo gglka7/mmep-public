@@ -3,6 +3,7 @@
 
 #include "mmep/render/world_map_2d.hpp"
 
+#include "mmep/assets/block_visuals.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/block_state.hpp"
 #include "mmep/world/chunk.hpp"
@@ -24,16 +25,7 @@
 namespace mmep::render {
 namespace {
 
-enum class MapTintKind : std::uint8_t {
-    None = 0,
-    Grass,
-    Foliage,
-    Water,
-    SpruceFixed,
-    BirchFixed,
-    LilyPadFixed,
-    RedstoneFixed,
-};
+using MapTintKind = assets::BlockTintKind;
 
 struct BlockVisualInfo {
     bool is_air = false;
@@ -75,56 +67,8 @@ assets::Direction rotate_dir(assets::Direction dir, int rot_x, int rot_y) noexce
     return dir;
 }
 
-MapTintKind classify_tint_kind(std::string_view block_id) noexcept {
-    if (block_id == "minecraft:redstone_wire") {
-        return MapTintKind::RedstoneFixed;
-    }
-    if (block_id == "minecraft:spruce_leaves") {
-        return MapTintKind::SpruceFixed;
-    }
-    if (block_id == "minecraft:birch_leaves") {
-        return MapTintKind::BirchFixed;
-    }
-    if (block_id == "minecraft:lily_pad") {
-        return MapTintKind::LilyPadFixed;
-    }
-    if (block_id == "minecraft:water" || block_id == "minecraft:water_cauldron") {
-        return MapTintKind::Water;
-    }
-    if (block_id == "minecraft:oak_leaves" ||
-        block_id == "minecraft:jungle_leaves" ||
-        block_id == "minecraft:acacia_leaves" ||
-        block_id == "minecraft:dark_oak_leaves" ||
-        block_id == "minecraft:mangrove_leaves" ||
-        block_id == "minecraft:vine") {
-        return MapTintKind::Foliage;
-    }
-    if (block_id == "minecraft:grass_block" ||
-        block_id == "minecraft:grass" ||
-        block_id == "minecraft:short_grass" ||
-        block_id == "minecraft:tall_grass" ||
-        block_id == "minecraft:fern" ||
-        block_id == "minecraft:large_fern" ||
-        block_id == "minecraft:sugar_cane" ||
-        block_id == "minecraft:bush") {
-        return MapTintKind::Grass;
-    }
-    if (block_id.starts_with("minecraft:")) {
-        return MapTintKind::None;
-    }
-    if (block_id.find("leaves") != std::string_view::npos || block_id.find("vine") != std::string_view::npos) {
-        return MapTintKind::Foliage;
-    }
-    return MapTintKind::None;
-}
-
 bool is_ignorable_air(const world::BlockState& st) noexcept {
-    if (st.is_air()) {
-        return true;
-    }
-    return st.id == "minecraft:light" ||
-           st.id == "minecraft:barrier" ||
-           st.id == "minecraft:structure_void";
+    return st.is_air() || assets::is_invisible_technical_block(st.id);
 }
 
 bool is_water_block(const world::BlockState& st) noexcept {
@@ -136,94 +80,17 @@ bool is_water_block(const world::BlockState& st) noexcept {
            st.id == "minecraft:kelp_plant";
 }
 
-// Детерминированный запасной цвет, если AssetVfs пуста или текстура отсутствует
+// Запасной цвет через единый mmep::assets::procedural_fallback_block_color (без дублирования с 3D-мешером)
 std::array<std::uint8_t, 3> fallback_block_rgb(const world::BlockState& st, MapTintKind& out_tint) noexcept {
-    const std::string_view id = st.id;
-    if (id == "minecraft:grass_block") {
-        if (auto it = st.properties.find("snowy"); it != st.properties.end() && it->second == "true") {
-            out_tint = MapTintKind::None;
-            return {236, 244, 246};
-        }
-        out_tint = MapTintKind::Grass;
-        return {182, 182, 182};
+    bool snowy = false;
+    if (auto it = st.properties.find("snowy"); it != st.properties.end() && it->second == "true") {
+        snowy = true;
     }
-    if (id.find("leaves") != std::string_view::npos) {
-        out_tint = classify_tint_kind(id);
-        return {172, 172, 172};
-    }
-    if (id.find("snow") != std::string_view::npos || id.find("quartz") != std::string_view::npos) {
-        return {232, 238, 242};
-    }
-    if (id.find("ice") != std::string_view::npos) {
-        return {142, 184, 232};
-    }
-    if (id.find("sandstone") != std::string_view::npos) {
-        return {216, 202, 152};
-    }
-    if (id.find("red_sand") != std::string_view::npos) {
-        return {190, 102, 42};
-    }
-    if (id.find("sand") != std::string_view::npos) {
-        return {218, 206, 156};
-    }
-    if (id.find("dirt") != std::string_view::npos || id.find("mud") != std::string_view::npos ||
-        id.find("podzol") != std::string_view::npos || id.find("farmland") != std::string_view::npos) {
-        return {136, 98, 66};
-    }
-    if (id.find("deepslate") != std::string_view::npos || id.find("blackstone") != std::string_view::npos ||
-        id.find("basalt") != std::string_view::npos) {
-        return {78, 80, 86};
-    }
-    if (id.find("bedrock") != std::string_view::npos || id.find("obsidian") != std::string_view::npos) {
-        return {54, 52, 60};
-    }
-    if (id.find("stone") != std::string_view::npos || id.find("andesite") != std::string_view::npos ||
-        id.find("cobble") != std::string_view::npos || id.find("gravel") != std::string_view::npos) {
-        return {128, 128, 130};
-    }
-    if (id.find("granite") != std::string_view::npos || id.find("brick") != std::string_view::npos ||
-        id.find("terracotta") != std::string_view::npos) {
-        return {154, 96, 78};
-    }
-    if (id.find("diorite") != std::string_view::npos || id.find("calcite") != std::string_view::npos) {
-        return {196, 196, 198};
-    }
-    if (id.find("netherrack") != std::string_view::npos || id.find("nether_brick") != std::string_view::npos) {
-        return {112, 52, 52};
-    }
-    if (id.find("end_stone") != std::string_view::npos) {
-        return {216, 218, 162};
-    }
-    if (id.find("log") != std::string_view::npos || id.find("wood") != std::string_view::npos ||
-        id.find("planks") != std::string_view::npos || id.find("oak") != std::string_view::npos ||
-        id.find("spruce") != std::string_view::npos || id.find("birch") != std::string_view::npos) {
-        return {148, 114, 72};
-    }
-    if (id.find("grass") != std::string_view::npos || id.find("fern") != std::string_view::npos ||
-        id.find("moss") != std::string_view::npos) {
-        out_tint = MapTintKind::Grass;
-        return {172, 178, 166};
-    }
-    if (id.find("copper") != std::string_view::npos) {
-        return {184, 108, 76};
-    }
-    if (id.find("iron") != std::string_view::npos) {
-        return {200, 202, 206};
-    }
-    if (id.find("gold") != std::string_view::npos) {
-        return {226, 192, 68};
-    }
-
-    // Детерминированный FNV-1a цвет для любых других ванильных и модовых блоков без VFS
-    std::uint32_t h = 2166136261U;
-    for (unsigned char ch : id) {
-        h ^= ch;
-        h *= 16777619U;
-    }
-    const std::uint8_t r = static_cast<std::uint8_t>(84U + (h & 0x5FU));
-    const std::uint8_t g = static_cast<std::uint8_t>(84U + ((h >> 8) & 0x5FU));
-    const std::uint8_t b = static_cast<std::uint8_t>(84U + ((h >> 16) & 0x5FU));
-    return {r, g, b};
+    bool use_biome = false;
+    MapTintKind tk = MapTintKind::None;
+    const auto rgba = assets::procedural_fallback_block_color(st.id, snowy, use_biome, tk);
+    out_tint = use_biome ? tk : MapTintKind::None;
+    return {rgba[0], rgba[1], rgba[2]};
 }
 
 std::uint8_t clamp_u8(float v) noexcept {
@@ -310,8 +177,15 @@ public:
                 return mul_rgb(info.base_rgb, assets::RgbColor{128, 167, 85});
             case MapTintKind::LilyPadFixed:
                 return mul_rgb(info.base_rgb, assets::RgbColor{32, 128, 48});
-            case MapTintKind::RedstoneFixed:
+            case MapTintKind::DryFoliage:
+                return mul_rgb(info.base_rgb, assets::RgbColor{163, 117, 70});
+            case MapTintKind::RedstoneWire:
                 return mul_rgb(info.base_rgb, assets::RgbColor{196, 20, 12});
+            case MapTintKind::Stem:
+            case MapTintKind::AttachedStem:
+                return mul_rgb(info.base_rgb, assets::RgbColor{224, 199, 28});
+            case MapTintKind::FlowerbedStemOnly:
+                return info.base_rgb;
         }
         return info.base_rgb;
     }
@@ -448,7 +322,7 @@ private:
                 tex_res && tex_res.value() != nullptr && tex_res.value()->average_rgba[3] > 0) {
                 const auto& avg = tex_res.value()->average_rgba;
                 info.base_rgb = {avg[0], avg[1], avg[2]};
-                info.tint = (chosen_tint >= 0) ? classify_tint_kind(st.id) : MapTintKind::None;
+                info.tint = (chosen_tint >= 0) ? assets::classify_block_tint(st.id) : MapTintKind::None;
                 return info;
             }
         }
