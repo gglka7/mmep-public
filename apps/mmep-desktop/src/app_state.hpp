@@ -54,12 +54,6 @@
 
 namespace mmep::desktop {
 
-enum class WorkspaceMode {
-    WorldAndMods = 0, // 1. Мир и Моды
-    Editor3D     = 1, // 2. 3D-Редактор
-    Export       = 2, // 3. Экспорт
-};
-
 enum class ViewportMode {
     Map2D          = 0, // 2D Карта (вид сверху, выделение области ЛКМ)
     Perspective3D  = 1, // 3D (свободная перспектива Reverse-Z)
@@ -225,7 +219,6 @@ struct BackgroundJobState {
     mmep::world::BlockPos post_edit_lo{0, 0, 0};
     mmep::world::BlockPos post_edit_hi{0, 0, 0};
 
-    std::optional<mmep::render::PackedChunkedScene> ready_chunked_scene;
     std::deque<Stream3DBatch> stream_batches;
 };
 
@@ -413,7 +406,6 @@ public:
     float ui_rounding = 4.0f;
     UiFonts fonts{};
     bool request_layout_reset = true;
-    WorkspaceMode mode = WorkspaceMode::WorldAndMods;
 
     // GPU-драйвер (SDL_GPU) и синхронизация Swapchain (VSync)
     std::string active_gpu_driver = "unknown";
@@ -425,7 +417,6 @@ public:
     // Модальные окна, панели и лог-файл
     bool show_about_modal = false;
     bool show_save_confirm_modal = false;
-    bool show_autosave_restore_modal = false;
     bool show_recovery_browser_modal = false;
     bool show_unsaved_close_tab_modal = false;
     bool show_unsaved_exit_modal = false;
@@ -786,11 +777,9 @@ public:
     void start_viewport_mesh_job_for_bounds(mmep::world::BlockPos lo, mmep::world::BlockPos hi);
     void maybe_trigger_auto_camera_stream();
     void start_map_2d_job();
-    [[nodiscard]] std::optional<mmep::render::PackedChunkedScene> take_ready_chunked_scene();
     [[nodiscard]] std::optional<Stream3DBatch> take_next_stream_batch();
     [[nodiscard]] bool has_pending_stream_batches() const;
     [[nodiscard]] std::vector<mmep::render::PackedChunkMesh> take_pending_chunk_updates();
-    void set_active_3d_scene_metadata(const mmep::render::PackedChunkedScene& scene);
     void apply_stream_batch_metadata(const Stream3DBatch& batch);
     [[nodiscard]] std::optional<mmep::render::Map2DImage> take_ready_map_2d();
     void set_active_map_2d_metadata(const mmep::render::Map2DImage& img);

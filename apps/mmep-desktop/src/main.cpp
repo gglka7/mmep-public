@@ -444,17 +444,6 @@ int main(int argc, char** argv) {
             active_frames_remaining = std::max(active_frames_remaining, 2);
         }
 
-        if (auto ready_scene = state.take_ready_chunked_scene(); ready_scene.has_value()) {
-            if (auto upload_res = voxel_renderer.upload_chunked_scene(*ready_scene); !upload_res) {
-                state.log_status(
-                    mmep::desktop::StatusSeverity::Error,
-                    "Ошибка загрузки 3D-сцены на GPU: " + upload_res.error().message);
-            } else {
-                state.set_active_3d_scene_metadata(*ready_scene);
-            }
-            active_frames_remaining = std::max(active_frames_remaining, 2);
-        }
-
         if (state.request_clear_map_2d) {
             voxel_renderer.clear_map_2d();
             state.request_clear_map_2d = false;
