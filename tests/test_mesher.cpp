@@ -508,3 +508,135 @@ TEST_CASE("WorldMesher Nether surface_only skips bedrock ceiling and meshes inte
     REQUIRE(max_y_nether >= 100.0f);
     REQUIRE(m_nether.value().stats.faces_emitted > m_ceiling.value().stats.faces_emitted);
 }
+
+TEST_CASE("WorldMesher fixes bare texture key (heavy_core), redstone tint, untinted stonecutter/cherry_leaves, waterlogged inset, and builtin chest", "[mesher][visual]") {
+    using namespace mmep::assets;
+    using namespace mmep::world;
+    using namespace mmep::mesher;
+
+    auto pack_zip = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/heavy_core.png", make_solid_png(90, 95, 105, 255)},
+        {"assets/minecraft/textures/block/redstone_dust_dot.png", make_solid_png(255, 255, 255, 255)},
+        {"assets/minecraft/textures/block/stonecutter_saw.png", make_solid_png(210, 210, 210, 255)},
+        {"assets/minecraft/textures/block/cherry_leaves.png", make_solid_png(240, 175, 200, 255)},
+        {"assets/minecraft/textures/block/copper_grate.png", make_solid_png(190, 110, 80, 255)},
+        {"assets/minecraft/textures/block/water_still.png", make_solid_png(180, 200, 255, 160)},
+        {"assets/minecraft/textures/block/oak_planks.png", make_solid_png(160, 130, 80, 255)},
+
+        // 1. heavy_core uses bare "texture": "all" without leading '#' (real vanilla Mojang quirk)
+        {"assets/minecraft/blockstates/heavy_core.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/heavy_core"}}})")},
+        {"assets/minecraft/models/block/heavy_core.json", to_bytes(R"({
+            "textures": {"all": "block/heavy_core"},
+            "elements": [{"from":[4,0,4],"to":[12,8,12],"faces":{"up":{"texture":"all"}}}]
+        })")},
+
+        // 2. redstone_wire has tintindex 0 -> MUST tint red by power, NEVER grass green!
+        {"assets/minecraft/blockstates/redstone_wire.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/redstone_dust_dot"}}})")},
+        {"assets/minecraft/models/block/redstone_dust_dot.json", to_bytes(R"({
+            "textures": {"line": "block/redstone_dust_dot"},
+            "elements": [{"from":[0,0.25,0],"to":[16,0.25,16],"faces":{"up":{"texture":"#line","tintindex":0}}}]
+        })")},
+
+        // 3. stonecutter & cherry_leaves carry tintindex 0 in vanilla JSON -> MUST remain untinted white!
+        {"assets/minecraft/blockstates/stonecutter.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/stonecutter"}}})")},
+        {"assets/minecraft/models/block/stonecutter.json", to_bytes(R"({
+            "textures": {"saw": "block/stonecutter_saw"},
+            "elements": [{"from":[1,9,8],"to":[15,16,8],"faces":{"north":{"texture":"#saw","tintindex":0}}}]
+        })")},
+        {"assets/minecraft/blockstates/cherry_leaves.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/cherry_leaves"}}})")},
+        {"assets/minecraft/models/block/cherry_leaves.json", to_bytes(R"({
+            "textures": {"all": "block/cherry_leaves"},
+            "elements": [{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"#all","tintindex":0}}}]
+        })")},
+
+        // 4. copper_grate for waterlogged inset check
+        {"assets/minecraft/blockstates/copper_grate.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/copper_grate"}}})")},
+        {"assets/minecraft/models/block/copper_grate.json", to_bytes(R"({
+            "textures": {"all": "block/copper_grate"},
+            "elements": [{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":"#all"}}}]
+        })")},
+
+        // 5. chest builtin model with empty elements & only particle texture
+        {"assets/minecraft/blockstates/chest.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/chest"}}})")},
+        {"assets/minecraft/models/block/chest.json", to_bytes(R"({"textures":{"particle":"minecraft:block/oak_planks"}})")},
+    });
+    REQUIRE(pack_zip.ok());
+
+    TempMeshWorld tmp("visual_fixes");
+    AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"vanilla", "Vanilla", SourceLayer::VanillaBase, {}, true, 0},
+                                      pack_zip.value()).ok());
+    ModelResolver models(vfs);
+    TextureRegistry textures(vfs);
+    BiomeColorRegistry biomes(vfs);
+
+    BlockStateInterner b_int;
+    BiomeInterner bm_int;
+    ChunkData c;
+    c.pos = ChunkPos{0, 0};
+    c.data_version = 4903;
+    c.set_block(0, 64, 0, b_int.intern_simple("minecraft:heavy_core"));
+    c.set_block(2, 64, 0, b_int.intern(BlockState{"minecraft:redstone_wire", {{"power", "15"}}, {}, false}));
+    c.set_block(4, 64, 0, b_int.intern_simple("minecraft:stonecutter"));
+    c.set_block(6, 64, 0, b_int.intern_simple("minecraft:cherry_leaves"));
+    c.set_block(8, 64, 0, b_int.intern(BlockState{"minecraft:copper_grate", {{"waterlogged", "true"}}, {}, false}));
+    c.set_block(10, 64, 0, b_int.intern_simple("minecraft:chest"));
+    write_single_chunk_world(tmp.dir, c, b_int, bm_int);
+
+    WorldSessionOptions ro;
+    ro.read_only = true;
+    auto ws = WorldSession::open(tmp.dir, "minecraft:overworld", ro);
+    REQUIRE(ws.ok());
+
+    MeshOptions mopts;
+    mopts.center_xz_origin = false;
+    auto mesh_res = mesh_world_box(*ws.value(), models, textures, biomes, BlockPos{0, 64, 0}, BlockPos{11, 64, 1}, mopts);
+    REQUIRE(mesh_res.ok());
+    const auto& mr = mesh_res.value();
+
+    auto find_batch_by_tex = [&](std::string_view tex_id) -> const MeshBatch* {
+        for (const auto& b : mr.batches) {
+            if (b.texture_index < mr.texture_ids.size() && mr.texture_ids[b.texture_index] == tex_id) {
+                return &b;
+            }
+        }
+        return nullptr;
+    };
+
+    // 1. heavy_core resolved to minecraft:block/heavy_core (NOT missing / NOT minecraft:all)
+    REQUIRE(find_batch_by_tex("minecraft:block/heavy_core") != nullptr);
+    REQUIRE(find_batch_by_tex("minecraft:all") == nullptr);
+
+    // 2. redstone_wire[power=15] is bright RED, not green!
+    const auto* rs = find_batch_by_tex("minecraft:block/redstone_dust_dot");
+    REQUIRE(rs != nullptr);
+    REQUIRE_FALSE(rs->vertices.empty());
+    REQUIRE(rs->vertices[0].color[0] >= 240);
+    REQUIRE(rs->vertices[0].color[1] <= 60);
+    REQUIRE(rs->vertices[0].color[2] == 0);
+
+    // 3. stonecutter saw & cherry_leaves stay untinted WHITE (255, 255, 255)
+    const auto* sc = find_batch_by_tex("minecraft:block/stonecutter_saw");
+    REQUIRE(sc != nullptr);
+    REQUIRE(sc->vertices[0].color == std::array<std::uint8_t, 4>{255, 255, 255, 255});
+    const auto* cl = find_batch_by_tex("minecraft:block/cherry_leaves");
+    REQUIRE(cl != nullptr);
+    REQUIRE(cl->vertices[0].color == std::array<std::uint8_t, 4>{255, 255, 255, 255});
+
+    // 4. waterlogged copper_grate water vertices have micro-inset to eliminate Z-fighting
+    const auto* wt = find_batch_by_tex("minecraft:block/water_still");
+    REQUIRE(wt != nullptr);
+    float min_wx = 999.0f;
+    float max_wx = -999.0f;
+    for (const auto& v : wt->vertices) {
+        min_wx = std::min(min_wx, v.pos[0]);
+        max_wx = std::max(max_wx, v.pos[0]);
+    }
+    REQUIRE(min_wx > 8.001f);
+    REQUIRE(max_wx < 8.999f);
+
+    // 5. builtin chest emitted synthetic geometry using particle texture (oak_planks)
+    const auto* ch = find_batch_by_tex("minecraft:block/oak_planks");
+    REQUIRE(ch != nullptr);
+    REQUIRE(ch->indices.size() >= 36); // At least 1 full 6-face cuboid!
+}

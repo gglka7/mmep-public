@@ -907,6 +907,7 @@ void AppState::apply_settings_to_runtime() {
     theme = settings.theme;
     accent = settings.accent;
     ui_rounding = std::clamp(settings.ui_rounding, 0.0f, 8.0f);
+    request_swapchain_sync = true;
     const float min_spd = std::clamp(settings.camera_speed_min, 0.5f, 50.0f);
     const float max_spd = std::clamp(settings.camera_speed_max, std::max(min_spd + 1.0f, 50.0f), 5000.0f);
     camera_speed = std::clamp(settings.default_camera_speed, min_spd, max_spd);
@@ -1123,6 +1124,9 @@ void AppState::clear_active_world_fields() {
     dimensions.clear();
     selected_dimension_idx = 0;
     world_spawn.reset();
+    world_region_files.clear();
+    indexed_regions.clear();
+    world_is_partial_region_index = false;
     world_existing_chunks.clear();
     map_2d_meta = ActiveMap2DMetadata{};
     {
@@ -1187,6 +1191,9 @@ void AppState::stash_active_doc() {
     doc.dimensions = dimensions;
     doc.selected_dimension_idx = selected_dimension_idx;
     doc.world_spawn = world_spawn;
+    doc.world_region_files = world_region_files;
+    doc.indexed_regions = indexed_regions;
+    doc.world_is_partial_region_index = world_is_partial_region_index;
     doc.world_existing_chunks = world_existing_chunks;
     doc.world_bounds_min_y = world_bounds_min_y;
     doc.world_bounds_max_y = world_bounds_max_y;
@@ -1225,6 +1232,9 @@ void AppState::restore_doc_to_active(int doc_index) {
     dimensions = doc.dimensions;
     selected_dimension_idx = doc.selected_dimension_idx;
     world_spawn = doc.world_spawn;
+    world_region_files = doc.world_region_files;
+    indexed_regions = doc.indexed_regions;
+    world_is_partial_region_index = doc.world_is_partial_region_index;
     world_existing_chunks = doc.world_existing_chunks;
     world_bounds_min_y = doc.world_bounds_min_y;
     world_bounds_max_y = doc.world_bounds_max_y;
@@ -1256,7 +1266,7 @@ void AppState::restore_doc_to_active(int doc_index) {
             vfs->set_target_pack_format(fmt);
             vfs_indexed_files = vfs->indexed_file_count();
         }
-        if (!world_existing_chunks.empty()) {
+        if (settings.auto_load_view_on_open && !world_existing_chunks.empty()) {
             start_map_2d_job();
         }
     }
@@ -1511,6 +1521,9 @@ bool AppState::open_world(
         // Переоткрытие измерения в той же вкладке: освобождаем session.lock до открытия
         session.reset();
         world_spawn.reset();
+        world_region_files.clear();
+        indexed_regions.clear();
+        world_is_partial_region_index = false;
         world_existing_chunks.clear();
         map_2d_meta = ActiveMap2DMetadata{};
     } else {
@@ -1634,8 +1647,38 @@ bool AppState::open_world(
         world_spawn = spawn_info.pos;
     }
 
-    // 2. Быстро сканируем заголовки .mca файлов в region_dir
-    world_existing_chunks = scan_existing_chunks_in_region_dir(session->dimension().region_dir);
+    // 2. Быстро перечисляем r.X.Z.mca без открытия файлов; для мега-миров 1:1 (>256 регионов)
+    //    индексируем заголовки 4 КиБ лениво вокруг спавна/камеры вместо полного скана всех файлов.
+    world_region_files = mmep::world::list_region_files(session->dimension().region_dir);
+    indexed_regions.clear();
+    world_existing_chunks.clear();
+    constexpr std::size_t kFullRegionIndexThreshold = 256ULL;
+    world_is_partial_region_index = (world_region_files.size() > kFullRegionIndexThreshold);
+
+    const mmep::world::ChunkPos initial_anchor_chunk{
+        mmep::world::block_to_chunk(world_spawn.has_value() ? world_spawn->x : 0),
+        mmep::world::block_to_chunk(world_spawn.has_value() ? world_spawn->z : 0),
+    };
+    if (!world_is_partial_region_index) {
+        for (const auto& rf : world_region_files) {
+            indexed_regions.insert(rf.pos);
+            if (auto keys = mmep::world::list_region_chunks(rf.path)) {
+                world_existing_chunks.reserve(world_existing_chunks.size() + keys.value().size());
+                for (const auto& k : keys.value()) {
+                    world_existing_chunks.push_back(mmep::world::ChunkPos{
+                        rf.pos.x * 32 + k.local_x,
+                        rf.pos.z * 32 + k.local_z,
+                    });
+                }
+            }
+        }
+        std::sort(world_existing_chunks.begin(), world_existing_chunks.end());
+        world_existing_chunks.erase(
+            std::unique(world_existing_chunks.begin(), world_existing_chunks.end()),
+            world_existing_chunks.end());
+    } else {
+        ensure_regions_indexed_around(initial_anchor_chunk, 12);
+    }
 
     // 3. Зондируем непустые секции вокруг спавна (или ближайшего существующего чанка) для реальных [min_y..max_y]
     bool auto_bounds_found = false;
@@ -1652,16 +1695,20 @@ bool AppState::open_world(
         };
 
         std::vector<mmep::world::ChunkPos> nearest = world_existing_chunks;
-        std::sort(nearest.begin(), nearest.end(), [&](const auto& a, const auto& b) {
-            const std::int64_t dax = static_cast<std::int64_t>(a.x) - target_chunk.x;
-            const std::int64_t daz = static_cast<std::int64_t>(a.z) - target_chunk.z;
-            const std::int64_t dbx = static_cast<std::int64_t>(b.x) - target_chunk.x;
-            const std::int64_t dbz = static_cast<std::int64_t>(b.z) - target_chunk.z;
-            return (dax * dax + daz * daz) < (dbx * dbx + dbz * dbz);
-        });
+        const std::size_t max_probe = std::min<std::size_t>(nearest.size(), 64);
+        std::partial_sort(
+            nearest.begin(),
+            nearest.begin() + static_cast<std::ptrdiff_t>(max_probe),
+            nearest.end(),
+            [&](const auto& a, const auto& b) {
+                const std::int64_t dax = static_cast<std::int64_t>(a.x) - target_chunk.x;
+                const std::int64_t daz = static_cast<std::int64_t>(a.z) - target_chunk.z;
+                const std::int64_t dbx = static_cast<std::int64_t>(b.x) - target_chunk.x;
+                const std::int64_t dbz = static_cast<std::int64_t>(b.z) - target_chunk.z;
+                return (dax * dax + daz * daz) < (dbx * dbx + dbz * dbz);
+            });
 
         std::optional<mmep::world::ChunkPos> anchor_chunk;
-        const std::size_t max_probe = std::min<std::size_t>(nearest.size(), 64);
         for (std::size_t i = 0; i < max_probe; ++i) {
             std::int32_t c_min_y = std::numeric_limits<std::int32_t>::max();
             std::int32_t c_max_y = std::numeric_limits<std::int32_t>::min();
@@ -1784,8 +1831,8 @@ bool AppState::open_world(
         }
     }
 
-    // 5. Запускаем фоновую генерацию 2D-карты всего измерения
-    if (!world_existing_chunks.empty()) {
+    // 5. Не запускаем холостой рендер 2D/3D при открытии мира (если автозагрузка не включена пользователем).
+    if (settings.auto_load_view_on_open && !world_existing_chunks.empty()) {
         start_map_2d_job();
     }
     return true;
@@ -2458,10 +2505,91 @@ void AppState::cycle_viewport_mode() noexcept {
     }
 }
 
+void AppState::ensure_regions_indexed_around(mmep::world::ChunkPos center_chunk, int radius_regions) {
+    if (!world_is_partial_region_index || world_region_files.empty()) {
+        return;
+    }
+    const mmep::world::RegionPos center_r{
+        mmep::world::chunk_to_region(center_chunk.x),
+        mmep::world::chunk_to_region(center_chunk.z),
+    };
+    const int rad = std::clamp(radius_regions, 1, 32);
+
+    std::vector<const mmep::world::RegionFileEntry*> candidates;
+    candidates.reserve(256);
+    for (const auto& rf : world_region_files) {
+        if (indexed_regions.contains(rf.pos)) {
+            continue;
+        }
+        if (std::abs(rf.pos.x - center_r.x) <= rad && std::abs(rf.pos.z - center_r.z) <= rad) {
+            candidates.push_back(&rf);
+        }
+    }
+    // Если вокруг спавна пусто (мир далеко от 0,0) и ещё ничего не индексировано — берём ближайшие существующие регионы
+    if (candidates.empty() && indexed_regions.empty()) {
+        candidates.reserve(world_region_files.size());
+        for (const auto& rf : world_region_files) {
+            candidates.push_back(&rf);
+        }
+    }
+    if (candidates.empty()) {
+        return;
+    }
+
+    constexpr std::size_t kMaxRegionsPerBatch = 128ULL;
+    const std::size_t take_n = std::min(candidates.size(), kMaxRegionsPerBatch);
+    std::partial_sort(
+        candidates.begin(),
+        candidates.begin() + static_cast<std::ptrdiff_t>(take_n),
+        candidates.end(),
+        [&](const mmep::world::RegionFileEntry* a, const mmep::world::RegionFileEntry* b) {
+            const std::int64_t da =
+                static_cast<std::int64_t>(a->pos.x - center_r.x) * (a->pos.x - center_r.x) +
+                static_cast<std::int64_t>(a->pos.z - center_r.z) * (a->pos.z - center_r.z);
+            const std::int64_t db =
+                static_cast<std::int64_t>(b->pos.x - center_r.x) * (b->pos.x - center_r.x) +
+                static_cast<std::int64_t>(b->pos.z - center_r.z) * (b->pos.z - center_r.z);
+            return da < db;
+        });
+
+    bool added = false;
+    for (std::size_t i = 0; i < take_n; ++i) {
+        const auto& rf = *candidates[i];
+        indexed_regions.insert(rf.pos);
+        if (auto keys = mmep::world::list_region_chunks(rf.path)) {
+            world_existing_chunks.reserve(world_existing_chunks.size() + keys.value().size());
+            for (const auto& k : keys.value()) {
+                world_existing_chunks.push_back(mmep::world::ChunkPos{
+                    rf.pos.x * 32 + k.local_x,
+                    rf.pos.z * 32 + k.local_z,
+                });
+                added = true;
+            }
+        }
+    }
+    if (added) {
+        std::sort(world_existing_chunks.begin(), world_existing_chunks.end());
+        world_existing_chunks.erase(
+            std::unique(world_existing_chunks.begin(), world_existing_chunks.end()),
+            world_existing_chunks.end());
+    }
+    if (indexed_regions.size() >= world_region_files.size()) {
+        world_is_partial_region_index = false;
+    }
+}
+
 void AppState::focus_camera_on_selection() {
     const auto [lo, hi] = normalized_selection();
     camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
     camera_on_ground = false;
+    camera.focus_box(lo, hi);
+}
+
+void AppState::focus_camera_on_block(mmep::world::BlockPos target) {
+    camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+    camera_on_ground = false;
+    const mmep::world::BlockPos lo{target.x - 4, target.y - 3, target.z - 4};
+    const mmep::world::BlockPos hi{target.x + 4, target.y + 3, target.z + 4};
     camera.focus_box(lo, hi);
 }
 
@@ -4548,6 +4676,7 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
     };
 
     const int radius = std::clamp(stream_radius_chunks, 4, 128);
+    ensure_regions_indexed_around(center_chunk, std::max(2, (radius + 31) / 32 + 1));
     const std::int64_t r2 = static_cast<std::int64_t>(radius) * static_cast<std::int64_t>(radius);
     const int evict_radius = radius + 3;
     const std::int64_t evict_r2 =
@@ -4675,9 +4804,10 @@ void AppState::start_viewport_mesh_whole_world_surface() {
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_x))),
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_z))),
     };
+    ensure_regions_indexed_around(center_chunk, 8);
 
     std::vector<mmep::world::ChunkPos> targets = world_existing_chunks;
-    std::sort(targets.begin(), targets.end(), [&](const auto& a, const auto& b) {
+    auto dist_cmp = [&](const auto& a, const auto& b) {
         const std::int64_t da =
             static_cast<std::int64_t>(a.x - center_chunk.x) * (a.x - center_chunk.x) +
             static_cast<std::int64_t>(a.z - center_chunk.z) * (a.z - center_chunk.z);
@@ -4685,10 +4815,12 @@ void AppState::start_viewport_mesh_whole_world_surface() {
             static_cast<std::int64_t>(b.x - center_chunk.x) * (b.x - center_chunk.x) +
             static_cast<std::int64_t>(b.z - center_chunk.z) * (b.z - center_chunk.z);
         return (da != db) ? (da < db) : (a < b);
-    });
+    };
     if (targets.size() > 8192) {
+        std::nth_element(targets.begin(), targets.begin() + 8192, targets.end(), dist_cmp);
         targets.resize(8192);
     }
+    std::sort(targets.begin(), targets.end(), dist_cmp);
 
     std::int32_t min_cx = targets.front().x;
     std::int32_t max_cx = targets.front().x;
@@ -4900,7 +5032,7 @@ void AppState::start_streaming_3d_chunks(
 
     const unsigned int workers = resolved_worker_thread_count();
     const std::size_t max_gpu_bytes =
-        std::clamp<std::size_t>(stream_max_gpu_mb, 256, 16384) * 1024ULL * 1024ULL;
+        std::clamp<std::size_t>(stream_max_gpu_mb, 128, 131072) * 1024ULL * 1024ULL;
     const std::uint64_t soft_rss_budget =
         (safe_rss_budget_bytes > 0) ? safe_rss_budget_bytes : compute_safe_rss_budget_bytes();
 
@@ -5283,6 +5415,10 @@ void AppState::start_streaming_3d_chunks(
                      " МиБ, атлас " + std::to_string(atlas_ptr->width()) + "x" +
                      std::to_string(atlas_ptr->height()) + " (" +
                      std::to_string(atlas_ptr->texture_count()) + " текс.)";
+            const std::size_t protected_nbt = session_ptr->oversized_chunks_protected();
+            if (protected_nbt > 0) {
+                notice += " | Защита NBT (книги/перегрузка): " + std::to_string(protected_nbt) + " ч. в read-only";
+            }
         }
 
         {
@@ -5405,6 +5541,11 @@ void AppState::start_map_2d_job() {
     if (session == nullptr || vfs == nullptr) {
         return;
     }
+    const mmep::world::ChunkPos map_focus_chunk{
+        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(map_2d_view.center_x))),
+        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(map_2d_view.center_z))),
+    };
+    ensure_regions_indexed_around(map_focus_chunk, 8);
     if (world_existing_chunks.empty()) {
         world_existing_chunks = scan_existing_chunks_in_region_dir(session->dimension().region_dir);
     }
@@ -5417,10 +5558,7 @@ void AppState::start_map_2d_job() {
     mmep::render::Map2DBuildOptions opts{};
     opts.max_chunks_per_axis = 256;
     opts.nether_mode = (session->dimension().id == "minecraft:the_nether");
-    opts.focus_chunk = mmep::world::ChunkPos{
-        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(map_2d_view.center_x))),
-        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(map_2d_view.center_z))),
-    };
+    opts.focus_chunk = map_focus_chunk;
 
     const std::vector<mmep::world::ChunkPos> chunks_copy = world_existing_chunks;
     const std::shared_ptr<const mmep::assets::AssetVfs> vfs_snap = vfs;
@@ -6986,6 +7124,12 @@ void AppState::execute_console_command(std::string_view raw_cmd) {
             camera.set_position(glm::dvec3(tx, ty, tz));
             map_2d_view.center_x = tx;
             map_2d_view.center_z = tz;
+            ensure_regions_indexed_around(
+                mmep::world::ChunkPos{
+                    mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(tx))),
+                    mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(tz))),
+                },
+                6);
             cursor_block = mmep::world::BlockPos{
                 static_cast<std::int32_t>(std::floor(tx)),
                 static_cast<std::int32_t>(std::floor(ty)),

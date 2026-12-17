@@ -59,8 +59,22 @@ std::pair<std::string, bool> resolve_texture_ref(
     std::string current(ref);
     bool force_translucent = false;
     for (int hop = 0; hop < kMaxTextureHops; ++hop) {
-        if (current.empty() || current.front() != '#') {
-            return {current.empty() ? std::string{} : normalize_resource_id(current), force_translucent};
+        if (current.empty()) {
+            return {{}, force_translucent};
+        }
+        if (current.front() != '#') {
+            // Vanilla quirk (e.g. minecraft:block/heavy_core.json uses "texture": "all" without '#'):
+            // if a bare identifier matches a key in the model's textures map, resolve it as a variable.
+            if (current.find('/') == std::string::npos && current.find(':') == std::string::npos) {
+                if (auto bare_it = textures.find(current); bare_it != textures.end()) {
+                    if (force_translucent_keys.contains(current)) {
+                        force_translucent = true;
+                    }
+                    current = bare_it->second;
+                    continue;
+                }
+            }
+            return {normalize_resource_id(current), force_translucent};
         }
         const std::string key = current.substr(1);
         if (force_translucent_keys.contains(key)) {

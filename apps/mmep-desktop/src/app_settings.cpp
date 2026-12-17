@@ -388,6 +388,18 @@ UserSettings load_user_settings() {
         if (j.contains("colorize_without_client_jar") && j["colorize_without_client_jar"].is_boolean()) {
             s.colorize_without_client_jar = j["colorize_without_client_jar"].get<bool>();
         }
+        if (j.contains("infinite_mouse_drag") && j["infinite_mouse_drag"].is_boolean()) {
+            s.infinite_mouse_drag = j["infinite_mouse_drag"].get<bool>();
+        }
+        if (j.contains("vsync_mode") && j["vsync_mode"].is_number_integer()) {
+            s.vsync_mode = std::clamp(j["vsync_mode"].get<int>(), 0, 2);
+        }
+        if (j.contains("max_fps") && j["max_fps"].is_number_integer()) {
+            s.max_fps = std::clamp(j["max_fps"].get<int>(), 0, 360);
+        }
+        if (j.contains("auto_load_view_on_open") && j["auto_load_view_on_open"].is_boolean()) {
+            s.auto_load_view_on_open = j["auto_load_view_on_open"].get<bool>();
+        }
 
         if (j.contains("safe_world_copy_mode") && j["safe_world_copy_mode"].is_boolean()) {
             s.safe_world_copy_mode = j["safe_world_copy_mode"].get<bool>();
@@ -430,8 +442,9 @@ UserSettings load_user_settings() {
             auto read_key = [&](const char* k, int& dst) {
                 if (kb.contains(k) && kb[k].is_number_integer()) {
                     const int v = kb[k].get<int>();
-                    if (v >= static_cast<int>(ImGuiKey_NamedKey_BEGIN) &&
-                        v < static_cast<int>(ImGuiKey_NamedKey_END)) {
+                    if (v == static_cast<int>(ImGuiKey_None) ||
+                        (v >= static_cast<int>(ImGuiKey_NamedKey_BEGIN) &&
+                         v < static_cast<int>(ImGuiKey_NamedKey_END))) {
                         dst = v;
                     }
                 }
@@ -517,8 +530,12 @@ bool save_user_settings(const UserSettings& s) {
     j["mouse_sensitivity"] = s.mouse_sensitivity;
     j["invert_mouse_y"] = s.invert_mouse_y;
     j["swap_qe_vertical"] = s.swap_qe_vertical;
+    j["infinite_mouse_drag"] = s.infinite_mouse_drag;
     j["walk_speed"] = s.walk_speed;
 
+    j["vsync_mode"] = s.vsync_mode;
+    j["max_fps"] = s.max_fps;
+    j["auto_load_view_on_open"] = s.auto_load_view_on_open;
     j["default_stream_radius"] = s.default_stream_radius;
     j["auto_gpu_vram"] = s.auto_gpu_vram;
     j["max_gpu_vram_mb"] = s.max_gpu_vram_mb;

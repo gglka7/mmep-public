@@ -877,3 +877,114 @@ TEST_CASE("SSD write-amplification guards: zero-copy world copy, incremental aut
         REQUIRE(s2.value().backups_created == 0); // Existing .mmep.bak reused without SSD rewrite!
     }
 }
+
+TEST_CASE("Book-ban / oversized-NBT chunks degrade safely to geometry-only read and stay write-protected; partial .mca IO works", "[world][hardening][bookban]") {
+    using namespace mmep::world;
+    using namespace mmep::nbt;
+    TempHardeningDir tmp("bookban");
+    std::filesystem::create_directories(tmp.dir / "region");
+
+    // 1. Build a book-ban chunk with hundreds of chests stuffed with huge book strings (~1.2 MiB NBT)
+    BlockStateInterner b_int;
+    BiomeInterner bm_int;
+    ChunkData book_chunk;
+    book_chunk.pos = {0, 0};
+    book_chunk.data_version = 4189;
+    book_chunk.status = "minecraft:full";
+    book_chunk.passthrough_root.set("Status", NbtTag(std::string("minecraft:full")));
+    const auto diamond = b_int.intern_simple("minecraft:diamond_block");
+    book_chunk.set_block(4, 64, 4, diamond);
+
+    // Inject oversized block_entities payload (simulates book-ban chests)
+    NbtCompound be_root;
+    NbtList be_list;
+    be_list.element_type = TagType::Compound;
+    const std::string huge_page(4096, 'X');
+    for (int i = 0; i < 60; ++i) {
+        NbtCompound chest;
+        chest.set("id", NbtTag(std::string("minecraft:chest")));
+        chest.set("x", NbtTag(i % 16));
+        chest.set("y", NbtTag(65));
+        chest.set("z", NbtTag(i / 16));
+        NbtList items;
+        items.element_type = TagType::Compound;
+        for (int b = 0; b < 5; ++b) {
+            NbtCompound book;
+            book.set("id", NbtTag(std::string("minecraft:written_book")));
+            book.set("text", NbtTag(huge_page));
+            items.items.push_back(NbtTag(std::move(book)));
+        }
+        chest.set("Items", NbtTag(std::move(items)));
+        be_list.items.push_back(NbtTag(std::move(chest)));
+    }
+    auto enc_base = encode_chunk_nbt(book_chunk, b_int, bm_int);
+    REQUIRE(enc_base.ok());
+    enc_base.value().tag.as_compound()->set("block_entities", NbtTag(std::move(be_list)));
+    auto wire = serialize_nbt(enc_base.value());
+    REQUIRE(wire.ok());
+    REQUIRE(wire.value().size() > 1000000ULL); // > 1 MiB raw NBT
+
+    // 2. Verify zero-alloc chunk_geometry_only skip & tag-limit guard in mmep-nbt
+    {
+        ParseOptions strict_opts{};
+        strict_opts.max_total_tags = 100; // Must trip on the 60 chests!
+        auto tripped = parse_nbt_raw(wire.value(), strict_opts);
+        REQUIRE_FALSE(tripped.ok());
+
+        ParseOptions geom_opts{};
+        geom_opts.chunk_geometry_only = true;
+        auto fast = parse_nbt_raw(wire.value(), geom_opts);
+        REQUIRE(fast.ok());
+        const auto* rc = fast.value().tag.as_compound();
+        REQUIRE(rc != nullptr);
+        REQUIRE_FALSE(rc->contains("block_entities")); // Skipped without allocating!
+        REQUIRE(rc->contains("sections"));
+    }
+
+    // 3. Write two regions (r.0.0.mca with book-ban chunk + r.2.-1.mca) and verify list_region_files & partial .mca IO
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> reg0;
+    reg0[{0, 0}] = RawChunkPayload{kChunkCompZlib, 1000, wire.value()};
+    REQUIRE(write_region_chunks_atomic(tmp.dir / "region" / "r.0.0.mca", RegionPos{0, 0}, reg0).ok());
+
+    ChunkData normal_chunk;
+    normal_chunk.pos = {64, -32};
+    normal_chunk.data_version = 4189;
+    normal_chunk.status = "minecraft:full";
+    normal_chunk.passthrough_root.set("Status", NbtTag(std::string("minecraft:full")));
+    normal_chunk.set_block(1, 64, 1, diamond);
+    auto enc_norm = encode_chunk_nbt(normal_chunk, b_int, bm_int);
+    REQUIRE(enc_norm.ok());
+    auto wire_norm = serialize_nbt(enc_norm.value());
+    REQUIRE(wire_norm.ok());
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> reg2;
+    reg2[{0, 0}] = RawChunkPayload{kChunkCompZlib, 1000, std::move(wire_norm.value())};
+    REQUIRE(write_region_chunks_atomic(tmp.dir / "region" / "r.2.-1.mca", RegionPos{2, -1}, reg2).ok());
+
+    const auto rfiles = list_region_files(tmp.dir / "region");
+    REQUIRE(rfiles.size() == 2);
+    auto keys0 = list_region_chunks(tmp.dir / "region" / "r.0.0.mca");
+    REQUIRE(keys0.ok());
+    REQUIRE(keys0.value().size() == 1);
+
+    // 4. WorldSession with threshold 256 KiB must load book-ban chunk geometry cleanly and write-protect it!
+    WorldSessionOptions opts;
+    opts.oversized_chunk_nbt_threshold_bytes = 256ULL * 1024ULL;
+    auto ws_res = WorldSession::open(tmp.dir, "minecraft:overworld", opts);
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+
+    auto ch_res = ws.get_chunk_shared(ChunkPos{0, 0});
+    REQUIRE(ch_res.ok());
+    REQUIRE(ch_res.value() != nullptr);
+    REQUIRE(ch_res.value()->oversized_nbt_skipped);
+    REQUIRE(ch_res.value()->read_only_warning);
+    REQUIRE(ws.oversized_chunks_protected() == 1);
+    REQUIRE(ws.block_interner().get(ch_res.value()->get_block(4, 64, 4)).id == "minecraft:diamond_block");
+
+    // Attempting to edit the protected book-ban chunk must be refused (so original chests are never lost!)
+    const auto stone = ws.block_interner().intern_simple("minecraft:stone");
+    REQUIRE_FALSE(ws.set_block(BlockPos{4, 64, 4}, stone).ok());
+
+    // Normal chunk in another region still edits cleanly
+    REQUIRE(ws.set_block(BlockPos{64 * 16 + 1, 64, -32 * 16 + 1}, stone).ok());
+}

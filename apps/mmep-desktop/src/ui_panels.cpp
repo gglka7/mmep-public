@@ -1347,7 +1347,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
             // Вкладка 2: СЛОИ ПРАВОК ПОЛЬЗОВАТЕЛЯ (как в Photoshop)
             // =================================================================
             char layers_tab_lbl[48];
-            std::snprintf(layers_tab_lbl, sizeof(layers_tab_lbl), "Слои (%zu)##LeftLayersTab",
+            std::snprintf(layers_tab_lbl, sizeof(layers_tab_lbl), "Слои (%zu)###LeftLayersTab",
                           state.edit_layers.layers().size());
             if (ImGui::BeginTabItem(layers_tab_lbl, nullptr, tab_flags(1))) {
                 ImGui::TextWrapped(
@@ -1494,7 +1494,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
             std::snprintf(
                 res_tab_label,
                 sizeof(res_tab_label),
-                "Ресурсы (%zu)##LeftResTab",
+                "Ресурсы (%zu)###LeftResTab",
                 state.asset_profile.mods.size() + state.asset_profile.resource_packs.size() +
                     state.local_mods.size() + state.local_resource_packs.size());
             if (ImGui::BeginTabItem(res_tab_label, nullptr, tab_flags(2))) {
@@ -1677,9 +1677,9 @@ void draw_right_inspector_panel(
                 static_cast<int>(state.mesh_options.excluded_block_ids.size());
             char filt_tab[48];
             if (filter_count > 0) {
-                std::snprintf(filt_tab, sizeof(filt_tab), "Фильтр (%d)##RightFilterTab", filter_count);
+                std::snprintf(filt_tab, sizeof(filt_tab), "Фильтр (%d)###RightFilterTab", filter_count);
             } else {
-                std::snprintf(filt_tab, sizeof(filt_tab), "Фильтр##RightFilterTab");
+                std::snprintf(filt_tab, sizeof(filt_tab), "Фильтр###RightFilterTab");
             }
             if (ImGui::BeginTabItem(filt_tab, nullptr, tab_flags(1))) {
                 draw_inspector_block_filter(state, colors);
