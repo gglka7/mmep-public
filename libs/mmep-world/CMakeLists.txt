@@ -3,6 +3,7 @@
 
 add_library(mmep-world STATIC
     src/palette_codec.cpp
+    src/legacy_flattening.cpp
     src/block_state.cpp
     src/brush_ops.cpp
     src/clipboard.cpp

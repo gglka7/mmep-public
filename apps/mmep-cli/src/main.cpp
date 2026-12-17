@@ -3,6 +3,7 @@
 
 #include "cmd_bench.hpp"
 #include "cmd_export.hpp"
+#include "cmd_gen_world.hpp"
 #include "cmd_modrinth.hpp"
 #include "cmd_schem.hpp"
 #include "cmd_versions.hpp"
@@ -36,14 +37,15 @@ void print_usage() {
         << "  mmep-cli inspect-world <path-to-world-dir>\n"
         << "  mmep-cli scan-instances [path-to-instance-dir]\n"
         << "  mmep-cli export <world_dir> --out <file.obj|glb|schem> --min X Y Z --max X Y Z [options]\n"
-        << "  mmep-cli schem-info <file.schem>\n"
-        << "  mmep-cli paste-schem <world_dir> <file.schem> --x X --y Y --z Z [--rotate 0|90|180|270] [--flip-x] [--flip-z] [--include-air]\n"
+        << "  mmep-cli schem-info <file.schem|litematic|nbt>\n"
+        << "  mmep-cli paste-schem <world_dir> <file.schem|litematic|nbt> --x X --y Y --z Z [--rotate 0|90|180|270] [--flip-x] [--flip-z] [--include-air]\n"
         << "  mmep-cli versions [--search <q>] [--snapshots] [--all] [--limit N]\n"
         << "  mmep-cli install-version <id> [--data-dir <dir>]\n"
         << "  mmep-cli modrinth-search <query> [--type mod|resourcepack|modpack] [--mc <ver>] [--loader <loader>] [--limit N]\n"
         << "  mmep-cli modrinth-download <slug-or-id> [--out-dir <dir>] [--mc <ver>] [--loader <loader>]\n"
         << "  mmep-cli install-mrpack <file.mrpack> [--out-dir <dir>]\n"
-        << "  mmep-cli bench [--chunks N] [--threads T]\n";
+        << "  mmep-cli bench [--chunks N] [--threads T]\n"
+        << "  mmep-cli gen-bench-world <out_dir> [--preset standard|debug-grid|book-ban|legacy-1.16|legacy-1.12|megaworld] [--chunks N] [--regions R]\n";
 }
 
 int cmd_inspect_jar(const std::filesystem::path& path) {
@@ -295,6 +297,9 @@ int main(int argc, char** argv) {
     }
     if (cmd == "bench") {
         return mmep::cli::cmd_bench(argc, argv);
+    }
+    if (cmd == "gen-bench-world") {
+        return mmep::cli::cmd_gen_bench_world(argc, argv);
     }
     if (cmd == "export") {
         return mmep::cli::cmd_export(argc, argv);
