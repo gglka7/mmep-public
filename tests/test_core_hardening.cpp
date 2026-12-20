@@ -116,14 +116,24 @@ TEST_CASE("SessionLock detects external session.lock takeover and blocks unsafe 
     REQUIRE(ws.set_block(BlockPos{1, 64, 1}, gold).ok());
     REQUIRE(ws.dirty_chunk_count() == 1);
 
-    // Simulate an external Minecraft client taking over session.lock with a new timestamp
+    // Simulate an external Minecraft client attempting to take over session.lock with a new timestamp
     {
         const auto lock_file = tmp.dir / "session.lock";
         std::error_code ec;
+#ifdef _WIN32
+        // On Windows, SessionLock holds an OS-level mandatory exclusive handle (dwShareMode == 0),
+        // so external removal or overwrite of session.lock is blocked directly by the kernel.
+        REQUIRE_FALSE(std::filesystem::remove(lock_file, ec));
+        std::ofstream out(lock_file, std::ios::binary | std::ios::trunc);
+        REQUIRE_FALSE(out.is_open());
+        REQUIRE(ws.save_dirty_chunks().ok());
+        return;
+#else
         std::filesystem::remove(lock_file, ec);
         std::ofstream out(lock_file, std::ios::binary | std::ios::trunc);
         const char fake_ts[8] = {0x00, 0x00, 0x01, 0x7F, 0x11, 0x22, 0x33, 0x44};
         out.write(fake_ts, 8);
+#endif
     }
 
     // Save MUST abort without overwriting r.0.0.mca!
