@@ -182,20 +182,31 @@ void draw_mods_tab_prism(SDL_Window* window, AppState& state, const UiColors& co
                     }
                     ImGui::EndDisabled();
 
-                    // Колонка 1: Иконка загрузчика + название мода
+                    // Колонка 1: Реальная иконка мода (или загрузчика) + название мода
                     ImGui::TableSetColumnIndex(1);
                     const bool sel = (state.selected_mod_idx == static_cast<int>(i));
                     const ImVec2 cell_p = ImGui::GetCursorScreenPos();
-                    const ImU32 ic_col = mod.enabled
-                        ? loader_badge_color(meta.loader)
-                        : ImGui::ColorConvertFloat4ToU32(colors.text_muted);
-                    draw_ui_icon(
-                        ImGui::GetWindowDrawList(),
-                        ImVec2(cell_p.x + 2.0f, cell_p.y + 2.0f),
-                        15.0f,
-                        UiIcon::ModPuzzle,
-                        ic_col);
-                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 22.0f);
+                    const ImTextureID mod_tex = state.thumbnails.get_pack_icon(mod.path);
+                    if (mod_tex != 0) {
+                        ImGui::GetWindowDrawList()->AddImageRounded(
+                            mod_tex,
+                            ImVec2(cell_p.x + 1.0f, cell_p.y + 1.0f),
+                            ImVec2(cell_p.x + 18.0f, cell_p.y + 18.0f),
+                            ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                            mod.enabled ? IM_COL32_WHITE : IM_COL32(180, 180, 180, 160),
+                            3.0f);
+                    } else {
+                        const ImU32 ic_col = mod.enabled
+                            ? loader_badge_color(meta.loader)
+                            : ImGui::ColorConvertFloat4ToU32(colors.text_muted);
+                        draw_ui_icon(
+                            ImGui::GetWindowDrawList(),
+                            ImVec2(cell_p.x + 2.0f, cell_p.y + 2.0f),
+                            15.0f,
+                            UiIcon::ModPuzzle,
+                            ic_col);
+                    }
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 23.0f);
                     if (!mod.enabled) {
                         ImGui::PushStyleColor(ImGuiCol_Text, colors.text_muted);
                     }
@@ -424,14 +435,25 @@ void draw_resource_packs_tab_prism(SDL_Window* window, AppState& state, const Ui
                     ImGui::TableSetColumnIndex(1);
                     const bool sel = (state.selected_rp_idx == static_cast<int>(i));
                     const ImVec2 cp = ImGui::GetCursorScreenPos();
-                    draw_ui_icon(
-                        ImGui::GetWindowDrawList(),
-                        ImVec2(cp.x + 2.0f, cp.y + 2.0f),
-                        15.0f,
-                        UiIcon::ResourcePack,
-                        rp.enabled ? loader_badge_color("ResourcePack")
-                                   : ImGui::ColorConvertFloat4ToU32(colors.text_muted));
-                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 22.0f);
+                    const ImTextureID rp_tex = state.thumbnails.get_pack_icon(rp.path);
+                    if (rp_tex != 0) {
+                        ImGui::GetWindowDrawList()->AddImageRounded(
+                            rp_tex,
+                            ImVec2(cp.x + 1.0f, cp.y + 1.0f),
+                            ImVec2(cp.x + 19.0f, cp.y + 19.0f),
+                            ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
+                            rp.enabled ? IM_COL32_WHITE : IM_COL32(180, 180, 180, 160),
+                            3.0f);
+                    } else {
+                        draw_ui_icon(
+                            ImGui::GetWindowDrawList(),
+                            ImVec2(cp.x + 2.0f, cp.y + 2.0f),
+                            15.0f,
+                            UiIcon::ResourcePack,
+                            rp.enabled ? loader_badge_color("ResourcePack")
+                                       : ImGui::ColorConvertFloat4ToU32(colors.text_muted));
+                    }
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 24.0f);
                     if (ImGui::Selectable((rp.display_name + "##rprow_" + std::to_string(i)).c_str(),
                                           sel, ImGuiSelectableFlags_SpanAllColumns)) {
                         state.selected_rp_idx = static_cast<int>(i);
@@ -465,6 +487,10 @@ void draw_resource_packs_tab_prism(SDL_Window* window, AppState& state, const Ui
         if (draw_icon_button(UiIcon::Folder, "Добавить папку", colors, false, ImVec2(-1.0f, 28.0f))) {
             open_native_dialog(window, state, DialogAction::AddResourcePackFolder);
         }
+        if (draw_icon_button(UiIcon::DownloadCloud, "Modrinth паки", colors, false, ImVec2(-1.0f, 28.0f))) {
+            state.modrinth.project_type = mmep::net::ModrinthProjectType::ResourcePack;
+            state.mods_manager_tab = 4;
+        }
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
@@ -485,6 +511,10 @@ void draw_resource_packs_tab_prism(SDL_Window* window, AppState& state, const Ui
         }
         ImGui::EndDisabled();
         ImGui::BeginDisabled(!has_sel);
+        if (draw_icon_button(UiIcon::Folder, "Открыть папку", colors, false, ImVec2(-1.0f, 26.0f))) {
+            open_parent_folder_os(
+                state.asset_profile.resource_packs[static_cast<std::size_t>(state.selected_rp_idx)].path, state);
+        }
         if (draw_icon_button(UiIcon::Trash, "Удалить пак", colors, false, ImVec2(-1.0f, 26.0f),
                              ImGui::ColorConvertFloat4ToU32(colors.status_err))) {
             state.remove_resource_pack(static_cast<std::size_t>(state.selected_rp_idx));
@@ -520,6 +550,10 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
     if (state.has_vanilla_client_loaded()) {
         ImGui::TextColored(colors.status_ok, "Подключён: %s",
                            mmep::io::path_to_utf8(state.asset_profile.vanilla_client_jar).c_str());
+        ImGui::SameLine();
+        if (draw_icon_small_button(UiIcon::Folder, "Папка##OpenJarFolder", colors)) {
+            open_parent_folder_os(state.asset_profile.vanilla_client_jar, state);
+        }
     } else {
         ImGui::TextColored(colors.status_warn,
                            "client.jar не выбран — в 3D отображаются цветные блоки без текстур.");
@@ -1124,33 +1158,18 @@ void draw_instances_tab_prism(SDL_Window* window, AppState& state, const UiColor
     ImGui::EndChild();
 }
 
-} // namespace
-
-void draw_mods_manager_modal(SDL_Window* window, AppState& state, const UiColors& colors) {
-    if (state.show_mods_manager_modal) {
-        ImGui::OpenPopup("Менеджер модов и ресурсов");
-        state.show_mods_manager_modal = false;
-    }
-
-    ImGui::SetNextWindowSize(ImVec2(1000.0f, 640.0f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(760.0f, 480.0f), ImVec2(1600.0f, 1024.0f));
-    bool modal_open = true;
-    if (!ImGui::BeginPopupModal("Менеджер модов и ресурсов", &modal_open, ImGuiWindowFlags_NoCollapse)) {
-        return;
-    }
-    if (!modal_open) {
-        ImGui::CloseCurrentPopup();
-        ImGui::EndPopup();
-        return;
-    }
-
+void draw_mods_manager_inner(
+    SDL_Window* window,
+    AppState& state,
+    const UiColors& colors,
+    bool is_modal) {
     const float footer_h = ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y * 3.0f + 18.0f;
     const float body_h = std::max(220.0f, ImGui::GetContentRegionAvail().y - footer_h);
 
     // Левая боковая панель разделов с иконками (Общие vs Локальные слои ресурсов)
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
-    if (ImGui::BeginChild("##PrismSidebar", ImVec2(204.0f, body_h), ImGuiChildFlags_Borders)) {
+    if (ImGui::BeginChild("##PrismSidebar", ImVec2(210.0f, body_h), ImGuiChildFlags_Borders)) {
         char mods_lbl[48];
         char local_lbl[48];
         char rp_lbl[48];
@@ -1222,14 +1241,69 @@ void draw_mods_manager_modal(SDL_Window* window, AppState& state, const UiColors
     ImGui::SameLine(0.0f, 16.0f);
     ImGui::AlignTextToFramePadding();
     ImGui::TextDisabled("Файлов в VFS: %zu", state.vfs_indexed_files);
-    const float close_w = 110.0f;
+
+    const float right_btn_w = is_modal ? 110.0f : 190.0f;
     ImGui::SameLine();
-    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 12.0f, ImGui::GetWindowWidth() - close_w - 14.0f));
-    if (ImGui::Button("Закрыть", ImVec2(close_w, 0.0f))) {
-        ImGui::CloseCurrentPopup();
+    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 12.0f, ImGui::GetWindowWidth() - right_btn_w - 16.0f));
+    if (is_modal) {
+        if (ImGui::Button("Закрыть", ImVec2(right_btn_w, 0.0f))) {
+            ImGui::CloseCurrentPopup();
+        }
+    } else {
+        if (draw_icon_button(UiIcon::Cube3D, "Вернуться во вьюпорт", colors, true, ImVec2(right_btn_w, 0.0f))) {
+            state.set_studio_workspace(StudioWorkspace::Editing);
+        }
+    }
+}
+
+} // namespace
+
+void draw_mods_manager_modal(SDL_Window* window, AppState& state, const UiColors& colors) {
+    if (state.show_mods_manager_modal) {
+        ImGui::OpenPopup("Менеджер модов и ресурсов");
+        state.show_mods_manager_modal = false;
     }
 
+    ImGui::SetNextWindowSize(ImVec2(1020.0f, 650.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(760.0f, 480.0f), ImVec2(1680.0f, 1080.0f));
+    bool modal_open = true;
+    if (!ImGui::BeginPopupModal("Менеджер модов и ресурсов", &modal_open, ImGuiWindowFlags_NoCollapse)) {
+        return;
+    }
+    if (!modal_open) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    draw_mods_manager_inner(window, state, colors, true);
     ImGui::EndPopup();
+}
+
+void draw_mods_manager_workspace(
+    SDL_Window* window,
+    AppState& state,
+    const UiColors& colors,
+    const ImVec2& pos,
+    const ImVec2& size) {
+    ImGui::SetNextWindowPos(pos);
+    ImGui::SetNextWindowSize(size);
+    const ImGuiWindowFlags flags =
+        ImGuiWindowFlags_NoDocking |
+        ImGuiWindowFlags_NoTitleBar |
+        ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoSavedSettings;
+
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, colors.bg_canvas);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 12.0f));
+    if (ImGui::Begin("##MMEP_ResourcesWorkspace", nullptr, flags)) {
+        draw_mods_manager_inner(window, state, colors, false);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
 }
 
 } // namespace mmep::desktop

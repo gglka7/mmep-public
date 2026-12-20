@@ -32,11 +32,14 @@ struct PresetConfig {
     std::int32_t data_version = 4189;
     std::string mc_version = "1.21.4";
     ChunkStorageFormat storage = ChunkStorageFormat::Modern118Plus;
+    PaletteSchema palette_schema = PaletteSchema::LegacyNameProperties;
+    BiomeResolution biome_res = BiomeResolution::Grid4x4x4;
     std::int32_t min_y = -64;
     std::int32_t sea_y = 62;
     std::int32_t spawn_y = 74;
     double border_size = 512.0;
     bool legacy_biomes_3d = false;
+    bool is_snapshot = false;
 };
 
 PresetConfig make_preset_config(std::string_view preset) {
@@ -60,6 +63,26 @@ PresetConfig make_preset_config(std::string_view preset) {
         cfg.spawn_y = 74;
         cfg.border_size = 512.0;
         cfg.legacy_biomes_3d = false;
+    } else if (preset == "modern-26") {
+        cfg.data_version = 5140;
+        cfg.mc_version = "26.4-snapshot-2";
+        cfg.storage = ChunkStorageFormat::Modern118Plus;
+        cfg.palette_schema = PaletteSchema::ModernIdProperties;
+        cfg.biome_res = BiomeResolution::PerBlock16x16x16;
+        cfg.min_y = -64;
+        cfg.sea_y = 62;
+        cfg.spawn_y = 74;
+        cfg.border_size = 512.0;
+        cfg.is_snapshot = true;
+    } else if (preset == "april-fools") {
+        cfg.data_version = 3827;
+        cfg.mc_version = "24w14potato (April Fools)";
+        cfg.storage = ChunkStorageFormat::Modern118Plus;
+        cfg.min_y = -64;
+        cfg.sea_y = 62;
+        cfg.spawn_y = 74;
+        cfg.border_size = 512.0;
+        cfg.is_snapshot = true;
     } else if (preset == "debug-grid") {
         cfg.data_version = 4189;
         cfg.mc_version = "1.21.4";
@@ -134,27 +157,6 @@ io::Result<bool> write_level_dat(
     data.set("BorderSafeZone", nbt::NbtTag(5.0));
     data.set("BorderDamagePerBlock", nbt::NbtTag(0.2));
 
-    // Одиночный игрок на спавне (проверяет 3D/2D маркер игрока и /tp @p)
-    {
-        nbt::NbtCompound player;
-        nbt::NbtList pos;
-        pos.element_type = nbt::TagType::Double;
-        pos.items.push_back(nbt::NbtTag(static_cast<double>(spawn_x) + 0.5));
-        pos.items.push_back(nbt::NbtTag(static_cast<double>(spawn_y) + 2.0));
-        pos.items.push_back(nbt::NbtTag(static_cast<double>(spawn_z) + 0.5));
-        player.set("Pos", nbt::NbtTag(std::move(pos)));
-
-        nbt::NbtList rot;
-        rot.element_type = nbt::TagType::Float;
-        rot.items.push_back(nbt::NbtTag(180.0f));
-        rot.items.push_back(nbt::NbtTag(15.0f));
-        player.set("Rotation", nbt::NbtTag(std::move(rot)));
-
-        player.set("Dimension", nbt::NbtTag(std::string("minecraft:overworld")));
-        player.set("playerGameType", nbt::NbtTag(static_cast<std::int32_t>(1)));
-        data.set("Player", nbt::NbtTag(std::move(player)));
-    }
-
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     data.set("LastPlayed", nbt::NbtTag(static_cast<std::int64_t>(now_ms)));
@@ -162,7 +164,7 @@ io::Result<bool> write_level_dat(
     nbt::NbtCompound ver;
     ver.set("Id", nbt::NbtTag(cfg.data_version));
     ver.set("Name", nbt::NbtTag(cfg.mc_version));
-    ver.set("Snapshot", nbt::NbtTag(static_cast<std::int8_t>(0)));
+    ver.set("Snapshot", nbt::NbtTag(static_cast<std::int8_t>(cfg.is_snapshot ? 1 : 0)));
     data.set("Version", nbt::NbtTag(std::move(ver)));
 
     nbt::NbtCompound root;
@@ -255,6 +257,8 @@ ChunkData build_terrain_chunk(
     c.data_version = cfg.data_version;
     c.y_pos = (cfg.min_y < 0) ? (cfg.min_y / 16) : 0;
     c.storage_format = cfg.storage;
+    c.palette_schema = cfg.palette_schema;
+    c.default_biome_resolution = cfg.biome_res;
     c.legacy_biomes_3d = cfg.legacy_biomes_3d;
     c.status = (cfg.storage == ChunkStorageFormat::Modern118Plus) ? "minecraft:full" : "full";
 
@@ -380,8 +384,11 @@ std::vector<BlockState> build_debug_grid_palette() {
         "minecraft:cherry_leaves[persistent=true]", "minecraft:pale_oak_leaves[persistent=true]",
         "minecraft:azalea_leaves[persistent=true]", "minecraft:flowering_azalea_leaves[persistent=true]",
         // Трава, цветы и растения
-        "minecraft:short_grass", "minecraft:fern", "minecraft:lily_pad", "minecraft:pink_petals",
-        "minecraft:leaf_litter", "minecraft:dandelion", "minecraft:poppy", "minecraft:blue_orchid",
+        "minecraft:short_grass", "minecraft:fern", "minecraft:lily_pad",
+        "minecraft:pink_petals[facing=north,flower_amount=4]",
+        "minecraft:leaf_litter[facing=north,segment_amount=4]",
+        "minecraft:wildflowers[facing=north,flower_amount=4]",
+        "minecraft:dandelion", "minecraft:poppy", "minecraft:blue_orchid",
         "minecraft:sugar_cane", "minecraft:bamboo", "minecraft:cactus",
         // Стебли age 0..7
         "minecraft:melon_stem[age=0]", "minecraft:melon_stem[age=2]", "minecraft:melon_stem[age=4]",
@@ -462,21 +469,33 @@ const std::vector<BenchWorldPresetInfo>& bench_world_presets() noexcept {
     static const std::vector<BenchWorldPresetInfo> kPresets = {
         {
             "standard",
-            "Стандарт (64 ч.)",
+            "Стандарт 1.21.4",
             "bench-standard",
-            "Обычный рельеф 1.21.4 (4 биома, руды, деревья, башня, сундук, граница мира и игрок).",
+            "Рельеф 1.21.4 (4 биома, руды, деревья, сторожевая башня, сундук и граница мира).",
         },
         {
             "debug-grid",
-            "Отладка блоков",
+            "Галерея блоков + сущн.",
             "bench-debug-grid",
-            "Сетка всех тестовых блоков: сундуки, медные големы, головы, громоотводы, редстоун, вода, барьеры.",
+            "Полный стенд блоков и сущностей: сундуки, големы, головы, кровати, картины, рамки, лодки, стойки, вагонетки.",
         },
         {
-            "book-ban",
-            "Стресс NBT (Книги)",
-            "bench-book-ban",
-            "Стресс-тест чанков с сундуками, переполненными 200 книгами с огромным NBT.",
+            "megaworld",
+            "Континент + LOD",
+            "bench-megaworld",
+            "Непрерывный 16×16-чанковый континент + 4 дальних острова в 4 регионах (400+ ч.) для теста LOD и 2D-карты.",
+        },
+        {
+            "modern-26",
+            "Snapshot 26.4",
+            "bench-modern-26",
+            "Новейший формат 26.4 (compact id/properties, 16×16×16 биомы, медные сундуки и големы).",
+        },
+        {
+            "april-fools",
+            "April Fools (24w14)",
+            "bench-april-fools",
+            "Тест первоапрельских снапшотов (нестандартный DataVersion, измерение potato, шуточные блоки).",
         },
         {
             "legacy-1.16",
@@ -491,10 +510,10 @@ const std::vector<BenchWorldPresetInfo>& bench_world_presets() noexcept {
             "До-flattening формат Anvil 1.12.2 (числовые ID и метаданные блоков).",
         },
         {
-            "megaworld",
-            "Мега-мир (25 рег.)",
-            "bench-megaworld",
-            "Сетка 5×5 регионов .mca (400 чанков, разброс 2560×2560 бл.) для теста дальнего LOD и стриминга.",
+            "book-ban",
+            "Стресс NBT (Книги)",
+            "bench-book-ban",
+            "Стресс-тест чанков с сундуками, переполненными 200 книгами с огромным NBT.",
         },
     };
     return kPresets;
@@ -640,6 +659,97 @@ io::Result<BenchWorldReport> generate_bench_world(const BenchWorldOptions& opts)
         }
         place_spec(15, 70, showcase_z + 3, "minecraft:grass");
         place_spec(17, 70, showcase_z + 3, "minecraft:chain[axis=y]");
+        // Кровати и баннер
+        place_spec(20, 70, showcase_z + 3, "minecraft:red_bed[facing=north,part=foot]");
+        place_spec(20, 70, showcase_z + 2, "minecraft:red_bed[facing=north,part=head]");
+        place_spec(22, 70, showcase_z + 3, "minecraft:blue_bed[facing=north,part=foot]");
+        place_spec(22, 70, showcase_z + 2, "minecraft:blue_bed[facing=north,part=head]");
+        place_spec(24, 70, showcase_z + 3, "minecraft:red_banner[rotation=0]");
+
+        // Галерея сущностей (entities/r.0.0.mca): стена с картинами и рамками, лодки/плот, стойка для брони и вагонетки
+        const int ent_z = showcase_z + 7;
+        for (int wx = 1; wx <= 17; ++wx) {
+            for (int wy = 70; wy <= 73; ++wy) {
+                place_spec(wx, wy, ent_z - 1, "minecraft:quartz_bricks");
+            }
+        }
+        for (int wx = 19; wx <= 29; ++wx) {
+            place_spec(wx, 69, ent_z + 1, "minecraft:stone_bricks");
+            place_spec(wx, 70, ent_z + 1, "minecraft:rail[shape=east_west]");
+        }
+
+        // Формируем entities/r.X.Z.mca по чанкам
+        std::map<ChunkPos, std::vector<nbt::NbtCompound>> entities_by_chunk;
+        auto push_ent = [&](int ex_blk, int ez_blk, nbt::NbtCompound ent) {
+            entities_by_chunk[ChunkPos{block_to_chunk(ex_blk), block_to_chunk(ez_blk)}].push_back(std::move(ent));
+        };
+        auto make_pos_list = [](double x, double y, double z) {
+            nbt::NbtList l;
+            l.element_type = nbt::TagType::Double;
+            l.items.push_back(nbt::NbtTag(x));
+            l.items.push_back(nbt::NbtTag(y));
+            l.items.push_back(nbt::NbtTag(z));
+            return l;
+        };
+        auto make_rot_list = [](float yaw, float pitch) {
+            nbt::NbtList l;
+            l.element_type = nbt::TagType::Float;
+            l.items.push_back(nbt::NbtTag(yaw));
+            l.items.push_back(nbt::NbtTag(pitch));
+            return l;
+        };
+
+        // 1. Картины на стене (facing=South -> +Z)
+        auto add_painting = [&](double px, double py, double pz, std::string variant) {
+            nbt::NbtCompound e;
+            e.set("id", nbt::NbtTag(std::string("minecraft:painting")));
+            e.set("Pos", nbt::NbtTag(make_pos_list(px, py, pz)));
+            e.set("Rotation", nbt::NbtTag(make_rot_list(0.0f, 0.0f)));
+            e.set("facing", nbt::NbtTag(static_cast<std::int8_t>(0))); // 2D South (+Z) for DV 4189
+            e.set("variant", nbt::NbtTag(std::move(variant)));
+            push_ent(static_cast<int>(std::floor(px)), static_cast<int>(std::floor(pz)), std::move(e));
+        };
+        add_painting(2.5, 71.5, static_cast<double>(ent_z) + 0.03125, "minecraft:kebab");
+        add_painting(5.0, 72.0, static_cast<double>(ent_z) + 0.03125, "minecraft:wither");
+        add_painting(9.0, 72.0, static_cast<double>(ent_z) + 0.03125, "minecraft:fighters");
+
+        // 2. Рамка и светящиеся рамки (с 3D-предметами и 3D-блоком)
+        auto add_item_frame = [&](double px, double py, double pz, bool glow, std::string item_id, std::int8_t rot = 0) {
+            nbt::NbtCompound e;
+            e.set("id", nbt::NbtTag(std::string(glow ? "minecraft:glow_item_frame" : "minecraft:item_frame")));
+            e.set("Pos", nbt::NbtTag(make_pos_list(px, py, pz)));
+            e.set("Facing", nbt::NbtTag(static_cast<std::int8_t>(3))); // 3D South (+Z)
+            nbt::NbtCompound itm;
+            itm.set("id", nbt::NbtTag(std::move(item_id)));
+            itm.set("count", nbt::NbtTag(static_cast<std::int32_t>(1)));
+            e.set("Item", nbt::NbtTag(std::move(itm)));
+            e.set("ItemRotation", nbt::NbtTag(rot));
+            push_ent(static_cast<int>(std::floor(px)), static_cast<int>(std::floor(pz)), std::move(e));
+        };
+        add_item_frame(12.5, 71.5, static_cast<double>(ent_z) + 0.03125, false, "minecraft:diamond_sword", 0);
+        add_item_frame(14.5, 71.5, static_cast<double>(ent_z) + 0.03125, true, "minecraft:golden_apple", 0);
+        add_item_frame(16.5, 71.5, static_cast<double>(ent_z) + 0.03125, true, "minecraft:diamond_block", 1);
+
+        // 3. Лодка, грузовая лодка (вишнёвая), бамбуковый плот, стойка для брони и 5 вагонеток
+        auto add_simple_ent = [&](std::string id, double px, double py, double pz, float yaw,
+                                  std::string variant = {}, bool show_arms = false) {
+            nbt::NbtCompound e;
+            e.set("id", nbt::NbtTag(std::move(id)));
+            e.set("Pos", nbt::NbtTag(make_pos_list(px, py, pz)));
+            e.set("Rotation", nbt::NbtTag(make_rot_list(yaw, 0.0f)));
+            if (!variant.empty()) e.set("Type", nbt::NbtTag(std::move(variant)));
+            if (show_arms) e.set("ShowArms", nbt::NbtTag(static_cast<std::int8_t>(1)));
+            push_ent(static_cast<int>(std::floor(px)), static_cast<int>(std::floor(pz)), std::move(e));
+        };
+        add_simple_ent("minecraft:oak_boat", 3.5, 70.0, static_cast<double>(ent_z) + 3.0, 25.0f, "oak");
+        add_simple_ent("minecraft:cherry_chest_boat", 7.5, 70.0, static_cast<double>(ent_z) + 3.0, -20.0f, "cherry");
+        add_simple_ent("minecraft:bamboo_chest_raft", 11.5, 70.0, static_cast<double>(ent_z) + 3.2, 15.0f, "bamboo");
+        add_simple_ent("minecraft:armor_stand", 15.5, 70.0, static_cast<double>(ent_z) + 2.5, 0.0f, {}, true);
+        add_simple_ent("minecraft:minecart", 20.0, 70.06, static_cast<double>(ent_z) + 1.5, 0.0f);
+        add_simple_ent("minecraft:chest_minecart", 22.0, 70.06, static_cast<double>(ent_z) + 1.5, 0.0f);
+        add_simple_ent("minecraft:tnt_minecart", 24.0, 70.06, static_cast<double>(ent_z) + 1.5, 0.0f);
+        add_simple_ent("minecraft:furnace_minecart", 26.0, 70.06, static_cast<double>(ent_z) + 1.5, 0.0f);
+        add_simple_ent("minecraft:hopper_minecart", 28.0, 70.06, static_cast<double>(ent_z) + 1.5, 0.0f);
 
         for (auto& [cp, c] : chunks) {
             (void)cp;
@@ -648,18 +758,61 @@ io::Result<BenchWorldReport> generate_bench_world(const BenchWorldOptions& opts)
                 return r.error();
             }
         }
+
+        // Записываем entities/r.X.Z.mca
+        if (!entities_by_chunk.empty()) {
+            std::filesystem::create_directories(opts.output_dir / "entities", ec);
+            std::map<RegionPos, std::map<RegionChunkKey, std::optional<RawChunkPayload>>> ent_regions;
+            for (auto& [cp, elist] : entities_by_chunk) {
+                nbt::NbtCompound root;
+                root.set("DataVersion", nbt::NbtTag(cfg.data_version));
+                nbt::IntArray pos_arr = {cp.x, cp.z};
+                root.set("Position", nbt::NbtTag(std::move(pos_arr)));
+                nbt::NbtList nl;
+                nl.element_type = nbt::TagType::Compound;
+                for (auto& ecmp : elist) {
+                    nl.items.push_back(nbt::NbtTag(std::move(ecmp)));
+                }
+                root.set("Entities", nbt::NbtTag(std::move(nl)));
+                auto wire = nbt::serialize_nbt(nbt::NamedTag{"", nbt::NbtTag(std::move(root))});
+                if (!wire) return wire.error();
+                const RegionPos rpos{chunk_to_region(cp.x), chunk_to_region(cp.z)};
+                const RegionChunkKey key{chunk_local_in_region(cp.x), chunk_local_in_region(cp.z)};
+                ent_regions[rpos][key] = RawChunkPayload{kChunkCompZlib, 1700000000U, std::move(wire.value())};
+            }
+            for (auto& [rpos, emap] : ent_regions) {
+                const auto emca = opts.output_dir / "entities" /
+                    ("r." + std::to_string(rpos.x) + "." + std::to_string(rpos.z) + ".mca");
+                if (auto wr = write_region_chunks_atomic(emca, rpos, emap); !wr) {
+                    return wr.error();
+                }
+            }
+        }
     } else if (opts.preset == "megaworld") {
-        const int half_r = mega_regions_side / 2;
-        for (int rz = -half_r; rz < -half_r + mega_regions_side; ++rz) {
-            for (int rx = -half_r; rx < -half_r + mega_regions_side; ++rx) {
-                const int base_cx = rx * 32 + 14;
-                const int base_cz = rz * 32 + 14;
-                for (int dz = 0; dz < 4; ++dz) {
-                    for (int dx = 0; dx < 4; ++dx) {
-                        auto c = build_terrain_chunk(base_cx + dx, base_cz + dz, cfg, seed, b_int, bm_int, false);
-                        if (auto r = push_chunk(c); !r) {
-                            return r.error();
-                        }
+        // Реалистичный непрерывный многобиомный континент 16x16 чанков (256 ч. в центре через 4 региона)
+        // + 4 крупных дальних острова (6x6 чанков каждый) в соседних регионах для полноценного теста LOD и 2D-карты!
+        const int main_half = std::clamp(mega_regions_side + 3, 6, 12); // при regions_side=5 -> 16x16 = 256 ч.
+        for (int cz = -main_half; cz < main_half; ++cz) {
+            for (int cx = -main_half; cx < main_half; ++cx) {
+                auto c = build_terrain_chunk(cx, cz, cfg, seed, b_int, bm_int, false);
+                if (auto r = push_chunk(c); !r) {
+                    return r.error();
+                }
+            }
+        }
+        // 4 живописных дальних острова-аванпоста в соседних регионах (без рваных 4x4 столбов)
+        constexpr int kOutpostCenters[4][2] = {
+            {36, 36},
+            {-42, 36},
+            {36, -42},
+            {-42, -42},
+        };
+        for (const auto& oc : kOutpostCenters) {
+            for (int dz = 0; dz < 6; ++dz) {
+                for (int dx = 0; dx < 6; ++dx) {
+                    auto c = build_terrain_chunk(oc[0] + dx, oc[1] + dz, cfg, seed + 77ULL, b_int, bm_int, false);
+                    if (auto r = push_chunk(c); !r) {
+                        return r.error();
                     }
                 }
             }
@@ -673,6 +826,22 @@ io::Result<BenchWorldReport> generate_bench_world(const BenchWorldOptions& opts)
             for (int cx = -half; cx < -half + side; ++cx) {
                 const bool bomb = (opts.preset == "book-ban") && ((cx == 0 && cz == 0) || (cx == 1 && cz == 0));
                 auto c = build_terrain_chunk(cx, cz, cfg, seed, b_int, bm_int, bomb);
+                if (opts.preset == "april-fools" && cx == 0 && cz == 0) {
+                    // Добавляем шуточные блоки April Fools (24w14potato / 20w14infinite)
+                    const auto pot = b_int.intern_simple("minecraft:poisonous_potato_block");
+                    const auto flt = b_int.intern_simple("minecraft:floatater");
+                    const auto ant = b_int.intern_simple("minecraft:ant");
+                    c.set_block(4, cfg.spawn_y + 1, 4, pot);
+                    c.set_block(5, cfg.spawn_y + 1, 4, flt);
+                    c.set_block(6, cfg.spawn_y + 1, 4, ant);
+                } else if (opts.preset == "modern-26" && cx == 0 && cz == 0) {
+                    if (auto cc = parse_blockstate_string("minecraft:copper_chest[facing=south]")) {
+                        c.set_block(4, cfg.spawn_y + 1, 4, b_int.intern(cc.value()));
+                    }
+                    if (auto cg = parse_blockstate_string("minecraft:copper_golem_statue[facing=south,copper_golem_pose=star]")) {
+                        c.set_block(6, cfg.spawn_y + 1, 4, b_int.intern(cg.value()));
+                    }
+                }
                 if (auto r = push_chunk(c); !r) {
                     return r.error();
                 }
@@ -689,6 +858,28 @@ io::Result<BenchWorldReport> generate_bench_world(const BenchWorldOptions& opts)
         }
     }
 
+    // Для April Fools дополнительно создаём нестандартное измерение dimensions/minecraft/potato/
+    if (opts.preset == "april-fools") {
+        const auto dim_reg_dir = opts.output_dir / "dimensions" / "minecraft" / "potato" / "region";
+        std::filesystem::create_directories(dim_reg_dir, ec);
+        std::map<RegionChunkKey, std::optional<RawChunkPayload>> pot_chunks;
+        for (int cz = 0; cz < 2; ++cz) {
+            for (int cx = 0; cx < 2; ++cx) {
+                auto c = build_terrain_chunk(cx, cz, cfg, seed + 2414ULL, b_int, bm_int, false);
+                const auto pot = b_int.intern_simple("minecraft:poisonous_potato_block");
+                c.fill_local_box(6, 9, cfg.spawn_y + 1, cfg.spawn_y + 3, 6, 9, pot);
+                auto encoded = encode_chunk_nbt(c, b_int, bm_int);
+                if (!encoded) return encoded.error();
+                auto wire = nbt::serialize_nbt(encoded.value());
+                if (!wire) return wire.error();
+                pot_chunks[{cx, cz}] = RawChunkPayload{kChunkCompZlib, 1700000000U, std::move(wire.value())};
+            }
+        }
+        if (auto wr = write_region_chunks_atomic(dim_reg_dir / "r.0.0.mca", RegionPos{0, 0}, pot_chunks); !wr) {
+            return wr.error();
+        }
+    }
+
     const std::string level_name = "MMEP Bench (" + opts.preset + ")";
     if (auto lr = write_level_dat(
             opts.output_dir,
@@ -700,6 +891,13 @@ io::Result<BenchWorldReport> generate_bench_world(const BenchWorldOptions& opts)
             static_cast<std::int64_t>(seed));
         !lr) {
         return lr.error();
+    }
+
+    // Записываем маркер версии генератора, чтобы устаревшие кэшированные тестовые миры обновлялись автоматически
+    {
+        const std::string ver_str = std::string(kBenchWorldGeneratorVersion) + "\n";
+        std::vector<std::uint8_t> ver_bytes(ver_str.begin(), ver_str.end());
+        (void)io::write_file_atomic_durable(opts.output_dir / ".mmep_bench_version", ver_bytes);
     }
 
     BenchWorldReport report;

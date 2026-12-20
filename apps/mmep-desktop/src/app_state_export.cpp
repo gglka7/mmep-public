@@ -128,6 +128,71 @@ void AppState::apply_export_preset(ExportPreset preset) {
     }
 }
 
+ExportEstimate AppState::estimate_current_export() const noexcept {
+    ExportEstimate est{};
+    const auto [lo, hi] = normalized_selection();
+    est.width = static_cast<std::int64_t>(hi.x) - lo.x + 1;
+    est.height = static_cast<std::int64_t>(hi.y) - lo.y + 1;
+    est.length = static_cast<std::int64_t>(hi.z) - lo.z + 1;
+    est.volume_blocks = est.width * est.height * est.length;
+
+    const std::int32_t cx0 = mmep::world::block_to_chunk(lo.x);
+    const std::int32_t cx1 = mmep::world::block_to_chunk(hi.x);
+    const std::int32_t cz0 = mmep::world::block_to_chunk(lo.z);
+    const std::int32_t cz1 = mmep::world::block_to_chunk(hi.z);
+    const std::int64_t span_cx = static_cast<std::int64_t>(cx1) - cx0 + 1;
+    const std::int64_t span_cz = static_cast<std::int64_t>(cz1) - cz0 + 1;
+    est.chunks_count = std::max<std::int64_t>(1, span_cx * span_cz);
+
+    const int tile_c = std::clamp(export_tile_chunks, 4, 64);
+    if (export_split_tiles && export_format != ExportFormat::SchemV2) {
+        est.tiles_x = static_cast<int>((span_cx + tile_c - 1) / tile_c);
+        est.tiles_z = static_cast<int>((span_cz + tile_c - 1) / tile_c);
+        est.total_tiles = std::max(1, est.tiles_x * est.tiles_z);
+    } else {
+        est.tiles_x = 1;
+        est.tiles_z = 1;
+        est.total_tiles = 1;
+    }
+
+    // Реалистичная оценка полигонов и размера файла с учётом Surface-Only / Solid Leaves / Cull Caves
+    double tris_per_chunk = 3400.0;
+    if (mesh_options.surface_only) {
+        tris_per_chunk = 1450.0;
+    } else if (mesh_options.cull_caves) {
+        tris_per_chunk = 2200.0;
+    }
+    if (mesh_options.solid_leaves) {
+        tris_per_chunk *= 0.68;
+    }
+    if (mesh_options.hide_plants) {
+        tris_per_chunk *= 0.80;
+    }
+    const double height_factor = std::clamp(static_cast<double>(est.height) / 96.0, 0.25, 2.2);
+    const double footprint_chunks = static_cast<double>(est.width * est.length) / 256.0;
+    est.estimated_triangles = static_cast<std::uint64_t>(
+        std::max(12.0, footprint_chunks * tris_per_chunk * height_factor));
+
+    if (export_format == ExportFormat::Glb) {
+        // ~68 байт/треуг. в бинарном glTF + ~450 КиБ атлас текстур
+        est.estimated_bytes = est.estimated_triangles * 68ULL +
+            (glb_options.embed_textures ? (450ULL * 1024ULL * static_cast<std::uint64_t>(est.total_tiles)) : 0ULL);
+    } else if (export_format == ExportFormat::Obj) {
+        // Текстовый OBJ ~145 байт/треуг. + ~300 КиБ PNG текстур
+        est.estimated_bytes = est.estimated_triangles * 145ULL +
+            (obj_options.export_textures ? (300ULL * 1024ULL) : 0ULL);
+    } else {
+        // Сжатый gzip .schem v2 (~0.18 байта на воксель в среднем)
+        est.estimated_bytes = static_cast<std::uint64_t>(
+            std::max(1024.0, static_cast<double>(est.volume_blocks) * 0.18));
+    }
+
+    est.is_huge_warning =
+        (export_format != ExportFormat::SchemV2) &&
+        (est.estimated_triangles > 2'500'000ULL || est.chunks_count > 256);
+    return est;
+}
+
 void AppState::start_export_job(const std::filesystem::path& output_path) {
     if (is_streaming_3d_running()) {
         cancel_and_join_worker();
@@ -148,6 +213,8 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
 
     const auto [lo, hi] = normalized_selection();
     const ExportFormat fmt = export_format;
+    const bool do_tiles = export_split_tiles && (fmt != ExportFormat::SchemV2);
+    const int tile_chunks = std::clamp(export_tile_chunks, 4, 64);
     mmep::mesher::MeshOptions m_opts = mesh_options;
     // Для Blender / Cycles (OBJ и GLB) убираем дублирующиеся копланарные грани крестов (сталактиты/цветы)
     // и общих граней листвы, чтобы полностью исключить рябь (Z-fighting) и чёрные пиксели теней!
@@ -163,11 +230,14 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
         std::lock_guard lock(job.mutex);
         job.running = true;
         job.worker_finished = false;
-        job.stage = "Экспорт области...";
+        job.cancel_requested.store(false, std::memory_order_relaxed);
+        job.progress_done = 0;
+        job.progress_total = 1;
+        job.stage = do_tiles ? "Тайловый экспорт области..." : "Экспорт области...";
     }
 
     worker_thread_ = std::thread(
-        [this, session_ptr, vfs_ptr, lo, hi, fmt, m_opts, g_opts, o_opts, s_opts, output_path]() {
+        [this, session_ptr, vfs_ptr, lo, hi, fmt, do_tiles, tile_chunks, m_opts, g_opts, o_opts, s_opts, output_path]() {
             const auto t0 = std::chrono::steady_clock::now();
 
             StatusSeverity sev = StatusSeverity::Success;
@@ -194,6 +264,117 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                     summary = oss.str();
                     notice = "Экспорт завершен: " + mmep::io::path_to_utf8(output_path.filename()) +
                              " | " + summary;
+                }
+            } else if (do_tiles) {
+                // Разбиение большой сцены на тайлы K×K чанков (<stem>_x0_z0.glb / .obj)
+                const std::int32_t tile_blocks = tile_chunks * 16;
+                const std::int32_t tx_cnt = std::max<std::int32_t>(1, ((hi.x - lo.x) / tile_blocks) + 1);
+                const std::int32_t tz_cnt = std::max<std::int32_t>(1, ((hi.z - lo.z) / tile_blocks) + 1);
+                const std::size_t total_tiles = static_cast<std::size_t>(tx_cnt) * static_cast<std::size_t>(tz_cnt);
+                {
+                    std::lock_guard lock(job.mutex);
+                    job.progress_total = total_tiles;
+                }
+
+                mmep::assets::ModelResolver models(*vfs_ptr);
+                mmep::assets::TextureRegistry textures(*vfs_ptr);
+                mmep::assets::BiomeColorRegistry biomes(*vfs_ptr);
+
+                const auto parent_dir = output_path.has_parent_path() ? output_path.parent_path() : std::filesystem::path(".");
+                const std::string stem = mmep::io::path_to_utf8(output_path.stem());
+                const std::string ext = (fmt == ExportFormat::Glb) ? ".glb" : ".obj";
+
+                std::size_t tiles_written = 0;
+                std::size_t total_tris = 0;
+                std::size_t total_bytes = 0;
+                std::size_t tile_idx = 0;
+                bool failed = false;
+                bool cancelled = false;
+
+                for (std::int32_t tz = 0; tz < tz_cnt && !failed; ++tz) {
+                    for (std::int32_t tx = 0; tx < tx_cnt && !failed; ++tx) {
+                        if (job.cancel_requested.load(std::memory_order_relaxed)) {
+                            cancelled = true;
+                            break;
+                        }
+                        ++tile_idx;
+                        const mmep::world::BlockPos t_lo{
+                            lo.x + tx * tile_blocks,
+                            lo.y,
+                            lo.z + tz * tile_blocks,
+                        };
+                        const mmep::world::BlockPos t_hi{
+                            std::min(hi.x, t_lo.x + tile_blocks - 1),
+                            hi.y,
+                            std::min(hi.z, t_lo.z + tile_blocks - 1),
+                        };
+                        {
+                            std::lock_guard lock(job.mutex);
+                            job.progress_done = tile_idx - 1;
+                            job.stage = "Тайл " + std::to_string(tile_idx) + " / " + std::to_string(total_tiles) +
+                                        " (x" + std::to_string(tx) + "_z" + std::to_string(tz) + ")...";
+                        }
+                        mmep::mesher::MeshOptions tile_mopts = m_opts;
+                        tile_mopts.center_xz_origin = false; // Сохраняем мировое стыкование тайлов!
+
+                        auto mesh_res = mmep::mesher::mesh_world_box(
+                            *session_ptr, models, textures, biomes, t_lo, t_hi, tile_mopts);
+                        if (!mesh_res) {
+                            sev = StatusSeverity::Error;
+                            notice = "Ошибка мешинга тайла: " + mesh_res.error().message;
+                            failed = true;
+                            break;
+                        }
+                        if (mesh_res.value().stats.total_triangles == 0) {
+                            continue;
+                        }
+                        const auto tile_path = parent_dir / mmep::io::path_from_utf8(
+                            stem + "_x" + std::to_string(tx) + "_z" + std::to_string(tz) + ext);
+
+                        if (fmt == ExportFormat::Glb) {
+                            auto res = mmep::exporter::export_mesh_to_glb(
+                                mesh_res.value(), textures, tile_path, g_opts);
+                            if (!res) {
+                                sev = StatusSeverity::Error;
+                                notice = "Ошибка экспорта тайла GLB: " + res.error().message;
+                                failed = true;
+                                break;
+                            }
+                            total_tris += res.value().triangles_written;
+                            total_bytes += res.value().glb_bytes;
+                        } else {
+                            auto res = mmep::exporter::export_mesh_to_obj(
+                                mesh_res.value(), textures, tile_path, o_opts);
+                            if (!res) {
+                                sev = StatusSeverity::Error;
+                                notice = "Ошибка экспорта тайла OBJ: " + res.error().message;
+                                failed = true;
+                                break;
+                            }
+                            total_tris += res.value().triangles_written;
+                            std::error_code fec;
+                            total_bytes += static_cast<std::size_t>(std::filesystem::file_size(tile_path, fec));
+                        }
+                        ++tiles_written;
+                    }
+                }
+
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+                if (!failed) {
+                    if (cancelled) {
+                        sev = StatusSeverity::Warning;
+                        notice = "Тайловый экспорт отменён (успело записаться тайлов: " +
+                                 std::to_string(tiles_written) + ").";
+                    } else {
+                        std::ostringstream oss;
+                        oss << "Тайлы (" << tiles_written << "/" << total_tiles << "): "
+                            << total_tris << " треуг., "
+                            << (total_bytes / 1024) << " КиБ (" << ms << " мс)";
+                        summary = oss.str();
+                        notice = "Тайловый экспорт завершён: " + stem + "_x*_z*" + ext + " | " + summary;
+                    }
                 }
             } else {
                 mmep::assets::ModelResolver models(*vfs_ptr);

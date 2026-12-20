@@ -39,6 +39,7 @@ struct MeshStats {
     std::size_t faces_emitted = 0;
     std::size_t faces_culled = 0;
     std::size_t total_triangles = 0;
+    std::size_t entities_emitted = 0;
     std::map<std::string, std::size_t> missing_block_counts;
 };
 

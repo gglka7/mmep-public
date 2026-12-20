@@ -406,6 +406,27 @@ io::Result<std::shared_ptr<ChunkData>> WorldSession::get_chunk_shared(ChunkPos p
         chunk_ptr->read_only_warning = true;
         oversized_chunks_protected_.fetch_add(1, std::memory_order_relaxed);
     }
+
+    // Load MC 1.17+ world entities from entities/r.X.Z.mca (read-only, non-fatal if absent)
+    if (chunk_ptr->entities.empty() && !dimension_.entities_dir.empty()) {
+        const auto epath = region_file_path(dimension_.entities_dir, rpos);
+        std::error_code eec;
+        if (std::filesystem::is_regular_file(epath, eec) && !eec) {
+            if (auto eraw = read_region_chunk(
+                    epath, rpos, chunk_local_in_region(pos.x), chunk_local_in_region(pos.z));
+                eraw && eraw.value().has_value()) {
+                if (auto eparsed = nbt::parse_nbt_raw(eraw.value()->uncompressed_nbt)) {
+                    if (const auto* eroot = eparsed.value().tag.as_compound()) {
+                        const std::int32_t edv = eroot->get_int("DataVersion").value_or(chunk_ptr->data_version);
+                        if (const auto* elist = eroot->get_list("Entities")) {
+                            chunk_ptr->entities = parse_entities_nbt_list(*elist, edv);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     expand_valid_y_from_chunk(*chunk_ptr);
     const std::size_t bytes = chunk_ptr->approximate_memory_bytes();
 

@@ -784,6 +784,7 @@ void handle_viewport_3d_editing(
         }
         if (dragging_face && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             state.dragging_selection_face = -1;
+            state.mark_session_modified();
         }
         return;
     }
@@ -1075,7 +1076,30 @@ void draw_center_viewport(
                 }
                 ImGui::SameLine();
                 if (ImGui::Button("Весь мир")) {
+                    state.map_2d_radius_mode = false;
                     state.fit_map_2d_to_world(est_canvas_w, est_canvas_h);
+                }
+                ImGui::SameLine();
+                {
+                    char rad2d_lbl[40];
+                    if (state.map_2d_radius_mode) {
+                        std::snprintf(rad2d_lbl, sizeof(rad2d_lbl), "2D: Вокруг (R:%d)", state.map_2d_radius_chunks);
+                    } else {
+                        std::snprintf(rad2d_lbl, sizeof(rad2d_lbl), "2D: Весь");
+                    }
+                    if (draw_viewport_toggle_chip(rad2d_lbl, state.map_2d_radius_mode, colors)) {
+                        state.map_2d_radius_mode = !state.map_2d_radius_mode;
+                        if (state.session != nullptr && !state.is_map_job_running()) {
+                            state.start_map_2d_job();
+                        }
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip(
+                            "Переключить 2D-карту:\n"
+                            "• 2D: Весь — адаптивная обзорная карта всего мира\n"
+                            "• 2D: Вокруг — быстрая детальная 2D-карта в радиусе %d чанков вокруг текущей камеры",
+                            state.map_2d_radius_chunks);
+                    }
                 }
                 ImGui::SameLine();
                 const bool can_refresh_map =
@@ -1545,6 +1569,49 @@ void draw_center_viewport(
             ImGui::PopStyleColor();
         }
 
+        // 1c-bis. Умное предупреждение для реально больших миров (> 2048 чанков или > 32 регионов):
+        // предлагает быстрый 2D-режим «вокруг камеры» вместо тяжёлого полного сканирования
+        if (state.session != nullptr && state.is_huge_world() && !state.huge_world_banner_dismissed) {
+            const float banner_h = ImGui::GetFrameHeight() + 6.0f;
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.22f, 0.28f, 0.96f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 3.0f));
+            if (ImGui::BeginChild(
+                    "##HugeWorldSmartBanner",
+                    ImVec2(0.0f, banner_h),
+                    ImGuiChildFlags_None,
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                ImGui::TextColored(
+                    colors.accent_hover,
+                    "Большая карта (%zu рег., %zu ч.) — для быстрого 2D-вида используйте радиус вокруг камеры:",
+                    state.world_region_files.size(),
+                    state.world_existing_chunks.size());
+                ImGui::SameLine(0.0f, 8.0f);
+                if (ImGui::SmallButton("2D вокруг камеры (R:32)")) {
+                    state.map_2d_radius_mode = true;
+                    state.map_2d_radius_chunks = 32;
+                    state.huge_world_banner_dismissed = true;
+                    if (!state.is_map_job_running()) {
+                        state.start_map_2d_job();
+                    }
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                if (ImGui::SmallButton("Весь мир (обзор)")) {
+                    state.map_2d_radius_mode = false;
+                    state.huge_world_banner_dismissed = true;
+                    if (!state.is_map_job_running()) {
+                        state.start_map_2d_job();
+                    }
+                }
+                ImGui::SameLine(0.0f, 6.0f);
+                if (ImGui::SmallButton("×##DismissHugeWorld")) {
+                    state.huge_world_banner_dismissed = true;
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+        }
+
         // 2. Полотно вьюпорта (2D Карта или живой 3D SDL_GPU рендер)
         const ImVec2 canvas_pos = ImGui::GetCursorScreenPos();
         const ImVec2 canvas_size = ImGui::GetContentRegionAvail();
@@ -1709,11 +1776,12 @@ void draw_center_viewport(
                         const float sy = canvas_pos.y + (0.5f - ndc_y * 0.5f) * canvas_size.y;
 
                         const double dist_m = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        const std::string& p_disp = p.display_name();
                         char tag_buf[128];
                         if (dist_m >= 1000.0) {
-                            std::snprintf(tag_buf, sizeof(tag_buf), "%s  %.1fкм", p.name.c_str(), dist_m / 1000.0);
+                            std::snprintf(tag_buf, sizeof(tag_buf), "%s  %.1fкм", p_disp.c_str(), dist_m / 1000.0);
                         } else {
-                            std::snprintf(tag_buf, sizeof(tag_buf), "%s  %.0fм", p.name.c_str(), dist_m);
+                            std::snprintf(tag_buf, sizeof(tag_buf), "%s  %.0fм", p_disp.c_str(), dist_m);
                         }
 
                         const ImVec2 ts = ImGui::CalcTextSize(tag_buf);
@@ -2108,19 +2176,51 @@ void draw_center_viewport(
                 ImGui::PopStyleColor();
             }
 
-            // 3c. Встроенная командная строка во вьюпорте (/tp, /gm, /help, /load)
-            if (state.show_command_bar && canvas_size.x > 260.0f && canvas_size.y > 160.0f) {
-                const float cmd_w = std::min(620.0f, canvas_size.x - 24.0f);
+            // 3c. Интерактивная командная палитра во вьюпорте (живые подсказки, Tab-дополнение и выбор игроков!)
+            if (state.show_command_bar && canvas_size.x > 280.0f && canvas_size.y > 200.0f) {
+                struct CmdHint {
+                    const char* prefix;
+                    const char* usage;
+                    const char* desc;
+                };
+                static constexpr CmdHint kCmdHints[] = {
+                    {"/tp ",      "/tp <x> <y> <z> | /tp <x> <z>", "Телепорт камеры к координатам"},
+                    {"/tp spawn", "/tp spawn",                     "Перейти к точке спавна мира"},
+                    {"/gm fly",   "/gm fly",                       "Режим свободного полёта камеры"},
+                    {"/gm walk",  "/gm walk",                      "Режим ходьбы с физикой и гравитацией"},
+                    {"/border ",  "/border <размер>",              "Задать размер границы мира (World Border)"},
+                    {"/load",     "/load",                         "Прогрузить 3D вокруг текущей камеры"},
+                    {"/help",     "/help",                         "Показать список всех доступных команд"},
+                };
+
+                const std::string cur_in = state.command_bar_input;
+                const bool show_tp_targets =
+                    cur_in.starts_with("/tp") || cur_in == "/" || cur_in.empty();
+
+                std::vector<const CmdHint*> matched_hints;
+                for (const auto& h : kCmdHints) {
+                    if (cur_in.empty() || cur_in == "/" ||
+                        std::string_view(h.usage).find(cur_in) != std::string_view::npos ||
+                        std::string_view(h.prefix).starts_with(cur_in)) {
+                        matched_hints.push_back(&h);
+                    }
+                }
+
+                const float cmd_w = std::min(680.0f, canvas_size.x - 24.0f);
                 const float line_h = ImGui::GetTextLineHeightWithSpacing();
                 const float frame_h = ImGui::GetFrameHeight();
                 const float pad_y = 10.0f;
-                const std::size_t vis_lines = state.command_bar_output.empty()
-                    ? 1ULL
-                    : std::min<std::size_t>(state.command_bar_output.size(), 6ULL);
-                const float history_h = static_cast<float>(vis_lines) * line_h + 6.0f;
-                const float cmd_h = std::min(260.0f, pad_y * 2.0f + history_h + frame_h + 10.0f);
+                const float hist_h = state.command_bar_output.empty()
+                    ? 0.0f
+                    : (static_cast<float>(std::min<std::size_t>(state.command_bar_output.size(), 4ULL)) * line_h + 6.0f);
+                const float sugg_h = matched_hints.empty()
+                    ? 0.0f
+                    : (static_cast<float>(std::min<std::size_t>(matched_hints.size(), 5ULL)) * (line_h + 2.0f) + 6.0f);
+                const float targets_h = show_tp_targets ? (frame_h + 8.0f) : 0.0f;
+                const float cmd_h = std::min(340.0f, pad_y * 2.0f + hist_h + sugg_h + targets_h + frame_h + 18.0f);
+
                 ImGui::SetCursorScreenPos(ImVec2(canvas_pos.x + 12.0f, canvas_end.y - cmd_h - 42.0f));
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.09f, 0.12f, 0.95f));
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.08f, 0.09f, 0.12f, 0.96f));
                 ImGui::PushStyleColor(ImGuiCol_Border, colors.accent);
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, pad_y));
                 if (ImGui::BeginChild(
@@ -2128,31 +2228,94 @@ void draw_center_viewport(
                         ImVec2(cmd_w, cmd_h),
                         ImGuiChildFlags_Borders,
                         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-                    if (ImGui::BeginChild("##CmdHistoryScroll", ImVec2(0.0f, history_h), ImGuiChildFlags_None)) {
-                        if (state.command_bar_output.empty()) {
-                            ImGui::TextDisabled(
-                                "Команды: /tp <x> <y> <z> | /tp <x> <z> | /tp spawn | /gm fly|walk | /load | /help");
-                        } else {
+                    // 1. Журнал последних ответов консоли (если есть)
+                    if (hist_h > 0.0f) {
+                        if (ImGui::BeginChild("##CmdHistoryScroll", ImVec2(0.0f, hist_h), ImGuiChildFlags_None)) {
                             for (const auto& line : state.command_bar_output) {
-                                ImGui::TextWrapped("%s", line.c_str());
+                                ImGui::TextColored(colors.text_muted, "%s", line.c_str());
                             }
                             ImGui::SetScrollHereY(1.0f);
                         }
+                        ImGui::EndChild();
+                        ImGui::Separator();
                     }
-                    ImGui::EndChild();
 
+                    // 2. Интерактивный выбор целей / игроков мира (1 клик для телепорта!)
+                    if (show_tp_targets) {
+                        ImGui::TextDisabled("Быстрый ТП:");
+                        ImGui::SameLine(0.0f, 6.0f);
+                        if (state.world_spawn.has_value()) {
+                            if (ImGui::SmallButton("Спавн##CmdTpSpawn")) {
+                                state.execute_console_command("/tp spawn");
+                            }
+                            ImGui::SameLine(0.0f, 4.0f);
+                        }
+                        if (ImGui::SmallButton("Выделение##CmdTpSel")) {
+                            const auto [slo, shi] = state.normalized_selection();
+                            state.execute_console_command(
+                                "/tp " + std::to_string((slo.x + shi.x) / 2) + " " +
+                                std::to_string(shi.y + 4) + " " + std::to_string((slo.z + shi.z) / 2));
+                        }
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (ImGui::SmallButton("0, 0##CmdTpOrigin")) {
+                            state.execute_console_command("/tp 0 0");
+                        }
+                        for (std::size_t pi = 0; pi < state.world_players.size() && pi < 5; ++pi) {
+                            const auto& pl = state.world_players[pi];
+                            ImGui::SameLine(0.0f, 4.0f);
+                            const std::string pbtn = pl.display_name() + "##CmdTpPl_" + std::to_string(pi);
+                            ImGui::PushStyleColor(ImGuiCol_Button, colors.accent_subtle);
+                            if (ImGui::SmallButton(pbtn.c_str())) {
+                                state.teleport_to_player(pi);
+                            }
+                            ImGui::PopStyleColor();
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("Телепорт к игроку %s (%.0f, %.0f, %.0f)",
+                                                  pl.display_name().c_str(), pl.x, pl.y, pl.z);
+                            }
+                        }
+                    }
+
+                    // 3. Кликабельные подсказки команд (Tab дополняет первую!)
+                    if (sugg_h > 0.0f) {
+                        if (ImGui::BeginChild("##CmdSuggestionsList", ImVec2(0.0f, sugg_h), ImGuiChildFlags_Borders)) {
+                            const std::size_t lim = std::min<std::size_t>(matched_hints.size(), 5ULL);
+                            for (std::size_t si = 0; si < lim; ++si) {
+                                const auto* h = matched_hints[si];
+                                ImGui::PushID(static_cast<int>(si));
+                                if (ImGui::Selectable(h->usage, si == 0, ImGuiSelectableFlags_None, ImVec2(240.0f, 0.0f))) {
+                                    state.command_bar_input = h->prefix;
+                                    state.focus_command_bar_input = true;
+                                    if (std::string_view(h->prefix).back() != ' ') {
+                                        state.execute_console_command(state.command_bar_input);
+                                        state.command_bar_input = "/";
+                                    }
+                                }
+                                ImGui::SameLine(250.0f);
+                                ImGui::TextDisabled("%s", h->desc);
+                                ImGui::PopID();
+                            }
+                        }
+                        ImGui::EndChild();
+                    }
+
+                    // 4. Поле ввода команды + Tab-автодополнение
                     char cmd_buf[256];
                     std::snprintf(cmd_buf, sizeof(cmd_buf), "%s", state.command_bar_input.c_str());
                     if (state.focus_command_bar_input) {
                         ImGui::SetKeyboardFocusHere();
                         state.focus_command_bar_input = false;
                     }
-                    ImGui::SetNextItemWidth(-42.0f);
-                    if (ImGui::InputText(
-                            "##CmdInput",
-                            cmd_buf,
-                            sizeof(cmd_buf),
-                            ImGuiInputTextFlags_EnterReturnsTrue)) {
+                    ImGui::SetNextItemWidth(-96.0f);
+                    const bool enter_pressed = ImGui::InputText(
+                        "##CmdInput",
+                        cmd_buf,
+                        sizeof(cmd_buf),
+                        ImGuiInputTextFlags_EnterReturnsTrue);
+                    if (ImGui::IsItemFocused() && ImGui::IsKeyPressed(ImGuiKey_Tab, false) && !matched_hints.empty()) {
+                        state.command_bar_input = matched_hints.front()->prefix;
+                        state.focus_command_bar_input = true;
+                    } else if (enter_pressed) {
                         state.command_bar_input = cmd_buf;
                         state.execute_console_command(state.command_bar_input);
                         state.command_bar_input = "/";
@@ -2160,7 +2323,13 @@ void draw_center_viewport(
                     } else {
                         state.command_bar_input = cmd_buf;
                     }
-                    ImGui::SameLine();
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ImGui::Button("Выполнить##RunCmd", ImVec2(66.0f, 0.0f))) {
+                        state.execute_console_command(state.command_bar_input);
+                        state.command_bar_input = "/";
+                        state.focus_command_bar_input = true;
+                    }
+                    ImGui::SameLine(0.0f, 3.0f);
                     if (ImGui::Button("×##CloseCmd", ImVec2(-1.0f, 0.0f)) ||
                         ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
                         state.show_command_bar = false;

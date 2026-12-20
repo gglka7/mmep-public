@@ -6,6 +6,7 @@
 #include "mmep/world/legacy_flattening.hpp"
 #include "mmep/world/palette_codec.hpp"
 #include <algorithm>
+#include <cctype>
 #include <unordered_map>
 #include <utility>
 
@@ -808,6 +809,10 @@ io::Result<ChunkData> decode_legacy_level_chunk(
         }
     }
 
+    if (const auto* ent_list = level.get_list("Entities")) {
+        chunk.entities = parse_entities_nbt_list(*ent_list, chunk.data_version);
+    }
+
     return chunk;
 }
 
@@ -991,6 +996,146 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
     }
     root.set("Level", nbt::NbtTag(std::move(level)));
     return nbt::NamedTag{"", nbt::NbtTag(std::move(root))};
+}
+
+std::vector<WorldEntity> parse_entities_nbt_list(
+    const nbt::NbtList& list,
+    std::int32_t data_version) {
+    std::vector<WorldEntity> out;
+    out.reserve(list.size());
+
+    auto read_num = [](const nbt::NbtTag& t) -> std::optional<double> {
+        if (auto d = t.as_double()) return *d;
+        if (auto f = t.as_float())  return static_cast<double>(*f);
+        if (auto i = t.as_int())    return static_cast<double>(*i);
+        return std::nullopt;
+    };
+
+    auto normalize_entity_id = [](std::string_view raw) -> std::string {
+        if (raw == "Painting")         return "minecraft:painting";
+        if (raw == "ItemFrame")        return "minecraft:item_frame";
+        if (raw == "Boat")             return "minecraft:boat";
+        if (raw == "ArmorStand")       return "minecraft:armor_stand";
+        if (raw == "MinecartRideable") return "minecraft:minecart";
+        if (raw == "MinecartChest")    return "minecraft:chest_minecart";
+        if (raw == "MinecartTNT")      return "minecraft:tnt_minecart";
+        if (raw == "MinecartFurnace")  return "minecraft:furnace_minecart";
+        if (raw == "MinecartHopper")   return "minecraft:hopper_minecart";
+        if (raw.find(':') == std::string_view::npos && !raw.empty()) {
+            std::string lower = "minecraft:";
+            for (unsigned char c : raw) {
+                lower.push_back(static_cast<char>(std::tolower(c)));
+            }
+            return lower;
+        }
+        return std::string(raw);
+    };
+
+    for (const auto& item : list.items) {
+        const auto* c = item.as_compound();
+        if (c == nullptr) {
+            continue;
+        }
+        const auto* id_str = c->get_string("id");
+        if (id_str == nullptr || id_str->empty()) {
+            continue;
+        }
+
+        WorldEntity e{};
+        e.id = normalize_entity_id(*id_str);
+
+        if (const auto* pos = c->get_list("Pos"); pos != nullptr && pos->size() >= 3) {
+            if (auto px = read_num(pos->items[0])) e.x = *px;
+            if (auto py = read_num(pos->items[1])) e.y = *py;
+            if (auto pz = read_num(pos->items[2])) e.z = *pz;
+        }
+        if (const auto* rot = c->get_list("Rotation"); rot != nullptr && rot->size() >= 2) {
+            if (auto ry = read_num(rot->items[0])) e.yaw_deg = static_cast<float>(*ry);
+            if (auto rp = read_num(rot->items[1])) e.pitch_deg = static_cast<float>(*rp);
+        }
+
+        // Hanging block pos (modern 1.20.5+ block_pos IntArray[3] or classic TileX/TileY/TileZ)
+        if (const auto* bp_tag = c->get("block_pos")) {
+            if (const auto* arr = bp_tag->as_int_array(); arr != nullptr && arr->size() >= 3) {
+                e.has_tile_pos = true;
+                e.tile_pos = BlockPos{(*arr)[0], (*arr)[1], (*arr)[2]};
+            }
+        }
+        if (!e.has_tile_pos && c->contains("TileX") && c->contains("TileY") && c->contains("TileZ")) {
+            e.has_tile_pos = true;
+            e.tile_pos = BlockPos{
+                c->get_int("TileX").value_or(0),
+                c->get_int("TileY").value_or(0),
+                c->get_int("TileZ").value_or(0),
+            };
+        }
+
+        // Facing normalization to 3D Direction (0=Down, 1=Up, 2=North, 3=South, 4=West, 5=East)
+        if (e.id == "minecraft:painting") {
+            auto map_2d_to_3d = [](int f2d) noexcept -> int {
+                switch (f2d) {
+                    case 0: return 3; // South (+Z)
+                    case 1: return 4; // West (-X)
+                    case 2: return 2; // North (-Z)
+                    case 3: return 5; // East (+X)
+                    default: return 3;
+                }
+            };
+            if (auto fb = c->get_byte("facing")) {
+                // In MC 1.21.5+ (DataVersion >= 4325) painting 'facing' switched to 3D Direction (2..5);
+                // earlier 1.19-1.21.4 'facing' used 2D horizontal (0=S, 1=W, 2=N, 3=E).
+                const int v = static_cast<int>(*fb);
+                if (data_version >= 4325 || v >= 4) {
+                    e.facing = std::clamp(v, 2, 5);
+                } else {
+                    e.facing = map_2d_to_3d(v);
+                }
+            } else if (auto fb_old = c->get_byte("Facing")) {
+                e.facing = map_2d_to_3d(static_cast<int>(*fb_old));
+            } else if (auto dir_old = c->get_byte("Direction")) {
+                e.facing = map_2d_to_3d(static_cast<int>(*dir_old));
+            }
+        } else {
+            if (auto fb = c->get_byte("Facing")) {
+                e.facing = static_cast<int>(*fb);
+            } else if (auto fb2 = c->get_byte("facing")) {
+                e.facing = static_cast<int>(*fb2);
+            }
+        }
+
+        // Variant / Motif / Boat wood type
+        if (const auto* v = c->get_string("variant"); v != nullptr && !v->empty()) {
+            e.variant = *v;
+        } else if (const auto* m = c->get_string("Motive"); m != nullptr && !m->empty()) {
+            e.variant = *m;
+        } else if (const auto* t = c->get_string("Type"); t != nullptr && !t->empty()) {
+            e.variant = *t;
+        }
+
+        if (const auto* itm = c->get_compound("Item")) {
+            if (const auto* iid = itm->get_string("id"); iid != nullptr && !iid->empty()) {
+                e.item_id = *iid;
+            }
+        }
+        if (auto ir = c->get_byte("ItemRotation")) {
+            e.item_rotation = static_cast<int>(*ir) & 7;
+        }
+        if (auto inv = c->get_byte("Invisible")) {
+            e.invisible = (*inv != 0);
+        }
+        if (auto sa = c->get_byte("ShowArms")) {
+            e.show_arms = (*sa != 0);
+        }
+        if (auto nbp = c->get_byte("NoBasePlate")) {
+            e.no_base_plate = (*nbp != 0);
+        }
+        if (auto sm = c->get_byte("Small")) {
+            e.is_small = (*sm != 0);
+        }
+
+        out.push_back(std::move(e));
+    }
+    return out;
 }
 
 io::Result<ChunkData> decode_chunk_nbt(

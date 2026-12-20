@@ -17,6 +17,8 @@ struct ObjExportOptions {
     bool export_textures = true;      // Writes cropped first-frame PNGs to <out_dir>/textures/
     bool flip_v = true;               // Standard OBJ bottom-left UV origin for Blender
     bool split_groups_by_material = true;
+    int rotate_y_turns = 0;           // 0..3 quarter turns CW around +Y (0/90/180/270 deg)
+    bool up_axis_z = false;           // false = Y-up (Blender); true = Z-up (CAD/Unreal)
 };
 
 struct ObjExportStats {

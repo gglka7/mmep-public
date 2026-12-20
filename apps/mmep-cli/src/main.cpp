@@ -45,7 +45,7 @@ void print_usage() {
         << "  mmep-cli modrinth-download <slug-or-id> [--out-dir <dir>] [--mc <ver>] [--loader <loader>]\n"
         << "  mmep-cli install-mrpack <file.mrpack> [--out-dir <dir>]\n"
         << "  mmep-cli bench [--chunks N] [--threads T]\n"
-        << "  mmep-cli gen-bench-world <out_dir> [--preset standard|debug-grid|book-ban|legacy-1.16|legacy-1.12|megaworld] [--chunks N] [--regions R]\n";
+        << "  mmep-cli gen-bench-world <out_dir> [--preset standard|debug-grid|megaworld|modern-26|april-fools|legacy-1.16|legacy-1.12|book-ban] [--chunks N] [--regions R]\n";
 }
 
 int cmd_inspect_jar(const std::filesystem::path& path) {

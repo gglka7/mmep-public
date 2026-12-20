@@ -32,8 +32,10 @@ struct Map2DBuildOptions {
     // Для Незера (minecraft:the_nether) пропускаем потолок бедрока выше этого Y
     bool nether_mode = false;
     int nether_ceiling_y = 126;
-    // Центр окна при обрезке экстремально огромных миров (> max_texture_dim * 16 блоков)
+    // Центр окна при обрезке экстремально огромных миров (> max_texture_dim * 16 блоков) или в режиме радиуса
     std::optional<world::ChunkPos> focus_chunk;
+    // Опциональный режим радиуса вокруг focus_chunk (в чанках) для мгновенной 2D-карты на гигантских картах
+    std::optional<int> max_radius_chunks;
 };
 
 struct Map2DImage {

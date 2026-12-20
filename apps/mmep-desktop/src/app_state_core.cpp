@@ -1123,6 +1123,10 @@ void AppState::clear_active_world_fields() {
     last_autosaved_revision = 0;
     autosave_had_dirty_chunks = false;
     last_autosave_time = std::chrono::steady_clock::now();
+    session_modified = false;
+    map_2d_radius_mode = false;
+    map_2d_radius_chunks = 32;
+    huge_world_banner_dismissed = false;
     request_clear_gpu_scene = true;
     request_clear_map_2d = true;
 }
@@ -1163,6 +1167,10 @@ void AppState::stash_active_doc() {
     doc.autosave_had_dirty_chunks = autosave_had_dirty_chunks;
     doc.last_autosave_label = last_autosave_label;
     doc.pending_autosave_recovery = pending_autosave_recovery;
+    doc.session_modified = session_modified;
+    doc.map_2d_radius_mode = map_2d_radius_mode;
+    doc.map_2d_radius_chunks = map_2d_radius_chunks;
+    doc.huge_world_banner_dismissed = huge_world_banner_dismissed;
 }
 
 void AppState::restore_doc_to_active(int doc_index) {
@@ -1208,6 +1216,10 @@ void AppState::restore_doc_to_active(int doc_index) {
     autosave_had_dirty_chunks = doc.autosave_had_dirty_chunks;
     last_autosave_label = doc.last_autosave_label;
     pending_autosave_recovery = doc.pending_autosave_recovery;
+    session_modified = doc.session_modified;
+    map_2d_radius_mode = doc.map_2d_radius_mode;
+    map_2d_radius_chunks = doc.map_2d_radius_chunks;
+    huge_world_banner_dismissed = doc.huge_world_banner_dismissed;
 
     const bool has_local_assets = !local_mods.empty() || !local_resource_packs.empty();
     if (session != nullptr) {
@@ -1257,6 +1269,17 @@ std::size_t AppState::doc_dirty_chunk_count(int doc_index) const noexcept {
     return s->dirty_chunk_count();
 }
 
+bool AppState::doc_has_unsaved_session(int doc_index) const noexcept {
+    if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
+        return false;
+    }
+    if (doc_index == active_doc_idx) {
+        return session_modified || world_border_modified;
+    }
+    const auto& d = *open_docs[static_cast<std::size_t>(doc_index)];
+    return d.session_modified || d.world_border_modified;
+}
+
 std::size_t AppState::total_dirty_chunk_count() const noexcept {
     std::size_t total = 0;
     for (int i = 0; i < static_cast<int>(open_docs.size()); ++i) {
@@ -1266,14 +1289,35 @@ std::size_t AppState::total_dirty_chunk_count() const noexcept {
 }
 
 bool AppState::has_any_unsaved_docs() const noexcept {
-    return total_dirty_chunk_count() > 0;
+    if (total_dirty_chunk_count() > 0) {
+        return true;
+    }
+    for (int i = 0; i < static_cast<int>(open_docs.size()); ++i) {
+        if (doc_has_unsaved_session(i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void AppState::set_studio_workspace(StudioWorkspace ws) noexcept {
+    active_workspace = ws;
+    if (ws == StudioWorkspace::Overview) {
+        show_left_panel = true;
+        show_right_panel = false;
+        left_panel_tab_request = 0;
+    } else if (ws == StudioWorkspace::Editing) {
+        show_left_panel = true;
+        show_right_panel = true;
+        right_panel_tab_request = 0;
+    }
 }
 
 void AppState::request_close_doc_tab(int doc_index) {
     if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
         return;
     }
-    if (doc_dirty_chunk_count(doc_index) > 0) {
+    if (doc_dirty_chunk_count(doc_index) > 0 || doc_has_unsaved_session(doc_index)) {
         pending_close_doc_idx = doc_index;
         show_unsaved_close_tab_modal = true;
         return;
@@ -1809,6 +1853,22 @@ void AppState::generate_and_open_bench_world(std::string_view preset, bool force
     const bool already_exists =
         std::filesystem::is_regular_file(target_dir / "level.dat", ec) && !ec;
 
+    // Автоматически пересоздаём устаревшие кэшированные тестовые миры (если маркер версии отличается от v2)
+    bool stale_bench = false;
+    if (already_exists && !force_regenerate) {
+        std::string found_ver;
+        if (std::ifstream vin(target_dir / ".mmep_bench_version"); vin) {
+            std::getline(vin, found_ver);
+            while (!found_ver.empty() && (found_ver.back() == '\r' || found_ver.back() == '\n' || found_ver.back() == ' ')) {
+                found_ver.pop_back();
+            }
+        }
+        if (found_ver != mmep::world::kBenchWorldGeneratorVersion) {
+            stale_bench = true;
+            force_regenerate = true;
+        }
+    }
+
     if (force_regenerate && std::filesystem::exists(target_dir, ec)) {
         // Если мир сейчас открыт во вкладке, закрываем его до пересоздания
         for (int i = static_cast<int>(open_docs.size()) - 1; i >= 0; --i) {
@@ -1817,6 +1877,13 @@ void AppState::generate_and_open_bench_world(std::string_view preset, bool force
             }
         }
         std::filesystem::remove_all(target_dir, ec);
+        thumbnails.clear_metadata();
+        if (stale_bench) {
+            log_status(
+                StatusSeverity::Info,
+                "Обнаружен устаревший тестовый мир «" + std::string(info->display_name) +
+                    "» — автоматически пересоздаётся по новой версии генератора...");
+        }
     }
 
     if (force_regenerate || !already_exists) {
@@ -2117,6 +2184,7 @@ void AppState::save_world_changes(bool confirm_direct_overwrite) {
         "Регионов: " + std::to_string(s.regions_written) + ", бэкапов: " + std::to_string(s.backups_created),
         0,
         s.chunks_written);
+    session_modified = false;
 
     std::ostringstream oss;
     oss << "Мир сохранен: регионов " << s.regions_written
@@ -2786,12 +2854,31 @@ void AppState::save_mmep_project(const std::filesystem::path& mmep_path) {
     auto res = mmep::world::save_mmep_project_file(mmep_path, mmep_metadata);
     if (!res) {
         log_status(StatusSeverity::Error, "Ошибка записи .mmep: " + res.error().message);
+        close_tab_after_mmep_save = false;
+        exit_after_mmep_save = false;
         return;
     }
+    session_modified = false;
     log_status(
         StatusSeverity::Success,
         "Полная сессия проекта сохранена: " + mmep::io::path_to_utf8(mmep_path) +
             " (слоёв: " + std::to_string(mmep_metadata.edit_layers.size()) + ")");
+
+    if (close_tab_after_mmep_save) {
+        close_tab_after_mmep_save = false;
+        const int idx = (pending_close_doc_idx >= 0) ? pending_close_doc_idx : active_doc_idx;
+        pending_close_doc_idx = -1;
+        if (idx >= 0 && idx < static_cast<int>(open_docs.size())) {
+            close_doc_tab(idx);
+        }
+    }
+    if (exit_after_mmep_save) {
+        exit_after_mmep_save = false;
+        force_exit_confirmed = true;
+        SDL_Event qe{};
+        qe.type = SDL_EVENT_QUIT;
+        SDL_PushEvent(&qe);
+    }
 }
 
 void AppState::load_mmep_project(const std::filesystem::path& mmep_path) {
@@ -3104,6 +3191,16 @@ void AppState::execute_console_command(std::string_view raw_cmd) {
     }
 
     if (cmd == "border" || cmd == "worldborder") {
+        double new_sz = 0.0;
+        if (iss >> new_sz && new_sz >= 1.0) {
+            world_border.size = std::clamp(new_sz, 1.0, mmep::world::kMinecraftWorldBorderDefaultSize);
+            world_border_modified = true;
+            mark_session_modified();
+            push_out("World Border изменён (в памяти): размер " +
+                     std::to_string(static_cast<long long>(std::llround(world_border.size))) +
+                     " бл. Сохраните в панели «Границы мира» или level.dat.");
+            return;
+        }
         push_out("World Border: центр (" +
                  std::to_string(static_cast<long long>(std::llround(world_border.center_x))) + ", " +
                  std::to_string(static_cast<long long>(std::llround(world_border.center_z))) +
@@ -3152,25 +3249,29 @@ void AppState::execute_console_command(std::string_view raw_cmd) {
             push_out("Телепорт к игроку: " + world_players[0].name);
             return;
         }
-        // Проверяем совпадение с именем игрока (без учёта регистра, точное или префиксное)
+        // Проверяем совпадение с именем или UI-меткой игрока (без учёта регистра, точное или префиксное)
         if (!world_players.empty() && !(arg1[0] == '-' || (arg1[0] >= '0' && arg1[0] <= '9') || arg1[0] == '+')) {
             int match_idx = -1;
             for (std::size_t pi = 0; pi < world_players.size(); ++pi) {
-                std::string pn = world_players[pi].name;
-                std::transform(pn.begin(), pn.end(), pn.begin(), [](unsigned char c) {
-                    return static_cast<char>(std::tolower(c));
-                });
-                if (pn == low1) {
+                auto to_low = [](std::string s) {
+                    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+                        return static_cast<char>(std::tolower(c));
+                    });
+                    return s;
+                };
+                const std::string pn = to_low(world_players[pi].name);
+                const std::string pd = to_low(world_players[pi].display_name());
+                if (pn == low1 || pd == low1) {
                     match_idx = static_cast<int>(pi);
                     break;
                 }
-                if (match_idx < 0 && pn.starts_with(low1)) {
+                if (match_idx < 0 && (pn.starts_with(low1) || pd.starts_with(low1))) {
                     match_idx = static_cast<int>(pi);
                 }
             }
             if (match_idx >= 0) {
                 teleport_to_player(static_cast<std::size_t>(match_idx));
-                push_out("Телепорт к игроку: " + world_players[static_cast<std::size_t>(match_idx)].name);
+                push_out("Телепорт к игроку: " + world_players[static_cast<std::size_t>(match_idx)].display_name());
                 return;
             }
         }
