@@ -14,8 +14,6 @@ concurrency:
 jobs:
   build-linux:
     runs-on: ubuntu-latest
-    env:
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-archives
     steps:
       - uses: actions/checkout@v4
 
@@ -30,13 +28,18 @@ jobs:
       - name: Cache vcpkg binary archives
         uses: actions/cache@v4
         with:
-          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          path: ${{ runner.temp }}/vcpkg-archives
           key: vcpkg-linux-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-linux-
 
-      - name: Prepare vcpkg cache directory
-        run: mkdir -p "${VCPKG_DEFAULT_BINARY_CACHE}"
+      - name: Prepare vcpkg cache and baseline
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
+          if [ -d "${VCPKG_ROOT}/.git" ]; then
+            git -C "${VCPKG_ROOT}" pull --ff-only || true
+          fi
 
       - name: Configure
         run: cmake --preset linux-debug
@@ -56,8 +59,6 @@ jobs:
 
   build-linux-asan:
     runs-on: ubuntu-latest
-    env:
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-archives
     steps:
       - uses: actions/checkout@v4
 
@@ -72,13 +73,18 @@ jobs:
       - name: Cache vcpkg binary archives
         uses: actions/cache@v4
         with:
-          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          path: ${{ runner.temp }}/vcpkg-archives
           key: vcpkg-linux-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-linux-
 
-      - name: Prepare vcpkg cache directory
-        run: mkdir -p "${VCPKG_DEFAULT_BINARY_CACHE}"
+      - name: Prepare vcpkg cache and baseline
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
+          if [ -d "${VCPKG_ROOT}/.git" ]; then
+            git -C "${VCPKG_ROOT}" pull --ff-only || true
+          fi
 
       - name: Configure (ASan + UBSan)
         run: cmake --preset linux-asan
@@ -91,8 +97,6 @@ jobs:
 
   build-linux-tsan:
     runs-on: ubuntu-latest
-    env:
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-archives
     steps:
       - uses: actions/checkout@v4
 
@@ -107,13 +111,18 @@ jobs:
       - name: Cache vcpkg binary archives
         uses: actions/cache@v4
         with:
-          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          path: ${{ runner.temp }}/vcpkg-archives
           key: vcpkg-linux-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-linux-
 
-      - name: Prepare vcpkg cache directory
-        run: mkdir -p "${VCPKG_DEFAULT_BINARY_CACHE}"
+      - name: Prepare vcpkg cache and baseline
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
+          if [ -d "${VCPKG_ROOT}/.git" ]; then
+            git -C "${VCPKG_ROOT}" pull --ff-only || true
+          fi
 
       - name: Configure (TSan)
         run: cmake --preset linux-tsan
@@ -126,8 +135,6 @@ jobs:
 
   build-windows:
     runs-on: windows-latest
-    env:
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-archives
     steps:
       - uses: actions/checkout@v4
 
@@ -137,7 +144,7 @@ jobs:
       - name: Cache vcpkg binary archives
         uses: actions/cache@v4
         with:
-          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          path: ${{ runner.temp }}\vcpkg-archives
           key: vcpkg-windows-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-windows-
@@ -145,7 +152,12 @@ jobs:
       - name: Prepare vcpkg cache and verify shader compiler
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
+          $vcpkgCache = Join-Path $env:RUNNER_TEMP "vcpkg-archives"
+          New-Item -ItemType Directory -Force -Path $vcpkgCache | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_DEFAULT_BINARY_CACHE=$vcpkgCache"
+          if (Test-Path (Join-Path $env:VCPKG_ROOT ".git")) {
+            git -C $env:VCPKG_ROOT pull --ff-only
+          }
           $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue
           if (-not $dxc) {
             Write-Error "Windows SDK dxc.exe not found on PATH after msvc-dev-cmd"
