@@ -4,6 +4,7 @@
 #include "ui_layout.hpp"
 #include "ui_layout_internal.hpp"
 
+#include "ui_benchmark.hpp"
 #include "ui_export_studio.hpp"
 #include "ui_icons.hpp"
 #include "ui_mods_manager.hpp"
@@ -830,6 +831,7 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
             break;
 
         case DialogAction::SelectVanillaJar:
+        case DialogAction::SelectSessionVanillaJar:
         case DialogAction::AddResourcePackFile:
         case DialogAction::AddLocalResourcePackFile:
             SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kJarFilters, 2, nullptr, false);
@@ -894,6 +896,9 @@ void process_pending_dialogs(AppState& state) {
                 break;
             case DialogAction::SelectVanillaJar:
                 state.set_vanilla_jar(ev.path);
+                break;
+            case DialogAction::SelectSessionVanillaJar:
+                state.set_session_vanilla_jar(ev.path);
                 break;
             case DialogAction::AddModFile:
                 if (!ev.paths.empty()) {
@@ -994,7 +999,7 @@ bool draw_desktop_ui(
             if (ImGui::MenuItem("Скачать client.jar (Mojang)...", nullptr, false, !non_stream_busy)) {
                 state.open_mojang_downloader();
             }
-            if (ImGui::BeginMenu("Создать тестовый / бенчмарк-мир", !non_stream_busy)) {
+            if (ImGui::BeginMenu("Тестовые миры (стенды)", !non_stream_busy)) {
                 for (const auto& p : mmep::world::bench_world_presets()) {
                     const std::string item_lbl = std::string(p.display_name) + "##MenuBench_" + std::string(p.id);
                     if (ImGui::MenuItem(item_lbl.c_str())) {
@@ -1017,6 +1022,9 @@ bool draw_desktop_ui(
                     }
                 }
                 ImGui::EndMenu();
+            }
+            if (ImGui::MenuItem("Бенчмарк производительности ПК...", nullptr, false, !non_stream_busy)) {
+                state.show_benchmark_modal = true;
             }
             ImGui::Separator();
 
@@ -1182,6 +1190,9 @@ bool draw_desktop_ui(
         }
 
         if (ImGui::BeginMenu("Справка")) {
+            if (ImGui::MenuItem("Бенчмарк производительности ПК...")) {
+                state.show_benchmark_modal = true;
+            }
             if (ImGui::MenuItem("Открыть папку логов", nullptr, false, !state.active_log_path.empty())) {
                 open_log_folder_in_os(state);
             }
@@ -1282,10 +1293,11 @@ bool draw_desktop_ui(
         viewport->WorkSize.x,
         status_h);
 
-    // 5. Модальные окна (Менеджер модов Prism, Настройки, Восстановление Blender, Подтверждение сохранения, О программе)
+    // 5. Модальные окна (Менеджер модов Prism, Настройки, Восстановление Blender, Бенчмарк, Подтверждение сохранения, О программе)
     draw_mods_manager_modal(window, state, colors);
     draw_preferences_modal(window, state, colors);
     draw_recovery_browser_modal(state, colors);
+    draw_benchmark_modal(window, state, colors);
 
     if (state.show_save_confirm_modal) {
         ImGui::OpenPopup("Сохранение изменений мира");
