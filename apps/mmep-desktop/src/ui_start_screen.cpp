@@ -100,12 +100,12 @@ bool draw_world_card(
     const ImTextureID icon_tex = state.thumbnails.get_world_icon(world_dir);
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(9.0f, 8.0f));
-    if (ImGui::BeginChild("##WorldCard", ImVec2(card_w, 72.0f),
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 9.0f));
+    if (ImGui::BeginChild("##WorldCard", ImVec2(card_w, 76.0f),
                           ImGuiChildFlags_Borders,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         const ImVec2 icon_p0 = ImGui::GetCursorScreenPos();
-        constexpr float kIconSz = 48.0f;
+        constexpr float kIconSz = 50.0f;
         ImDrawList* dl = ImGui::GetWindowDrawList();
         if (icon_tex != 0) {
             dl->AddImageRounded(
@@ -123,7 +123,7 @@ bool draw_world_card(
                               IM_COL32(28, 34, 46, 255), 5.0f);
             dl->AddRect(icon_p0, ImVec2(icon_p0.x + kIconSz, icon_p0.y + kIconSz),
                         ImGui::ColorConvertFloat4ToU32(colors.border), 5.0f, 0, 1.0f);
-            draw_ui_icon(dl, ImVec2(icon_p0.x + 11.0f, icon_p0.y + 11.0f), 26.0f,
+            draw_ui_icon(dl, ImVec2(icon_p0.x + 12.0f, icon_p0.y + 12.0f), 26.0f,
                          UiIcon::World, ImGui::ColorConvertFloat4ToU32(colors.accent));
         }
         ImGui::InvisibleButton("##WorldIconBtn", ImVec2(kIconSz, kIconSz));
@@ -140,15 +140,17 @@ bool draw_world_card(
         ImGui::SameLine(0.0f, 10.0f);
         ImGui::BeginGroup();
 
-        // Верхняя строка: название + кнопка папки справа
+        // Верхняя строка: выровненное название мира + кнопка папки справа
+        const float row_top_y = ImGui::GetCursorPosY();
         const float text_col_w = std::max(80.0f, ImGui::GetContentRegionAvail().x - 32.0f);
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_subtle);
         ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
-        if (ImGui::Button((display_title + "##OpenWorldName").c_str(), ImVec2(text_col_w, 20.0f))) {
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 2.0f));
+        if (ImGui::Button((display_title + "##OpenWorldName").c_str(), ImVec2(text_col_w, 24.0f))) {
             open_clicked = true;
         }
-        ImGui::PopStyleVar();
+        ImGui::PopStyleVar(2);
         ImGui::PopStyleColor(2);
         if (ImGui::IsItemHovered()) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -156,15 +158,18 @@ bool draw_world_card(
         }
 
         ImGui::SameLine(0.0f, 4.0f);
+        ImGui::SetCursorPosY(row_top_y + 1.0f);
         if (draw_icon_tool_button(UiIcon::Folder, "open_wdir", "Открыть папку мира в проводнике", 22.0f, false, colors)) {
             open_dir_in_os(world_dir, state);
         }
 
-        // Нижняя строка: яркий бейдж версии MC + размер + дата/измерения
+        // Нижняя строка: яркий бейдж версии MC + размер + дата/измерения (строго по центру бейджа)
+        ImGui::SetCursorPosY(row_top_y + 29.0f);
+        const float pill_row_y = ImGui::GetCursorPosY();
         const std::string ver_txt = meta.mc_version_label.empty() ? "MC" : meta.mc_version_label;
         draw_version_pill(ver_txt, mc_version_badge_color(ver_txt, meta.data_version));
         ImGui::SameLine(0.0f, 6.0f);
-        ImGui::AlignTextToFramePadding();
+        ImGui::SetCursorPosY(pill_row_y + 2.0f);
         const std::string sz_str = format_world_size(meta.disk_size_bytes);
         if (!subtitle_extra.empty()) {
             ImGui::TextDisabled("%s • %s", sz_str.c_str(), subtitle_extra.c_str());

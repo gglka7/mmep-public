@@ -57,6 +57,8 @@ void draw_map_2d_canvas(
     const ImVec2 canvas_end(canvas_pos.x + canvas_size.x, canvas_pos.y + canvas_size.y);
     const double center_sx = static_cast<double>(canvas_pos.x) + static_cast<double>(canvas_size.x) * 0.5;
     const double center_sy = static_cast<double>(canvas_pos.y) + static_cast<double>(canvas_size.y) * 0.5;
+    state.viewport_center_x = static_cast<float>(center_sx);
+    state.viewport_center_y = static_cast<float>(center_sy);
 
     auto& view = state.map_2d_view;
 

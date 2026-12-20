@@ -1303,13 +1303,16 @@ bool AppState::has_any_unsaved_docs() const noexcept {
 void AppState::set_studio_workspace(StudioWorkspace ws) noexcept {
     active_workspace = ws;
     if (ws == StudioWorkspace::Overview) {
-        show_left_panel = true;
-        show_right_panel = false;
-        left_panel_tab_request = 0;
-    } else if (ws == StudioWorkspace::Editing) {
+        // Обзор: инспекция мира, навигация, игроки и 3D-фильтры видимости (без инструментов кисти/заливки)
         show_left_panel = true;
         show_right_panel = true;
-        right_panel_tab_request = 0;
+        left_panel_tab_request = 0;
+        right_panel_tab_request = 1; // Вкладка Фильтр
+    } else if (ws == StudioWorkspace::Editing) {
+        // Редактирование: полный набор инструментов (T-панель, кисти, заливка, штамп, слои)
+        show_left_panel = true;
+        show_right_panel = true;
+        right_panel_tab_request = 0; // Вкладка Редактор
     }
 }
 

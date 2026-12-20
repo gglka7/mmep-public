@@ -864,6 +864,18 @@ void handle_viewport_3d_editing(
         state.hover_biome_label.clear();
     }
 
+    // В рабочей зоне «Обзор» отключаем кисти/установку/удаление — остаётся только инспекция блоков и выделение области!
+    if (state.active_workspace == StudioWorkspace::Overview) {
+        auto& ghost = state.ghost_preview;
+        ghost.has_hit_face = true;
+        ghost.hit_block = hit->block;
+        ghost.hit_normal = hit->face_normal;
+        ghost.kind = mmep::render::GhostPreviewKind::BlockBox;
+        ghost.center = hit->block;
+        ghost.color = {colors.accent.x, colors.accent.y, colors.accent.z, 0.85f};
+        return;
+    }
+
     // 2. Построение Ghost-превью активного инструмента
     auto& ghost = state.ghost_preview;
     ghost.has_hit_face = true;
@@ -1868,17 +1880,49 @@ void draw_center_viewport(
                     dl->AddText(ImVec2(bp0.x + 6.0f, bp0.y + 3.0f), IM_COL32(240, 244, 250, 255), badge);
                 }
 
-                // 2a. Вертикальная T-панель инструментов слева во вьюпорте (в стиле Blender!)
-                const bool show_tpanel = (canvas_size.x > 260.0f && canvas_size.y > 260.0f);
+                // Обновляем центр полотна для телепорта курсора в центр вьюпорта после бесконечного вращения
+                state.viewport_center_x = canvas_pos.x + canvas_size.x * 0.5f;
+                state.viewport_center_y = canvas_pos.y + canvas_size.y * 0.5f;
+
+                // 2a. Вертикальная T-панель инструментов слева во вьюпорте (только в рабочей зоне «Редактирование»!)
+                const bool is_editing_ws = (state.active_workspace == StudioWorkspace::Editing);
+                const bool show_tpanel = is_editing_ws && (canvas_size.x > 260.0f && canvas_size.y > 260.0f);
                 const ImVec2 tpanel_min(canvas_pos.x + 10.0f, canvas_pos.y + 10.0f);
                 const ImVec2 tpanel_max(canvas_pos.x + 54.0f, canvas_pos.y + 324.0f);
                 const bool over_tpanel = show_tpanel &&
                     io.MousePos.x >= tpanel_min.x && io.MousePos.x <= tpanel_max.x &&
                     io.MousePos.y >= tpanel_min.y && io.MousePos.y <= tpanel_max.y;
 
+                // В рабочей зоне «Обзор» показываем компактный индикатор режима просмотра + 1-клик в «Редактирование»
+                bool over_overview_badge = false;
+                if (!is_editing_ws && canvas_size.x > 260.0f && canvas_size.y > 160.0f) {
+                    const ImVec2 ob_min(canvas_pos.x + 10.0f, canvas_pos.y + 10.0f);
+                    ImGui::SetCursorScreenPos(ob_min);
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.11f, 0.13f, 0.17f, 0.88f));
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
+                    if (ImGui::BeginChild(
+                            "##ViewportOverviewPill",
+                            ImVec2(0.0f, 0.0f),
+                            ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY,
+                            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextColored(colors.accent_hover, "Обзор");
+                        ImGui::SameLine(0.0f, 6.0f);
+                        ImGui::TextDisabled("• инспекция и фильтры (без правок)");
+                        ImGui::SameLine(0.0f, 8.0f);
+                        if (ImGui::SmallButton("Редактировать")) {
+                            state.set_studio_workspace(StudioWorkspace::Editing);
+                        }
+                        over_overview_badge = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor();
+                }
+
                 handle_viewport_camera_input(
                     state,
-                    canvas_hovered && !over_tpanel,
+                    canvas_hovered && !over_tpanel && !over_overview_badge,
                     viewport_focused,
                     canvas_size.y,
                     dt_seconds);
@@ -1888,7 +1932,7 @@ void draw_center_viewport(
                     colors,
                     canvas_pos,
                     canvas_size,
-                    canvas_hovered && !over_tpanel,
+                    canvas_hovered && !over_tpanel && !over_overview_badge,
                     viewport_focused);
 
                 if (show_tpanel) {

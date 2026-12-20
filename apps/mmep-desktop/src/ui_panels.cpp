@@ -792,6 +792,20 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         ImGui::SetTooltip("Оптимизация дальних чанков (4×4 супер-чанки LOD) — огромный прирост FPS на больших картах");
     }
 
+    if (draw_icon_button(UiIcon::Check, "Сущности", colors, state.mesh_options.include_entities, ImVec2(half_w, 26.0f))) {
+        state.mesh_options.include_entities = !state.mesh_options.include_entities;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Отображать сущности мира: картины, рамки, лодки, стойки для брони, вагонетки");
+    }
+    ImGui::SameLine(0.0f, 6.0f);
+    if (draw_icon_button(UiIcon::LeafOff, "Сплош. листва", colors, state.mesh_options.solid_leaves, ImVec2(-1.0f, 26.0f))) {
+        state.mesh_options.solid_leaves = !state.mesh_options.solid_leaves;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Непрозрачная листва с отсечением внутренних граней (резко снижает число треугольников)");
+    }
+
     if (filter_surface_on) {
         ImGui::Spacing();
         ImGui::SetNextItemWidth(-1.0f);
@@ -2193,8 +2207,10 @@ void draw_right_inspector_panel(
     AppState& state,
     const mmep::render::VoxelRenderer& renderer) {
     const UiColors colors = make_ui_colors(state.theme, state.accent);
+    const bool is_overview = (state.active_workspace == StudioWorkspace::Overview);
+    const char* dock_title = is_overview ? "Фильтры и Обзор###RightDock" : "Свойства###RightDock";
 
-    if (ImGui::Begin("Свойства###RightDock", &state.show_right_panel, ImGuiWindowFlags_NoCollapse)) {
+    if (ImGui::Begin(dock_title, &state.show_right_panel, ImGuiWindowFlags_NoCollapse)) {
         if (ImGui::BeginTabBar("##RightToolsTabs")) {
             auto tab_flags = [&](int idx) -> ImGuiTabItemFlags {
                 if (state.right_panel_tab_request == idx) {
@@ -2204,14 +2220,12 @@ void draw_right_inspector_panel(
                 return ImGuiTabItemFlags_None;
             };
 
-            if (ImGui::BeginTabItem("Редактор", nullptr, tab_flags(0))) {
-                draw_inspector_editor_3d(window, state, colors);
-                ImGui::EndTabItem();
-            }
             const int filter_count =
                 (state.mesh_options.hide_plants ? 1 : 0) +
                 (state.mesh_options.hide_stone_and_deepslate ? 1 : 0) +
                 (!state.mesh_options.include_fluids ? 1 : 0) +
+                (!state.mesh_options.include_entities ? 1 : 0) +
+                (state.mesh_options.solid_leaves ? 1 : 0) +
                 (!state.mesh_options.only_block_substring.empty() ? 1 : 0) +
                 static_cast<int>(state.mesh_options.excluded_block_ids.size());
             char filt_tab[48];
@@ -2220,13 +2234,30 @@ void draw_right_inspector_panel(
             } else {
                 std::snprintf(filt_tab, sizeof(filt_tab), "Фильтр###RightFilterTab");
             }
-            if (ImGui::BeginTabItem(filt_tab, nullptr, tab_flags(1))) {
-                draw_inspector_block_filter(state, colors);
-                ImGui::EndTabItem();
-            }
-            if (ImGui::BeginTabItem("Экспорт", nullptr, tab_flags(2))) {
-                draw_inspector_export(window, state, renderer, colors);
-                ImGui::EndTabItem();
+
+            if (is_overview) {
+                // В «Обзоре» на первом месте Фильтр видимости (GUI-выбор блоков, X-Ray, сущности, LOD), без инструментов кистей!
+                if (ImGui::BeginTabItem(filt_tab, nullptr, tab_flags(1))) {
+                    draw_inspector_block_filter(state, colors);
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Экспорт", nullptr, tab_flags(2))) {
+                    draw_inspector_export(window, state, renderer, colors);
+                    ImGui::EndTabItem();
+                }
+            } else {
+                if (ImGui::BeginTabItem("Редактор", nullptr, tab_flags(0))) {
+                    draw_inspector_editor_3d(window, state, colors);
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem(filt_tab, nullptr, tab_flags(1))) {
+                    draw_inspector_block_filter(state, colors);
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Экспорт", nullptr, tab_flags(2))) {
+                    draw_inspector_export(window, state, renderer, colors);
+                    ImGui::EndTabItem();
+                }
             }
 
             ImGui::EndTabBar();

@@ -590,8 +590,8 @@ public:
     bool viewport_brush_dragging = false;
     // Бесконечное перемещение курсора (SDL Relative Mouse Mode) при вращении/панорамировании во всех режимах
     bool relative_mouse_active = false;
-    float relative_mouse_anchor_x = 0.0f;
-    float relative_mouse_anchor_y = 0.0f;
+    float viewport_center_x = 0.0f;
+    float viewport_center_y = 0.0f;
     double relative_mouse_dx = 0.0;
     double relative_mouse_dy = 0.0;
     std::optional<mmep::world::BlockPos> last_brush_stamp_pos;
