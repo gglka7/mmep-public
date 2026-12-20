@@ -110,6 +110,7 @@ jobs:
           chmod +x "${STAGE_DIR}/mmep-desktop" "${STAGE_DIR}/mmep-cli"
 
           cp tools/blender/mmep_blender_import.py "${STAGE_DIR}/blender/"
+          cp tools/blender/blender_manifest.toml "${STAGE_DIR}/blender/"
           cp tools/blender/README.md "${STAGE_DIR}/blender/"
 
           for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.md README.md; do
@@ -133,7 +134,7 @@ jobs:
                 ./mmep-cli version
                 ./mmep-cli schem-info house.schem
                 ./mmep-cli paste-schem /path/to/world house.schem --x 0 --y 64 --z 0 --rotate 90
-            - Blender 3.6-4.x Addon:
+            - Blender 3.6-5.x Addon:
                 Install blender/mmep_blender_import.py via Blender Preferences -> Add-ons.
 
           License: MPL-2.0 (see LICENSE, NOTICE, THIRD_PARTY_NOTICES.md).

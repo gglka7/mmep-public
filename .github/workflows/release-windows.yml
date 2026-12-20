@@ -157,6 +157,7 @@ jobs:
             $blenderDir = Join-Path $stageDir "blender"
             New-Item -ItemType Directory -Force -Path $blenderDir | Out-Null
             Copy-Item -Path "tools\blender\mmep_blender_import.py" -Destination $blenderDir
+            Copy-Item -Path "tools\blender\blender_manifest.toml" -Destination $blenderDir -ErrorAction SilentlyContinue
             Copy-Item -Path "tools\blender\README.md" -Destination $blenderDir -ErrorAction SilentlyContinue
           }
 

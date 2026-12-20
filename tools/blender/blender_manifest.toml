@@ -8,7 +8,7 @@ tagline = "Import MMEP .glb/.obj Minecraft world exports with Closest filtering 
 maintainer = "MMEP Contributors"
 type = "add-on"
 
-website = "https://github.com/mmep-project/mmep"
+website = "https://github.com/gglka7/mmep-public"
 tags = ["Import-Export", "Game Engine", "Material"]
 
 blender_version_min = "4.2.0"
