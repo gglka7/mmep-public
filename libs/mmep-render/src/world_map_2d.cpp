@@ -365,6 +365,27 @@ SelectedChunkBounds select_chunks_for_map(
     std::sort(unique.begin(), unique.end());
     unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
 
+    // Режим радиуса вокруг focus_chunk (быстрый детальный 2D-вид для гигантских миров)
+    if (options.max_radius_chunks.has_value() && *options.max_radius_chunks > 0) {
+        const int r = std::clamp(*options.max_radius_chunks, 2, 256);
+        world::ChunkPos center{};
+        if (options.focus_chunk.has_value()) {
+            center = *options.focus_chunk;
+        } else {
+            center = unique[unique.size() / 2];
+        }
+        std::vector<world::ChunkPos> localized;
+        localized.reserve(std::min<std::size_t>(unique.size(), static_cast<std::size_t>((2 * r + 1) * (2 * r + 1))));
+        for (const auto& c : unique) {
+            if (std::abs(c.x - center.x) <= r && std::abs(c.z - center.z) <= r) {
+                localized.push_back(c);
+            }
+        }
+        if (!localized.empty()) {
+            unique = std::move(localized);
+        }
+    }
+
     const int max_tex = std::clamp(options.max_texture_dim, 256, 8192);
     const int base_max_axis = std::clamp(options.max_chunks_per_axis, 1, max_tex / 16);
 

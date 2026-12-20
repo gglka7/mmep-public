@@ -2003,9 +2003,12 @@ void AppState::start_map_2d_job() {
     mmep::render::Map2DBuildOptions opts{};
     opts.max_chunks_per_axis = 256;
     opts.max_texture_dim = 4096;
-    opts.fit_all_chunks_adaptive = true;
+    opts.fit_all_chunks_adaptive = !map_2d_radius_mode;
     opts.nether_mode = (session->dimension().id == "minecraft:the_nether");
     opts.focus_chunk = map_focus_chunk;
+    if (map_2d_radius_mode) {
+        opts.max_radius_chunks = std::clamp(map_2d_radius_chunks, 4, 128);
+    }
 
     const std::vector<mmep::world::ChunkPos> chunks_copy = world_existing_chunks;
     const std::shared_ptr<const mmep::assets::AssetVfs> vfs_snap = vfs;

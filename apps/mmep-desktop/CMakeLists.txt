@@ -45,6 +45,8 @@ add_executable(mmep-desktop
     src/mod_metadata.cpp
     src/ui_theme.hpp
     src/ui_theme.cpp
+    src/ui_thumbnails.hpp
+    src/ui_thumbnails.cpp
     src/ui_icons.hpp
     src/ui_icons.cpp
     src/workspace_interfaces.hpp
@@ -61,6 +63,8 @@ add_executable(mmep-desktop
     src/ui_layout_internal.hpp
     src/ui_layout.cpp
     src/ui_start_screen.cpp
+    src/ui_export_studio.hpp
+    src/ui_export_studio.cpp
     src/ui_preferences.cpp
     src/ui_mods_manager.hpp
     src/ui_mods_manager.cpp

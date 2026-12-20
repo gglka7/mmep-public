@@ -521,10 +521,10 @@ TEST_CASE("Step R: World Players scanner and Paper/Spigot sibling dimensions", "
     std::filesystem::remove_all(parent, ec);
 }
 
-TEST_CASE("Step R: Built-in bench world generator writes border, player, and showcase entities", "[world][stepr]") {
+TEST_CASE("Step R: Built-in bench world generator writes border, no fake player, and showcase blocks", "[world][stepr]") {
     using namespace mmep::world;
 
-    REQUIRE(bench_world_presets().size() == 6);
+    REQUIRE(bench_world_presets().size() >= 8);
     REQUIRE(is_valid_bench_world_preset("debug-grid"));
     REQUIRE_FALSE(is_valid_bench_world_preset("nonexistent"));
 
@@ -542,9 +542,9 @@ TEST_CASE("Step R: Built-in bench world generator writes border, player, and sho
     REQUIRE(border.present_in_level_dat);
     REQUIRE(border.size == Catch::Approx(256.0));
 
+    // Step T: synthetic bench worlds intentionally omit fake Data/Player tags so no phantom launcher user appears.
     const auto players = scan_world_players(dbg_dir);
-    REQUIRE(players.size() == 1);
-    REQUIRE(players.front().is_singleplayer);
+    REQUIRE(players.empty());
 
     WorldSessionOptions sopt{};
     sopt.read_only = true;

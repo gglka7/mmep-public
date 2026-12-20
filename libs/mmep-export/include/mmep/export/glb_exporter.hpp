@@ -17,6 +17,8 @@ struct GlbExportOptions {
     int atlas_gutter_px = 4;             // Extruded 4px border around each tile to prevent mipmap/UV seam bleeding
     bool embed_textures = true;          // true = single self-contained .glb; false = external _atlas.png
     bool double_sided_transparent = true; // Double-sided Cutout/Translucent (leaves, water, signs)
+    int rotate_y_turns = 0;              // 0..3 quarter turns CW around +Y (0/90/180/270 deg)
+    bool up_axis_z = false;              // false = Y-up (glTF/Blender); true = Z-up (CAD/Unreal: x, -z, y)
 };
 
 struct GlbExportStats {

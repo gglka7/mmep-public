@@ -300,6 +300,21 @@ io::Result<GlbExportStats> export_mesh_to_glb(
     const float inv_aw = 1.0f / static_cast<float>(atlas.width);
     const float inv_ah = 1.0f / static_cast<float>(atlas.height);
     const float sc = options.scale;
+    const int rot_turns = ((options.rotate_y_turns % 4) + 4) % 4;
+
+    auto transform_vec = [&](float x, float y, float z) noexcept -> std::array<float, 3> {
+        float rx = x, ry = y, rz = z;
+        for (int t = 0; t < rot_turns; ++t) {
+            const float nx = -rz;
+            const float nz = rx;
+            rx = nx;
+            rz = nz;
+        }
+        if (options.up_axis_z) {
+            return {rx, -rz, ry};
+        }
+        return {rx, ry, rz};
+    };
 
     for (const auto& batch : mesh.batches) {
         if (batch.vertices.empty() || batch.indices.empty()) {
@@ -315,22 +330,21 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             : AtlasTile{};
 
         for (const auto& v : batch.vertices) {
-            const float px = v.pos[0] * sc;
-            const float py = v.pos[1] * sc;
-            const float pz = v.pos[2] * sc;
-            dst.positions.push_back(px);
-            dst.positions.push_back(py);
-            dst.positions.push_back(pz);
-            dst.pos_min[0] = std::min(dst.pos_min[0], px);
-            dst.pos_min[1] = std::min(dst.pos_min[1], py);
-            dst.pos_min[2] = std::min(dst.pos_min[2], pz);
-            dst.pos_max[0] = std::max(dst.pos_max[0], px);
-            dst.pos_max[1] = std::max(dst.pos_max[1], py);
-            dst.pos_max[2] = std::max(dst.pos_max[2], pz);
+            const auto tp = transform_vec(v.pos[0] * sc, v.pos[1] * sc, v.pos[2] * sc);
+            const auto tn = transform_vec(v.normal[0], v.normal[1], v.normal[2]);
+            dst.positions.push_back(tp[0]);
+            dst.positions.push_back(tp[1]);
+            dst.positions.push_back(tp[2]);
+            dst.pos_min[0] = std::min(dst.pos_min[0], tp[0]);
+            dst.pos_min[1] = std::min(dst.pos_min[1], tp[1]);
+            dst.pos_min[2] = std::min(dst.pos_min[2], tp[2]);
+            dst.pos_max[0] = std::max(dst.pos_max[0], tp[0]);
+            dst.pos_max[1] = std::max(dst.pos_max[1], tp[1]);
+            dst.pos_max[2] = std::max(dst.pos_max[2], tp[2]);
 
-            dst.normals.push_back(v.normal[0]);
-            dst.normals.push_back(v.normal[1]);
-            dst.normals.push_back(v.normal[2]);
+            dst.normals.push_back(tn[0]);
+            dst.normals.push_back(tn[1]);
+            dst.normals.push_back(tn[2]);
 
             const float clamped_u = std::clamp(v.uv[0], 0.0f, 1.0f);
             const float clamped_v = std::clamp(v.uv[1], 0.0f, 1.0f);

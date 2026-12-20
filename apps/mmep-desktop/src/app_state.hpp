@@ -7,6 +7,7 @@
 #include "block_catalog.hpp"
 #include "mod_metadata.hpp"
 #include "ui_theme.hpp"
+#include "ui_thumbnails.hpp"
 
 #include "mmep/assets/asset_vfs.hpp"
 #include "mmep/assets/biome_colors.hpp"
@@ -60,6 +61,28 @@ enum class ViewportMode {
     Perspective3D  = 1, // 3D (свободная перспектива Reverse-Z)
     TopDownOrtho3D = 2, // Орто Сверху (3D-ортография строго сверху)
     IsometricIndev = 3, // 2.5D Indev (классическая орто-изометрия)
+};
+
+// Режимы рабочего пространства в стиле Blender (верхние вкладки)
+enum class StudioWorkspace {
+    Overview  = 0, // Обзор: чистый 2D/3D вьюпорт + сводка мира
+    Editing   = 1, // Редактирование: полная 3-колоночная студия (Проект/Слои + Вьюпорт + Редактор/Фильтр)
+    Resources = 2, // Ресурсы: полноразмерный менеджер модов, ресурспаков, client.jar и Modrinth
+    Export    = 3, // Экспорт: выделенная студия экспорта с калькулятором размера, тайлами и 2D-превью
+};
+
+struct ExportEstimate {
+    std::int64_t width = 0;
+    std::int64_t height = 0;
+    std::int64_t length = 0;
+    std::int64_t volume_blocks = 0;
+    std::int64_t chunks_count = 0;
+    int tiles_x = 1;
+    int tiles_z = 1;
+    int total_tiles = 1;
+    std::uint64_t estimated_triangles = 0;
+    std::uint64_t estimated_bytes = 0;
+    bool is_huge_warning = false;
 };
 
 [[nodiscard]] std::string_view viewport_mode_label(ViewportMode mode) noexcept;
@@ -384,6 +407,11 @@ struct WorldDocument {
     bool autosave_had_dirty_chunks = false;
     std::string last_autosave_label;
     std::optional<AutosaveVersionEntry> pending_autosave_recovery;
+
+    bool session_modified = false;
+    bool map_2d_radius_mode = false;
+    int map_2d_radius_chunks = 32;
+    bool huge_world_banner_dismissed = false;
 };
 
 struct ActiveMap2DMetadata {
@@ -436,14 +464,22 @@ public:
     bool gpu_restart_hint = false;
     bool request_swapchain_sync = false;
 
-    // Модальные окна, панели и лог-файл
+    // Модальные окна, рабочие пространства, миниатюры и лог-файл
+    StudioWorkspace active_workspace = StudioWorkspace::Editing;
+    UiThumbnailCache thumbnails;
     bool show_about_modal = false;
     bool show_save_confirm_modal = false;
     bool show_recovery_browser_modal = false;
     bool show_unsaved_close_tab_modal = false;
     bool show_unsaved_exit_modal = false;
     bool force_exit_confirmed = false;
+    bool close_tab_after_mmep_save = false;
+    bool exit_after_mmep_save = false;
     int pending_close_doc_idx = -1;
+    bool session_modified = false;
+    bool map_2d_radius_mode = false;
+    int map_2d_radius_chunks = 32;
+    bool huge_world_banner_dismissed = false;
     bool show_preferences_modal = false;
     int preferences_tab = 0;
     int rebinding_key_action = -1; // -1 = не ждём клавишу; 0..11 = индекс привязки в KeyBindings
@@ -630,6 +666,8 @@ public:
     std::vector<BlockPropertyDraft> active_block_props;
     std::string block_filter_query;
     BlockCategory palette_category = BlockCategory::All;
+    BlockCategory filter_picker_category = BlockCategory::All;
+    std::string filter_picker_query;
     std::string scene_filter_exclude_input;
 
     // Буфер обмена (Copy/Cut/Paste) и импортированная схематика (.schem v1/v2/v3)
@@ -640,9 +678,11 @@ public:
     bool paste_center_xz = true;
     int clipboard_rotation_turns = 0; // 0..3 CW по +Y (для стрелки превью)
 
-    // Настройки экспорта
+    // Настройки экспорта (вкл. разбиение гигантских карт на тайлы)
     ExportFormat export_format = ExportFormat::Glb;
     ExportPreset export_preset = ExportPreset::BlenderGlb;
+    bool export_split_tiles = false;
+    int export_tile_chunks = 16; // 8, 16 или 32 чанка на тайл
     mmep::mesher::MeshOptions mesh_options{};
     mmep::exporter::GlbExportOptions glb_options{};
     mmep::exporter::ObjExportOptions obj_options{};
@@ -681,8 +721,15 @@ public:
     void close_doc_tab(int doc_index);
     void close_world();
     [[nodiscard]] std::size_t doc_dirty_chunk_count(int doc_index) const noexcept;
+    [[nodiscard]] bool doc_has_unsaved_session(int doc_index) const noexcept;
     [[nodiscard]] std::size_t total_dirty_chunk_count() const noexcept;
     [[nodiscard]] bool has_any_unsaved_docs() const noexcept;
+    void mark_session_modified() noexcept { session_modified = true; }
+    void set_studio_workspace(StudioWorkspace ws) noexcept;
+    [[nodiscard]] bool is_huge_world() const noexcept {
+        return world_existing_chunks.size() > 2048 || world_region_files.size() > 32;
+    }
+    [[nodiscard]] ExportEstimate estimate_current_export() const noexcept;
     bool save_all_unsaved_docs();
     [[nodiscard]] bool has_vanilla_client_loaded() const noexcept;
     void apply_settings_to_runtime();

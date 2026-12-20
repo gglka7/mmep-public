@@ -26,7 +26,9 @@ struct MeshOptions {
     bool center_xz_origin = false;       // If true, places local (0, 0, 0) at bottom-center of selection
     int biome_blend_radius = 2;          // 0 = sharp biome borders, 2 = 5x5 smooth biome blend
     bool include_fluids = true;          // Emit geometry for water, lava, waterlogged=true, seagrass/kelp
-    bool show_barrier_blocks = true;     // Render minecraft:barrier using authentic red prohibition sign (Cutout)
+    bool include_entities = true;        // Emit geometry for world entities (paintings, item frames, boats, armor stands, minecarts)
+    bool solid_leaves = false;           // Render leaves as solid opaque cubes with internal face culling (huge triangle reduction)
+    bool show_barrier_blocks = true;     // Render minecraft:barrier using crisp 3D prohibition cube (Cutout)
     bool emit_missing_cubes = true;      // Emit fallback proxy cube for missing/unloaded block models
     bool colorize_missing_blocks = true; // Use procedural block colors instead of magenta checkerboards when models are missing
     bool deduplicate_double_sided_faces = false; // For Blender/OBJ/GLB raytracers: emit single sheet for cross plants & internal leaf seams (zero Z-fighting/shadow acne)

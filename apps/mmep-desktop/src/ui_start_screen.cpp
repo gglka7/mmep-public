@@ -17,11 +17,176 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace mmep::desktop {
+namespace {
+
+void open_dir_in_os(const std::filesystem::path& dir, AppState& state) {
+    if (dir.empty()) return;
+    const std::string url = "file://" + mmep::io::path_to_utf8(dir);
+    if (!SDL_OpenURL(url.c_str())) {
+        state.log_status(StatusSeverity::Info, "Папка: " + mmep::io::path_to_utf8(dir));
+    }
+}
+
+ImVec4 mc_version_badge_color(std::string_view ver_label, std::int32_t dv) noexcept {
+    if (ver_label.find("April") != std::string_view::npos || ver_label.find("potato") != std::string_view::npos) {
+        return ImVec4(0.76f, 0.34f, 0.62f, 1.0f); // Пурпурный для April Fools
+    }
+    if (dv >= 4650 || ver_label.starts_with("26.")) {
+        return ImVec4(0.24f, 0.56f, 0.86f, 1.0f); // Яркий синий для 26.x
+    }
+    if (dv >= 3953 || ver_label.starts_with("1.21")) {
+        return ImVec4(0.22f, 0.62f, 0.44f, 1.0f); // Изумрудный для 1.21+
+    }
+    if (dv >= 2860 || ver_label.starts_with("1.20") || ver_label.starts_with("1.19") || ver_label.starts_with("1.18")) {
+        return ImVec4(0.26f, 0.52f, 0.72f, 1.0f); // Спокойный бирюзовый для 1.18-1.20
+    }
+    if (dv >= 1519 || ver_label.starts_with("1.16") || ver_label.starts_with("1.17") || ver_label.starts_with("1.15") || ver_label.starts_with("1.14") || ver_label.starts_with("1.13")) {
+        return ImVec4(0.76f, 0.52f, 0.20f, 1.0f); // Янтарный для 1.13-1.17
+    }
+    return ImVec4(0.56f, 0.42f, 0.74f, 1.0f);     // Фиолетовый для Legacy <=1.12
+}
+
+void draw_version_pill(std::string_view label, const ImVec4& tint) {
+    if (label.empty()) return;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const ImVec2 tsz = ImGui::CalcTextSize(label.data(), label.data() + label.size());
+    constexpr float kPadX = 6.0f;
+    constexpr float kPadY = 2.0f;
+    const ImVec2 box_max(pos.x + tsz.x + kPadX * 2.0f, pos.y + tsz.y + kPadY * 2.0f);
+    const ImU32 bg = ImGui::ColorConvertFloat4ToU32(ImVec4(tint.x, tint.y, tint.z, 0.24f));
+    const ImU32 brd = ImGui::ColorConvertFloat4ToU32(ImVec4(tint.x, tint.y, tint.z, 0.85f));
+    const ImU32 txt = ImGui::ColorConvertFloat4ToU32(ImVec4(
+        std::min(1.0f, tint.x + 0.32f),
+        std::min(1.0f, tint.y + 0.32f),
+        std::min(1.0f, tint.z + 0.32f),
+        1.0f));
+    dl->AddRectFilled(pos, box_max, bg, 4.0f);
+    dl->AddRect(pos, box_max, brd, 4.0f, 0, 1.0f);
+    dl->AddText(ImVec2(pos.x + kPadX, pos.y + kPadY), txt, label.data(), label.data() + label.size());
+    ImGui::Dummy(ImVec2(box_max.x - pos.x, box_max.y - pos.y));
+}
+
+std::string format_world_size(std::uint64_t bytes) {
+    char buf[32];
+    if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.2f ГиБ", static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1f МиБ", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    } else if (bytes >= 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.0f КиБ", static_cast<double>(bytes) / 1024.0);
+    } else {
+        return "<1 КиБ";
+    }
+    return buf;
+}
+
+// Унифицированная карточка мира (icon.png 44x44 + название + бейдж версии MC + размер + кнопка папки)
+bool draw_world_card(
+    AppState& state,
+    const UiColors& colors,
+    const std::string& display_title,
+    const std::filesystem::path& world_dir,
+    const std::string& subtitle_extra,
+    float card_w,
+    int unique_id) {
+    bool open_clicked = false;
+    ImGui::PushID(unique_id);
+
+    const CachedWorldCardMeta& meta = state.thumbnails.get_world_card_meta(world_dir);
+    const ImTextureID icon_tex = state.thumbnails.get_world_icon(world_dir);
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(9.0f, 8.0f));
+    if (ImGui::BeginChild("##WorldCard", ImVec2(card_w, 72.0f),
+                          ImGuiChildFlags_Borders,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        const ImVec2 icon_p0 = ImGui::GetCursorScreenPos();
+        constexpr float kIconSz = 48.0f;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        if (icon_tex != 0) {
+            dl->AddImageRounded(
+                icon_tex,
+                icon_p0,
+                ImVec2(icon_p0.x + kIconSz, icon_p0.y + kIconSz),
+                ImVec2(0.0f, 0.0f),
+                ImVec2(1.0f, 1.0f),
+                IM_COL32_WHITE,
+                5.0f);
+            dl->AddRect(icon_p0, ImVec2(icon_p0.x + kIconSz, icon_p0.y + kIconSz),
+                        ImGui::ColorConvertFloat4ToU32(colors.border), 5.0f, 0, 1.0f);
+        } else {
+            dl->AddRectFilled(icon_p0, ImVec2(icon_p0.x + kIconSz, icon_p0.y + kIconSz),
+                              IM_COL32(28, 34, 46, 255), 5.0f);
+            dl->AddRect(icon_p0, ImVec2(icon_p0.x + kIconSz, icon_p0.y + kIconSz),
+                        ImGui::ColorConvertFloat4ToU32(colors.border), 5.0f, 0, 1.0f);
+            draw_ui_icon(dl, ImVec2(icon_p0.x + 11.0f, icon_p0.y + 11.0f), 26.0f,
+                         UiIcon::World, ImGui::ColorConvertFloat4ToU32(colors.accent));
+        }
+        ImGui::InvisibleButton("##WorldIconBtn", ImVec2(kIconSz, kIconSz));
+        if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+            open_clicked = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("Открыть мир: %s\n%s",
+                              display_title.c_str(),
+                              mmep::io::path_to_utf8(world_dir).c_str());
+        }
+
+        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::BeginGroup();
+
+        // Верхняя строка: название + кнопка папки справа
+        const float text_col_w = std::max(80.0f, ImGui::GetContentRegionAvail().x - 32.0f);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_subtle);
+        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
+        if (ImGui::Button((display_title + "##OpenWorldName").c_str(), ImVec2(text_col_w, 20.0f))) {
+            open_clicked = true;
+        }
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor(2);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("Нажмите, чтобы открыть мир\n%s", mmep::io::path_to_utf8(world_dir).c_str());
+        }
+
+        ImGui::SameLine(0.0f, 4.0f);
+        if (draw_icon_tool_button(UiIcon::Folder, "open_wdir", "Открыть папку мира в проводнике", 22.0f, false, colors)) {
+            open_dir_in_os(world_dir, state);
+        }
+
+        // Нижняя строка: яркий бейдж версии MC + размер + дата/измерения
+        const std::string ver_txt = meta.mc_version_label.empty() ? "MC" : meta.mc_version_label;
+        draw_version_pill(ver_txt, mc_version_badge_color(ver_txt, meta.data_version));
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::AlignTextToFramePadding();
+        const std::string sz_str = format_world_size(meta.disk_size_bytes);
+        if (!subtitle_extra.empty()) {
+            ImGui::TextDisabled("%s • %s", sz_str.c_str(), subtitle_extra.c_str());
+        } else if (meta.dimension_count > 1) {
+            ImGui::TextDisabled("%s • %zu изм.", sz_str.c_str(), meta.dimension_count);
+        } else {
+            ImGui::TextDisabled("%s", sz_str.c_str());
+        }
+
+        ImGui::EndGroup();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    ImGui::PopID();
+    return open_clicked;
+}
+
+} // namespace
 
 // =============================================================================
-// Полноэкранный приветственный экран MMEP Studio (компактная компоновка, иконки и мульти-автосейвы)
+// Полноширинный студийный Стартовый экран MMEP Studio (карточки, сворачиваемые сборки, иконки и бейджи версий)
 // =============================================================================
 void draw_start_home_workspace(
     SDL_Window* window,
@@ -41,450 +206,504 @@ void draw_start_home_workspace(
         ImGuiWindowFlags_NoSavedSettings;
 
     ImGui::PushStyleColor(ImGuiCol_WindowBg, colors.bg_canvas);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 18.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 14.0f));
 
     if (ImGui::Begin("##MMEP_StartHomeScreen", nullptr, flags)) {
-        const float max_content_w = std::min(1300.0f, ImGui::GetContentRegionAvail().x);
-        const float pad_x = std::max(0.0f, (ImGui::GetContentRegionAvail().x - max_content_w) * 0.5f);
-        if (pad_x > 4.0f) {
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + pad_x);
-        }
-
-        if (ImGui::BeginChild("##StartHomeInner", ImVec2(max_content_w, 0.0f), ImGuiChildFlags_None)) {
-            // 1. Шапка: бренд + бейдж режима защиты + главные кнопки действий
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 12.0f));
-            if (ImGui::BeginChild(
-                    "##StartHeroCard",
-                    ImVec2(-1.0f, 0.0f),
-                    ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
-                const ImVec2 logo_pos = ImGui::GetCursorScreenPos();
-                draw_ui_icon(
-                    ImGui::GetWindowDrawList(),
-                    ImVec2(logo_pos.x, logo_pos.y + 2.0f),
-                    28.0f,
-                    UiIcon::Cube3D,
-                    ImGui::ColorConvertFloat4ToU32(colors.accent));
-                ImGui::Dummy(ImVec2(32.0f, 28.0f));
-                ImGui::SameLine(0.0f, 8.0f);
-                if (state.fonts.heading != nullptr) {
-                    ImGui::PushFont(state.fonts.heading);
-                }
-                ImGui::TextUnformatted("MMEP Studio");
-                if (state.fonts.heading != nullptr) {
-                    ImGui::PopFont();
-                }
-                ImGui::SameLine(0.0f, 14.0f);
-                ImGui::AlignTextToFramePadding();
-                ImGui::TextDisabled("Редактор и экспортёр миров Minecraft Java 1.18–26.4+  •  MPL-2.0");
-
-                ImGui::Spacing();
-
-                if (draw_icon_button(UiIcon::Folder, "Открыть мир...", colors, true, ImVec2(168.0f, 32.0f))) {
-                    open_native_dialog(window, state, DialogAction::OpenWorldFolder);
-                }
-                ImGui::SameLine(0.0f, 6.0f);
-                if (draw_icon_button(UiIcon::History, "Проект .mmep...", colors, false, ImVec2(158.0f, 32.0f))) {
-                    open_native_dialog(window, state, DialogAction::LoadMmepProjectFile);
-                }
-                ImGui::SameLine(0.0f, 6.0f);
-                char home_mods_btn[64];
-                std::snprintf(home_mods_btn, sizeof(home_mods_btn), "Моды и Ресурсы (%zu)", state.asset_profile.mods.size());
-                if (draw_icon_button(UiIcon::ModPuzzle, home_mods_btn, colors, false, ImVec2(186.0f, 32.0f),
-                                     ImGui::ColorConvertFloat4ToU32(colors.accent))) {
-                    state.mods_manager_tab = 0;
-                    state.show_mods_manager_modal = true;
-                }
-                ImGui::SameLine(0.0f, 6.0f);
-                if (draw_icon_button(UiIcon::JavaJar, "client.jar...", colors, false, ImVec2(124.0f, 32.0f))) {
-                    open_native_dialog(window, state, DialogAction::SelectVanillaJar);
-                }
-                ImGui::SameLine(0.0f, 6.0f);
-                if (draw_icon_button(
-                        UiIcon::DownloadCloud,
-                        "Скачать client.jar",
-                        colors,
-                        !state.has_vanilla_client_loaded(),
-                        ImVec2(168.0f, 32.0f))) {
-                    state.open_mojang_downloader();
-                }
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Загрузить официальный client.jar напрямую с серверов Mojang (1.18–26.4+, SHA-1)");
-                }
-                ImGui::SameLine(0.0f, 6.0f);
-                if (draw_icon_button(UiIcon::SettingsGear, "Настройки", colors, false, ImVec2(118.0f, 32.0f))) {
-                    state.show_preferences_modal = true;
-                }
-
-                ImGui::SameLine(0.0f, 14.0f);
-                if (ImGui::Checkbox("Безопасная копия", &state.settings.safe_world_copy_mode)) {
-                    state.apply_settings_to_runtime();
-                    state.save_settings();
-                }
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip("Защищает оригинальную папку мира от случайной перезаписи (рекомендуется)");
-                }
-                ImGui::SameLine(0.0f, 10.0f);
-                ImGui::Checkbox("Read-Only", &state.open_read_only);
+        // 1. Полноширинная шапка: бренд + главные кнопки + защита миров
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 12.0f));
+        if (ImGui::BeginChild(
+                "##StartHeroCard",
+                ImVec2(-1.0f, 0.0f),
+                ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+            const ImVec2 logo_pos = ImGui::GetCursorScreenPos();
+            draw_ui_icon(
+                ImGui::GetWindowDrawList(),
+                ImVec2(logo_pos.x, logo_pos.y + 2.0f),
+                28.0f,
+                UiIcon::Cube3D,
+                ImGui::ColorConvertFloat4ToU32(colors.accent));
+            ImGui::Dummy(ImVec2(32.0f, 28.0f));
+            ImGui::SameLine(0.0f, 8.0f);
+            if (state.fonts.heading != nullptr) {
+                ImGui::PushFont(state.fonts.heading);
             }
-            ImGui::EndChild();
-            ImGui::PopStyleVar();
-            ImGui::PopStyleColor();
-
-            // 2. Уведомление, если client.jar ещё не подключён
-            if (!state.has_vanilla_client_loaded()) {
-                ImGui::Spacing();
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.28f, 0.21f, 0.11f, 0.94f));
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 9.0f));
-                if (ImGui::BeginChild(
-                        "##StartMissingClientJar",
-                        ImVec2(-1.0f, 0.0f),
-                        ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
-                    ImGui::TextColored(colors.status_warn, "Файл текстур Minecraft (client.jar) не подключён");
-                    ImGui::SameLine(0.0f, 12.0f);
-                    ImGui::TextDisabled("Без него блоки в 3D отображаются упрощёнными цветами.");
-                    ImGui::Spacing();
-                    if (!state.discovered_client_jars.empty()) {
-                        const std::string jar_name =
-                            mmep::io::path_to_utf8(state.discovered_client_jars.front().filename());
-                        const std::string btn = "Подключить найденный: " + jar_name;
-                        if (draw_icon_small_button(UiIcon::Check, btn.c_str(), colors, true)) {
-                            state.set_vanilla_jar(state.discovered_client_jars.front());
-                        }
-                        ImGui::SameLine();
-                    }
-                    if (draw_icon_small_button(UiIcon::JavaJar, "Выбрать вручную...", colors)) {
-                        open_native_dialog(window, state, DialogAction::SelectVanillaJar);
-                    }
-                    ImGui::SameLine();
-                    if (draw_icon_small_button(UiIcon::DownloadCloud, "Скачать с Mojang...", colors, true)) {
-                        state.open_mojang_downloader();
-                    }
-                }
-                ImGui::EndChild();
-                ImGui::PopStyleVar();
-                ImGui::PopStyleColor();
+            ImGui::TextUnformatted("MMEP Studio");
+            if (state.fonts.heading != nullptr) {
+                ImGui::PopFont();
             }
-
-            // 3. Неблокирующий блок восстановления автосохранений для ВСЕХ карт (выбор пользователя!)
-            if (!state.global_autosaves.empty()) {
-                ImGui::Spacing();
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.15f, 0.20f, 0.28f, 0.94f));
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 10.0f));
-                if (ImGui::BeginChild(
-                        "##StartGlobalAutosaves",
-                        ImVec2(-1.0f, 0.0f),
-                        ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
-                    ImGui::TextColored(
-                        colors.accent_hover,
-                        "Несохранённые автосохранения (%zu карт) — выберите нужное:",
-                        state.global_autosaves.size());
-                    ImGui::SameLine();
-                    if (draw_icon_small_button(UiIcon::Refresh, "Обновить##RefGlobAs", colors)) {
-                        state.refresh_global_autosaves();
-                    }
-                    ImGui::Spacing();
-
-                    int restore_idx = -1;
-                    int discard_idx = -1;
-                    if (ImGui::BeginTable(
-                            "##GlobalAutosavesTable",
-                            5,
-                            ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
-                        ImGui::TableSetupColumn("Мир", ImGuiTableColumnFlags_WidthStretch, 1.4f);
-                        ImGui::TableSetupColumn("Тип", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-                        ImGui::TableSetupColumn("Чанки", ImGuiTableColumnFlags_WidthFixed, 95.0f);
-                        ImGui::TableSetupColumn("Время", ImGuiTableColumnFlags_WidthFixed, 132.0f);
-                        ImGui::TableSetupColumn("Действие", ImGuiTableColumnFlags_WidthFixed, 188.0f);
-                        ImGui::TableHeadersRow();
-
-                        for (std::size_t i = 0; i < state.global_autosaves.size(); ++i) {
-                            const auto& as = state.global_autosaves[i];
-                            ImGui::TableNextRow();
-                            ImGui::PushID(static_cast<int>(i + 5000));
-
-                            ImGui::TableSetColumnIndex(0);
-                            ImGui::TextUnformatted(as.world_name.c_str());
-                            if (!as.world_dir.empty() && ImGui::IsItemHovered()) {
-                                ImGui::SetTooltip("%s\nИзмерение: %s",
-                                                  mmep::io::path_to_utf8(as.world_dir).c_str(),
-                                                  as.dimension_id.c_str());
-                            }
-
-                            ImGui::TableSetColumnIndex(1);
-                            ImGui::TextDisabled("%s (%zu верс.)", as.kind_label.c_str(), as.version_count);
-
-                            ImGui::TableSetColumnIndex(2);
-                            ImGui::Text("%zu ч.", as.chunk_count);
-
-                            ImGui::TableSetColumnIndex(3);
-                            ImGui::TextDisabled("%s", format_unix_datetime_local(as.saved_at_unix).c_str());
-
-                            ImGui::TableSetColumnIndex(4);
-                            ImGui::BeginDisabled(as.world_dir.empty());
-                            if (draw_icon_small_button(UiIcon::History, "Восстановить", colors, true)) {
-                                restore_idx = static_cast<int>(i);
-                            }
-                            ImGui::EndDisabled();
-                            ImGui::SameLine(0.0f, 4.0f);
-                            if (draw_icon_small_button(UiIcon::Trash, "Удалить", colors)) {
-                                discard_idx = static_cast<int>(i);
-                            }
-                            ImGui::PopID();
-                        }
-                        ImGui::EndTable();
-                    }
-                    if (restore_idx >= 0) {
-                        state.open_and_restore_global_autosave(static_cast<std::size_t>(restore_idx));
-                    } else if (discard_idx >= 0) {
-                        state.discard_global_autosave(static_cast<std::size_t>(discard_idx));
-                    }
-                }
-                ImGui::EndChild();
-                ImGui::PopStyleVar();
-                ImGui::PopStyleColor();
-            }
+            ImGui::SameLine(0.0f, 14.0f);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("Редактор и экспортёр миров Minecraft Java 1.8–26.4+  •  MPL-2.0");
 
             ImGui::Spacing();
 
-            // 4. Двухколоночная студийная область: Недавние и Сборки лаунчеров слева + Стек ресурсов и Вкладки справа
-            const float avail_w = ImGui::GetContentRegionAvail().x;
-            const float left_w = std::max(360.0f, avail_w * 0.65f - 8.0f);
-            const float right_w = std::max(250.0f, avail_w - left_w - 12.0f);
+            if (draw_icon_button(UiIcon::Folder, "Открыть мир...", colors, true, ImVec2(168.0f, 32.0f))) {
+                open_native_dialog(window, state, DialogAction::OpenWorldFolder);
+            }
+            ImGui::SameLine(0.0f, 6.0f);
+            if (draw_icon_button(UiIcon::History, "Проект .mmep...", colors, false, ImVec2(158.0f, 32.0f))) {
+                open_native_dialog(window, state, DialogAction::LoadMmepProjectFile);
+            }
+            ImGui::SameLine(0.0f, 6.0f);
+            char home_mods_btn[64];
+            std::snprintf(home_mods_btn, sizeof(home_mods_btn), "Моды и Ресурсы (%zu)", state.asset_profile.mods.size());
+            if (draw_icon_button(UiIcon::ModPuzzle, home_mods_btn, colors, false, ImVec2(188.0f, 32.0f),
+                                 ImGui::ColorConvertFloat4ToU32(colors.accent))) {
+                state.mods_manager_tab = 0;
+                state.show_mods_manager_modal = true;
+            }
+            ImGui::SameLine(0.0f, 6.0f);
+            if (draw_icon_button(UiIcon::JavaJar, "client.jar...", colors, false, ImVec2(124.0f, 32.0f))) {
+                open_native_dialog(window, state, DialogAction::SelectVanillaJar);
+            }
+            ImGui::SameLine(0.0f, 6.0f);
+            if (draw_icon_button(
+                    UiIcon::DownloadCloud,
+                    "Скачать client.jar",
+                    colors,
+                    !state.has_vanilla_client_loaded(),
+                    ImVec2(172.0f, 32.0f))) {
+                state.open_mojang_downloader();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Загрузить официальный client.jar напрямую с серверов Mojang (1.8–26.4+, SHA-1)");
+            }
+            ImGui::SameLine(0.0f, 6.0f);
+            if (draw_icon_button(UiIcon::SettingsGear, "Настройки", colors, false, ImVec2(120.0f, 32.0f))) {
+                state.show_preferences_modal = true;
+            }
 
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
-            if (ImGui::BeginChild("##StartLeftWorlds", ImVec2(left_w, 0.0f), ImGuiChildFlags_Borders)) {
-                ImGui::SeparatorText("Недавние миры");
-                if (state.settings.recent_worlds.empty()) {
-                    ImGui::TextDisabled("История открытых миров пока пуста. Нажмите «Открыть мир...» выше.");
-                } else {
-                    if (ImGui::BeginTable(
-                            "##RecentWorldsTable",
-                            3,
-                            ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
-                                ImGuiTableFlags_SizingStretchProp)) {
-                        ImGui::TableSetupColumn("Мир", ImGuiTableColumnFlags_WidthStretch, 1.35f);
-                        ImGui::TableSetupColumn("Папка", ImGuiTableColumnFlags_WidthStretch, 2.0f);
-                        ImGui::TableSetupColumn("Открыт", ImGuiTableColumnFlags_WidthFixed, 126.0f);
-                        ImGui::TableHeadersRow();
+            ImGui::SameLine(0.0f, 14.0f);
+            if (ImGui::Checkbox("Безопасная копия", &state.settings.safe_world_copy_mode)) {
+                state.apply_settings_to_runtime();
+                state.save_settings();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Защищает оригинальную папку мира от случайной перезаписи (рекомендуется)");
+            }
+            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::Checkbox("Read-Only", &state.open_read_only);
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
 
-                        for (std::size_t i = 0; i < state.settings.recent_worlds.size(); ++i) {
-                            const auto& r = state.settings.recent_worlds[i];
-                            ImGui::TableNextRow();
-                            ImGui::PushID(static_cast<int>(i));
-
-                            ImGui::TableSetColumnIndex(0);
-                            if (ImGui::Selectable(
-                                    r.name.c_str(),
-                                    false,
-                                    ImGuiSelectableFlags_SpanAllColumns)) {
-                                state.open_world(mmep::io::path_from_utf8(r.path));
-                            }
-                            ImGui::TableSetColumnIndex(1);
-                            ImGui::TextDisabled("%s", r.path.c_str());
-
-                            ImGui::TableSetColumnIndex(2);
-                            ImGui::TextDisabled("%s", format_unix_datetime_local(r.last_opened_unix).c_str());
-                            ImGui::PopID();
-                        }
-                        ImGui::EndTable();
-                    }
-                }
-
+        // 2. Уведомление, если client.jar ещё не подключён
+        if (!state.has_vanilla_client_loaded()) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.28f, 0.21f, 0.11f, 0.94f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 9.0f));
+            if (ImGui::BeginChild(
+                    "##StartMissingClientJar",
+                    ImVec2(-1.0f, 0.0f),
+                    ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                ImGui::TextColored(colors.status_warn, "Файл текстур Minecraft (client.jar) не подключён");
+                ImGui::SameLine(0.0f, 12.0f);
+                ImGui::TextDisabled("Без него блоки в 3D отображаются упрощёнными цветами.");
                 ImGui::Spacing();
-                ImGui::SeparatorText("Сборки и миры из лаунчеров");
-                if (draw_icon_small_button(UiIcon::Refresh, "Обновить сборки", colors)) {
-                    state.refresh_local_instances();
+                if (!state.discovered_client_jars.empty()) {
+                    const std::string jar_name =
+                        mmep::io::path_to_utf8(state.discovered_client_jars.front().filename());
+                    const std::string btn = "Подключить найденный: " + jar_name;
+                    if (draw_icon_small_button(UiIcon::Check, btn.c_str(), colors, true)) {
+                        state.set_vanilla_jar(state.discovered_client_jars.front());
+                    }
+                    ImGui::SameLine();
+                }
+                if (draw_icon_small_button(UiIcon::JavaJar, "Выбрать вручную...", colors)) {
+                    open_native_dialog(window, state, DialogAction::SelectVanillaJar);
                 }
                 ImGui::SameLine();
-                if (draw_icon_small_button(UiIcon::Folder, "Добавить папку сборки...", colors)) {
-                    open_native_dialog(window, state, DialogAction::ScanInstanceFolder);
-                }
-
-                ImGui::Spacing();
-                if (state.local_instances.empty()) {
-                    ImGui::TextDisabled("Сборки лаунчеров (.minecraft / Prism / Modrinth / MultiMC) не найдены.");
-                } else {
-                    for (std::size_t i = 0; i < state.local_instances.size(); ++i) {
-                        const auto& inst = state.local_instances[i];
-                        ImGui::PushID(static_cast<int>(i + 1000));
-                        const std::string_view launcher_sv = mmep::assets::launcher_kind_name(inst.launcher);
-                        const UiIcon l_icon = launcher_icon_for_name(launcher_sv);
-                        const ImU32 l_tint = launcher_tint_for_name(launcher_sv);
-
-                        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
-                        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
-                        if (ImGui::BeginChild(
-                                "##InstCard",
-                                ImVec2(-1.0f, 0.0f),
-                                ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
-                            const ImVec2 ipos = ImGui::GetCursorScreenPos();
-                            draw_ui_icon(ImGui::GetWindowDrawList(), ipos, 18.0f, l_icon, l_tint);
-                            ImGui::Dummy(ImVec2(22.0f, 18.0f));
-                            ImGui::SameLine(0.0f, 4.0f);
-                            ImGui::Text("%s", inst.name.c_str());
-                            ImGui::SameLine(0.0f, 8.0f);
-                            ImGui::TextDisabled("[%.*s]  •  модов: %zu  •  паков: %zu",
-                                                static_cast<int>(launcher_sv.size()),
-                                                launcher_sv.data(),
-                                                inst.mods.size(),
-                                                inst.resource_packs.size());
-
-                            if (draw_icon_small_button(UiIcon::ModPuzzle, "Подключить ассеты сборки", colors)) {
-                                state.apply_instance_assets(inst);
-                            }
-
-                            if (!inst.worlds.empty()) {
-                                ImGui::Spacing();
-                                for (std::size_t w = 0; w < inst.worlds.size(); ++w) {
-                                    ImGui::PushID(static_cast<int>(w));
-                                    if (w > 0 && (w % 3) != 0) {
-                                        ImGui::SameLine(0.0f, 6.0f);
-                                    }
-                                    if (draw_icon_small_button(UiIcon::World, inst.worlds[w].name.c_str(), colors)) {
-                                        if (state.vfs_indexed_files == 0) {
-                                            state.apply_instance_assets(inst);
-                                        }
-                                        state.open_world(inst.worlds[w].path);
-                                    }
-                                    ImGui::PopID();
-                                }
-                            }
-                        }
-                        ImGui::EndChild();
-                        ImGui::PopStyleVar();
-                        ImGui::PopStyleColor();
-                        ImGui::Spacing();
-                        ImGui::PopID();
-                    }
-                }
-            }
-            ImGui::EndChild();
-            ImGui::PopStyleVar();
-            ImGui::PopStyleColor();
-
-            ImGui::SameLine(0.0f, 12.0f);
-
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
-            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
-            if (ImGui::BeginChild("##StartRightEnv", ImVec2(right_w, 0.0f), ImGuiChildFlags_Borders)) {
-                ImGui::SeparatorText("Общий стек ресурсов");
-                if (state.has_vanilla_client_loaded()) {
-                    ImGui::TextColored(
-                        colors.status_ok,
-                        "client.jar: %s",
-                        mmep::io::path_to_utf8(state.asset_profile.vanilla_client_jar.filename()).c_str());
-                } else {
-                    ImGui::TextColored(colors.status_warn, "client.jar: не выбран");
-                }
-                ImGui::TextDisabled("Общих модов: %zu  |  Паков: %zu",
-                                    state.asset_profile.mods.size(),
-                                    state.asset_profile.resource_packs.size());
-                ImGui::TextDisabled("Проиндексировано файлов: %zu", state.vfs_indexed_files);
-
-                ImGui::Spacing();
-                if (draw_icon_button(UiIcon::ModPuzzle, "Менеджер модов и паков...", colors, true, ImVec2(-1.0f, 28.0f))) {
-                    state.mods_manager_tab = 0;
-                    state.show_mods_manager_modal = true;
-                }
-                if (draw_icon_button(
-                        UiIcon::DownloadCloud,
-                        "Скачать client.jar (Mojang)...",
-                        colors,
-                        !state.has_vanilla_client_loaded(),
-                        ImVec2(-1.0f, 26.0f))) {
+                if (draw_icon_small_button(UiIcon::DownloadCloud, "Скачать с Mojang...", colors, true)) {
                     state.open_mojang_downloader();
                 }
-                if (draw_icon_button(UiIcon::Folder, "Добавить папку модов...", colors, false, ImVec2(-1.0f, 26.0f))) {
-                    open_native_dialog(window, state, DialogAction::AddModsFolder);
-                }
-                if (draw_icon_button(UiIcon::DownloadCloud, "Каталог Modrinth...", colors, false, ImVec2(-1.0f, 26.0f))) {
-                    state.mods_manager_tab = 4;
-                    state.show_mods_manager_modal = true;
-                }
-                if (draw_icon_button(UiIcon::InstanceBox, "Установить модпак (.mrpack)...", colors, false, ImVec2(-1.0f, 26.0f))) {
-                    open_native_dialog(window, state, DialogAction::ImportMrpackFile);
-                }
-
-                ImGui::Spacing();
-                ImGui::SeparatorText("Тестовые и бенчмарк-миры");
-                static bool s_force_regen_bench = false;
-                const auto& bench_presets = mmep::world::bench_world_presets();
-                const std::filesystem::path bench_root = state.bench_worlds_dir();
-                const float col_w = std::max(100.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f);
-                std::error_code bec;
-                for (std::size_t bi = 0; bi < bench_presets.size(); ++bi) {
-                    const auto& p = bench_presets[bi];
-                    if ((bi % 2) == 1) {
-                        ImGui::SameLine(0.0f, 6.0f);
-                    }
-                    const std::filesystem::path pdir = bench_root / mmep::io::path_from_utf8(p.folder_name);
-                    const bool exists = std::filesystem::is_regular_file(pdir / "level.dat", bec) && !bec;
-                    std::string btn_lbl = std::string(p.display_name) + "##BenchPreset_" + std::string(p.id);
-                    if (draw_icon_button(
-                            exists ? UiIcon::World : UiIcon::Plus,
-                            btn_lbl.c_str(),
-                            colors,
-                            false,
-                            ImVec2((bi % 2) == 0 ? col_w : -1.0f, 25.0f),
-                            exists ? ImGui::ColorConvertFloat4ToU32(colors.status_ok) : 0U)) {
-                        state.generate_and_open_bench_world(p.id, s_force_regen_bench);
-                    }
-                    if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip(
-                            "%.*s\n%s\nПапка: %s",
-                            static_cast<int>(p.description.size()),
-                            p.description.data(),
-                            exists ? "Уже создан (нажмите, чтобы открыть)" : "Будет создан и открыт автоматически",
-                            mmep::io::path_to_utf8(pdir).c_str());
-                    }
-                }
-                ImGui::Checkbox("Пересоздать заново##BenchForceRegen", &s_force_regen_bench);
-                ImGui::SameLine();
-                if (draw_icon_small_button(UiIcon::Folder, "Папка##OpenBenchDir", colors)) {
-                    std::filesystem::create_directories(bench_root, bec);
-                    const std::string url = "file://" + mmep::io::path_to_utf8(bench_root);
-                    if (!SDL_OpenURL(url.c_str())) {
-                        state.log_status(
-                            StatusSeverity::Info,
-                            "Папка тестовых миров: " + mmep::io::path_to_utf8(bench_root));
-                    }
-                }
-
-                ImGui::Spacing();
-                ImGui::SeparatorText("Открытые вкладки карт");
-                if (state.open_docs.empty()) {
-                    ImGui::TextDisabled("Можно открывать сразу несколько миров во вкладках сверху.");
-                } else {
-                    for (int di = 0; di < static_cast<int>(state.open_docs.size()); ++di) {
-                        const auto& d = *state.open_docs[static_cast<std::size_t>(di)];
-                        if (draw_icon_button(
-                                UiIcon::World,
-                                (d.display_name + "##home_open_" + std::to_string(d.id)).c_str(),
-                                colors,
-                                false,
-                                ImVec2(-1.0f, 26.0f))) {
-                            state.activate_doc_tab(di);
-                        }
-                    }
-                }
-
-                ImGui::Spacing();
-                ImGui::SeparatorText("Быстрая памятка");
-                ImGui::TextDisabled("1 / 2 / 3  — 2D Карта / 3D / 2.5D");
-                ImGui::TextDisabled("WASD + ПКМ — полёт (%s вверх / %s вниз)",
-                                    key_display_name(state.settings.keys.fly_up),
-                                    key_display_name(state.settings.keys.fly_down));
-                ImGui::TextDisabled("%s          — консоль (/tp, /gm, /help)",
-                                    key_display_name(state.settings.keys.open_command_bar));
-                ImGui::TextDisabled("Ctrl+,     — Настройки и клавиши");
             }
             ImGui::EndChild();
             ImGui::PopStyleVar();
             ImGui::PopStyleColor();
         }
+
+        // 3. Неблокирующий блок восстановления автосохранений (с расширенной колонкой действий — без обрезки «Уда...»!)
+        if (!state.global_autosaves.empty()) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.15f, 0.20f, 0.28f, 0.94f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 10.0f));
+            if (ImGui::BeginChild(
+                    "##StartGlobalAutosaves",
+                    ImVec2(-1.0f, 0.0f),
+                    ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                ImGui::TextColored(
+                    colors.accent_hover,
+                    "Несохранённые автосохранения (%zu карт) — выберите нужное:",
+                    state.global_autosaves.size());
+                ImGui::SameLine();
+                if (draw_icon_small_button(UiIcon::Refresh, "Обновить##RefGlobAs", colors)) {
+                    state.refresh_global_autosaves();
+                }
+                ImGui::Spacing();
+
+                int restore_idx = -1;
+                int discard_idx = -1;
+                if (ImGui::BeginTable(
+                        "##GlobalAutosavesTable",
+                        5,
+                        ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                    ImGui::TableSetupColumn("Мир", ImGuiTableColumnFlags_WidthStretch, 1.4f);
+                    ImGui::TableSetupColumn("Тип", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+                    ImGui::TableSetupColumn("Чанки", ImGuiTableColumnFlags_WidthFixed, 92.0f);
+                    ImGui::TableSetupColumn("Время", ImGuiTableColumnFlags_WidthFixed, 138.0f);
+                    ImGui::TableSetupColumn("Действие", ImGuiTableColumnFlags_WidthFixed, 224.0f);
+                    ImGui::TableHeadersRow();
+
+                    for (std::size_t i = 0; i < state.global_autosaves.size(); ++i) {
+                        const auto& as = state.global_autosaves[i];
+                        ImGui::TableNextRow();
+                        ImGui::PushID(static_cast<int>(i + 5000));
+
+                        ImGui::TableSetColumnIndex(0);
+                        ImGui::TextUnformatted(as.world_name.c_str());
+                        if (!as.world_dir.empty() && ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("%s\nИзмерение: %s",
+                                              mmep::io::path_to_utf8(as.world_dir).c_str(),
+                                              as.dimension_id.c_str());
+                        }
+
+                        ImGui::TableSetColumnIndex(1);
+                        ImGui::TextDisabled("%s (%zu верс.)", as.kind_label.c_str(), as.version_count);
+
+                        ImGui::TableSetColumnIndex(2);
+                        ImGui::Text("%zu ч.", as.chunk_count);
+
+                        ImGui::TableSetColumnIndex(3);
+                        ImGui::TextDisabled("%s", format_unix_datetime_local(as.saved_at_unix).c_str());
+
+                        ImGui::TableSetColumnIndex(4);
+                        ImGui::BeginDisabled(as.world_dir.empty());
+                        if (draw_icon_small_button(UiIcon::History, "Восстановить", colors, true)) {
+                            restore_idx = static_cast<int>(i);
+                        }
+                        ImGui::EndDisabled();
+                        ImGui::SameLine(0.0f, 6.0f);
+                        if (draw_icon_small_button(UiIcon::Trash, "Удалить", colors)) {
+                            discard_idx = static_cast<int>(i);
+                        }
+                        ImGui::PopID();
+                    }
+                    ImGui::EndTable();
+                }
+                if (restore_idx >= 0) {
+                    state.open_and_restore_global_autosave(static_cast<std::size_t>(restore_idx));
+                } else if (discard_idx >= 0) {
+                    state.discard_global_autosave(static_cast<std::size_t>(discard_idx));
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+        }
+
+        ImGui::Spacing();
+
+        // 4. Полноширинная двухколоночная студийная область (68% слева / 32% справа, 0 пустых полей!)
+        const float avail_w = ImGui::GetContentRegionAvail().x;
+        const float right_w = std::clamp(avail_w * 0.31f, 300.0f, 440.0f);
+        const float left_w = std::max(400.0f, avail_w - right_w - 12.0f);
+
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
+        if (ImGui::BeginChild("##StartLeftWorlds", ImVec2(left_w, 0.0f), ImGuiChildFlags_Borders)) {
+            const float inner_w = ImGui::GetContentRegionAvail().x;
+            const int card_cols = std::clamp(static_cast<int>(inner_w / 320.0f), 1, 3);
+            const float card_gap = 8.0f;
+            const float card_w = std::max(220.0f, (inner_w - card_gap * static_cast<float>(card_cols - 1)) / static_cast<float>(card_cols));
+
+            // 4.1 Недавние миры — сворачиваемая секция с карточками!
+            static bool s_recent_open = true;
+            char rec_hdr[64];
+            std::snprintf(rec_hdr, sizeof(rec_hdr), "Недавние миры (%zu)###StartRecentSec",
+                          state.settings.recent_worlds.size());
+            if (ImGui::CollapsingHeader(rec_hdr, s_recent_open ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+                s_recent_open = true;
+                if (state.settings.recent_worlds.empty()) {
+                    ImGui::TextDisabled("История открытых миров пока пуста. Нажмите «Открыть мир...» выше.");
+                } else {
+                    std::filesystem::path pending_open;
+                    for (std::size_t i = 0; i < state.settings.recent_worlds.size(); ++i) {
+                        const auto& r = state.settings.recent_worlds[i];
+                        if ((i % static_cast<std::size_t>(card_cols)) != 0) {
+                            ImGui::SameLine(0.0f, card_gap);
+                        }
+                        const auto wpath = mmep::io::path_from_utf8(r.path);
+                        const std::string when = format_unix_datetime_local(r.last_opened_unix);
+                        if (draw_world_card(state, colors, r.name, wpath, when, card_w, static_cast<int>(i + 100))) {
+                            pending_open = wpath;
+                        }
+                    }
+                    if (!pending_open.empty()) {
+                        state.open_world(pending_open);
+                    }
+                }
+            } else {
+                s_recent_open = false;
+            }
+
+            ImGui::Spacing();
+            ImGui::SeparatorText("Сборки и миры из лаунчеров");
+            if (draw_icon_small_button(UiIcon::Refresh, "Обновить сборки", colors)) {
+                state.thumbnails.clear_metadata();
+                state.refresh_local_instances();
+            }
+            ImGui::SameLine(0.0f, 6.0f);
+            if (draw_icon_small_button(UiIcon::Folder, "Добавить папку сборки...", colors)) {
+                open_native_dialog(window, state, DialogAction::ScanInstanceFolder);
+            }
+
+            static std::unordered_map<std::string, bool> s_inst_expanded;
+            ImGui::SameLine(0.0f, 10.0f);
+            if (ImGui::SmallButton("Развернуть все")) {
+                for (const auto& inst : state.local_instances) {
+                    s_inst_expanded[mmep::io::path_to_utf8(inst.root_dir)] = true;
+                }
+            }
+            ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::SmallButton("Свернуть все")) {
+                for (const auto& inst : state.local_instances) {
+                    s_inst_expanded[mmep::io::path_to_utf8(inst.root_dir)] = false;
+                }
+            }
+
+            ImGui::Spacing();
+            if (state.local_instances.empty()) {
+                ImGui::TextDisabled("Сборки лаунчеров (.minecraft / Prism / Modrinth / MultiMC) не найдены.");
+            } else {
+                const float inst_inner_w = std::max(240.0f, ImGui::GetContentRegionAvail().x - 22.0f);
+                const int w_cols = std::clamp(static_cast<int>(inst_inner_w / 300.0f), 1, 3);
+                const float w_card_w = std::max(210.0f, (inst_inner_w - card_gap * static_cast<float>(w_cols - 1)) / static_cast<float>(w_cols));
+
+                for (std::size_t i = 0; i < state.local_instances.size(); ++i) {
+                    const auto& inst = state.local_instances[i];
+                    const std::string key = mmep::io::path_to_utf8(inst.root_dir);
+                    auto [eit, inserted] = s_inst_expanded.emplace(key, !inst.worlds.empty() && i < 4);
+                    bool& expanded = eit->second;
+
+                    ImGui::PushID(static_cast<int>(i + 1000));
+                    const std::string_view launcher_sv = mmep::assets::launcher_kind_name(inst.launcher);
+                    const UiIcon l_icon = launcher_icon_for_name(launcher_sv);
+                    const ImU32 l_tint = launcher_tint_for_name(launcher_sv);
+
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_header);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+                    if (ImGui::BeginChild(
+                            "##InstCard",
+                            ImVec2(-1.0f, 0.0f),
+                            ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                        // Заголовок сворачиваемой карточки сборки
+                        if (ImGui::SmallButton(expanded ? "v##ExpInst" : ">##ExpInst")) {
+                            expanded = !expanded;
+                        }
+                        ImGui::SameLine(0.0f, 6.0f);
+                        const ImVec2 ipos = ImGui::GetCursorScreenPos();
+                        draw_ui_icon(ImGui::GetWindowDrawList(), ImVec2(ipos.x, ipos.y + 1.0f), 18.0f, l_icon, l_tint);
+                        ImGui::Dummy(ImVec2(20.0f, 18.0f));
+                        ImGui::SameLine(0.0f, 5.0f);
+                        if (ImGui::Selectable((inst.name + "##InstTitleSel").c_str(), false,
+                                              ImGuiSelectableFlags_None, ImVec2(std::min(240.0f, ImGui::CalcTextSize(inst.name.c_str()).x + 8.0f), 0.0f))) {
+                            expanded = !expanded;
+                        }
+                        if (inst.minecraft_version.has_value() && !inst.minecraft_version->empty()) {
+                            ImGui::SameLine(0.0f, 6.0f);
+                            draw_version_pill(*inst.minecraft_version, mc_version_badge_color(*inst.minecraft_version, 0));
+                        }
+                        ImGui::SameLine(0.0f, 8.0f);
+                        ImGui::TextDisabled("%.*s • миров: %zu • модов: %zu • паков: %zu",
+                                            static_cast<int>(launcher_sv.size()),
+                                            launcher_sv.data(),
+                                            inst.worlds.size(),
+                                            inst.mods.size(),
+                                            inst.resource_packs.size());
+
+                        // Кнопки справа: Подключить ассеты + Папка сборки
+                        const float right_btns_w = 186.0f;
+                        const float avail_x = ImGui::GetWindowContentRegionMax().x - right_btns_w;
+                        if (avail_x > ImGui::GetCursorPosX() + 8.0f) {
+                            ImGui::SameLine();
+                            ImGui::SetCursorPosX(avail_x);
+                        }
+                        if (draw_icon_small_button(UiIcon::ModPuzzle, "Ассеты", colors)) {
+                            state.apply_instance_assets(inst);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Подключить client.jar, моды и ресурспаки этой сборки");
+                        }
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (draw_icon_small_button(UiIcon::Folder, "Папка", colors)) {
+                            open_dir_in_os(inst.game_dir.empty() ? inst.root_dir : inst.game_dir, state);
+                        }
+
+                        if (expanded) {
+                            if (inst.worlds.empty()) {
+                                ImGui::Spacing();
+                                ImGui::TextDisabled("  В этой сборке пока нет сохранённых миров (saves/).");
+                            } else {
+                                ImGui::Spacing();
+                                std::filesystem::path pending_w;
+                                for (std::size_t w = 0; w < inst.worlds.size(); ++w) {
+                                    if ((w % static_cast<std::size_t>(w_cols)) != 0) {
+                                        ImGui::SameLine(0.0f, card_gap);
+                                    }
+                                    if (draw_world_card(
+                                            state,
+                                            colors,
+                                            inst.worlds[w].name,
+                                            inst.worlds[w].path,
+                                            "",
+                                            w_card_w,
+                                            static_cast<int>(i * 512 + w + 20000))) {
+                                        pending_w = inst.worlds[w].path;
+                                    }
+                                }
+                                if (!pending_w.empty()) {
+                                    if (state.vfs_indexed_files == 0) {
+                                        state.apply_instance_assets(inst);
+                                    }
+                                    state.open_world(pending_w);
+                                }
+                            }
+                        }
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor();
+                    ImGui::Spacing();
+                    ImGui::PopID();
+                }
+            }
+        }
         ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+
+        ImGui::SameLine(0.0f, 12.0f);
+
+        // Правая колонка: Стек ресурсов + Тестовые миры + Вкладки
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
+        if (ImGui::BeginChild("##StartRightEnv", ImVec2(right_w, 0.0f), ImGuiChildFlags_Borders)) {
+            ImGui::SeparatorText("Общий стек ресурсов");
+            if (state.has_vanilla_client_loaded()) {
+                ImGui::TextColored(
+                    colors.status_ok,
+                    "client.jar: %s",
+                    mmep::io::path_to_utf8(state.asset_profile.vanilla_client_jar.filename()).c_str());
+                ImGui::SameLine();
+                if (draw_icon_tool_button(UiIcon::Folder, "open_cjar_home", "Открыть папку client.jar", 20.0f, false, colors)) {
+                    open_dir_in_os(state.asset_profile.vanilla_client_jar.parent_path(), state);
+                }
+            } else {
+                ImGui::TextColored(colors.status_warn, "client.jar: не выбран");
+            }
+            ImGui::TextDisabled("Общих модов: %zu  |  Паков: %zu  |  VFS: %zu",
+                                state.asset_profile.mods.size(),
+                                state.asset_profile.resource_packs.size(),
+                                state.vfs_indexed_files);
+
+            ImGui::Spacing();
+            if (draw_icon_button(UiIcon::ModPuzzle, "Менеджер модов и ресурсов...", colors, true, ImVec2(-1.0f, 28.0f))) {
+                state.mods_manager_tab = 0;
+                state.show_mods_manager_modal = true;
+            }
+            if (draw_icon_button(
+                    UiIcon::DownloadCloud,
+                    "Скачать client.jar (Mojang)...",
+                    colors,
+                    !state.has_vanilla_client_loaded(),
+                    ImVec2(-1.0f, 26.0f))) {
+                state.open_mojang_downloader();
+            }
+            if (draw_icon_button(UiIcon::ResourcePack, "Ресурспаки с Modrinth...", colors, false, ImVec2(-1.0f, 26.0f))) {
+                state.modrinth.project_type = mmep::net::ModrinthProjectType::ResourcePack;
+                state.mods_manager_tab = 4;
+                state.show_mods_manager_modal = true;
+            }
+            if (draw_icon_button(UiIcon::Folder, "Добавить папку модов...", colors, false, ImVec2(-1.0f, 26.0f))) {
+                open_native_dialog(window, state, DialogAction::AddModsFolder);
+            }
+            if (draw_icon_button(UiIcon::InstanceBox, "Установить модпак (.mrpack)...", colors, false, ImVec2(-1.0f, 26.0f))) {
+                open_native_dialog(window, state, DialogAction::ImportMrpackFile);
+            }
+
+            ImGui::Spacing();
+            ImGui::SeparatorText("Тестовые и бенчмарк-миры");
+            static bool s_force_regen_bench = false;
+            const auto& bench_presets = mmep::world::bench_world_presets();
+            const std::filesystem::path bench_root = state.bench_worlds_dir();
+            const float col_w = std::max(100.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f);
+            std::error_code bec;
+            for (std::size_t bi = 0; bi < bench_presets.size(); ++bi) {
+                const auto& p = bench_presets[bi];
+                if ((bi % 2) == 1) {
+                    ImGui::SameLine(0.0f, 6.0f);
+                }
+                const std::filesystem::path pdir = bench_root / mmep::io::path_from_utf8(p.folder_name);
+                const bool exists = std::filesystem::is_regular_file(pdir / "level.dat", bec) && !bec;
+                std::string btn_lbl = std::string(p.display_name) + "##BenchPreset_" + std::string(p.id);
+                if (draw_icon_button(
+                        exists ? UiIcon::World : UiIcon::Plus,
+                        btn_lbl.c_str(),
+                        colors,
+                        false,
+                        ImVec2((bi % 2) == 0 ? col_w : -1.0f, 25.0f),
+                        exists ? ImGui::ColorConvertFloat4ToU32(colors.status_ok) : 0U)) {
+                    state.generate_and_open_bench_world(p.id, s_force_regen_bench);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip(
+                        "%.*s\n%s\nПапка: %s",
+                        static_cast<int>(p.description.size()),
+                        p.description.data(),
+                        exists ? "Готов (устаревшие версии обновляются автоматически)" : "Будет создан и открыт автоматически",
+                        mmep::io::path_to_utf8(pdir).c_str());
+                }
+            }
+            ImGui::Checkbox("Пересоздать заново##BenchForceRegen", &s_force_regen_bench);
+            ImGui::SameLine();
+            if (draw_icon_small_button(UiIcon::Folder, "Папка##OpenBenchDir", colors)) {
+                std::filesystem::create_directories(bench_root, bec);
+                open_dir_in_os(bench_root, state);
+            }
+
+            ImGui::Spacing();
+            ImGui::SeparatorText("Открытые вкладки карт");
+            if (state.open_docs.empty()) {
+                ImGui::TextDisabled("Можно открывать сразу несколько миров во вкладках сверху.");
+            } else {
+                for (int di = 0; di < static_cast<int>(state.open_docs.size()); ++di) {
+                    const auto& d = *state.open_docs[static_cast<std::size_t>(di)];
+                    if (draw_icon_button(
+                            UiIcon::World,
+                            (d.display_name + "##home_open_" + std::to_string(d.id)).c_str(),
+                            colors,
+                            false,
+                            ImVec2(-1.0f, 26.0f))) {
+                        state.activate_doc_tab(di);
+                    }
+                }
+            }
+
+            ImGui::Spacing();
+            ImGui::SeparatorText("Быстрая памятка");
+            ImGui::TextDisabled("1 / 2 / 3  — 2D Карта / 3D / 2.5D");
+            ImGui::TextDisabled("WASD + ПКМ — полёт (%s вверх / %s вниз)",
+                                key_display_name(state.settings.keys.fly_up),
+                                key_display_name(state.settings.keys.fly_down));
+            ImGui::TextDisabled("%s          — консоль (/tp, /gm, /border)",
+                                key_display_name(state.settings.keys.open_command_bar));
+            ImGui::TextDisabled("Ctrl+,     — Настройки и клавиши");
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
     }
     ImGui::End();
 

@@ -633,7 +633,9 @@ io::Result<MeshResult> mesh_snapshot_box(
         }
         const auto app = models.resolve(st.id, st.properties, 0);
         bool opaque = app.is_full_opaque_cube;
-        if (app.is_missing_fallback) {
+        if (options.solid_leaves && assets::is_leaves_block_id(st.id)) {
+            opaque = true;
+        } else if (app.is_missing_fallback) {
             // КРИТИЧНО: прокси-куб для блоков без client.jar является полным непрозрачным кубом,
             // иначе подземные блоки (камень/сланец) излучают все 6 граней и взрывают сцену в 75x!
             opaque = options.emit_missing_cubes && !assets::is_known_non_opaque_fallback(st.id);
@@ -1202,7 +1204,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                     }
                 }
 
-                // 1b. Barrier blocks (minecraft:barrier) — authentic red prohibition sign (Cutout crossed planes + top plane)
+                // 1b. Barrier blocks (minecraft:barrier) — crisp inset 6-face Cutout cube (zero intersecting cross-plane clutter)
                 if (st.id == "minecraft:barrier") {
                     if (!options.show_barrier_blocks) {
                         continue;
@@ -1210,36 +1212,22 @@ io::Result<MeshResult> mesh_snapshot_box(
                     const std::string btex = has_barrier_tex
                         ? "minecraft:item/barrier"
                         : "mmep:barrier_fallback";
-                    const std::array<Vec2, 4> uv_front = {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
-                    const std::array<Vec2, 4> uv_back  = {{{1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}, {0.0f, 0.0f}}};
-                    constexpr float kM = 0.09f;
-                    constexpr float kLo = kM;
-                    constexpr float kHi = 1.0f - kM;
-                    auto emit_double_quad = [&](const std::array<Vec3, 4>& q) {
-                        const Vec3 nf = compute_quad_normal(q[0], q[1], q[2]);
-                        collector.emit_quad(btex, assets::AlphaClass::Cutout, q, nf, uv_front, {255, 255, 255, 255});
-                        const std::array<Vec3, 4> qb{q[3], q[2], q[1], q[0]};
-                        const Vec3 nb{-nf[0], -nf[1], -nf[2]};
-                        collector.emit_quad(btex, assets::AlphaClass::Cutout, qb, nb, uv_back, {255, 255, 255, 255});
-                    };
-                    emit_double_quad({{
-                        {bx + kLo, by + kHi, bz + kLo},
-                        {bx + kLo, by + kLo, bz + kLo},
-                        {bx + kHi, by + kLo, bz + kHi},
-                        {bx + kHi, by + kHi, bz + kHi},
-                    }});
-                    emit_double_quad({{
-                        {bx + kHi, by + kHi, bz + kLo},
-                        {bx + kHi, by + kLo, bz + kLo},
-                        {bx + kLo, by + kLo, bz + kHi},
-                        {bx + kLo, by + kHi, bz + kHi},
-                    }});
-                    emit_double_quad({{
-                        {bx + kLo, by + 0.5f, bz + kLo},
-                        {bx + kLo, by + 0.5f, bz + kHi},
-                        {bx + kHi, by + 0.5f, bz + kHi},
-                        {bx + kHi, by + 0.5f, bz + kLo},
-                    }});
+                    const std::array<Vec2, 4> uv_full = {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
+                    constexpr float kPad = 0.07f;
+                    const Vec3 blo{kPad, kPad, kPad};
+                    const Vec3 bhi{1.0f - kPad, 1.0f - kPad, 1.0f - kPad};
+                    for (int di = 0; di < 6; ++di) {
+                        const auto dir = static_cast<assets::Direction>(di);
+                        auto corners = build_face_corners(blo, bhi, dir);
+                        for (auto& p : corners) {
+                            p[0] += bx;
+                            p[1] += by;
+                            p[2] += bz;
+                        }
+                        const auto off = direction_offset(dir);
+                        const Vec3 n{static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)};
+                        collector.emit_quad(btex, assets::AlphaClass::Cutout, corners, n, uv_full, {255, 255, 255, 255});
+                    }
                     continue;
                 }
 
@@ -1249,6 +1237,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                 const bool is_direct_entity =
                     (st.id != "minecraft:piston_head") &&
                     (st.id.ends_with("chest") ||
+                     st.id.ends_with("_bed") ||
                      st.id.find("copper_golem_statue") != std::string_view::npos ||
                      st.id.ends_with("_skull") ||
                      st.id.ends_with("_head"));
@@ -1353,6 +1342,42 @@ io::Result<MeshResult> mesh_snapshot_box(
                     for (std::size_t elem_idx = 0; elem_idx < model.elements.size(); ++elem_idx) {
                         emitted_any_model_geo = true;
                         const auto& elem = model.elements[elem_idx];
+
+                        // Skip exact duplicate cuboid elements inside the same model
+                        // (e.g. Mojang's duplicated element in vanilla flowerbed_2.json),
+                        // preventing black coplanar Z-fighting in path tracers like Blender Cycles.
+                        bool is_duplicate_elem = false;
+                        if (elem_idx > 0 && !elem.rotation.has_value()) {
+                            for (std::size_t prev_idx = 0; prev_idx < elem_idx; ++prev_idx) {
+                                const auto& pe = model.elements[prev_idx];
+                                if (!pe.rotation.has_value() && pe.from == elem.from && pe.to == elem.to) {
+                                    bool same_faces = true;
+                                    for (int k = 0; k < 6; ++k) {
+                                        const auto& f0 = pe.faces[static_cast<std::size_t>(k)];
+                                        const auto& f1 = elem.faces[static_cast<std::size_t>(k)];
+                                        if (f0.has_value() != f1.has_value()) {
+                                            same_faces = false;
+                                            break;
+                                        }
+                                        if (f0.has_value() &&
+                                            (f0->texture != f1->texture ||
+                                             f0->uv != f1->uv ||
+                                             f0->tintindex != f1->tintindex)) {
+                                            same_faces = false;
+                                            break;
+                                        }
+                                    }
+                                    if (same_faces) {
+                                        is_duplicate_elem = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (is_duplicate_elem) {
+                            continue;
+                        }
+
                         const Vec3 lo{elem.from[0] * kInv16, elem.from[1] * kInv16, elem.from[2] * kInv16};
                         const Vec3 hi{elem.to[0] * kInv16, elem.to[1] * kInv16, elem.to[2] * kInv16};
 
@@ -1420,11 +1445,13 @@ io::Result<MeshResult> mesh_snapshot_box(
                                                 culled = true;
                                             }
                                         } else if (self_is_leaves) {
-                                            // In double-sided export mode (Blender Cycles), emit only 1 shared face
-                                            // between identical adjacent leaves (+X/+Y/+Z), eliminating coplanar Z-fighting.
-                                            if (options.deduplicate_double_sided_faces &&
-                                                n_st.id == st.id &&
-                                                is_negative_axis_dir(world_cull_dir)) {
+                                            if (options.solid_leaves && assets::is_leaves_block_id(n_st.id)) {
+                                                culled = true;
+                                            } else if (options.deduplicate_double_sided_faces &&
+                                                       n_st.id == st.id &&
+                                                       is_negative_axis_dir(world_cull_dir)) {
+                                                // In double-sided export mode (Blender Cycles), emit only 1 shared face
+                                                // between identical adjacent leaves (+X/+Y/+Z), eliminating coplanar Z-fighting.
                                                 culled = true;
                                             }
                                         } else if (!self_is_opaque && app.is_full_opaque_cube) {
@@ -1452,22 +1479,28 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                             Vec3 normal = compute_quad_normal(corners[0], corners[1], corners[2]);
                             Vec3 shading_normal = normal;
-                            if (elem.shade_direction_override.has_value()) {
-                                const auto ov_dir = rotate_direction(
-                                    *elem.shade_direction_override, part.rot_x, part.rot_y, part.rot_z);
-                                const auto ov = direction_offset(ov_dir);
-                                shading_normal = {
-                                    static_cast<float>(ov.dx),
-                                    static_cast<float>(ov.dy),
-                                    static_cast<float>(ov.dz)
-                                };
-                            } else if (!elem.shade) {
-                                shading_normal = {0.0f, 1.0f, 0.0f};
+                            // In path-tracer export mode (Cycles glTF/OBJ), keep true outward geometric normals:
+                            // Minecraft's directional shade_direction_override (e.g. flowerbed stems="north")
+                            // can point opposite the geometric normal (dot < 0), causing black shadow terminators in Cycles.
+                            if (!options.deduplicate_double_sided_faces) {
+                                if (elem.shade_direction_override.has_value()) {
+                                    const auto ov_dir = rotate_direction(
+                                        *elem.shade_direction_override, part.rot_x, part.rot_y, part.rot_z);
+                                    const auto ov = direction_offset(ov_dir);
+                                    shading_normal = {
+                                        static_cast<float>(ov.dx),
+                                        static_cast<float>(ov.dy),
+                                        static_cast<float>(ov.dz)
+                                    };
+                                } else if (!elem.shade) {
+                                    shading_normal = {0.0f, 1.0f, 0.0f};
+                                }
                             }
 
                             // Micro-offset coplanar overlay faces (e.g. grass side overlay) ONLY.
-                            // Never offset zero-thickness cross plants in export mode (prevents Cycles back-plane shadow dots).
-                            const bool is_overlay = (elem_idx > 0 && face.tintindex >= 0 && tint_kind != TintKind::None);
+                            // Never offset zero-thickness cross plants (prevents Cycles back-plane shadow dots).
+                            const bool is_overlay =
+                                (!is_zero_thick_plane && elem_idx > 0 && face.tintindex >= 0 && tint_kind != TintKind::None);
                             const float push = is_overlay ? kOverlayEpsilon : 0.0f;
                             for (auto& p : corners) {
                                 p[0] += bx + normal[0] * push;
@@ -1486,7 +1519,9 @@ io::Result<MeshResult> mesh_snapshot_box(
                             // Respect actual texture alpha: plain glass/glass_pane (0/255 alpha) stays Cutout
                             // even if MC 26.x tags it force_translucent, preventing depth-write occlusion bugs & d=0.75 haze.
                             std::optional<assets::AlphaClass> alpha_override = std::nullopt;
-                            if (face.force_translucent && is_genuinely_translucent_block(st.id)) {
+                            if (self_is_leaves && options.solid_leaves) {
+                                alpha_override = assets::AlphaClass::Opaque;
+                            } else if (face.force_translucent && is_genuinely_translucent_block(st.id)) {
                                 alpha_override = assets::AlphaClass::Translucent;
                             }
                             (void)world_face_dir;
@@ -1665,6 +1700,93 @@ io::Result<MeshResult> mesh_snapshot_box(
                         }
                     };
 
+                    // Authentic Minecraft 1.15+ chest UV unfold (Y-inverted ChestModel atlas:
+                    // Up -> box2 [u+dz+dx .. u+dz+2*dx] = outer lid top / base inner top;
+                    // Down -> box1 [u+dz .. u+dz+dx] = lid underside / base outer bottom;
+                    // North (front w/ latch) -> s3 [u+dz+dx+dz ..]; South (back w/ hinge) -> s1 [u+dz ..];
+                    // West -> s0 [u ..]; East -> s2 [u+dz+dx ..]).
+                    // side_trim_top_px trims the top pixels of side faces (e.g. 1px off the 10px base
+                    // where the 5px lid overlaps y=9..10 in vanilla ChestModel, giving exact 1:1 square
+                    // pixels on both 9px visible base and 5px lid with zero Z-fighting!).
+                    auto emit_chest_uv_box = [&](std::array<float, 3> from16,
+                                                 std::array<float, 3> to16,
+                                                 const std::string& tex,
+                                                 float u, float v,
+                                                 float dx, float dy, float dz,
+                                                 float yaw_deg,
+                                                 bool flip_v_sides = true,
+                                                 unsigned skip_face_mask = 0U,
+                                                 float side_trim_top_px = 0.0f) {
+                        const Vec3 blo{from16[0] * kInv16, from16[1] * kInv16, from16[2] * kInv16};
+                        const Vec3 bhi{to16[0] * kInv16, to16[1] * kInv16, to16[2] * kInv16};
+                        constexpr float kInv64 = 1.0f / 64.0f;
+                        const float sv0 = flip_v_sides ? (v + dz + dy - side_trim_top_px) : (v + dz + side_trim_top_px);
+                        const float sv1 = flip_v_sides ? (v + dz) : (v + dz + dy);
+
+                        for (int di = 0; di < 6; ++di) {
+                            if ((skip_face_mask & (1U << static_cast<unsigned>(di))) != 0U) {
+                                continue;
+                            }
+                            const auto dir = static_cast<assets::Direction>(di);
+                            auto corners = build_face_corners(blo, bhi, dir);
+                            for (auto& p : corners) {
+                                p = rotate_vec_y_center(p, yaw_deg);
+                                p[0] += bx;
+                                p[1] += by;
+                                p[2] += bz;
+                            }
+                            const Vec3 n = compute_quad_normal(corners[0], corners[1], corners[2]);
+
+                            float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+                            switch (dir) {
+                                case assets::Direction::West:
+                                    u0 = u;
+                                    u1 = u + dz;
+                                    v0 = sv0;
+                                    v1 = sv1;
+                                    break;
+                                case assets::Direction::South:
+                                    u0 = u + dz;
+                                    u1 = u + dz + dx;
+                                    v0 = sv0;
+                                    v1 = sv1;
+                                    break;
+                                case assets::Direction::East:
+                                    u0 = u + dz + dx;
+                                    u1 = u + dz + dx + dz;
+                                    v0 = sv0;
+                                    v1 = sv1;
+                                    break;
+                                case assets::Direction::North:
+                                    u0 = u + dz + dx + dz;
+                                    u1 = u + dz + dx + dz + dx;
+                                    v0 = sv0;
+                                    v1 = sv1;
+                                    break;
+                                case assets::Direction::Up:
+                                    u0 = u + dz + dx;
+                                    u1 = u + dz + 2.0f * dx;
+                                    v0 = v;
+                                    v1 = v + dz;
+                                    break;
+                                case assets::Direction::Down:
+                                    u0 = u + dz;
+                                    u1 = u + dz + dx;
+                                    v0 = v + dz;
+                                    v1 = v;
+                                    break;
+                            }
+
+                            const std::array<Vec2, 4> uvs = {{
+                                {u0 * kInv64, v0 * kInv64},
+                                {u0 * kInv64, v1 * kInv64},
+                                {u1 * kInv64, v1 * kInv64},
+                                {u1 * kInv64, v0 * kInv64},
+                            }};
+                            collector.emit_quad(tex, assets::AlphaClass::Opaque, corners, n, uvs, {255, 255, 255, 255});
+                        }
+                    };
+
                     if (bid.find("chest") != std::string_view::npos) {
                         std::string_view base_id = bid;
                         if (base_id.starts_with("minecraft:")) {
@@ -1698,15 +1820,21 @@ io::Result<MeshResult> mesh_snapshot_box(
                             entity_tex = "minecraft:entity/chest/normal";
                         }
 
+                        // Note: in Minecraft, ChestType::LEFT is the chest's own left (viewer's right,
+                        // local +X seam), which maps to *_right.png; ChestType::RIGHT (local -X seam)
+                        // maps to *_left.png!
                         std::string resolved_tex;
+                        bool double_matched = false;
                         if (!entity_tex.empty()) {
                             if (chest_type == "left") {
-                                if (textures.load_texture(entity_tex + "_left").ok()) {
-                                    resolved_tex = entity_tex + "_left";
-                                }
-                            } else if (chest_type == "right") {
                                 if (textures.load_texture(entity_tex + "_right").ok()) {
                                     resolved_tex = entity_tex + "_right";
+                                    double_matched = true;
+                                }
+                            } else if (chest_type == "right") {
+                                if (textures.load_texture(entity_tex + "_left").ok()) {
+                                    resolved_tex = entity_tex + "_left";
+                                    double_matched = true;
                                 }
                             }
                             if (resolved_tex.empty() && textures.load_texture(entity_tex).ok()) {
@@ -1715,42 +1843,97 @@ io::Result<MeshResult> mesh_snapshot_box(
                         }
 
                         if (!resolved_tex.empty()) {
-                            if (chest_type == "left" && resolved_tex.ends_with("_left")) {
+                            // Exact vanilla ChestModel proportions (zero lid UV squashing, zero Z-fighting):
+                            // base y=[0..9] (9px visible below lid), lid y=[9..14] (full 5px tall),
+                            // lock y=[7..11] centered on y=9 seam with flip_v_sides=true (highlight on top).
+                            if (chest_type == "left" && double_matched) {
                                 constexpr unsigned kSkipEast = (1U << static_cast<unsigned>(assets::Direction::East));
-                                emit_entity_uv_box({1.0f, 0.0f, 1.0f}, {16.0f, 10.0f, 15.0f}, resolved_tex,
-                                                   0.0f, 19.0f, 15.0f, 10.0f, 14.0f, 64.0f, 64.0f,
-                                                   facing_deg, true, kSkipEast);
-                                emit_entity_uv_box({1.0f, 10.0f, 1.0f}, {16.0f, 14.0f, 15.0f}, resolved_tex,
-                                                   0.0f, 0.0f, 15.0f, 5.0f, 14.0f, 64.0f, 64.0f,
-                                                   facing_deg, true, kSkipEast);
-                                emit_entity_uv_box({15.0f, 7.0f, 0.0f}, {16.0f, 11.0f, 1.0f}, resolved_tex,
-                                                   0.0f, 0.0f, 1.0f, 4.0f, 1.0f, 64.0f, 64.0f,
-                                                   facing_deg, false, kSkipEast);
-                            } else if (chest_type == "right" && resolved_tex.ends_with("_right")) {
+                                constexpr unsigned kSkipUp   = (1U << static_cast<unsigned>(assets::Direction::Up));
+                                constexpr unsigned kSkipDown = (1U << static_cast<unsigned>(assets::Direction::Down));
+                                emit_chest_uv_box({1.0f, 0.0f, 1.0f}, {16.0f, 9.0f, 15.0f}, resolved_tex,
+                                                  0.0f, 19.0f, 15.0f, 10.0f, 14.0f,
+                                                  facing_deg, true, kSkipEast | kSkipUp, 1.0f);
+                                emit_chest_uv_box({1.0f, 9.0f, 1.0f}, {16.0f, 14.0f, 15.0f}, resolved_tex,
+                                                  0.0f, 0.0f, 15.0f, 5.0f, 14.0f,
+                                                  facing_deg, true, kSkipEast | kSkipDown, 0.0f);
+                                emit_chest_uv_box({15.0f, 7.0f, 0.0f}, {16.0f, 11.0f, 1.0f}, resolved_tex,
+                                                  0.0f, 0.0f, 1.0f, 4.0f, 1.0f,
+                                                  facing_deg, true, kSkipEast, 0.0f);
+                            } else if (chest_type == "right" && double_matched) {
                                 constexpr unsigned kSkipWest = (1U << static_cast<unsigned>(assets::Direction::West));
-                                emit_entity_uv_box({0.0f, 0.0f, 1.0f}, {15.0f, 10.0f, 15.0f}, resolved_tex,
-                                                   0.0f, 19.0f, 15.0f, 10.0f, 14.0f, 64.0f, 64.0f,
-                                                   facing_deg, true, kSkipWest);
-                                emit_entity_uv_box({0.0f, 10.0f, 1.0f}, {15.0f, 14.0f, 15.0f}, resolved_tex,
-                                                   0.0f, 0.0f, 15.0f, 5.0f, 14.0f, 64.0f, 64.0f,
-                                                   facing_deg, true, kSkipWest);
-                                emit_entity_uv_box({0.0f, 7.0f, 0.0f}, {1.0f, 11.0f, 1.0f}, resolved_tex,
-                                                   0.0f, 0.0f, 1.0f, 4.0f, 1.0f, 64.0f, 64.0f,
-                                                   facing_deg, false, kSkipWest);
+                                constexpr unsigned kSkipUp   = (1U << static_cast<unsigned>(assets::Direction::Up));
+                                constexpr unsigned kSkipDown = (1U << static_cast<unsigned>(assets::Direction::Down));
+                                emit_chest_uv_box({0.0f, 0.0f, 1.0f}, {15.0f, 9.0f, 15.0f}, resolved_tex,
+                                                  0.0f, 19.0f, 15.0f, 10.0f, 14.0f,
+                                                  facing_deg, true, kSkipWest | kSkipUp, 1.0f);
+                                emit_chest_uv_box({0.0f, 9.0f, 1.0f}, {15.0f, 14.0f, 15.0f}, resolved_tex,
+                                                  0.0f, 0.0f, 15.0f, 5.0f, 14.0f,
+                                                  facing_deg, true, kSkipWest | kSkipDown, 0.0f);
+                                emit_chest_uv_box({0.0f, 7.0f, 0.0f}, {1.0f, 11.0f, 1.0f}, resolved_tex,
+                                                  0.0f, 0.0f, 1.0f, 4.0f, 1.0f,
+                                                  facing_deg, true, kSkipWest, 0.0f);
                             } else {
-                                emit_entity_uv_box({1.0f, 0.0f, 1.0f}, {15.0f, 10.0f, 15.0f}, resolved_tex,
-                                                   0.0f, 19.0f, 14.0f, 10.0f, 14.0f, 64.0f, 64.0f,
-                                                   facing_deg, true);
-                                emit_entity_uv_box({1.0f, 10.0f, 1.0f}, {15.0f, 14.0f, 15.0f}, resolved_tex,
-                                                   0.0f, 0.0f, 14.0f, 5.0f, 14.0f, 64.0f, 64.0f,
-                                                   facing_deg, true);
-                                emit_entity_uv_box({7.0f, 7.0f, 0.0f}, {9.0f, 11.0f, 1.0f}, resolved_tex,
-                                                   0.0f, 0.0f, 2.0f, 4.0f, 1.0f, 64.0f, 64.0f,
-                                                   facing_deg, false);
+                                constexpr unsigned kSkipUp   = (1U << static_cast<unsigned>(assets::Direction::Up));
+                                constexpr unsigned kSkipDown = (1U << static_cast<unsigned>(assets::Direction::Down));
+                                emit_chest_uv_box({1.0f, 0.0f, 1.0f}, {15.0f, 9.0f, 15.0f}, resolved_tex,
+                                                  0.0f, 19.0f, 14.0f, 10.0f, 14.0f,
+                                                  facing_deg, true, kSkipUp, 1.0f);
+                                emit_chest_uv_box({1.0f, 9.0f, 1.0f}, {15.0f, 14.0f, 15.0f}, resolved_tex,
+                                                  0.0f, 0.0f, 14.0f, 5.0f, 14.0f,
+                                                  facing_deg, true, kSkipDown, 0.0f);
+                                emit_chest_uv_box({7.0f, 7.0f, 0.0f}, {9.0f, 11.0f, 1.0f}, resolved_tex,
+                                                  0.0f, 0.0f, 2.0f, 4.0f, 1.0f,
+                                                  facing_deg, true, 0U, 0.0f);
                             }
                         } else {
                             emit_builtin_box({1.0f, 0.0f, 1.0f}, {15.0f, 14.0f, 15.0f}, builtin_particle_tex);
                             emit_builtin_box({7.0f, 7.0f, 0.0f}, {9.0f, 11.0f, 1.0f}, builtin_particle_tex, {220, 210, 170, 255});
+                        }
+                    } else if (bid.ends_with("_bed")) {
+                        // Legacy <=1.21.11 fallback (MC 26.4+ uses real JSON block models template_bed_head/foot).
+                        std::string_view color_sv = bid;
+                        if (color_sv.starts_with("minecraft:")) color_sv.remove_prefix(10);
+                        color_sv.remove_suffix(4); // strip "_bed"
+                        const bool is_head =
+                            (st.properties.find("part") != st.properties.end() &&
+                             st.properties.at("part") == "head");
+                        const std::string bed_atlas = "minecraft:entity/bed/" + std::string(color_sv);
+                        if (textures.load_texture(bed_atlas).ok()) {
+                            // Authentic 64x64 entity/bed/<color>.png BedModel UV layout:
+                            // main mattress 16x16x6 rotated +90deg around X -> horizontal 16x6x16 at y=[3..9]
+                            const float v_main = is_head ? 0.0f : 22.0f;
+                            emit_entity_uv_box({0.0f, 3.0f, 0.0f}, {16.0f, 19.0f, 6.0f}, bed_atlas,
+                                               0.0f, v_main, 16.0f, 16.0f, 6.0f, 64.0f, 64.0f,
+                                               facing_deg, false, 0U, {8.0f, 3.0f, 0.0f}, {-90.0f, 0.0f, 0.0f});
+                            if (is_head) {
+                                emit_entity_uv_box({0.0f, 0.0f, 0.0f}, {3.0f, 3.0f, 3.0f}, bed_atlas,
+                                                   50.0f, 6.0f, 3.0f, 3.0f, 3.0f, 64.0f, 64.0f, facing_deg);
+                                emit_entity_uv_box({13.0f, 0.0f, 0.0f}, {16.0f, 3.0f, 3.0f}, bed_atlas,
+                                                   50.0f, 18.0f, 3.0f, 3.0f, 3.0f, 64.0f, 64.0f, facing_deg);
+                            } else {
+                                emit_entity_uv_box({0.0f, 0.0f, 13.0f}, {3.0f, 3.0f, 16.0f}, bed_atlas,
+                                                   50.0f, 0.0f, 3.0f, 3.0f, 3.0f, 64.0f, 64.0f, facing_deg);
+                                emit_entity_uv_box({13.0f, 0.0f, 13.0f}, {16.0f, 3.0f, 16.0f}, bed_atlas,
+                                                   50.0f, 12.0f, 3.0f, 3.0f, 3.0f, 64.0f, 64.0f, facing_deg);
+                            }
+                        } else {
+                            const std::string wool_tex = "minecraft:block/" + std::string(color_sv) + "_wool";
+                            const std::string white_tex = "minecraft:block/white_wool";
+                            const std::string planks_tex = "minecraft:block/oak_planks";
+                            const std::string bed_cover = textures.load_texture(wool_tex).ok() ? wool_tex : builtin_particle_tex;
+                            const std::string bed_pillow = textures.load_texture(white_tex).ok() ? white_tex : bed_cover;
+                            const std::string bed_wood = textures.load_texture(planks_tex).ok() ? planks_tex : builtin_particle_tex;
+                            emit_builtin_box({0.0f, 3.0f, 0.0f}, {16.0f, 5.0f, 16.0f}, bed_wood);
+                            if (is_head) {
+                                emit_builtin_box({0.0f, 0.0f, 0.0f}, {3.0f, 3.0f, 3.0f}, bed_wood);
+                                emit_builtin_box({13.0f, 0.0f, 0.0f}, {16.0f, 3.0f, 3.0f}, bed_wood);
+                                emit_builtin_box({0.0f, 5.0f, 0.0f}, {16.0f, 9.0f, 7.0f}, bed_pillow);
+                                emit_builtin_box({0.0f, 5.0f, 7.0f}, {16.0f, 9.0f, 16.0f}, bed_cover);
+                            } else {
+                                emit_builtin_box({0.0f, 0.0f, 13.0f}, {3.0f, 3.0f, 16.0f}, bed_wood);
+                                emit_builtin_box({13.0f, 0.0f, 13.0f}, {16.0f, 3.0f, 16.0f}, bed_wood);
+                                emit_builtin_box({0.0f, 5.0f, 0.0f}, {16.0f, 9.0f, 16.0f}, bed_cover);
+                            }
                         }
                     } else if (bid.find("shulker_box") != std::string_view::npos) {
                         emit_builtin_box({0.0f, 0.0f, 0.0f}, {16.0f, 16.0f, 16.0f}, builtin_particle_tex);
@@ -1859,7 +2042,71 @@ io::Result<MeshResult> mesh_snapshot_box(
                         emit_builtin_box({7.0f, 0.0f, 7.0f}, {9.0f, 9.0f, 9.0f}, builtin_particle_tex);
                         emit_builtin_box({0.0f, 9.0f, 7.0f}, {16.0f, 17.0f, 9.0f}, builtin_particle_tex);
                     } else if (bid.find("banner") != std::string_view::npos) {
-                        emit_builtin_box({1.0f, 0.0f, 7.0f}, {15.0f, 16.0f, 9.0f}, builtin_particle_tex);
+                        // Authentic 2-block-tall vanilla BannerModel (64x64 banner_base.png:
+                        // wooden pole + crossbar + dyed banner cloth scaled 2/3 to Minecraft world units).
+                        const bool is_wall_banner = (bid.find("wall_banner") != std::string_view::npos);
+                        const float banner_yaw = is_wall_banner
+                            ? facing_deg
+                            : (static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f);
+                        std::string_view color_sv = bid;
+                        if (color_sv.starts_with("minecraft:")) color_sv.remove_prefix(10);
+                        if (color_sv.ends_with("_wall_banner")) color_sv.remove_suffix(12);
+                        else if (color_sv.ends_with("_banner")) color_sv.remove_suffix(7);
+
+                        auto banner_dye_rgb = [](std::string_view c) noexcept -> std::array<std::uint8_t, 4> {
+                            if (c == "white")      return {249, 255, 254, 255};
+                            if (c == "orange")     return {249, 128, 29, 255};
+                            if (c == "magenta")    return {199, 78, 189, 255};
+                            if (c == "light_blue") return {58, 179, 218, 255};
+                            if (c == "yellow")     return {254, 216, 61, 255};
+                            if (c == "lime")       return {128, 199, 31, 255};
+                            if (c == "pink")       return {243, 139, 170, 255};
+                            if (c == "gray")       return {71, 79, 82, 255};
+                            if (c == "light_gray") return {157, 157, 151, 255};
+                            if (c == "cyan")       return {22, 156, 156, 255};
+                            if (c == "purple")     return {137, 50, 184, 255};
+                            if (c == "blue")       return {60, 68, 170, 255};
+                            if (c == "brown")      return {131, 84, 50, 255};
+                            if (c == "green")      return {94, 124, 22, 255};
+                            if (c == "red")        return {176, 46, 38, 255};
+                            if (c == "black")      return {29, 29, 33, 255};
+                            return {240, 240, 240, 255};
+                        };
+
+                        std::string banner_tex;
+                        if (textures.load_texture("minecraft:entity/banner/banner_base").ok()) {
+                            banner_tex = "minecraft:entity/banner/banner_base";
+                        } else if (textures.load_texture("minecraft:entity/banner_base").ok()) {
+                            banner_tex = "minecraft:entity/banner_base";
+                        }
+                        const std::string wool_tex = "minecraft:block/" + std::string(color_sv) + "_wool";
+                        const std::string cloth_tex = textures.load_texture(wool_tex).ok() ? wool_tex : builtin_particle_tex;
+
+                        if (!banner_tex.empty()) {
+                            // Vanilla standing banner: pole 2x42x2 @ 2/3 => 1.33x28x1.33 px;
+                            // crossbar 20x2x2 @ 2/3 => 13.33x1.33x1.33 px at y=28..29.33;
+                            // cloth 20x40x1 @ 2/3 => 13.33x26.67x0.67 px hanging from y=28.5 down to y=1.8!
+                            const float z_off = is_wall_banner ? 6.5f : 0.0f;
+                            const float y_off = is_wall_banner ? -12.0f : 0.0f;
+                            if (!is_wall_banner) {
+                                emit_entity_uv_box({7.33f, 0.0f, 7.33f}, {8.67f, 28.0f, 8.67f}, banner_tex,
+                                                   44.0f, 0.0f, 2.0f, 42.0f, 2.0f, 64.0f, 64.0f, banner_yaw);
+                            }
+                            emit_entity_uv_box({1.33f, 28.0f + y_off, 7.33f + z_off},
+                                               {14.67f, 29.33f + y_off, 8.67f + z_off}, banner_tex,
+                                               0.0f, 42.0f, 20.0f, 2.0f, 2.0f, 64.0f, 64.0f, banner_yaw);
+                            const float cloth_z0 = is_wall_banner ? (6.45f + z_off) : 8.72f;
+                            const float cloth_z1 = cloth_z0 + 0.80f;
+                            emit_builtin_box({1.33f, 2.0f + y_off, cloth_z0},
+                                             {14.67f, 28.67f + y_off, cloth_z1},
+                                             cloth_tex, {255, 255, 255, 255}, banner_yaw);
+                            (void)banner_dye_rgb;
+                        } else {
+                            const auto col = banner_dye_rgb(color_sv);
+                            emit_builtin_box({7.33f, 0.0f, 7.33f}, {8.67f, 28.0f, 8.67f}, builtin_particle_tex, {255, 255, 255, 255}, banner_yaw);
+                            emit_builtin_box({1.33f, 28.0f, 7.33f}, {14.67f, 29.33f, 8.67f}, builtin_particle_tex, {255, 255, 255, 255}, banner_yaw);
+                            emit_builtin_box({1.33f, 2.0f, 6.5f}, {14.67f, 28.5f, 7.3f}, cloth_tex, col, banner_yaw);
+                        }
                     } else if (bid.find("skull") != std::string_view::npos ||
                                bid.find("head") != std::string_view::npos) {
                         const bool is_wall =
@@ -1933,6 +2180,746 @@ io::Result<MeshResult> mesh_snapshot_box(
                         emit_builtin_box({0.0f, 4.0f, 0.0f}, {16.0f, 12.0f, 16.0f}, builtin_particle_tex, {28, 36, 56, 255});
                     } else if (bid == "minecraft:end_gateway") {
                         emit_builtin_box({0.0f, 0.0f, 0.0f}, {16.0f, 16.0f, 16.0f}, builtin_particle_tex, {28, 36, 56, 255});
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. World Entities (MC 1.17+ entities/r.X.Z.mca & <=1.16 chunk Entities):
+    // Paintings, Item Frames, Glow Item Frames, Boats & Chest Boats, Armor Stands, Minecarts.
+    if (options.include_entities) {
+        auto painting_size_blocks = [](std::string_view motif) -> std::pair<int, int> {
+            if (motif.starts_with("minecraft:")) motif.remove_prefix(10);
+            struct PSpec { std::string_view id; int w; int h; };
+            static constexpr PSpec kSpecs[] = {
+                {"kebab", 1, 1}, {"aztec", 1, 1}, {"alban", 1, 1}, {"aztec2", 1, 1},
+                {"bomb", 1, 1}, {"plant", 1, 1}, {"wasteland", 1, 1}, {"meditative", 1, 1},
+                {"pool", 2, 1}, {"courbet", 2, 1}, {"sea", 2, 1}, {"sunset", 2, 1}, {"creebet", 2, 1},
+                {"wanderer", 1, 2}, {"graham", 1, 2}, {"prairie_ride", 1, 2},
+                {"match", 2, 2}, {"bust", 2, 2}, {"stage", 2, 2}, {"void", 2, 2},
+                {"skull_and_roses", 2, 2}, {"wither", 2, 2}, {"baroque", 2, 2}, {"humble", 2, 2},
+                {"earth", 2, 2}, {"wind", 2, 2}, {"water", 2, 2}, {"fire", 2, 2},
+                {"bouquet", 3, 3}, {"cavebird", 3, 3}, {"cotan", 3, 3}, {"endboss", 3, 3},
+                {"fern", 3, 3}, {"owlemons", 3, 3}, {"sunflowers", 3, 3}, {"tides", 3, 3}, {"dennis", 3, 3},
+                {"backyard", 3, 4}, {"pond", 3, 4},
+                {"fighters", 4, 2}, {"changing", 4, 2}, {"finding", 4, 2}, {"lowmist", 4, 2}, {"passage", 4, 2},
+                {"skeleton", 4, 3}, {"donkey_kong", 4, 3},
+                {"pointer", 4, 4}, {"pigscene", 4, 4}, {"burning_skull", 4, 4}, {"orb", 4, 4}, {"unpacked", 4, 4},
+            };
+            for (const auto& s : kSpecs) {
+                if (s.id == motif) return {s.w, s.h};
+            }
+            return {1, 1};
+        };
+
+        // Authentic Minecraft EntityModel box emitter:
+        // - local box in entity pixels [from_px .. to_px] (16 px = 1 block, +Y up)
+        // - rotated around pivot_px by part_rot_deg (X, then Y, then Z)
+        // - shifted by post_offset_px, scaled by ent_scale, rotated by ent_yaw_deg around +Y, placed at ent_center.
+        auto emit_ent_part = [&](Vec3 ent_center,
+                                 float ent_yaw_deg,
+                                 float ent_scale,
+                                 Vec3 from_px,
+                                 Vec3 to_px,
+                                 Vec3 pivot_px,
+                                 Vec3 part_rot_deg,
+                                 Vec3 post_offset_px,
+                                 const std::string& tex,
+                                 float tex_w,
+                                 float tex_h,
+                                 float u,
+                                 float v,
+                                 float dx,
+                                 float dy,
+                                 float dz,
+                                 bool y_invert_chest = false,
+                                 bool flip_v_sides = false,
+                                 unsigned skip_mask = 0U,
+                                 float side_trim_top_px = 0.0f,
+                                 std::array<std::uint8_t, 4> col = {255, 255, 255, 255}) {
+            const float inv_tw = 1.0f / std::max(1.0f, tex_w);
+            const float inv_th = 1.0f / std::max(1.0f, tex_h);
+            const float yaw_rad = ent_yaw_deg * (kPi / 180.0f);
+            const float cy = std::cos(yaw_rad);
+            const float sy = std::sin(yaw_rad);
+            const float rx_rad = part_rot_deg[0] * (kPi / 180.0f);
+            const float ry_rad = part_rot_deg[1] * (kPi / 180.0f);
+            const float rz_rad = part_rot_deg[2] * (kPi / 180.0f);
+            const bool has_rx = std::fabs(part_rot_deg[0]) > 1e-4f;
+            const bool has_ry = std::fabs(part_rot_deg[1]) > 1e-4f;
+            const bool has_rz = std::fabs(part_rot_deg[2]) > 1e-4f;
+            const float crx = std::cos(rx_rad), srx = std::sin(rx_rad);
+            const float cry = std::cos(ry_rad), sry = std::sin(ry_rad);
+            const float crz = std::cos(rz_rad), srz = std::sin(rz_rad);
+
+            const float sv0 = flip_v_sides ? (v + dz + dy - side_trim_top_px) : (v + dz + side_trim_top_px);
+            const float sv1 = flip_v_sides ? (v + dz) : (v + dz + dy);
+
+            for (int di = 0; di < 6; ++di) {
+                if ((skip_mask & (1U << static_cast<unsigned>(di))) != 0U) {
+                    continue;
+                }
+                const auto dir = static_cast<assets::Direction>(di);
+                auto corners = build_face_corners(from_px, to_px, dir);
+                for (auto& p : corners) {
+                    float px = p[0] - pivot_px[0];
+                    float py = p[1] - pivot_px[1];
+                    float pz = p[2] - pivot_px[2];
+                    if (has_rx) {
+                        const float ny = py * crx - pz * srx;
+                        const float nz = py * srx + pz * crx;
+                        py = ny;
+                        pz = nz;
+                    }
+                    if (has_ry) {
+                        const float nx = px * cry - pz * sry;
+                        const float nz = px * sry + pz * cry;
+                        px = nx;
+                        pz = nz;
+                    }
+                    if (has_rz) {
+                        const float nx = px * crz - py * srz;
+                        const float ny = px * srz + py * crz;
+                        px = nx;
+                        py = ny;
+                    }
+                    px = (px + pivot_px[0] + post_offset_px[0]) * kInv16 * ent_scale;
+                    py = (py + pivot_px[1] + post_offset_px[1]) * kInv16 * ent_scale;
+                    pz = (pz + pivot_px[2] + post_offset_px[2]) * kInv16 * ent_scale;
+                    const float wx_r = px * cy - pz * sy;
+                    const float wz_r = px * sy + pz * cy;
+                    p[0] = ent_center[0] + wx_r;
+                    p[1] = ent_center[1] + py;
+                    p[2] = ent_center[2] + wz_r;
+                }
+                const Vec3 n = compute_quad_normal(corners[0], corners[1], corners[2]);
+
+                float u0 = 0.0f, v0 = 0.0f, u1 = 1.0f, v1 = 1.0f;
+                if (y_invert_chest) {
+                    switch (dir) {
+                        case assets::Direction::West:  u0 = u;               u1 = u + dz;               v0 = sv0; v1 = sv1; break;
+                        case assets::Direction::South: u0 = u + dz;          u1 = u + dz + dx;          v0 = sv0; v1 = sv1; break;
+                        case assets::Direction::East:  u0 = u + dz + dx;     u1 = u + dz + dx + dz;     v0 = sv0; v1 = sv1; break;
+                        case assets::Direction::North: u0 = u + dz + dx + dz;u1 = u + dz + dx + dz + dx;v0 = sv0; v1 = sv1; break;
+                        case assets::Direction::Up:    u0 = u + dz + dx;     u1 = u + dz + 2.0f * dx;   v0 = v;   v1 = v + dz; break;
+                        case assets::Direction::Down:  u0 = u + dz;          u1 = u + dz + dx;          v0 = v + dz; v1 = v; break;
+                    }
+                } else {
+                    switch (dir) {
+                        case assets::Direction::East:  u0 = u;               u1 = u + dz;               v0 = sv0; v1 = sv1; break;
+                        case assets::Direction::North: u0 = u + dz;          u1 = u + dz + dx;          v0 = sv0; v1 = sv1; break;
+                        case assets::Direction::West:  u0 = u + dz + dx;     u1 = u + dz + dx + dz;     v0 = sv0; v1 = sv1; break;
+                        case assets::Direction::South: u0 = u + dz + dx + dz;u1 = u + dz + dx + dz + dx;v0 = sv0; v1 = sv1; break;
+                        case assets::Direction::Up:    u0 = u + dz;          u1 = u + dz + dx;          v0 = v;   v1 = v + dz; break;
+                        case assets::Direction::Down:  u0 = u + dz + dx;     u1 = u + dz + 2.0f * dx;   v0 = v + dz; v1 = v; break;
+                    }
+                }
+                const std::array<Vec2, 4> uvs = {{
+                    {u0 * inv_tw, v0 * inv_th},
+                    {u0 * inv_tw, v1 * inv_th},
+                    {u1 * inv_tw, v1 * inv_th},
+                    {u1 * inv_tw, v0 * inv_th},
+                }};
+                collector.emit_quad(tex, assets::AlphaClass::Opaque, corners, n, uvs, col);
+            }
+        };
+
+        auto pick_tex = [&](std::initializer_list<std::string_view> candidates) -> std::string {
+            for (std::string_view cand : candidates) {
+                if (!cand.empty() && textures.load_texture(cand).ok()) {
+                    return std::string(cand);
+                }
+            }
+            return "mmep:solid_fallback";
+        };
+
+        // Helper: emit a resolved JSON block model scaled & placed inside an entity (minecart or item frame)
+        auto emit_embedded_block_model = [&](std::string_view block_id,
+                                             const std::map<std::string, std::string>& props,
+                                             auto transform_pt_01) -> bool {
+            const auto app = models.resolve(block_id, props, 0);
+            if (app.is_missing_fallback || app.parts.empty()) {
+                return false;
+            }
+            bool any = false;
+            for (const auto& part : app.parts) {
+                if (!part.model) continue;
+                for (const auto& elem : part.model->elements) {
+                    const Vec3 lo{elem.from[0] * kInv16, elem.from[1] * kInv16, elem.from[2] * kInv16};
+                    const Vec3 hi{elem.to[0] * kInv16, elem.to[1] * kInv16, elem.to[2] * kInv16};
+                    for (int di = 0; di < 6; ++di) {
+                        const auto& fopt = elem.faces[static_cast<std::size_t>(di)];
+                        if (!fopt.has_value()) continue;
+                        const auto& face = *fopt;
+                        const auto base_dir = static_cast<assets::Direction>(di);
+                        auto corners = build_face_corners(lo, hi, base_dir);
+                        for (auto& p : corners) {
+                            if (elem.rotation.has_value()) {
+                                p = rotate_point_element(p, *elem.rotation);
+                            }
+                            p = rotate_point_variant(p, part.rot_x, part.rot_y, part.rot_z);
+                            p = transform_pt_01(p);
+                        }
+                        const Vec3 n = compute_quad_normal(corners[0], corners[1], corners[2]);
+                        auto uvs = build_face_uvs(face.uv, face.rotation);
+                        collector.emit_quad(face.texture, std::nullopt, corners, n, uvs, {255, 255, 255, 255});
+                        any = true;
+                    }
+                }
+            }
+            return any;
+        };
+
+        const std::int32_t ecx0 = world::block_to_chunk(x0);
+        const std::int32_t ecx1 = world::block_to_chunk(x1);
+        const std::int32_t ecz0 = world::block_to_chunk(z0);
+        const std::int32_t ecz1 = world::block_to_chunk(z1);
+
+        for (std::int32_t ecz = ecz0; ecz <= ecz1; ++ecz) {
+            for (std::int32_t ecx = ecx0; ecx <= ecx1; ++ecx) {
+                auto cit = chunk_cache.find(world::ChunkPos{ecx, ecz});
+                if (cit == chunk_cache.end() || cit->second == nullptr || cit->second->entities.empty()) {
+                    continue;
+                }
+                for (const auto& ent : cit->second->entities) {
+                    if (ent.invisible) {
+                        continue;
+                    }
+                    if (ent.x < static_cast<double>(x0) - 0.5 || ent.x > static_cast<double>(x1) + 1.5 ||
+                        ent.y < static_cast<double>(y0) - 0.5 || ent.y > static_cast<double>(y1) + 1.5 ||
+                        ent.z < static_cast<double>(z0) - 0.5 || ent.z > static_cast<double>(z1) + 1.5) {
+                        continue;
+                    }
+                    const Vec3 c_rel{
+                        static_cast<float>(ent.x - static_cast<double>(result.origin.x)),
+                        static_cast<float>(ent.y - static_cast<double>(result.origin.y)),
+                        static_cast<float>(ent.z - static_cast<double>(result.origin.z)),
+                    };
+
+                    const std::string_view eid = ent.id;
+                    if (eid == "minecraft:painting") {
+                        std::string motif = ent.variant.empty() ? "kebab" : ent.variant;
+                        if (motif.starts_with("minecraft:")) motif.erase(0, 10);
+                        std::string motif_lower;
+                        motif_lower.reserve(motif.size());
+                        for (unsigned char ch : motif) {
+                            motif_lower.push_back(static_cast<char>(std::tolower(ch)));
+                        }
+                        const auto [pw, ph] = painting_size_blocks(motif_lower);
+                        const std::string front_tex = pick_tex({
+                            "minecraft:painting/" + motif_lower,
+                            "minecraft:painting/kebab",
+                            "minecraft:block/oak_planks",
+                        });
+                        const std::string back_tex = pick_tex({
+                            "minecraft:painting/back",
+                            "minecraft:block/oak_planks",
+                        });
+
+                        const int face_code = (ent.facing >= 2 && ent.facing <= 5) ? ent.facing : 3;
+                        const assets::Direction front_dir =
+                            (face_code == 2) ? assets::Direction::North :
+                            (face_code == 3) ? assets::Direction::South :
+                            (face_code == 4) ? assets::Direction::West :
+                                               assets::Direction::East;
+                        const float half_w = static_cast<float>(pw) * 0.5f;
+                        const float half_h = static_cast<float>(ph) * 0.5f;
+                        constexpr float kHalfT = 0.03125f;
+                        constexpr float kWallBias = 0.004f;
+                        const auto foff = direction_offset(front_dir);
+
+                        Vec3 lo{}, hi{};
+                        if (front_dir == assets::Direction::North || front_dir == assets::Direction::South) {
+                            lo = {c_rel[0] - half_w, c_rel[1] - half_h, c_rel[2] - kHalfT + foff.dz * kWallBias};
+                            hi = {c_rel[0] + half_w, c_rel[1] + half_h, c_rel[2] + kHalfT + foff.dz * kWallBias};
+                        } else {
+                            lo = {c_rel[0] - kHalfT + foff.dx * kWallBias, c_rel[1] - half_h, c_rel[2] - half_w};
+                            hi = {c_rel[0] + kHalfT + foff.dx * kWallBias, c_rel[1] + half_h, c_rel[2] + half_w};
+                        }
+                        const std::array<Vec2, 4> uvs = {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
+                        for (int di = 0; di < 6; ++di) {
+                            const auto dir = static_cast<assets::Direction>(di);
+                            const auto corners = build_face_corners(lo, hi, dir);
+                            const auto off = direction_offset(dir);
+                            const Vec3 n{static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)};
+                            const std::string& t = (dir == front_dir) ? front_tex : back_tex;
+                            collector.emit_quad(t, assets::AlphaClass::Opaque, corners, n, uvs, {255, 255, 255, 255});
+                        }
+                        ++result.stats.entities_emitted;
+                    } else if (eid == "minecraft:item_frame" || eid == "minecraft:glow_item_frame") {
+                        // Exact vanilla Mojang template_item_frame.json / template_item_frame_map.json:
+                        // 4 protruding 1px 3D birch wood rails + 0.5px recessed leather/glow backing [3..13]
+                        // + 3D extruded 1px-thick voxel item OR real 3D block model rotated by ItemRotation*45deg!
+                        const bool is_glow = (eid == "minecraft:glow_item_frame");
+                        const bool is_map = (ent.item_id == "minecraft:filled_map");
+                        const int fc = (ent.facing >= 0 && ent.facing <= 5) ? ent.facing : 3;
+                        Vec3 fwd{}, right{}, up{};
+                        switch (fc) {
+                            case 0: fwd = {0.0f, -1.0f, 0.0f}; right = {1.0f, 0.0f, 0.0f};  up = {0.0f, 0.0f, 1.0f};  break; // Down
+                            case 1: fwd = {0.0f, 1.0f, 0.0f};  right = {1.0f, 0.0f, 0.0f};  up = {0.0f, 0.0f, -1.0f}; break; // Up
+                            case 2: fwd = {0.0f, 0.0f, -1.0f}; right = {-1.0f, 0.0f, 0.0f}; up = {0.0f, 1.0f, 0.0f};  break; // North
+                            case 3: fwd = {0.0f, 0.0f, 1.0f};  right = {1.0f, 0.0f, 0.0f};  up = {0.0f, 1.0f, 0.0f};  break; // South
+                            case 4: fwd = {-1.0f, 0.0f, 0.0f}; right = {0.0f, 0.0f, 1.0f};  up = {0.0f, 1.0f, 0.0f};  break; // West
+                            default:fwd = {1.0f, 0.0f, 0.0f};  right = {0.0f, 0.0f, -1.0f}; up = {0.0f, 1.0f, 0.0f};  break; // East
+                        }
+                        // Anchor frame back flush against the supporting wall (+0.002 bias to prevent Z-fighting)
+                        const Vec3 wall_center{
+                            c_rel[0] - fwd[0] * (0.03125f - 0.002f),
+                            c_rel[1] - fwd[1] * (0.03125f - 0.002f),
+                            c_rel[2] - fwd[2] * (0.03125f - 0.002f),
+                        };
+                        auto frame_pt = [&](float u_px, float v_px, float d_px) noexcept -> Vec3 {
+                            const float fu = u_px * kInv16;
+                            const float fv = v_px * kInv16;
+                            const float fd = d_px * kInv16;
+                            return {
+                                wall_center[0] + right[0] * fu + up[0] * fv + fwd[0] * fd,
+                                wall_center[1] + right[1] * fu + up[1] * fv + fwd[1] * fd,
+                                wall_center[2] + right[2] * fu + up[2] * fv + fwd[2] * fd,
+                            };
+                        };
+                        // Emit an axis-aligned box in frame-local pixel space (u=right, v=up, d=outward from wall)
+                        // with exact per-face UV16 rectangles matching Mojang's template_item_frame.json!
+                        auto emit_frame_box = [&](float u0, float u1, float v0, float v1, float d0, float d1,
+                                                  const std::string& tex,
+                                                  const std::array<float, 4>& uv_front,
+                                                  const std::array<float, 4>& uv_side_ud,
+                                                  const std::array<float, 4>& uv_side_lr,
+                                                  bool skip_back = false) {
+                            auto emit_f = [&](const std::array<Vec3, 4>& pts, const std::array<float, 4>& uv16) {
+                                Vec3 n = compute_quad_normal(pts[0], pts[1], pts[2]);
+                                // In live Vulkan viewport, glow_item_frame gets bright upward shading normal
+                                // (in Cycles export, always keep true outward geometric normal).
+                                if (is_glow && !options.deduplicate_double_sided_faces) {
+                                    n = {0.0f, 1.0f, 0.0f};
+                                }
+                                collector.emit_quad(tex, assets::AlphaClass::Opaque, pts, n, build_face_uvs(uv16, 0), {255, 255, 255, 255});
+                            };
+                            // Front (+d)
+                            emit_f({frame_pt(u0, v1, d1), frame_pt(u0, v0, d1), frame_pt(u1, v0, d1), frame_pt(u1, v1, d1)}, uv_front);
+                            // Back (-d)
+                            if (!skip_back) {
+                                emit_f({frame_pt(u1, v1, d0), frame_pt(u1, v0, d0), frame_pt(u0, v0, d0), frame_pt(u0, v1, d0)}, uv_front);
+                            }
+                            // Top (+v)
+                            emit_f({frame_pt(u0, v1, d0), frame_pt(u0, v1, d1), frame_pt(u1, v1, d1), frame_pt(u1, v1, d0)}, uv_side_ud);
+                            // Bottom (-v)
+                            emit_f({frame_pt(u0, v0, d1), frame_pt(u0, v0, d0), frame_pt(u1, v0, d0), frame_pt(u1, v0, d1)}, uv_side_ud);
+                            // Left (-u)
+                            emit_f({frame_pt(u0, v1, d0), frame_pt(u0, v0, d0), frame_pt(u0, v0, d1), frame_pt(u0, v1, d1)}, uv_side_lr);
+                            // Right (+u)
+                            emit_f({frame_pt(u1, v1, d1), frame_pt(u1, v0, d1), frame_pt(u1, v0, d0), frame_pt(u1, v1, d0)}, uv_side_lr);
+                        };
+
+                        const std::string wood_tex = pick_tex({"minecraft:block/birch_planks", "minecraft:block/oak_planks"});
+                        const std::string back_tex = is_glow
+                            ? pick_tex({"minecraft:block/glow_item_frame", "minecraft:block/item_frame", "minecraft:block/birch_planks"})
+                            : pick_tex({"minecraft:block/item_frame", "minecraft:block/birch_planks"});
+
+                        const float outer_h = is_map ? 8.0f : 6.0f; // 16px map frame vs 12px standard frame
+                        const float inner_h = outer_h - 1.0f;       // 14px vs 10px inner recess
+                        const float b_uv0 = is_map ? 1.0f : 3.0f;
+                        const float b_uv1 = is_map ? 15.0f : 13.0f;
+                        // 1. Recessed leather / golden-glow backing (depth 0..0.5px, exact UV [3..13] without dark corners!)
+                        emit_frame_box(-inner_h, inner_h, -inner_h, inner_h, 0.0f, 0.5f,
+                                       back_tex, {b_uv0, b_uv0, b_uv1, b_uv1}, {b_uv0, b_uv0, b_uv1, b_uv0 + 0.5f},
+                                       {b_uv0, b_uv0, b_uv0 + 0.5f, b_uv1}, false);
+                        // 2. Four 3D protruding 1px birch wood border rails (depth 0..1px, exact template_item_frame.json!)
+                        emit_frame_box(-outer_h, outer_h, -outer_h, -inner_h, 0.0f, 1.0f,
+                                       wood_tex, {2.0f, 13.0f, 14.0f, 14.0f}, {2.0f, 15.0f, 14.0f, 16.0f}, {15.0f, 13.0f, 16.0f, 14.0f});
+                        emit_frame_box(-outer_h, outer_h, inner_h, outer_h, 0.0f, 1.0f,
+                                       wood_tex, {2.0f, 2.0f, 14.0f, 3.0f}, {2.0f, 0.0f, 14.0f, 1.0f}, {15.0f, 2.0f, 16.0f, 3.0f});
+                        emit_frame_box(-outer_h, -inner_h, -inner_h, inner_h, 0.0f, 1.0f,
+                                       wood_tex, {2.0f, 3.0f, 3.0f, 13.0f}, {2.0f, 0.0f, 3.0f, 1.0f}, {15.0f, 3.0f, 16.0f, 13.0f});
+                        emit_frame_box(inner_h, outer_h, -inner_h, inner_h, 0.0f, 1.0f,
+                                       wood_tex, {13.0f, 3.0f, 14.0f, 13.0f}, {13.0f, 0.0f, 14.0f, 1.0f}, {0.0f, 3.0f, 1.0f, 13.0f});
+
+                        // 3. Displayed Item inside the frame (3D extruded voxel sprite OR real 3D block model!)
+                        if (!ent.item_id.empty()) {
+                            std::string item_short = ent.item_id;
+                            std::string item_ns = "minecraft";
+                            if (const auto colon = item_short.find(':'); colon != std::string::npos) {
+                                item_ns = item_short.substr(0, colon);
+                                item_short = item_short.substr(colon + 1);
+                            }
+                            const float irot_rad = -static_cast<float>(ent.item_rotation & 7) * (kPi * 0.25f);
+                            const float cr = std::cos(irot_rad);
+                            const float sr = std::sin(irot_rad);
+                            auto frame_pt_rot = [&](float u_px, float v_px, float d_px) noexcept -> Vec3 {
+                                const float ru = u_px * cr - v_px * sr;
+                                const float rv = u_px * sr + v_px * cr;
+                                return frame_pt(ru, rv, d_px);
+                            };
+
+                            const std::string item_sprite_tex = item_ns + ":item/" + item_short;
+                            auto loaded_sprite = textures.load_texture(item_sprite_tex);
+                            bool rendered_item = false;
+
+                            // Case A: 2D Item Sprite -> Authentic 3D extruded 1-pixel-thick voxel item (ItemModelGenerator)!
+                            if (loaded_sprite && loaded_sprite.value() != nullptr) {
+                                const auto& tex_img = *loaded_sprite.value();
+                                const int tw = tex_img.frame_width;
+                                const int th = tex_img.frame_height;
+                                const auto& rgba = tex_img.rgba_first_frame;
+                                constexpr float kHalfW = 4.0f; // 8px wide inside 10px frame recess (exact 0.5x scale!)
+                                constexpr float kD0 = 0.62f;   // 0.12px in front of recessed 0.5px backing
+                                constexpr float kD1 = 1.12f;   // 0.5px thick (exact 1/16 voxel depth of 8px item!)
+                                auto emit_iq = [&](const std::array<Vec3, 4>& pts, const std::array<Vec2, 4>& uvs,
+                                                   assets::AlphaClass alpha_cls) {
+                                    Vec3 n = compute_quad_normal(pts[0], pts[1], pts[2]);
+                                    if (is_glow && !options.deduplicate_double_sided_faces) {
+                                        n = {0.0f, 1.0f, 0.0f};
+                                    }
+                                    collector.emit_quad(item_sprite_tex, alpha_cls, pts, n, uvs, {255, 255, 255, 255});
+                                };
+                                // Front face (+d)
+                                emit_iq({frame_pt_rot(-kHalfW, kHalfW, kD1), frame_pt_rot(-kHalfW, -kHalfW, kD1),
+                                         frame_pt_rot(kHalfW, -kHalfW, kD1), frame_pt_rot(kHalfW, kHalfW, kD1)},
+                                        {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}},
+                                        assets::AlphaClass::Cutout);
+                                // Back face (-d, mirrored U so opaque pixels match silhouette)
+                                emit_iq({frame_pt_rot(kHalfW, kHalfW, kD0), frame_pt_rot(kHalfW, -kHalfW, kD0),
+                                         frame_pt_rot(-kHalfW, -kHalfW, kD0), frame_pt_rot(-kHalfW, kHalfW, kD0)},
+                                        {{{1.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}, {0.0f, 0.0f}}},
+                                        assets::AlphaClass::Cutout);
+
+                                // Perimeter 3D pixel extrusion edges (for <=64px textures so high-res packs stay fast)
+                                if (tw > 0 && th > 0 && tw <= 64 && th <= 64 &&
+                                    rgba.size() >= static_cast<std::size_t>(tw) * static_cast<std::size_t>(th) * 4U) {
+                                    auto is_opaque_px = [&](int px, int py) noexcept -> bool {
+                                        if (px < 0 || px >= tw || py < 0 || py >= th) return false;
+                                        const std::size_t idx = (static_cast<std::size_t>(py) * static_cast<std::size_t>(tw) +
+                                                                 static_cast<std::size_t>(px)) * 4U;
+                                        return rgba[idx + 3U] >= 128U;
+                                    };
+                                    const float px_w = (2.0f * kHalfW) / static_cast<float>(tw);
+                                    const float px_h = (2.0f * kHalfW) / static_cast<float>(th);
+                                    const float inv_w = 1.0f / static_cast<float>(tw);
+                                    const float inv_h = 1.0f / static_cast<float>(th);
+                                    for (int py = 0; py < th; ++py) {
+                                        for (int px = 0; px < tw; ++px) {
+                                            if (!is_opaque_px(px, py)) continue;
+                                            const float pu0 = -kHalfW + static_cast<float>(px) * px_w;
+                                            const float pu1 = pu0 + px_w;
+                                            const float pv1 = kHalfW - static_cast<float>(py) * px_h;
+                                            const float pv0 = pv1 - px_h;
+                                            const float uc = (static_cast<float>(px) + 0.5f) * inv_w;
+                                            const float vc = (static_cast<float>(py) + 0.5f) * inv_h;
+                                            const std::array<Vec2, 4> pt_uv = {{{uc, vc}, {uc, vc}, {uc, vc}, {uc, vc}}};
+                                            if (!is_opaque_px(px - 1, py)) { // Left (-u)
+                                                emit_iq({frame_pt_rot(pu0, pv1, kD0), frame_pt_rot(pu0, pv0, kD0),
+                                                         frame_pt_rot(pu0, pv0, kD1), frame_pt_rot(pu0, pv1, kD1)},
+                                                        pt_uv, assets::AlphaClass::Opaque);
+                                            }
+                                            if (!is_opaque_px(px + 1, py)) { // Right (+u)
+                                                emit_iq({frame_pt_rot(pu1, pv1, kD1), frame_pt_rot(pu1, pv0, kD1),
+                                                         frame_pt_rot(pu1, pv0, kD0), frame_pt_rot(pu1, pv1, kD0)},
+                                                        pt_uv, assets::AlphaClass::Opaque);
+                                            }
+                                            if (!is_opaque_px(px, py - 1)) { // Top (+v)
+                                                emit_iq({frame_pt_rot(pu0, pv1, kD0), frame_pt_rot(pu0, pv1, kD1),
+                                                         frame_pt_rot(pu1, pv1, kD1), frame_pt_rot(pu1, pv1, kD0)},
+                                                        pt_uv, assets::AlphaClass::Opaque);
+                                            }
+                                            if (!is_opaque_px(px, py + 1)) { // Bottom (-v)
+                                                emit_iq({frame_pt_rot(pu0, pv0, kD1), frame_pt_rot(pu0, pv0, kD0),
+                                                         frame_pt_rot(pu1, pv0, kD0), frame_pt_rot(pu1, pv0, kD1)},
+                                                        pt_uv, assets::AlphaClass::Opaque);
+                                            }
+                                        }
+                                    }
+                                }
+                                rendered_item = true;
+                            }
+
+                            // Case B: 3D Block Item (e.g. diamond_block, oak_stairs, lantern) -> Real 3D Block Model!
+                            if (!rendered_item) {
+                                rendered_item = emit_embedded_block_model(
+                                    ent.item_id, {},
+                                    [&](Vec3 bp) noexcept -> Vec3 {
+                                        // Map block [0..1]^3 -> 7px wide x 7px tall x 3.5px deep inside frame
+                                        const float u_px = (bp[0] - 0.5f) * 7.0f;
+                                        const float v_px = (bp[1] - 0.5f) * 7.0f;
+                                        const float d_px = 0.62f + bp[2] * 3.5f;
+                                        return frame_pt_rot(u_px, v_px, d_px);
+                                    });
+                            }
+                            // Case C: fallback block texture sprite if model missing
+                            if (!rendered_item) {
+                                const std::string btex = pick_tex({item_ns + ":block/" + item_short});
+                                if (btex != "mmep:solid_fallback") {
+                                    constexpr float kHalfW = 3.5f;
+                                    const std::array<Vec3, 4> pts{
+                                        frame_pt_rot(-kHalfW, kHalfW, 1.0f), frame_pt_rot(-kHalfW, -kHalfW, 1.0f),
+                                        frame_pt_rot(kHalfW, -kHalfW, 1.0f), frame_pt_rot(kHalfW, kHalfW, 1.0f),
+                                    };
+                                    collector.emit_quad(btex, assets::AlphaClass::Cutout, pts,
+                                                        compute_quad_normal(pts[0], pts[1], pts[2]),
+                                                        {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}},
+                                                        {255, 255, 255, 255});
+                                }
+                            }
+                        }
+                        ++result.stats.entities_emitted;
+                    } else if (eid.ends_with("boat") || eid.ends_with("raft")) {
+                        // Exact vanilla Mojang BoatModel (128x64), ChestBoatModel (128x128), and Bamboo RaftModel!
+                        const bool has_chest = (eid.find("chest_") != std::string_view::npos);
+                        const bool is_raft = eid.ends_with("raft");
+                        std::string wood = ent.variant;
+                        if (wood.empty()) {
+                            std::string_view sv = eid;
+                            if (sv.starts_with("minecraft:")) sv.remove_prefix(10);
+                            if (sv.ends_with("_chest_boat")) sv.remove_suffix(11);
+                            else if (sv.ends_with("_chest_raft")) sv.remove_suffix(11);
+                            else if (sv.ends_with("_boat")) sv.remove_suffix(5);
+                            else if (sv.ends_with("_raft")) sv.remove_suffix(5);
+                            if (sv != "boat" && sv != "chest_boat" && !sv.empty()) {
+                                wood = std::string(sv);
+                            } else {
+                                wood = is_raft ? "bamboo" : "oak";
+                            }
+                        }
+                        const std::string boat_tex = has_chest
+                            ? pick_tex({"minecraft:entity/chest_boat/" + wood,
+                                        "minecraft:entity/chest_boat/oak",
+                                        "minecraft:entity/boat/" + wood,
+                                        "minecraft:entity/boat/oak"})
+                            : pick_tex({"minecraft:entity/boat/" + wood,
+                                        "minecraft:entity/boat/oak"});
+                        const bool has_chest_atlas = (boat_tex.find("entity/chest_boat/") != std::string::npos);
+                        const float tex_w = 128.0f;
+                        const float tex_h = has_chest_atlas ? 128.0f : 64.0f;
+                        // Align BoatModel bow (+X) with Minecraft entity yaw (yaw=0 -> South +Z)
+                        const float byaw = ent.yaw_deg + 90.0f;
+
+                        const bool has_boat_atlas = (boat_tex != "mmep:solid_fallback");
+                        const std::array<std::uint8_t, 4> boat_col = has_boat_atlas
+                            ? std::array<std::uint8_t, 4>{255, 255, 255, 255}
+                            : std::array<std::uint8_t, 4>{168, 126, 78, 255};
+                        {
+                            if (is_raft) {
+                                // Authentic Bamboo RaftModel (bottom 28x20x4 + top 28x16x4 + 2 bamboo paddles)
+                                emit_ent_part(c_rel, byaw, 1.0f, {-14.0f, -10.0f, -2.0f}, {14.0f, 10.0f, 2.0f},
+                                              {0.0f, 0.0f, 0.0f}, {90.0f, 0.0f, 0.0f}, {0.0f, 2.0f, 0.0f},
+                                              boat_tex, tex_w, tex_h, 0.0f, 0.0f, 28.0f, 20.0f, 4.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                emit_ent_part(c_rel, byaw, 1.0f, {-14.0f, -8.0f, -2.0f}, {14.0f, 8.0f, 2.0f},
+                                              {0.0f, 0.0f, 0.0f}, {90.0f, 0.0f, 0.0f}, {0.0f, 6.0f, 0.0f},
+                                              boat_tex, tex_w, tex_h, 0.0f, 0.0f, 28.0f, 16.0f, 4.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                // Bamboo paddles (UV (0, 24) & (40, 24), blades angled gently down toward water)
+                                emit_ent_part(c_rel, byaw, 1.0f, {-1.0f, -1.0f, -5.0f}, {1.0f, 1.0f, 13.0f},
+                                              {0.0f, 0.0f, 0.0f}, {26.0f, 145.0f, 0.0f}, {3.0f, 9.0f, -9.5f},
+                                              boat_tex, tex_w, tex_h, 0.0f, 24.0f, 2.0f, 2.0f, 18.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                emit_ent_part(c_rel, byaw, 1.0f, {-1.02f, -3.0f, 8.0f}, {-0.02f, 3.0f, 15.0f},
+                                              {0.0f, 0.0f, 0.0f}, {26.0f, 145.0f, 0.0f}, {3.0f, 9.0f, -9.5f},
+                                              boat_tex, tex_w, tex_h, 0.0f, 24.0f, 1.0f, 6.0f, 7.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                emit_ent_part(c_rel, byaw, 1.0f, {-1.0f, -1.0f, -5.0f}, {1.0f, 1.0f, 13.0f},
+                                              {0.0f, 0.0f, 0.0f}, {26.0f, 35.0f, 0.0f}, {3.0f, 9.0f, 9.5f},
+                                              boat_tex, tex_w, tex_h, 40.0f, 24.0f, 2.0f, 2.0f, 18.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                emit_ent_part(c_rel, byaw, 1.0f, {0.02f, -3.0f, 8.0f}, {1.02f, 3.0f, 15.0f},
+                                              {0.0f, 0.0f, 0.0f}, {26.0f, 35.0f, 0.0f}, {3.0f, 9.0f, 9.5f},
+                                              boat_tex, tex_w, tex_h, 40.0f, 24.0f, 1.0f, 6.0f, 7.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                            } else {
+                                // Authentic Wooden BoatModel (bottom + stern + bow + left/right walls + 2 carved oars)
+                                // Zero-overlap wall seams: bottom X=[-14..+14],Z=[-8..+8],Y=[0..3];
+                                // left/right X=[-14..+14],Z=[±8..±10],Y=[2..8]; stern/bow X=[±14..±16],Z=[-8..+8],Y=[2..8].
+                                emit_ent_part(c_rel, byaw, 1.0f, {-14.0f, -8.0f, -1.5f}, {14.0f, 8.0f, 1.5f},
+                                              {0.0f, 0.0f, 0.0f}, {90.0f, 0.0f, 0.0f}, {0.0f, 1.5f, 0.0f},
+                                              boat_tex, tex_w, tex_h, 0.0f, 0.0f, 28.0f, 16.0f, 3.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                emit_ent_part(c_rel, byaw, 1.0f, {-8.0f, 0.0f, -1.0f}, {8.0f, 6.0f, 1.0f},
+                                              {0.0f, 0.0f, 0.0f}, {0.0f, 90.0f, 0.0f}, {-15.0f, 2.0f, 0.0f},
+                                              boat_tex, tex_w, tex_h, 0.0f, 19.0f, 18.0f, 6.0f, 2.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                emit_ent_part(c_rel, byaw, 1.0f, {-8.0f, 0.0f, -1.0f}, {8.0f, 6.0f, 1.0f},
+                                              {0.0f, 0.0f, 0.0f}, {0.0f, -90.0f, 0.0f}, {15.0f, 2.0f, 0.0f},
+                                              boat_tex, tex_w, tex_h, 0.0f, 27.0f, 16.0f, 6.0f, 2.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                emit_ent_part(c_rel, byaw, 1.0f, {-14.0f, 0.0f, -1.0f}, {14.0f, 6.0f, 1.0f},
+                                              {0.0f, 0.0f, 0.0f}, {0.0f, 180.0f, 0.0f}, {0.0f, 2.0f, 9.0f},
+                                              boat_tex, tex_w, tex_h, 0.0f, 35.0f, 28.0f, 6.0f, 2.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                emit_ent_part(c_rel, byaw, 1.0f, {-14.0f, 0.0f, -1.0f}, {14.0f, 6.0f, 1.0f},
+                                              {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 2.0f, -9.0f},
+                                              boat_tex, tex_w, tex_h, 0.0f, 43.0f, 28.0f, 6.0f, 2.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                // Left & Right Carved Oars (UV (62, 0) & (62, 20), shaft 2x2x18 + blade 1x6x7 angled down)
+                                emit_ent_part(c_rel, byaw, 1.0f, {-1.0f, -1.0f, -5.0f}, {1.0f, 1.0f, 13.0f},
+                                              {0.0f, 0.0f, 0.0f}, {26.0f, 145.0f, 0.0f}, {3.0f, 9.0f, -9.0f},
+                                              boat_tex, tex_w, tex_h, 62.0f, 0.0f, 2.0f, 2.0f, 18.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                emit_ent_part(c_rel, byaw, 1.0f, {-1.02f, -3.0f, 8.0f}, {-0.02f, 3.0f, 15.0f},
+                                              {0.0f, 0.0f, 0.0f}, {26.0f, 145.0f, 0.0f}, {3.0f, 9.0f, -9.0f},
+                                              boat_tex, tex_w, tex_h, 62.0f, 0.0f, 1.0f, 6.0f, 7.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                emit_ent_part(c_rel, byaw, 1.0f, {-1.0f, -1.0f, -5.0f}, {1.0f, 1.0f, 13.0f},
+                                              {0.0f, 0.0f, 0.0f}, {26.0f, 35.0f, 0.0f}, {3.0f, 9.0f, 9.0f},
+                                              boat_tex, tex_w, tex_h, 62.0f, 20.0f, 2.0f, 2.0f, 18.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                                emit_ent_part(c_rel, byaw, 1.0f, {0.02f, -3.0f, 8.0f}, {1.02f, 3.0f, 15.0f},
+                                              {0.0f, 0.0f, 0.0f}, {26.0f, 35.0f, 0.0f}, {3.0f, 9.0f, 9.0f},
+                                              boat_tex, tex_w, tex_h, 62.0f, 20.0f, 1.0f, 6.0f, 7.0f,
+                                              false, false, 0U, 0.0f, boat_col);
+                            }
+                            if (has_chest) {
+                                const float chest_y = is_raft ? 8.0f : 3.0f;
+                                constexpr unsigned kSkipUp   = (1U << static_cast<unsigned>(assets::Direction::Up));
+                                constexpr unsigned kSkipDown = (1U << static_cast<unsigned>(assets::Direction::Down));
+                                if (has_chest_atlas) {
+                                    // Authentic 12x12x12 Chest built directly into entity/chest_boat/<wood>.png (128x128)!
+                                    emit_ent_part(c_rel, byaw, 1.0f, {-6.0f, 0.0f, -6.0f}, {6.0f, 8.0f, 6.0f},
+                                                  {0.0f, 0.0f, 0.0f}, {0.0f, 90.0f, 0.0f}, {-6.0f, chest_y, 0.0f},
+                                                  boat_tex, tex_w, tex_h, 0.0f, 76.0f, 12.0f, 8.0f, 12.0f, false, false, kSkipUp);
+                                    emit_ent_part(c_rel, byaw, 1.0f, {-6.0f, 8.0f, -6.0f}, {6.0f, 12.0f, 6.0f},
+                                                  {0.0f, 0.0f, 0.0f}, {0.0f, 90.0f, 0.0f}, {-6.0f, chest_y, 0.0f},
+                                                  boat_tex, tex_w, tex_h, 0.0f, 59.0f, 12.0f, 4.0f, 12.0f, false, false, kSkipDown);
+                                    emit_ent_part(c_rel, byaw, 1.0f, {-1.0f, 6.0f, -7.0f}, {1.0f, 10.0f, -6.0f},
+                                                  {0.0f, 0.0f, 0.0f}, {0.0f, 90.0f, 0.0f}, {-6.0f, chest_y, 0.0f},
+                                                  boat_tex, tex_w, tex_h, 0.0f, 59.0f, 2.0f, 4.0f, 1.0f, false, false, 0U);
+                                } else {
+                                    const std::string ctex = pick_tex({"minecraft:entity/chest/normal"});
+                                    if (ctex != "mmep:solid_fallback") {
+                                        emit_ent_part(c_rel, byaw, 0.85f, {-7.0f, 0.0f, -7.0f}, {7.0f, 9.0f, 7.0f},
+                                                      {0.0f, 0.0f, 0.0f}, {0.0f, 90.0f, 0.0f}, {-7.0f, chest_y / 0.85f, 0.0f},
+                                                      ctex, 64.0f, 64.0f, 0.0f, 19.0f, 14.0f, 10.0f, 14.0f, true, true, kSkipUp, 1.0f);
+                                        emit_ent_part(c_rel, byaw, 0.85f, {-7.0f, 9.0f, -7.0f}, {7.0f, 14.0f, 7.0f},
+                                                      {0.0f, 0.0f, 0.0f}, {0.0f, 90.0f, 0.0f}, {-7.0f, chest_y / 0.85f, 0.0f},
+                                                      ctex, 64.0f, 64.0f, 0.0f, 0.0f, 14.0f, 5.0f, 14.0f, true, true, kSkipDown, 0.0f);
+                                        emit_ent_part(c_rel, byaw, 0.85f, {-1.0f, 7.0f, -8.0f}, {1.0f, 11.0f, -7.0f},
+                                                      {0.0f, 0.0f, 0.0f}, {0.0f, 90.0f, 0.0f}, {-7.0f, chest_y / 0.85f, 0.0f},
+                                                      ctex, 64.0f, 64.0f, 0.0f, 0.0f, 2.0f, 4.0f, 1.0f, true, true, 0U, 0.0f);
+                                    }
+                                }
+                            }
+                        }
+                        ++result.stats.entities_emitted;
+                    } else if (eid == "minecraft:armor_stand") {
+                        // Exact vanilla Mojang ArmorStandModel using 64x64 entity/armorstand/armorstand.png (or wood.png)!
+                        const std::string as_tex = pick_tex({
+                            "minecraft:entity/armorstand/armorstand",
+                            "minecraft:entity/armorstand/wood",
+                            "minecraft:block/oak_planks",
+                        });
+                        const float ayaw = ent.yaw_deg + 180.0f; // Local -Z front -> yaw=0 faces South (+Z)
+                        const float ascale = ent.is_small ? 0.5f : 1.0f;
+                        {
+                            if (!ent.no_base_plate) {
+                                emit_ent_part(c_rel, ayaw, ascale, {-6.0f, 0.0f, -6.0f}, {6.0f, 1.0f, 6.0f},
+                                              {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                              as_tex, 64.0f, 64.0f, 0.0f, 32.0f, 12.0f, 1.0f, 12.0f);
+                            }
+                            // Right leg (+X), Left leg (-X)
+                            emit_ent_part(c_rel, ayaw, ascale, {0.9f, 1.0f, -1.0f}, {2.9f, 12.0f, 1.0f},
+                                          {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                          as_tex, 64.0f, 64.0f, 8.0f, 0.0f, 2.0f, 11.0f, 2.0f);
+                            emit_ent_part(c_rel, ayaw, ascale, {-2.9f, 1.0f, -1.0f}, {-0.9f, 12.0f, 1.0f},
+                                          {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                          as_tex, 64.0f, 64.0f, 40.0f, 16.0f, 2.0f, 11.0f, 2.0f);
+                            // Waist crossbar (8x2x2)
+                            emit_ent_part(c_rel, ayaw, ascale, {-4.0f, 12.0f, -1.0f}, {4.0f, 14.0f, 1.0f},
+                                          {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                          as_tex, 64.0f, 64.0f, 0.0f, 48.0f, 8.0f, 2.0f, 2.0f);
+                            // Right & Left torso rods (2x7x2)
+                            emit_ent_part(c_rel, ayaw, ascale, {1.0f, 14.0f, -1.0f}, {3.0f, 21.0f, 1.0f},
+                                          {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                          as_tex, 64.0f, 64.0f, 16.0f, 0.0f, 2.0f, 7.0f, 2.0f);
+                            emit_ent_part(c_rel, ayaw, ascale, {-3.0f, 14.0f, -1.0f}, {-1.0f, 21.0f, 1.0f},
+                                          {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                          as_tex, 64.0f, 64.0f, 48.0f, 16.0f, 2.0f, 7.0f, 2.0f);
+                            // Shoulder beam (Mojang ArmorStandModel: 12x3x3 at UV (0, 26))
+                            emit_ent_part(c_rel, ayaw, ascale, {-6.0f, 20.5f, -1.5f}, {6.0f, 23.5f, 1.5f},
+                                          {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                          as_tex, 64.0f, 64.0f, 0.0f, 26.0f, 12.0f, 3.0f, 3.0f);
+                            // Head peg (2x7x2)
+                            emit_ent_part(c_rel, ayaw, ascale, {-1.0f, 23.5f, -1.0f}, {1.0f, 30.5f, 1.0f},
+                                          {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                          as_tex, 64.0f, 64.0f, 0.0f, 0.0f, 2.0f, 7.0f, 2.0f);
+                            if (ent.show_arms) {
+                                emit_ent_part(c_rel, ayaw, ascale, {6.05f, 11.0f, -1.0f}, {8.05f, 23.0f, 1.0f},
+                                              {7.05f, 23.0f, 0.0f}, {-8.0f, 0.0f, 8.0f}, {0.0f, 0.0f, 0.0f},
+                                              as_tex, 64.0f, 64.0f, 24.0f, 0.0f, 2.0f, 12.0f, 2.0f);
+                                emit_ent_part(c_rel, ayaw, ascale, {-8.05f, 11.0f, -1.0f}, {-6.05f, 23.0f, 1.0f},
+                                              {-7.05f, 23.0f, 0.0f}, {-12.0f, 0.0f, -8.0f}, {0.0f, 0.0f, 0.0f},
+                                              as_tex, 64.0f, 64.0f, 32.0f, 16.0f, 2.0f, 12.0f, 2.0f);
+                            }
+                        }
+                        ++result.stats.entities_emitted;
+                    } else if (eid.find("minecart") != std::string_view::npos) {
+                        // Exact vanilla Mojang MinecartModel using 64x32 entity/minecart/minecart.png (or entity/minecart.png)!
+                        const std::string mc_tex = pick_tex({
+                            "minecraft:entity/minecart/minecart",
+                            "minecraft:entity/minecart",
+                            "minecraft:block/anvil",
+                        });
+                        const float myaw = ent.yaw_deg;
+                        {
+                            // Bottom floor + ribbed dark undercarriage (20x16x2 rotated -90deg around X -> horizontal Y=[0..2])
+                            emit_ent_part(c_rel, myaw, 1.0f, {-10.0f, -8.0f, -1.0f}, {10.0f, 8.0f, 1.0f},
+                                          {0.0f, 0.0f, 0.0f}, {-90.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+                                          mc_tex, 64.0f, 32.0f, 0.0f, 10.0f, 20.0f, 16.0f, 2.0f);
+                            // 4 Iron Cart Walls (16x8x2 each, bright steel rim + shaded exterior, UV (0, 0), zero corner overlap!)
+                            emit_ent_part(c_rel, myaw, 1.0f, {-8.0f, 0.0f, -1.0f}, {8.0f, 8.0f, 1.0f},
+                                          {0.0f, 0.0f, 0.0f}, {0.0f, 90.0f, 0.0f}, {9.0f, 2.0f, 0.0f},
+                                          mc_tex, 64.0f, 32.0f, 0.0f, 0.0f, 16.0f, 8.0f, 2.0f);
+                            emit_ent_part(c_rel, myaw, 1.0f, {-8.0f, 0.0f, -1.0f}, {8.0f, 8.0f, 1.0f},
+                                          {0.0f, 0.0f, 0.0f}, {0.0f, -90.0f, 0.0f}, {-9.0f, 2.0f, 0.0f},
+                                          mc_tex, 64.0f, 32.0f, 0.0f, 0.0f, 16.0f, 8.0f, 2.0f);
+                            emit_ent_part(c_rel, myaw, 1.0f, {-8.0f, 0.0f, -1.0f}, {8.0f, 8.0f, 1.0f},
+                                          {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 2.0f, -7.0f},
+                                          mc_tex, 64.0f, 32.0f, 0.0f, 0.0f, 16.0f, 8.0f, 2.0f);
+                            emit_ent_part(c_rel, myaw, 1.0f, {-8.0f, 0.0f, -1.0f}, {8.0f, 8.0f, 1.0f},
+                                          {0.0f, 0.0f, 0.0f}, {0.0f, 180.0f, 0.0f}, {0.0f, 2.0f, 7.0f},
+                                          mc_tex, 64.0f, 32.0f, 0.0f, 0.0f, 16.0f, 8.0f, 2.0f);
+                        }
+
+                        // Authentic 0.75x Scaled Minecart Cargo (real chest atlas, real TNT/Furnace/Hopper block models!)
+                        const float myaw_rad = myaw * (kPi / 180.0f);
+                        const float mcy = std::cos(myaw_rad);
+                        const float msy = std::sin(myaw_rad);
+                        auto cart_block_pt = [&](Vec3 bp) noexcept -> Vec3 {
+                            const float lx = (bp[0] - 0.5f) * 0.75f;
+                            const float ly = 0.15625f + bp[1] * 0.75f; // sits cleanly at y=2.5px above cart floor
+                            const float lz = (bp[2] - 0.5f) * 0.75f;
+                            return {
+                                c_rel[0] + lx * mcy - lz * msy,
+                                c_rel[1] + ly,
+                                c_rel[2] + lx * msy + lz * mcy,
+                            };
+                        };
+
+                        if (eid == "minecraft:chest_minecart") {
+                            const std::string ctex = pick_tex({"minecraft:entity/chest/normal"});
+                            if (ctex != "mmep:solid_fallback") {
+                                constexpr unsigned kSkipUp   = (1U << static_cast<unsigned>(assets::Direction::Up));
+                                constexpr unsigned kSkipDown = (1U << static_cast<unsigned>(assets::Direction::Down));
+                                emit_ent_part(c_rel, myaw, 0.75f, {-7.0f, 0.0f, -7.0f}, {7.0f, 9.0f, 7.0f},
+                                              {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 3.2f, 0.0f},
+                                              ctex, 64.0f, 64.0f, 0.0f, 19.0f, 14.0f, 10.0f, 14.0f, true, true, kSkipUp, 1.0f);
+                                emit_ent_part(c_rel, myaw, 0.75f, {-7.0f, 9.0f, -7.0f}, {7.0f, 14.0f, 7.0f},
+                                              {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 3.2f, 0.0f},
+                                              ctex, 64.0f, 64.0f, 0.0f, 0.0f, 14.0f, 5.0f, 14.0f, true, true, kSkipDown, 0.0f);
+                                emit_ent_part(c_rel, myaw, 0.75f, {-1.0f, 7.0f, -8.0f}, {1.0f, 11.0f, -7.0f},
+                                              {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 3.2f, 0.0f},
+                                              ctex, 64.0f, 64.0f, 0.0f, 0.0f, 2.0f, 4.0f, 1.0f, true, true, 0U, 0.0f);
+                            }
+                        } else if (eid == "minecraft:tnt_minecart") {
+                            emit_embedded_block_model("minecraft:tnt", {}, cart_block_pt);
+                        } else if (eid == "minecraft:furnace_minecart") {
+                            emit_embedded_block_model("minecraft:furnace", {{"facing", "north"}, {"lit", "false"}}, cart_block_pt);
+                        } else if (eid == "minecraft:hopper_minecart") {
+                            emit_embedded_block_model("minecraft:hopper", {{"facing", "down"}}, cart_block_pt);
+                        } else if (eid == "minecraft:command_block_minecart") {
+                            emit_embedded_block_model("minecraft:command_block", {}, cart_block_pt);
+                        } else if (eid == "minecraft:spawner_minecart") {
+                            emit_embedded_block_model("minecraft:spawner", {}, cart_block_pt);
+                        }
+                        ++result.stats.entities_emitted;
                     }
                 }
             }
