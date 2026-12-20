@@ -31,8 +31,6 @@ concurrency:
 jobs:
   package-linux-portable:
     runs-on: ubuntu-24.04
-    env:
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}/vcpkg-archives
     steps:
       - uses: actions/checkout@v4
 
@@ -67,14 +65,19 @@ jobs:
       - name: Cache vcpkg binary archives
         uses: actions/cache@v4
         with:
-          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          path: ${{ runner.temp }}/vcpkg-archives
           key: vcpkg-linux-${{ steps.meta.outputs.preset }}-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-linux-${{ steps.meta.outputs.preset }}-
             vcpkg-linux-
 
-      - name: Prepare vcpkg cache directory
-        run: mkdir -p "${VCPKG_DEFAULT_BINARY_CACHE}"
+      - name: Prepare vcpkg cache and baseline
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
+          if [ -d "${VCPKG_ROOT}/.git" ]; then
+            git -C "${VCPKG_ROOT}" pull --ff-only || true
+          fi
 
       - name: Configure
         run: cmake --preset "${{ steps.meta.outputs.preset }}"
