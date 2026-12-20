@@ -156,6 +156,7 @@ enum class DialogAction {
     AddLocalModFile,
     AddLocalModsFolder,
     AddLocalResourcePackFile,
+    SelectSessionVanillaJar,
 };
 
 enum class HdScreenshotCameraMode {
@@ -394,6 +395,9 @@ struct WorldDocument {
     mmep::world::EditLayerStack edit_layers;
     std::vector<mmep::assets::SourceDescriptor> local_mods;
     std::vector<mmep::assets::SourceDescriptor> local_resource_packs;
+    bool session_isolate_global_assets = false;
+    std::filesystem::path session_client_jar;
+    std::optional<bool> session_use_programmer_art;
 
     ViewportMode viewport_mode = ViewportMode::Map2D;
     mmep::render::Camera camera;
@@ -468,6 +472,7 @@ public:
     StudioWorkspace active_workspace = StudioWorkspace::Editing;
     UiThumbnailCache thumbnails;
     bool show_about_modal = false;
+    bool show_benchmark_modal = false;
     bool show_save_confirm_modal = false;
     bool show_recovery_browser_modal = false;
     bool show_unsaved_close_tab_modal = false;
@@ -539,6 +544,9 @@ public:
     mmep::world::EditLayerStack edit_layers;
     std::vector<mmep::assets::SourceDescriptor> local_mods;
     std::vector<mmep::assets::SourceDescriptor> local_resource_packs;
+    bool session_isolate_global_assets = false;
+    std::filesystem::path session_client_jar;
+    std::optional<bool> session_use_programmer_art;
     std::string new_layer_name_draft = "Слой правок";
     std::uint64_t renaming_layer_id = 0;
     std::string renaming_layer_draft;
@@ -590,8 +598,8 @@ public:
     bool viewport_brush_dragging = false;
     // Бесконечное перемещение курсора (SDL Relative Mouse Mode) при вращении/панорамировании во всех режимах
     bool relative_mouse_active = false;
-    float relative_mouse_anchor_x = 0.0f;
-    float relative_mouse_anchor_y = 0.0f;
+    float viewport_center_x = 0.0f;
+    float viewport_center_y = 0.0f;
     double relative_mouse_dx = 0.0;
     double relative_mouse_dy = 0.0;
     std::optional<mmep::world::BlockPos> last_brush_stamp_pos;
@@ -682,7 +690,8 @@ public:
     ExportFormat export_format = ExportFormat::Glb;
     ExportPreset export_preset = ExportPreset::BlenderGlb;
     bool export_split_tiles = false;
-    int export_tile_chunks = 16; // 8, 16 или 32 чанка на тайл
+    int export_tile_chunks = 16; // 4, 8, 16 или 32 чанка на тайл
+    int export_preview_mode = 0; // 0 = 2D Карта, 1 = 3D Вид, 2 = 2.5D Изометрия
     mmep::mesher::MeshOptions mesh_options{};
     mmep::exporter::GlbExportOptions glb_options{};
     mmep::exporter::ObjExportOptions obj_options{};
@@ -750,7 +759,16 @@ public:
     void move_resource_pack(std::size_t idx, int delta);
     void remove_mod(std::size_t idx);
     void remove_resource_pack(std::size_t idx);
-    // Локальные ресурсы текущей карты (не влияют на другие открытые миры)
+    // Локальные ресурсы текущей сессии мира (не влияют на другие открытые миры и settings.json)
+    [[nodiscard]] const std::filesystem::path& effective_vanilla_jar() const noexcept;
+    [[nodiscard]] bool effective_use_programmer_art() const noexcept;
+    void set_session_isolate_global_assets(bool isolate);
+    void set_session_vanilla_jar(const std::filesystem::path& jar_path);
+    void set_session_programmer_art(std::optional<bool> enabled);
+    void apply_instance_assets_to_session(
+        const mmep::assets::DiscoveredInstance& inst,
+        bool isolate_global = true);
+    void clear_session_assets();
     void add_local_mod_source(const std::filesystem::path& path);
     void add_local_mods_from_directory(const std::filesystem::path& dir_path);
     void add_local_resource_pack_source(const std::filesystem::path& path);

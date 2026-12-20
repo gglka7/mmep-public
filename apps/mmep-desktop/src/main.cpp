@@ -313,7 +313,18 @@ int main(int argc, char** argv) {
         auto release_relative_mouse = [&]() {
             if (state.relative_mouse_active) {
                 SDL_SetWindowRelativeMouseMode(window, false);
-                SDL_WarpMouseInWindow(window, state.relative_mouse_anchor_x, state.relative_mouse_anchor_y);
+                // Телепортируем курсор в центр вьюпорта (а не в старую точку захвата),
+                // чтобы повторные быстрые движения мышью всегда начинались с центра экрана.
+                int ww = 0;
+                int wh = 0;
+                SDL_GetWindowSize(window, &ww, &wh);
+                const float cx = (state.viewport_center_x > 8.0f && state.viewport_center_x < static_cast<float>(ww) - 8.0f)
+                    ? state.viewport_center_x
+                    : static_cast<float>(ww) * 0.5f;
+                const float cy = (state.viewport_center_y > 8.0f && state.viewport_center_y < static_cast<float>(wh) - 8.0f)
+                    ? state.viewport_center_y
+                    : static_cast<float>(wh) * 0.5f;
+                SDL_WarpMouseInWindow(window, cx, cy);
                 io.ConfigFlags &= ~ImGuiConfigFlags_NoMouseCursorChange;
                 state.relative_mouse_active = false;
             }
@@ -638,11 +649,6 @@ int main(int argc, char** argv) {
              state.viewport_dragging_mmb ||
              state.map_2d_view.dragging_pan);
         if (want_relative_mouse && !state.relative_mouse_active) {
-            float ax = 0.0f;
-            float ay = 0.0f;
-            SDL_GetMouseState(&ax, &ay);
-            state.relative_mouse_anchor_x = ax;
-            state.relative_mouse_anchor_y = ay;
             if (SDL_SetWindowRelativeMouseMode(window, true)) {
                 SDL_GetRelativeMouseState(nullptr, nullptr);
                 io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
