@@ -682,7 +682,8 @@ public:
     ExportFormat export_format = ExportFormat::Glb;
     ExportPreset export_preset = ExportPreset::BlenderGlb;
     bool export_split_tiles = false;
-    int export_tile_chunks = 16; // 8, 16 или 32 чанка на тайл
+    int export_tile_chunks = 16; // 4, 8, 16 или 32 чанка на тайл
+    int export_preview_mode = 0; // 0 = 2D Карта, 1 = 3D Вид, 2 = 2.5D Изометрия
     mmep::mesher::MeshOptions mesh_options{};
     mmep::exporter::GlbExportOptions glb_options{};
     mmep::exporter::ObjExportOptions obj_options{};
