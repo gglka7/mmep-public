@@ -75,7 +75,16 @@ jobs:
         run: |
           mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
           echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
-          if [ -d "${VCPKG_ROOT}/.git" ]; then
+          if [ -z "${VCPKG_ROOT:-}" ] || [ ! -f "${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake" ]; then
+            if [ -f "/usr/local/share/vcpkg/scripts/buildsystems/vcpkg.cmake" ]; then
+              VCPKG_DIR="/usr/local/share/vcpkg"
+            else
+              VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
+              git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
+              "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
+            fi
+            echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
+          elif [ -d "${VCPKG_ROOT}/.git" ]; then
             git -C "${VCPKG_ROOT}" pull --ff-only || true
           fi
 

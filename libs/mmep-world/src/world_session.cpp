@@ -1653,8 +1653,11 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
             return io::make_error("Destination world copy path must differ from source world directory");
         }
         auto rel = std::filesystem::relative(dst_norm, src_norm, ec);
-        if (!ec && !rel.empty() && rel.native().rfind("..", 0) != 0 && rel != ".") {
-            return io::make_error("Destination world copy path cannot be inside the source world directory");
+        if (!ec && !rel.empty()) {
+            const std::string rel_utf8 = io::path_to_utf8(rel);
+            if (!rel_utf8.starts_with("..") && rel_utf8 != ".") {
+                return io::make_error("Destination world copy path cannot be inside the source world directory");
+            }
         }
     }
 
