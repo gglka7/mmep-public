@@ -21,6 +21,7 @@ add_executable(mmep-tests
     test_net.cpp
     test_render_math.cpp
     test_step_r_features.cpp
+    test_step_s_fixes.cpp
 )
 
 target_include_directories(mmep-tests

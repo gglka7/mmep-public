@@ -15,6 +15,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
@@ -29,6 +30,34 @@ std::string to_lower_ascii_str(std::string_view s) {
         out.push_back(static_cast<char>(std::tolower(c)));
     }
     return out;
+}
+
+std::string normalize_uuid_key(std::string_view s) {
+    std::string out;
+    out.reserve(32);
+    for (unsigned char c : s) {
+        if (c == '-' || c == ' ' || c == '\t') {
+            continue;
+        }
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+std::string read_env_meta(const char* name) {
+#ifdef _MSC_VER
+    char* buf = nullptr;
+    std::size_t len = 0;
+    if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
+        std::string val(buf);
+        std::free(buf);
+        return val;
+    }
+    return {};
+#else
+    const char* v = std::getenv(name);
+    return (v != nullptr) ? std::string(v) : std::string{};
+#endif
 }
 
 std::string format_uuid_from_int_array(const std::vector<std::int32_t>& arr) {
@@ -71,7 +100,8 @@ std::string normalize_player_dimension(const nbt::NbtCompound& comp) {
 bool parse_player_compound(
     const nbt::NbtCompound& comp,
     WorldPlayerInfo& out,
-    const std::unordered_map<std::string, std::string>& uuid_to_name) {
+    const std::unordered_map<std::string, std::string>& uuid_to_name,
+    const std::string& active_launcher_username) {
     const auto* pos = comp.get_list("Pos");
     if (pos == nullptr || pos->size() < 3) {
         return false;
@@ -112,10 +142,10 @@ bool parse_player_compound(
         }
     }
 
-    // Приоритет имени: usercache.json -> bukkit.lastKnownName -> короткий UUID
-    const std::string low_uuid = to_lower_ascii_str(out.uuid);
-    if (!low_uuid.empty()) {
-        if (auto it = uuid_to_name.find(low_uuid); it != uuid_to_name.end()) {
+    // Приоритет имени: usercache/usernamecache/ops/whitelist/лаунчер по UUID -> bukkit.lastKnownName -> активный профиль лаунчера (одиночная) -> UUID
+    const std::string norm_uuid = normalize_uuid_key(out.uuid);
+    if (!norm_uuid.empty()) {
+        if (auto it = uuid_to_name.find(norm_uuid); it != uuid_to_name.end()) {
             out.name = it->second;
         }
     }
@@ -125,6 +155,9 @@ bool parse_player_compound(
                 out.name = *lkn;
             }
         }
+    }
+    if (out.name.empty() && out.is_singleplayer && !active_launcher_username.empty()) {
+        out.name = active_launcher_username;
     }
     if (out.name.empty()) {
         if (out.is_singleplayer) {
@@ -151,22 +184,140 @@ void load_usercache_file(
     }
     try {
         const auto j = nlohmann::json::parse(in, nullptr, false);
-        if (!j.is_array()) {
-            return;
-        }
-        for (const auto& item : j) {
-            if (!item.is_object()) continue;
-            if (!item.contains("uuid") || !item["uuid"].is_string()) continue;
-            if (!item.contains("name") || !item["name"].is_string()) continue;
-            const std::string u = to_lower_ascii_str(item["uuid"].get<std::string>());
-            const std::string n = item["name"].get<std::string>();
-            if (!u.empty() && !n.empty()) {
-                out_map[u] = n;
+        if (j.is_array()) {
+            // usercache.json / ops.json / whitelist.json: [{uuid, name}]
+            for (const auto& item : j) {
+                if (!item.is_object()) continue;
+                if (!item.contains("uuid") || !item["uuid"].is_string()) continue;
+                if (!item.contains("name") || !item["name"].is_string()) continue;
+                const std::string u = normalize_uuid_key(item["uuid"].get<std::string>());
+                const std::string n = item["name"].get<std::string>();
+                if (!u.empty() && !n.empty()) {
+                    out_map[u] = n;
+                }
+            }
+        } else if (j.is_object()) {
+            // usernamecache.json (Forge/NeoForge/Fabric): {"uuid": "name"}
+            for (auto it = j.begin(); it != j.end(); ++it) {
+                if (!it.value().is_string()) continue;
+                const std::string u = normalize_uuid_key(it.key());
+                const std::string n = it.value().get<std::string>();
+                if (!u.empty() && !n.empty()) {
+                    out_map[u] = n;
+                }
             }
         }
     } catch (...) {
-        // Ignore malformed usercache.json
+        // Ignore malformed cache JSON
     }
+}
+
+void load_prism_accounts_file(
+    const std::filesystem::path& path,
+    std::unordered_map<std::string, std::string>& out_map,
+    std::string& active_username) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return;
+    }
+    try {
+        const auto j = nlohmann::json::parse(in, nullptr, false);
+        if (!j.is_object() || !j.contains("accounts") || !j["accounts"].is_array()) {
+            return;
+        }
+        std::string first_name;
+        for (const auto& acc : j["accounts"]) {
+            if (!acc.is_object() || !acc.contains("profile") || !acc["profile"].is_object()) {
+                continue;
+            }
+            const auto& prof = acc["profile"];
+            const std::string id = prof.value("id", std::string{});
+            const std::string name = prof.value("name", std::string{});
+            if (name.empty()) {
+                continue;
+            }
+            if (!id.empty()) {
+                out_map[normalize_uuid_key(id)] = name;
+            }
+            if (first_name.empty()) {
+                first_name = name;
+            }
+            if (acc.value("active", false) && active_username.empty()) {
+                active_username = name;
+            }
+        }
+        if (active_username.empty() && !first_name.empty()) {
+            active_username = first_name;
+        }
+    } catch (...) {}
+}
+
+void load_official_launcher_accounts_file(
+    const std::filesystem::path& path,
+    std::unordered_map<std::string, std::string>& out_map,
+    std::string& active_username) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return;
+    }
+    try {
+        const auto j = nlohmann::json::parse(in, nullptr, false);
+        if (!j.is_object()) {
+            return;
+        }
+        const std::string active_id = j.value("activeAccountLocalId", std::string{});
+        if (j.contains("accounts") && j["accounts"].is_object()) {
+            for (auto it = j["accounts"].begin(); it != j["accounts"].end(); ++it) {
+                if (!it.value().is_object()) continue;
+                if (!it.value().contains("minecraftProfile") || !it.value()["minecraftProfile"].is_object()) continue;
+                const auto& mp = it.value()["minecraftProfile"];
+                const std::string id = mp.value("id", std::string{});
+                const std::string name = mp.value("name", std::string{});
+                if (!id.empty() && !name.empty()) {
+                    out_map[normalize_uuid_key(id)] = name;
+                }
+                if (!name.empty() && active_username.empty() &&
+                    (it.key() == active_id || active_id.empty())) {
+                    active_username = name;
+                }
+            }
+        }
+    } catch (...) {}
+}
+
+void load_local_launcher_usernames(
+    std::unordered_map<std::string, std::string>& out_map,
+    std::string& active_username) {
+#ifdef _WIN32
+    if (const std::string appdata = read_env_meta("APPDATA"); !appdata.empty()) {
+        const auto ad = io::path_from_utf8(appdata);
+        load_prism_accounts_file(ad / "PrismLauncher" / "accounts.json", out_map, active_username);
+        load_prism_accounts_file(ad / "PolyMC" / "accounts.json", out_map, active_username);
+        load_official_launcher_accounts_file(ad / ".minecraft" / "launcher_accounts.json", out_map, active_username);
+    }
+#else
+    if (const std::string home = read_env_meta("HOME"); !home.empty()) {
+        const auto h = io::path_from_utf8(home);
+        load_prism_accounts_file(
+            h / ".var" / "app" / "org.prismlauncher.PrismLauncher" / "data" / "PrismLauncher" / "accounts.json",
+            out_map, active_username);
+        load_prism_accounts_file(h / ".local" / "share" / "PrismLauncher" / "accounts.json", out_map, active_username);
+        load_prism_accounts_file(
+            h / ".var" / "app" / "org.polymc.PolyMC" / "data" / "PolyMC" / "accounts.json",
+            out_map, active_username);
+        load_prism_accounts_file(h / ".local" / "share" / "PolyMC" / "accounts.json", out_map, active_username);
+        load_prism_accounts_file(h / ".local" / "share" / "multimc" / "accounts.json", out_map, active_username);
+        load_official_launcher_accounts_file(h / ".minecraft" / "launcher_accounts.json", out_map, active_username);
+    }
+#endif
 }
 
 } // namespace
@@ -454,12 +605,24 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
         return players;
     }
 
-    // 1. Загружаем имена игроков из usercache.json (рядом с папкой мира на серверах Paper/Spigot/Vanilla и внутри мира)
+    // 1. Загружаем имена игроков из локальных кэшей сервера/инстанса и аккаунтов лаунчеров (read-only)
     std::unordered_map<std::string, std::string> uuid_to_name;
+    std::string active_launcher_username;
+    load_local_launcher_usernames(uuid_to_name, active_launcher_username);
     if (world_dir.has_parent_path()) {
-        load_usercache_file(world_dir.parent_path() / "usercache.json", uuid_to_name);
+        const auto parent = world_dir.parent_path();
+        load_usercache_file(parent / "usercache.json", uuid_to_name);
+        load_usercache_file(parent / "usernamecache.json", uuid_to_name);
+        load_usercache_file(parent / "ops.json", uuid_to_name);
+        load_usercache_file(parent / "whitelist.json", uuid_to_name);
+        if (parent.has_parent_path()) {
+            const auto gparent = parent.parent_path();
+            load_usercache_file(gparent / "usercache.json", uuid_to_name);
+            load_usercache_file(gparent / "usernamecache.json", uuid_to_name);
+        }
     }
     load_usercache_file(world_dir / "usercache.json", uuid_to_name);
+    load_usercache_file(world_dir / "usernamecache.json", uuid_to_name);
 
     std::unordered_map<std::string, std::size_t> seen_uuid_index;
 
@@ -472,8 +635,8 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
                     if (const auto* sp = data->get_compound("Player")) {
                         WorldPlayerInfo p{};
                         p.is_singleplayer = true;
-                        if (parse_player_compound(*sp, p, uuid_to_name)) {
-                            const std::string key = to_lower_ascii_str(p.uuid);
+                        if (parse_player_compound(*sp, p, uuid_to_name, active_launcher_username)) {
+                            const std::string key = normalize_uuid_key(p.uuid);
                             if (!key.empty()) {
                                 seen_uuid_index[key] = players.size();
                             }
@@ -501,8 +664,8 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
                 continue;
             }
             const std::string stem = io::path_to_utf8(entry.path().stem());
-            const std::string low_stem = to_lower_ascii_str(stem);
-            if (seen_uuid_index.contains(low_stem)) {
+            const std::string norm_stem = normalize_uuid_key(stem);
+            if (seen_uuid_index.contains(norm_stem)) {
                 continue;
             }
             auto parsed = nbt::read_nbt_file(entry.path());
@@ -516,7 +679,7 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
             WorldPlayerInfo p{};
             p.uuid = stem;
             p.is_singleplayer = false;
-            if (!parse_player_compound(*root, p, uuid_to_name)) {
+            if (!parse_player_compound(*root, p, uuid_to_name, active_launcher_username)) {
                 continue;
             }
             const auto lwt = entry.last_write_time(fec);
@@ -526,7 +689,7 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
                 p.last_modified_unix = std::chrono::duration_cast<std::chrono::seconds>(
                     sctp.time_since_epoch()).count();
             }
-            const std::string final_key = to_lower_ascii_str(p.uuid);
+            const std::string final_key = normalize_uuid_key(p.uuid);
             if (!final_key.empty() && seen_uuid_index.contains(final_key)) {
                 continue;
             }
@@ -589,6 +752,112 @@ io::Result<std::string> serialize_mmep_metadata(const MmepProjectMetadata& meta)
             });
         }
         j["history"] = std::move(hist);
+
+        if (meta.has_session_state) {
+            j["format_version"] = std::max(2, meta.format_version);
+            const auto& cam = meta.session_camera;
+            j["session_camera"] = {
+                {"viewport_mode", cam.viewport_mode},
+                {"pos", {cam.pos[0], cam.pos[1], cam.pos[2]}},
+                {"yaw_deg", cam.yaw_deg},
+                {"pitch_deg", cam.pitch_deg},
+                {"top_down_yaw_deg", cam.top_down_yaw_deg},
+                {"fov_y_deg", cam.fov_y_deg},
+                {"iso_target", {cam.iso_target[0], cam.iso_target[1], cam.iso_target[2]}},
+                {"ortho_height", cam.ortho_height},
+                {"camera_speed", cam.camera_speed},
+                {"walk_physics", cam.walk_physics},
+                {"map_center_x", cam.map_center_x},
+                {"map_center_z", cam.map_center_z},
+                {"map_pixels_per_block", cam.map_pixels_per_block},
+            };
+
+            const auto& vp = meta.session_viewport;
+            j["session_viewport"] = {
+                {"selection_min", {vp.selection_min.x, vp.selection_min.y, vp.selection_min.z}},
+                {"selection_max", {vp.selection_max.x, vp.selection_max.y, vp.selection_max.z}},
+                {"cursor_block", {vp.cursor_block.x, vp.cursor_block.y, vp.cursor_block.z}},
+                {"stream_radius_chunks", vp.stream_radius_chunks},
+                {"surface_render_mode", vp.surface_render_mode},
+                {"stream_auto_follow_camera", vp.stream_auto_follow_camera},
+                {"active_scene_whole_world", vp.active_scene_whole_world},
+                {"has_loaded_3d_scene", vp.has_loaded_3d_scene},
+                {"was_map_2d_loaded", vp.was_map_2d_loaded},
+                {"show_grid", vp.show_grid},
+                {"show_selection_box", vp.show_selection_box},
+                {"enable_fog", vp.enable_fog},
+                {"enable_distant_lod", vp.enable_distant_lod},
+                {"lod_distance_chunks", vp.lod_distance_chunks},
+                {"include_fluids", vp.include_fluids},
+                {"show_barrier_blocks", vp.show_barrier_blocks},
+                {"hide_plants", vp.hide_plants},
+                {"hide_stone_and_deepslate", vp.hide_stone_and_deepslate},
+                {"surface_margin_below", vp.surface_margin_below},
+                {"only_block_substring", vp.only_block_substring},
+                {"excluded_block_ids", vp.excluded_block_ids},
+            };
+
+            const auto& as = meta.session_assets;
+            nlohmann::json gmods = nlohmann::json::array();
+            for (const auto& m : as.global_mods) {
+                gmods.push_back({{"path", m.path}, {"enabled", m.enabled}});
+            }
+            nlohmann::json grps = nlohmann::json::array();
+            for (const auto& rp : as.global_resource_packs) {
+                grps.push_back({{"path", rp.path}, {"enabled", rp.enabled}});
+            }
+            j["session_assets"] = {
+                {"vanilla_client_jar", as.vanilla_client_jar},
+                {"use_programmer_art", as.use_programmer_art},
+                {"programmer_art_path", as.programmer_art_path},
+                {"global_mods", std::move(gmods)},
+                {"global_resource_packs", std::move(grps)},
+            };
+
+            const auto& ex = meta.session_export;
+            j["session_export"] = {
+                {"export_format", ex.export_format},
+                {"export_preset", ex.export_preset},
+                {"glb_scale", ex.glb_scale},
+                {"glb_gutter_px", ex.glb_gutter_px},
+                {"glb_embed_textures", ex.glb_embed_textures},
+                {"glb_double_sided", ex.glb_double_sided},
+                {"obj_scale", ex.obj_scale},
+                {"obj_export_textures", ex.obj_export_textures},
+                {"obj_flip_v", ex.obj_flip_v},
+                {"obj_split_groups", ex.obj_split_groups},
+                {"schem_vanilla_only", ex.schem_vanilla_only},
+                {"schem_include_be", ex.schem_include_be},
+                {"schem_name", ex.schem_name},
+                {"hd_width", ex.hd_width},
+                {"hd_height", ex.hd_height},
+                {"hd_camera_mode", ex.hd_camera_mode},
+                {"hd_target_bounds", ex.hd_target_bounds},
+                {"hd_quarter_turn", ex.hd_quarter_turn},
+                {"hd_transparent_bg", ex.hd_transparent_bg},
+            };
+
+            j["active_edit_layer_id"] = meta.active_edit_layer_id;
+            nlohmann::json layers_arr = nlohmann::json::array();
+            for (const auto& l : meta.edit_layers) {
+                nlohmann::json deltas_arr = nlohmann::json::array();
+                for (const auto& d : l.deltas) {
+                    deltas_arr.push_back({d.x, d.y, d.z, d.base_idx, d.layer_idx});
+                }
+                layers_arr.push_back({
+                    {"id", l.id},
+                    {"name", l.name},
+                    {"visible", l.visible},
+                    {"locked", l.locked},
+                    {"has_clip_box", l.has_clip_box},
+                    {"clip_min", {l.clip_min.x, l.clip_min.y, l.clip_min.z}},
+                    {"clip_max", {l.clip_max.x, l.clip_max.y, l.clip_max.z}},
+                    {"state_palette", l.state_palette},
+                    {"deltas", std::move(deltas_arr)},
+                });
+            }
+            j["edit_layers"] = std::move(layers_arr);
+        }
         return j.dump(2);
     } catch (const std::exception& e) {
         return io::make_error(std::string("Failed serializing .mmep metadata: ") + e.what());
@@ -645,6 +914,159 @@ io::Result<MmepProjectMetadata> parse_mmep_metadata(std::string_view json_text) 
                 h.blocks_changed = item.value("blocks_changed", std::size_t{0});
                 h.chunks_touched = item.value("chunks_touched", std::size_t{0});
                 meta.history.push_back(std::move(h));
+            }
+        }
+
+        auto read_bpos = [](const nlohmann::json& obj, const char* key, BlockPos& dst) {
+            if (obj.contains(key) && obj[key].is_array() && obj[key].size() >= 3) {
+                dst.x = obj[key][0].get<std::int32_t>();
+                dst.y = obj[key][1].get<std::int32_t>();
+                dst.z = obj[key][2].get<std::int32_t>();
+            }
+        };
+
+        if (j.contains("session_camera") && j["session_camera"].is_object()) {
+            meta.has_session_state = true;
+            const auto& c = j["session_camera"];
+            auto& dst = meta.session_camera;
+            dst.viewport_mode = c.value("viewport_mode", 0);
+            if (c.contains("pos") && c["pos"].is_array() && c["pos"].size() >= 3) {
+                dst.pos[0] = c["pos"][0].get<double>();
+                dst.pos[1] = c["pos"][1].get<double>();
+                dst.pos[2] = c["pos"][2].get<double>();
+            }
+            dst.yaw_deg = c.value("yaw_deg", -135.0);
+            dst.pitch_deg = c.value("pitch_deg", -35.264389682754654);
+            dst.top_down_yaw_deg = c.value("top_down_yaw_deg", 0.0);
+            dst.fov_y_deg = c.value("fov_y_deg", 65.0f);
+            if (c.contains("iso_target") && c["iso_target"].is_array() && c["iso_target"].size() >= 3) {
+                dst.iso_target[0] = c["iso_target"][0].get<double>();
+                dst.iso_target[1] = c["iso_target"][1].get<double>();
+                dst.iso_target[2] = c["iso_target"][2].get<double>();
+            }
+            dst.ortho_height = c.value("ortho_height", 48.0);
+            dst.camera_speed = c.value("camera_speed", 24.0f);
+            dst.walk_physics = c.value("walk_physics", false);
+            dst.map_center_x = c.value("map_center_x", 0.0);
+            dst.map_center_z = c.value("map_center_z", 0.0);
+            dst.map_pixels_per_block = c.value("map_pixels_per_block", 3.0);
+        }
+
+        if (j.contains("session_viewport") && j["session_viewport"].is_object()) {
+            meta.has_session_state = true;
+            const auto& v = j["session_viewport"];
+            auto& dst = meta.session_viewport;
+            read_bpos(v, "selection_min", dst.selection_min);
+            read_bpos(v, "selection_max", dst.selection_max);
+            read_bpos(v, "cursor_block", dst.cursor_block);
+            dst.stream_radius_chunks = v.value("stream_radius_chunks", 16);
+            dst.surface_render_mode = v.value("surface_render_mode", 0);
+            dst.stream_auto_follow_camera = v.value("stream_auto_follow_camera", false);
+            dst.active_scene_whole_world = v.value("active_scene_whole_world", false);
+            dst.has_loaded_3d_scene = v.value("has_loaded_3d_scene", false);
+            dst.was_map_2d_loaded = v.value("was_map_2d_loaded", false);
+            dst.show_grid = v.value("show_grid", true);
+            dst.show_selection_box = v.value("show_selection_box", true);
+            dst.enable_fog = v.value("enable_fog", false);
+            dst.enable_distant_lod = v.value("enable_distant_lod", true);
+            dst.lod_distance_chunks = v.value("lod_distance_chunks", 20);
+            dst.include_fluids = v.value("include_fluids", true);
+            dst.show_barrier_blocks = v.value("show_barrier_blocks", true);
+            dst.hide_plants = v.value("hide_plants", false);
+            dst.hide_stone_and_deepslate = v.value("hide_stone_and_deepslate", false);
+            dst.surface_margin_below = v.value("surface_margin_below", 8);
+            dst.only_block_substring = v.value("only_block_substring", std::string{});
+            if (v.contains("excluded_block_ids") && v["excluded_block_ids"].is_array()) {
+                for (const auto& bid : v["excluded_block_ids"]) {
+                    if (bid.is_string()) {
+                        dst.excluded_block_ids.push_back(bid.get<std::string>());
+                    }
+                }
+            }
+        }
+
+        if (j.contains("session_assets") && j["session_assets"].is_object()) {
+            meta.has_session_state = true;
+            const auto& a = j["session_assets"];
+            auto& dst = meta.session_assets;
+            dst.vanilla_client_jar = a.value("vanilla_client_jar", std::string{});
+            dst.use_programmer_art = a.value("use_programmer_art", false);
+            dst.programmer_art_path = a.value("programmer_art_path", std::string{});
+            auto read_sub_assets = [&](const char* key, std::vector<MmepLocalAssetEntry>& out_vec) {
+                if (!a.contains(key) || !a[key].is_array()) return;
+                for (const auto& item : a[key]) {
+                    if (!item.is_object() || !item.contains("path") || !item["path"].is_string()) continue;
+                    MmepLocalAssetEntry e{};
+                    e.path = item["path"].get<std::string>();
+                    e.enabled = item.value("enabled", true);
+                    if (!e.path.empty()) out_vec.push_back(std::move(e));
+                }
+            };
+            read_sub_assets("global_mods", dst.global_mods);
+            read_sub_assets("global_resource_packs", dst.global_resource_packs);
+        }
+
+        if (j.contains("session_export") && j["session_export"].is_object()) {
+            meta.has_session_state = true;
+            const auto& e = j["session_export"];
+            auto& dst = meta.session_export;
+            dst.export_format = e.value("export_format", 0);
+            dst.export_preset = e.value("export_preset", 0);
+            dst.glb_scale = e.value("glb_scale", 1.0f);
+            dst.glb_gutter_px = e.value("glb_gutter_px", 4);
+            dst.glb_embed_textures = e.value("glb_embed_textures", true);
+            dst.glb_double_sided = e.value("glb_double_sided", true);
+            dst.obj_scale = e.value("obj_scale", 1.0f);
+            dst.obj_export_textures = e.value("obj_export_textures", true);
+            dst.obj_flip_v = e.value("obj_flip_v", true);
+            dst.obj_split_groups = e.value("obj_split_groups", true);
+            dst.schem_vanilla_only = e.value("schem_vanilla_only", false);
+            dst.schem_include_be = e.value("schem_include_be", true);
+            dst.schem_name = e.value("schem_name", std::string("mmep_export"));
+            dst.hd_width = e.value("hd_width", 3840U);
+            dst.hd_height = e.value("hd_height", 2160U);
+            dst.hd_camera_mode = e.value("hd_camera_mode", 0);
+            dst.hd_target_bounds = e.value("hd_target_bounds", 0);
+            dst.hd_quarter_turn = e.value("hd_quarter_turn", 0);
+            dst.hd_transparent_bg = e.value("hd_transparent_bg", true);
+        }
+
+        if (j.contains("active_edit_layer_id") && j["active_edit_layer_id"].is_number_unsigned()) {
+            meta.active_edit_layer_id = j["active_edit_layer_id"].get<std::uint64_t>();
+        }
+        if (j.contains("edit_layers") && j["edit_layers"].is_array()) {
+            meta.has_session_state = true;
+            for (const auto& item : j["edit_layers"]) {
+                if (!item.is_object()) continue;
+                MmepSavedEditLayer l{};
+                l.id = item.value("id", std::uint64_t{0});
+                l.name = item.value("name", std::string{});
+                l.visible = item.value("visible", true);
+                l.locked = item.value("locked", false);
+                l.has_clip_box = item.value("has_clip_box", false);
+                read_bpos(item, "clip_min", l.clip_min);
+                read_bpos(item, "clip_max", l.clip_max);
+                if (item.contains("state_palette") && item["state_palette"].is_array()) {
+                    for (const auto& s : item["state_palette"]) {
+                        if (s.is_string()) {
+                            l.state_palette.push_back(s.get<std::string>());
+                        }
+                    }
+                }
+                if (item.contains("deltas") && item["deltas"].is_array()) {
+                    l.deltas.reserve(item["deltas"].size());
+                    for (const auto& d : item["deltas"]) {
+                        if (!d.is_array() || d.size() < 5) continue;
+                        MmepSavedLayerDelta sd{};
+                        sd.x = d[0].get<std::int32_t>();
+                        sd.y = d[1].get<std::int32_t>();
+                        sd.z = d[2].get<std::int32_t>();
+                        sd.base_idx = d[3].get<std::uint32_t>();
+                        sd.layer_idx = d[4].get<std::uint32_t>();
+                        l.deltas.push_back(sd);
+                    }
+                }
+                meta.edit_layers.push_back(std::move(l));
             }
         }
         return meta;

@@ -325,16 +325,16 @@ UserSettings load_user_settings() {
         }
 
         if (j.contains("default_camera_speed") && j["default_camera_speed"].is_number()) {
-            s.default_camera_speed = std::clamp(j["default_camera_speed"].get<float>(), 0.5f, 5000.0f);
+            s.default_camera_speed = std::clamp(j["default_camera_speed"].get<float>(), 0.5f, 50000.0f);
         }
         if (j.contains("camera_speed_min") && j["camera_speed_min"].is_number()) {
             s.camera_speed_min = std::clamp(j["camera_speed_min"].get<float>(), 0.5f, 50.0f);
         }
         if (j.contains("camera_speed_max") && j["camera_speed_max"].is_number()) {
-            s.camera_speed_max = std::clamp(j["camera_speed_max"].get<float>(), 50.0f, 5000.0f);
+            s.camera_speed_max = std::clamp(j["camera_speed_max"].get<float>(), 50.0f, 50000.0f);
         }
         if (j.contains("camera_sprint_multiplier") && j["camera_sprint_multiplier"].is_number()) {
-            s.camera_sprint_multiplier = std::clamp(j["camera_sprint_multiplier"].get<float>(), 1.5f, 10.0f);
+            s.camera_sprint_multiplier = std::clamp(j["camera_sprint_multiplier"].get<float>(), 1.5f, 20.0f);
         }
         if (j.contains("camera_slow_multiplier") && j["camera_slow_multiplier"].is_number()) {
             s.camera_slow_multiplier = std::clamp(j["camera_slow_multiplier"].get<float>(), 0.05f, 0.8f);
@@ -451,6 +451,12 @@ UserSettings load_user_settings() {
         }
         if (j.contains("default_vanilla_client_jar") && j["default_vanilla_client_jar"].is_string()) {
             s.default_vanilla_client_jar = j["default_vanilla_client_jar"].get<std::string>();
+        }
+        if (j.contains("use_programmer_art") && j["use_programmer_art"].is_boolean()) {
+            s.use_programmer_art = j["use_programmer_art"].get<bool>();
+        }
+        if (j.contains("programmer_art_path") && j["programmer_art_path"].is_string()) {
+            s.programmer_art_path = j["programmer_art_path"].get<std::string>();
         }
         if (j.contains("remember_mods_on_startup") && j["remember_mods_on_startup"].is_boolean()) {
             s.remember_mods_on_startup = j["remember_mods_on_startup"].get<bool>();
@@ -584,6 +590,8 @@ bool save_user_settings(const UserSettings& s) {
     j["autosave_write_directly"] = s.autosave_write_directly;
     j["autosave_custom_dir"] = s.autosave_custom_dir;
     j["default_vanilla_client_jar"] = s.default_vanilla_client_jar;
+    j["use_programmer_art"] = s.use_programmer_art;
+    j["programmer_art_path"] = s.programmer_art_path;
     j["remember_mods_on_startup"] = s.remember_mods_on_startup;
 
     j["keybindings"] = {
@@ -737,6 +745,132 @@ std::vector<std::filesystem::path> discover_local_client_jars() {
     }
 
     std::sort(found.begin(), found.end(), std::greater<>());
+    return found;
+}
+
+std::vector<std::filesystem::path> discover_local_programmer_art_packs() {
+    std::vector<std::filesystem::path> mmep_versions_roots;
+    std::vector<std::filesystem::path> assets_roots;
+
+    if (const std::string custom_data = read_env_str("MMEP_DATA_DIR"); !custom_data.empty()) {
+        mmep_versions_roots.push_back(mmep::io::path_from_utf8(custom_data) / "mc-data" / "versions");
+    }
+#ifdef _WIN32
+    if (const std::string localapp = read_env_str("LOCALAPPDATA"); !localapp.empty()) {
+        mmep_versions_roots.push_back(mmep::io::path_from_utf8(localapp) / "mmep" / "mc-data" / "versions");
+    }
+    if (const std::string appdata = read_env_str("APPDATA"); !appdata.empty()) {
+        const auto ad = mmep::io::path_from_utf8(appdata);
+        assets_roots.push_back(ad / ".minecraft" / "assets");
+        assets_roots.push_back(ad / "PrismLauncher" / "assets");
+        assets_roots.push_back(ad / "PolyMC" / "assets");
+        assets_roots.push_back(ad / "ModrinthApp" / "meta" / "assets");
+    }
+#else
+    if (const std::string xdg_data = read_env_str("XDG_DATA_HOME"); !xdg_data.empty()) {
+        mmep_versions_roots.push_back(mmep::io::path_from_utf8(xdg_data) / "mmep" / "mc-data" / "versions");
+    }
+    if (const std::string home = read_env_str("HOME"); !home.empty()) {
+        const auto h = mmep::io::path_from_utf8(home);
+        mmep_versions_roots.push_back(h / ".local" / "share" / "mmep" / "mc-data" / "versions");
+        assets_roots.push_back(h / ".minecraft" / "assets");
+        assets_roots.push_back(h / ".local" / "share" / "PrismLauncher" / "assets");
+        assets_roots.push_back(h / ".var" / "app" / "org.prismlauncher.PrismLauncher" / "data" / "PrismLauncher" / "assets");
+        assets_roots.push_back(h / ".local" / "share" / "PolyMC" / "assets");
+        assets_roots.push_back(h / ".var" / "app" / "org.polymc.PolyMC" / "data" / "PolyMC" / "assets");
+        assets_roots.push_back(h / ".local" / "share" / "multimc" / "assets");
+        assets_roots.push_back(h / ".config" / "ModrinthApp" / "meta" / "assets");
+        assets_roots.push_back(h / ".local" / "share" / "ModrinthApp" / "meta" / "assets");
+        assets_roots.push_back(h / ".var" / "app" / "com.modrinth.ModrinthApp" / "data" / "ModrinthApp" / "meta" / "assets");
+    }
+#endif
+
+    std::set<std::filesystem::path> unique;
+    std::vector<std::filesystem::path> found;
+    std::error_code ec;
+
+    auto add_candidate = [&](const std::filesystem::path& p) {
+        std::error_code fec;
+        if (!std::filesystem::is_regular_file(p, fec) || fec) {
+            return;
+        }
+        const auto sz = std::filesystem::file_size(p, fec);
+        if (fec || sz < 64ULL * 1024ULL) {
+            return;
+        }
+        const auto norm = std::filesystem::weakly_canonical(p, fec);
+        const auto& final_p = fec ? p : norm;
+        if (unique.insert(final_p).second) {
+            found.push_back(final_p);
+        }
+    };
+
+    // 1. MMEP cached versions/*/programmer_art.zip (newest versions first)
+    std::vector<std::filesystem::path> cached_zips;
+    for (const auto& root : mmep_versions_roots) {
+        if (!std::filesystem::is_directory(root, ec) || ec) {
+            continue;
+        }
+        for (const auto& sub : std::filesystem::directory_iterator(root, ec)) {
+            if (ec) break;
+            if (!sub.is_directory(ec) || ec) continue;
+            cached_zips.push_back(sub.path() / "programmer_art.zip");
+        }
+    }
+    std::sort(cached_zips.begin(), cached_zips.end(), std::greater<>());
+    for (const auto& z : cached_zips) {
+        add_candidate(z);
+    }
+
+    // 2. Official Mojang asset indexes -> assets/objects/<hh>/<sha1>
+    for (const auto& assets_dir : assets_roots) {
+        const auto indexes_dir = assets_dir / "indexes";
+        const auto objects_dir = assets_dir / "objects";
+        if (!std::filesystem::is_directory(indexes_dir, ec) || ec ||
+            !std::filesystem::is_directory(objects_dir, ec) || ec) {
+            continue;
+        }
+        std::vector<std::pair<int, std::filesystem::path>> idx_files;
+        for (const auto& f : std::filesystem::directory_iterator(indexes_dir, ec)) {
+            if (ec) break;
+            if (!f.is_regular_file(ec) || ec) continue;
+            const std::string stem = mmep::io::path_to_utf8(f.path().stem());
+            const std::string ext = mmep::io::path_to_utf8(f.path().extension());
+            if (ext != ".json") continue;
+            int rank = 0;
+            try {
+                rank = std::stoi(stem);
+            } catch (...) {
+                rank = 0;
+            }
+            idx_files.emplace_back(rank, f.path());
+        }
+        std::sort(idx_files.begin(), idx_files.end(), [](const auto& a, const auto& b) {
+            return (a.first != b.first) ? (a.first > b.first) : (a.second > b.second);
+        });
+
+        for (const auto& [rank, idx_path] : idx_files) {
+            (void)rank;
+            try {
+                std::ifstream in(idx_path, std::ios::binary);
+                if (!in) continue;
+                const auto j = nlohmann::json::parse(in, nullptr, false);
+                if (!j.is_object() || !j.contains("objects") || !j["objects"].is_object()) {
+                    continue;
+                }
+                const auto& objs = j["objects"];
+                constexpr const char* kKey = "minecraft/resourcepacks/programmer_art.zip";
+                if (objs.contains(kKey) && objs[kKey].is_object() &&
+                    objs[kKey].contains("hash") && objs[kKey]["hash"].is_string()) {
+                    const std::string hash = objs[kKey]["hash"].get<std::string>();
+                    if (hash.size() >= 4) {
+                        add_candidate(objects_dir / hash.substr(0, 2) / hash);
+                    }
+                }
+            } catch (...) {}
+        }
+    }
+
     return found;
 }
 

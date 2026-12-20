@@ -174,6 +174,7 @@ io::Result<InstalledVersionResult> install_mojang_version(
     res.version_dir = mc_data_dir / "versions" / io::path_from_utf8(entry.id);
     res.client_jar = res.version_dir / "client.jar";
     res.ru_lang_json = res.version_dir / "ru_ru.json";
+    res.programmer_art_zip = res.version_dir / "programmer_art.zip";
 
     std::error_code ec;
     std::filesystem::create_directories(res.version_dir, ec);
@@ -224,6 +225,26 @@ io::Result<InstalledVersionResult> install_mojang_version(
                             }
                         }
                     }
+
+                    // Official Mojang built-in Programmer Art resource pack (classic Minecraft textures)
+                    constexpr const char* kProgArtKey = "minecraft/resourcepacks/programmer_art.zip";
+                    if (objs.contains(kProgArtKey) && objs[kProgArtKey].contains("hash") &&
+                        objs[kProgArtKey]["hash"].is_string()) {
+                        const std::string hash = objs[kProgArtKey]["hash"].get<std::string>();
+                        if (hash.size() >= 2) {
+                            if (verify_file_sha1(res.programmer_art_zip, hash)) {
+                                res.programmer_art_installed = true;
+                            } else {
+                                notify("Downloading official Programmer Art pack...");
+                                const std::string pa_url =
+                                    "https://resources.download.minecraft.net/" + hash.substr(0, 2) + "/" + hash;
+                                if (http_download_file(pa_url, res.programmer_art_zip, {}, http_options).ok() &&
+                                    verify_file_sha1(res.programmer_art_zip, hash)) {
+                                    res.programmer_art_installed = true;
+                                }
+                            }
+                        }
+                    }
                 }
             } catch (...) {
                 // Non-fatal: client.jar is already verified and ready
@@ -237,7 +258,8 @@ io::Result<InstalledVersionResult> install_mojang_version(
         {"type", entry.type},
         {"release_time", entry.release_time},
         {"client_sha1", client_sha1},
-        {"ru_lang_installed", res.ru_lang_installed}
+        {"ru_lang_installed", res.ru_lang_installed},
+        {"programmer_art_installed", res.programmer_art_installed}
     };
     std::ofstream meta_out(res.version_dir / "meta.json", std::ios::binary | std::ios::trunc);
     if (meta_out) {

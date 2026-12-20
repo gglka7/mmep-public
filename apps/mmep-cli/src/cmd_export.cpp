@@ -283,6 +283,7 @@ int cmd_export(int argc, char** argv) {
     mopt.cull_caves = cull_caves;
     mopt.center_xz_origin = center_origin;
     mopt.biome_blend_radius = biome_blend;
+    mopt.deduplicate_double_sided_faces = true;
 
     auto mesh_res = mesher::mesh_world_box(ws, models, textures, biomes, min_pos, max_pos, mopt);
     if (!mesh_res) {
@@ -330,6 +331,7 @@ int cmd_export(int argc, char** argv) {
         exporter::GlbExportOptions gopt;
         gopt.scale = scale;
         gopt.embed_textures = embed_textures;
+        gopt.atlas_gutter_px = 4;
         auto res = exporter::export_mesh_to_glb(mesh, textures, out_path, gopt);
         if (!res) {
             spdlog::error("GLB export failed: {}", res.error().message);

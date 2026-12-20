@@ -997,6 +997,93 @@ void AppState::toggle_edit_layer_visible(std::uint64_t layer_id) {
     }
 }
 
+void AppState::move_edit_layer(std::uint64_t layer_id, int delta) {
+    if (session == nullptr || is_job_running()) {
+        return;
+    }
+    auto res = edit_layers.move_layer(*session, layer_id, delta);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка перемещения слоя: " + res.error().message);
+        return;
+    }
+    if (!res.value().empty()) {
+        remesh_chunks_incremental(res.value(), true);
+        map_2d_dirty_needs_refresh = true;
+    }
+}
+
+void AppState::rename_edit_layer(std::uint64_t layer_id, std::string new_name) {
+    while (!new_name.empty() && (new_name.front() == ' ' || new_name.front() == '\t')) {
+        new_name.erase(new_name.begin());
+    }
+    while (!new_name.empty() && (new_name.back() == ' ' || new_name.back() == '\t')) {
+        new_name.pop_back();
+    }
+    if (new_name.empty()) {
+        return;
+    }
+    if (edit_layers.rename_layer(layer_id, new_name)) {
+        record_world_history("Переименование слоя", new_name);
+    }
+}
+
+void AppState::clear_edit_layer(std::uint64_t layer_id) {
+    if (session == nullptr || is_job_running()) {
+        return;
+    }
+    const auto* layer = edit_layers.find_layer(layer_id);
+    const std::string lname = layer ? layer->name : std::string{};
+    auto res = edit_layers.clear_layer(*session, layer_id);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка очистки слоя: " + res.error().message);
+        return;
+    }
+    if (!res.value().empty()) {
+        remesh_chunks_incremental(res.value(), true);
+        map_2d_dirty_needs_refresh = true;
+    }
+    record_world_history("Очистка слоя правок", lname);
+    log_status(StatusSeverity::Info, "Слой «" + lname + "» очищен.");
+}
+
+void AppState::merge_down_edit_layer(std::uint64_t layer_id) {
+    const auto* layer = edit_layers.find_layer(layer_id);
+    const std::string lname = layer ? layer->name : std::string{};
+    if (edit_layers.merge_down(layer_id)) {
+        record_world_history("Объединение слоя вниз", lname);
+        log_status(StatusSeverity::Success, "Слой «" + lname + "» объединён с нижним слоем.");
+    }
+}
+
+void AppState::focus_edit_layer(std::uint64_t layer_id) {
+    auto b = edit_layers.layer_bounds(layer_id);
+    if (!b.has_value()) {
+        const auto* layer = edit_layers.find_layer(layer_id);
+        if (layer != nullptr && layer->has_clip_box) {
+            b = std::make_pair(layer->clip_min, layer->clip_max);
+        } else {
+            log_status(StatusSeverity::Info, "Слой пока пуст (нет изменённых блоков).");
+            return;
+        }
+    }
+    camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+    camera_on_ground = false;
+    camera.focus_box(b->first, b->second);
+    map_2d_view.center_x = (static_cast<double>(b->first.x) + static_cast<double>(b->second.x + 1)) * 0.5;
+    map_2d_view.center_z = (static_cast<double>(b->first.z) + static_cast<double>(b->second.z + 1)) * 0.5;
+}
+
+void AppState::select_edit_layer_bounds(std::uint64_t layer_id) {
+    auto b = edit_layers.layer_bounds(layer_id);
+    if (!b.has_value()) {
+        log_status(StatusSeverity::Info, "Слой пока пуст (нет изменённых блоков).");
+        return;
+    }
+    selection_min = b->first;
+    selection_max = b->second;
+    log_status(StatusSeverity::Info, "Область выделения установлена по границам слоя.");
+}
+
 void AppState::flatten_edit_layer(std::uint64_t layer_id) {
     const auto* layer = edit_layers.find_layer(layer_id);
     const std::string lname = layer ? layer->name : std::string{};

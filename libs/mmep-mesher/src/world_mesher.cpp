@@ -241,6 +241,94 @@ std::array<Vec2, 4> build_face_uvs(const std::array<float, 4>& uv16, int rotatio
     return rotated;
 }
 
+float dot3(const Vec3& a, const Vec3& b) noexcept {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+void apply_uvlock_to_face_uvs(
+    std::array<Vec2, 4>& uvs,
+    assets::Direction base_dir,
+    int rot_x,
+    int rot_y,
+    int rot_z) noexcept {
+    if (rot_x == 0 && rot_y == 0 && rot_z == 0) {
+        return;
+    }
+    const auto world_dir = rotate_direction(base_dir, rot_x, rot_y, rot_z);
+    const auto unit_base = build_face_corners({0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}, base_dir);
+    std::array<Vec3, 4> rot_c{};
+    for (std::size_t i = 0; i < 4; ++i) {
+        rot_c[i] = rotate_point_variant(unit_base[i], rot_x, rot_y, rot_z);
+    }
+    const Vec3 e_u{
+        rot_c[3][0] - rot_c[0][0],
+        rot_c[3][1] - rot_c[0][1],
+        rot_c[3][2] - rot_c[0][2],
+    };
+    const Vec3 e_v{
+        rot_c[1][0] - rot_c[0][0],
+        rot_c[1][1] - rot_c[0][1],
+        rot_c[1][2] - rot_c[0][2],
+    };
+
+    const auto unit_world = build_face_corners({0.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}, world_dir);
+    const Vec3 u_ax{
+        unit_world[3][0] - unit_world[0][0],
+        unit_world[3][1] - unit_world[0][1],
+        unit_world[3][2] - unit_world[0][2],
+    };
+    const Vec3 v_ax{
+        unit_world[1][0] - unit_world[0][0],
+        unit_world[1][1] - unit_world[0][1],
+        unit_world[1][2] - unit_world[0][2],
+    };
+
+    const float p_u = dot3(e_u, u_ax);
+    const float p_v = dot3(e_u, v_ax);
+    const float q_u = dot3(e_v, u_ax);
+    const float q_v = dot3(e_v, v_ax);
+
+    for (auto& uv : uvs) {
+        const float du = uv[0] - 0.5f;
+        const float dv = uv[1] - 0.5f;
+        uv[0] = 0.5f + du * p_u + dv * q_u;
+        uv[1] = 0.5f + du * p_v + dv * q_v;
+    }
+}
+
+bool is_glass_pane_or_bars(std::string_view id) noexcept {
+    return id.ends_with("glass_pane") || id == "minecraft:iron_bars" || id.ends_with("_bars");
+}
+
+bool is_genuinely_translucent_block(std::string_view id) noexcept {
+    return id.find("stained_glass") != std::string_view::npos ||
+           id == "minecraft:ice" ||
+           id == "minecraft:frosted_ice" ||
+           id == "minecraft:tinted_glass" ||
+           id == "minecraft:slime_block" ||
+           id == "minecraft:honey_block" ||
+           id == "minecraft:nether_portal" ||
+           id == "minecraft:water";
+}
+
+assets::Direction opposite_direction(assets::Direction d) noexcept {
+    switch (d) {
+        case assets::Direction::Down:  return assets::Direction::Up;
+        case assets::Direction::Up:    return assets::Direction::Down;
+        case assets::Direction::North: return assets::Direction::South;
+        case assets::Direction::South: return assets::Direction::North;
+        case assets::Direction::West:  return assets::Direction::East;
+        case assets::Direction::East:  return assets::Direction::West;
+    }
+    return assets::Direction::Up;
+}
+
+bool is_negative_axis_dir(assets::Direction d) noexcept {
+    return d == assets::Direction::Down ||
+           d == assets::Direction::North ||
+           d == assets::Direction::West;
+}
+
 enum class FluidKind : std::uint8_t { None, Water, Lava };
 
 FluidKind detect_fluid_kind(const world::BlockState& st) noexcept {
@@ -503,8 +591,32 @@ io::Result<MeshResult> mesh_snapshot_box(
             world::block_local_in_section(wx), wy, world::block_local_in_section(wz));
     };
 
-    // Per-RuntimeStateId opacity cache (for fast O(1) neighbor occlusion checks)
+    // Per-RuntimeStateId opacity & full-cube caches (for fast O(1) neighbor occlusion checks)
     std::unordered_map<world::RuntimeStateId, bool> full_opaque_cache;
+    std::unordered_map<world::RuntimeStateId, bool> full_cube_cache;
+
+    auto is_full_geometry_cube = [&](world::RuntimeStateId sid) -> bool {
+        if (sid == world::kAirStateId) {
+            return false;
+        }
+        if (auto it = full_cube_cache.find(sid); it != full_cube_cache.end()) {
+            return it->second;
+        }
+        const auto& st = block_interner.get(sid);
+        if (st.is_air() ||
+            detect_fluid_kind(st) != FluidKind::None ||
+            is_block_hidden_by_filter(st, options)) {
+            full_cube_cache.emplace(sid, false);
+            return false;
+        }
+        const auto app = models.resolve(st.id, st.properties, 0);
+        const bool is_cube = app.is_missing_fallback
+            ? (options.emit_missing_cubes && !assets::is_known_non_opaque_fallback(st.id))
+            : app.is_full_opaque_cube;
+        full_cube_cache.emplace(sid, is_cube);
+        return is_cube;
+    };
+
     auto is_full_opaque_occluder = [&](world::RuntimeStateId sid) -> bool {
         if (sid == world::kAirStateId) {
             return false;
@@ -526,17 +638,19 @@ io::Result<MeshResult> mesh_snapshot_box(
             // иначе подземные блоки (камень/сланец) излучают все 6 граней и взрывают сцену в 75x!
             opaque = options.emit_missing_cubes && !assets::is_known_non_opaque_fallback(st.id);
         } else if (opaque && !app.parts.empty()) {
-            // Verify the primary block texture is actually Opaque (excludes glass, leaves, ice, force_translucent)
+            // Verify ALL faces of the cube actually use Opaque textures (excludes glass, leaves, ice, etc.)
             for (const auto& elem : app.parts.front().model->elements) {
                 for (const auto& f : elem.faces) {
                     if (f.has_value() && !f->texture.empty()) {
-                        if (f->force_translucent) {
+                        if (f->force_translucent && is_genuinely_translucent_block(st.id)) {
                             opaque = false;
                         } else if (auto t = textures.load_texture(f->texture)) {
                             if (t.value()->alpha_class != assets::AlphaClass::Opaque) {
                                 opaque = false;
                             }
                         }
+                    }
+                    if (!opaque) {
                         break;
                     }
                 }
@@ -781,7 +895,9 @@ io::Result<MeshResult> mesh_snapshot_box(
 
     BatchCollector collector(textures, result);
     const bool has_water_tex = textures.load_texture("minecraft:block/water_still").ok();
+    const bool has_water_flow_tex = textures.load_texture("minecraft:block/water_flow").ok();
     const bool has_lava_tex = textures.load_texture("minecraft:block/lava_still").ok();
+    const bool has_lava_flow_tex = textures.load_texture("minecraft:block/lava_flow").ok();
     const bool has_barrier_tex = textures.load_texture("minecraft:item/barrier").ok();
 
     for (std::int32_t wz = z0; wz <= z1; ++wz) {
@@ -867,25 +983,32 @@ io::Result<MeshResult> mesh_snapshot_box(
                 const FluidKind fluid = detect_fluid_kind(st);
                 const bool pure_fluid = (st.id == "minecraft:water" || st.id == "minecraft:lava");
 
-                // 1. Fluid volume (water, lava, waterlogged=true, seagrass/kelp)
+                // 1. Fluid volume (authentic Minecraft 4-corner sloped water/lava + inset waterlogged)
                 if (options.include_fluids && fluid != FluidKind::None) {
                     const auto above_sid = get_block_fast(wx, wy + 1, wz);
                     const bool same_above = (above_sid != world::kAirStateId) &&
                         (detect_fluid_kind(block_interner.get(above_sid)) == fluid);
-                    const float top_y = same_above ? 1.0f : (14.0f * kInv16);
-                    const std::string raw_ftex = (fluid == FluidKind::Water)
+
+                    const std::string raw_still = (fluid == FluidKind::Water)
                         ? "minecraft:block/water_still"
                         : "minecraft:block/lava_still";
-                    const bool has_fluid_tex = (fluid == FluidKind::Water) ? has_water_tex : has_lava_tex;
-                    const std::string ftex =
-                        (has_fluid_tex || !options.colorize_missing_blocks) ? raw_ftex : "mmep:solid_fallback";
+                    const std::string raw_flow = (fluid == FluidKind::Water)
+                        ? "minecraft:block/water_flow"
+                        : "minecraft:block/lava_flow";
+                    const bool has_still = (fluid == FluidKind::Water) ? has_water_tex : has_lava_tex;
+                    const bool has_flow = (fluid == FluidKind::Water) ? has_water_flow_tex : has_lava_flow_tex;
+                    const std::string ftex_still =
+                        (has_still || !options.colorize_missing_blocks) ? raw_still : "mmep:solid_fallback";
+                    const std::string ftex_flow = has_flow ? raw_flow : ftex_still;
+                    const float flow_uv_scale = has_flow ? 0.5f : 1.0f;
+
                     const assets::AlphaClass fbucket = (fluid == FluidKind::Water)
                         ? assets::AlphaClass::Translucent
                         : assets::AlphaClass::Opaque;
                     auto fcolor = (fluid == FluidKind::Water)
                         ? sample_blended_tint(wx, wy, wz, TintKind::Water)
                         : std::array<std::uint8_t, 4>{255, 255, 255, 255};
-                    if (!has_fluid_tex && options.colorize_missing_blocks) {
+                    if (!has_still && options.colorize_missing_blocks) {
                         if (fluid == FluidKind::Water) {
                             fcolor[3] = 175;
                         } else {
@@ -893,34 +1016,188 @@ io::Result<MeshResult> mesh_snapshot_box(
                         }
                     }
 
-                    // Micro-inset water inside waterlogged blocks so translucent water faces never
-                    // Z-fight ("shimmer") against coplanar copper_grate/trapdoor/slab/wall faces.
-                    const float inset = pure_fluid ? 0.0f : 0.003f;
-                    const Vec3 lo{inset, inset, inset};
-                    const Vec3 hi{1.0f - inset, same_above ? (1.0f - inset) : top_y, 1.0f - inset};
                     const std::array<Vec2, 4> full_uv = {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
 
-                    for (int di = 0; di < 6; ++di) {
-                        const auto dir = static_cast<assets::Direction>(di);
-                        const auto off = direction_offset(dir);
-                        const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
-                        if (options.face_culling && n_sid != world::kAirStateId) {
-                            if (detect_fluid_kind(block_interner.get(n_sid)) == fluid ||
-                                is_full_opaque_occluder(n_sid)) {
+                    if (!pure_fluid) {
+                        // Micro-inset water inside waterlogged blocks so translucent water faces never
+                        // Z-fight ("shimmer") against coplanar copper_grate/trapdoor/slab/wall faces.
+                        constexpr float kInset = 0.003f;
+                        const float top_y = same_above ? (1.0f - kInset) : (8.0f / 9.0f);
+                        const Vec3 lo{kInset, kInset, kInset};
+                        const Vec3 hi{1.0f - kInset, top_y, 1.0f - kInset};
+                        for (int di = 0; di < 6; ++di) {
+                            const auto dir = static_cast<assets::Direction>(di);
+                            const auto off = direction_offset(dir);
+                            const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
+                            if (options.face_culling && n_sid != world::kAirStateId) {
+                                if (detect_fluid_kind(block_interner.get(n_sid)) == fluid ||
+                                    is_full_opaque_occluder(n_sid)) {
+                                    ++result.stats.faces_culled;
+                                    continue;
+                                }
+                            }
+                            auto corners = build_face_corners(lo, hi, dir);
+                            for (auto& p : corners) {
+                                p[0] += bx;
+                                p[1] += by;
+                                p[2] += bz;
+                            }
+                            const Vec3 n{static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)};
+                            collector.emit_quad(ftex_still, fbucket, corners, n, full_uv, fcolor);
+                        }
+                    } else {
+                        // Authentic Minecraft 4-corner fluid height interpolation (smooth waterfalls & flowing streams)
+                        auto cell_fluid_height = [&](std::int32_t fx, std::int32_t fy, std::int32_t fz, bool& out_is_source_or_falling, bool& out_is_solid) -> float {
+                            out_is_source_or_falling = false;
+                            out_is_solid = false;
+                            const auto f_sid = get_block_fast(fx, fy, fz);
+                            if (f_sid == world::kAirStateId) {
+                                return -1.0f;
+                            }
+                            const auto& fst = block_interner.get(f_sid);
+                            if (detect_fluid_kind(fst) != fluid) {
+                                out_is_solid = is_full_opaque_occluder(f_sid);
+                                return -1.0f;
+                            }
+                            const auto ab_sid = get_block_fast(fx, fy + 1, fz);
+                            if (ab_sid != world::kAirStateId &&
+                                detect_fluid_kind(block_interner.get(ab_sid)) == fluid) {
+                                out_is_source_or_falling = true;
+                                return 1.0f;
+                            }
+                            const int lvl = (fst.id == "minecraft:water" || fst.id == "minecraft:lava")
+                                ? parse_small_int_prop(fst, "level", 0)
+                                : 0;
+                            if (lvl >= 8) {
+                                out_is_source_or_falling = true;
+                                return 1.0f;
+                            }
+                            if (lvl == 0) {
+                                out_is_source_or_falling = true;
+                            }
+                            return static_cast<float>(std::clamp(8 - lvl, 1, 8)) / 9.0f;
+                        };
+
+                        auto corner_height = [&](int cx, int cz) -> float {
+                            float sum = 0.0f;
+                            float weight = 0.0f;
+                            for (int dz = -1; dz <= 0; ++dz) {
+                                for (int dx = -1; dx <= 0; ++dx) {
+                                    const std::int32_t sx = wx + cx + dx;
+                                    const std::int32_t sz = wz + cz + dz;
+                                    const auto up_sid = get_block_fast(sx, wy + 1, sz);
+                                    if (up_sid != world::kAirStateId &&
+                                        detect_fluid_kind(block_interner.get(up_sid)) == fluid) {
+                                        return 1.0f;
+                                    }
+                                    bool is_src = false;
+                                    bool is_sol = false;
+                                    const float ch = cell_fluid_height(sx, wy, sz, is_src, is_sol);
+                                    if (ch >= 0.0f) {
+                                        const float w = is_src ? 10.0f : 1.0f;
+                                        sum += ch * w;
+                                        weight += w;
+                                    } else if (!is_sol) {
+                                        weight += 1.0f;
+                                    }
+                                }
+                            }
+                            if (weight <= 0.0f) {
+                                return 8.0f / 9.0f;
+                            }
+                            return std::clamp(sum / weight, 0.08f, 1.0f);
+                        };
+
+                        const float h00 = same_above ? 1.0f : corner_height(0, 0); // NW (x=0, z=0)
+                        const float h01 = same_above ? 1.0f : corner_height(0, 1); // SW (x=0, z=1)
+                        const float h11 = same_above ? 1.0f : corner_height(1, 1); // SE (x=1, z=1)
+                        const float h10 = same_above ? 1.0f : corner_height(1, 0); // NE (x=1, z=0)
+
+                        const bool is_sloped =
+                            (std::fabs(h00 - h01) > 1e-3f) ||
+                            (std::fabs(h00 - h11) > 1e-3f) ||
+                            (std::fabs(h00 - h10) > 1e-3f);
+
+                        // Top face (+Y)
+                        if (!same_above) {
+                            const std::array<Vec3, 4> top_c{{
+                                {bx,        by + h00, bz},
+                                {bx,        by + h01, bz + 1.0f},
+                                {bx + 1.0f, by + h11, bz + 1.0f},
+                                {bx + 1.0f, by + h10, bz},
+                            }};
+                            const Vec3 tn = compute_quad_normal(top_c[0], top_c[1], top_c[2]);
+                            const std::string& top_tex = is_sloped ? ftex_flow : ftex_still;
+                            const float umax = is_sloped ? flow_uv_scale : 1.0f;
+                            const std::array<Vec2, 4> top_uv{{{0.0f, 0.0f}, {0.0f, umax}, {umax, umax}, {umax, 0.0f}}};
+                            collector.emit_quad(top_tex, fbucket, top_c, tn, top_uv, fcolor);
+                            // For real-time back-face-culled rendering (MMEP Vulkan), also emit water underside
+                            // so water surface stays visible when flying underwater (skipped in double-sided export).
+                            if (!options.deduplicate_double_sided_faces && fluid == FluidKind::Water) {
+                                const std::array<Vec3, 4> under_c{{top_c[0], top_c[3], top_c[2], top_c[1]}};
+                                const std::array<Vec2, 4> under_uv{{top_uv[0], top_uv[3], top_uv[2], top_uv[1]}};
+                                collector.emit_quad(top_tex, fbucket, under_c, {-tn[0], -tn[1], -tn[2]}, under_uv, fcolor);
+                            }
+                        } else if (options.face_culling) {
+                            ++result.stats.faces_culled;
+                        }
+
+                        // Bottom face (-Y)
+                        {
+                            const auto dn_sid = get_block_fast(wx, wy - 1, wz);
+                            const bool cull_dn = options.face_culling && dn_sid != world::kAirStateId &&
+                                (detect_fluid_kind(block_interner.get(dn_sid)) == fluid ||
+                                 is_full_opaque_occluder(dn_sid));
+                            if (!cull_dn) {
+                                const std::array<Vec3, 4> bot_c{{
+                                    {bx,        by, bz + 1.0f},
+                                    {bx,        by, bz},
+                                    {bx + 1.0f, by, bz},
+                                    {bx + 1.0f, by, bz + 1.0f},
+                                }};
+                                collector.emit_quad(ftex_still, fbucket, bot_c, {0.0f, -1.0f, 0.0f}, full_uv, fcolor);
+                            } else {
                                 ++result.stats.faces_culled;
-                                continue;
                             }
                         }
-                        auto corners = build_face_corners(lo, hi, dir);
-                        for (auto& p : corners) {
-                            p[0] += bx;
-                            p[1] += by;
-                            p[2] += bz;
+
+                        // Side faces (North, South, West, East) matching sloped corner heights cleanly
+                        struct FluidSideSpec {
+                            assets::Direction dir;
+                            float x0, z0, h_left;
+                            float x1, z1, h_right;
+                        };
+                        const FluidSideSpec sides[4] = {
+                            {assets::Direction::North, 1.0f, 0.0f, h10, 0.0f, 0.0f, h00},
+                            {assets::Direction::South, 0.0f, 1.0f, h01, 1.0f, 1.0f, h11},
+                            {assets::Direction::West,  0.0f, 0.0f, h00, 0.0f, 1.0f, h01},
+                            {assets::Direction::East,  1.0f, 1.0f, h11, 1.0f, 0.0f, h10},
+                        };
+                        for (const auto& s : sides) {
+                            const auto off = direction_offset(s.dir);
+                            const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
+                            if (options.face_culling && n_sid != world::kAirStateId) {
+                                if (detect_fluid_kind(block_interner.get(n_sid)) == fluid ||
+                                    is_full_opaque_occluder(n_sid)) {
+                                    ++result.stats.faces_culled;
+                                    continue;
+                                }
+                            }
+                            const std::array<Vec3, 4> sc{{
+                                {bx + s.x0, by + s.h_left,  bz + s.z0},
+                                {bx + s.x0, by,             bz + s.z0},
+                                {bx + s.x1, by,             bz + s.z1},
+                                {bx + s.x1, by + s.h_right, bz + s.z1},
+                            }};
+                            const std::array<Vec2, 4> suv{{
+                                {0.0f,          (1.0f - s.h_left)  * flow_uv_scale},
+                                {0.0f,          flow_uv_scale},
+                                {flow_uv_scale, flow_uv_scale},
+                                {flow_uv_scale, (1.0f - s.h_right) * flow_uv_scale},
+                            }};
+                            const Vec3 sn{static_cast<float>(off.dx), 0.0f, static_cast<float>(off.dz)};
+                            collector.emit_quad(ftex_flow, fbucket, sc, sn, suv, fcolor);
                         }
-                        const Vec3 n{static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)};
-                        collector.emit_quad(ftex, fbucket, corners, n, full_uv, fcolor);
-                    }
-                    if (pure_fluid) {
                         continue;
                     }
                 }
@@ -1069,11 +1346,25 @@ io::Result<MeshResult> mesh_snapshot_box(
                     }
 
                     // 2b. Standard cuboid elements
+                    const bool self_is_opaque = is_full_opaque_occluder(sid);
+                    const bool self_is_leaves = assets::is_leaves_block_id(st.id);
+                    const bool self_is_pane = is_glass_pane_or_bars(st.id);
+
                     for (std::size_t elem_idx = 0; elem_idx < model.elements.size(); ++elem_idx) {
                         emitted_any_model_geo = true;
                         const auto& elem = model.elements[elem_idx];
                         const Vec3 lo{elem.from[0] * kInv16, elem.from[1] * kInv16, elem.from[2] * kInv16};
                         const Vec3 hi{elem.to[0] * kInv16, elem.to[1] * kInv16, elem.to[2] * kInv16};
+
+                        const bool is_zero_thick_plane =
+                            (std::fabs(hi[0] - lo[0]) < 1e-4f) ||
+                            (std::fabs(hi[1] - lo[1]) < 1e-4f) ||
+                            (std::fabs(hi[2] - lo[2]) < 1e-4f);
+                        const bool is_micro_skin_elem =
+                            !is_zero_thick_plane &&
+                            ((std::fabs(hi[0] - lo[0]) < 0.005f * kInv16) ||
+                             (std::fabs(hi[1] - lo[1]) < 0.005f * kInv16) ||
+                             (std::fabs(hi[2] - lo[2]) < 0.005f * kInv16));
 
                         for (int di = 0; di < 6; ++di) {
                             const auto& face_opt = elem.faces[static_cast<std::size_t>(di)];
@@ -1082,21 +1373,66 @@ io::Result<MeshResult> mesh_snapshot_box(
                             }
                             const auto& face = *face_opt;
                             const auto base_dir = static_cast<assets::Direction>(di);
+                            const auto world_face_dir = rotate_direction(base_dir, part.rot_x, part.rot_y, part.rot_z);
+
+                            // For double-sided raytracers (Blender Cycles OBJ/GLB), avoid emitting back-to-back twin faces
+                            // on zero-thickness cross plants (dripstone/poppy/grass) and thin powder_snow shells.
+                            if (options.deduplicate_double_sided_faces) {
+                                const auto opp_dir = opposite_direction(base_dir);
+                                if (is_zero_thick_plane &&
+                                    elem.faces[static_cast<std::size_t>(opp_dir)].has_value() &&
+                                    is_negative_axis_dir(base_dir)) {
+                                    ++result.stats.faces_culled;
+                                    continue;
+                                }
+                                if (is_micro_skin_elem &&
+                                    face.cullface.has_value() &&
+                                    *face.cullface != base_dir &&
+                                    elem.faces[static_cast<std::size_t>(*face.cullface)].has_value()) {
+                                    ++result.stats.faces_culled;
+                                    continue;
+                                }
+                            }
+
+                            // Determine effective cull direction (includes implicit up/down boundary culling for glass panes/bars)
+                            std::optional<assets::Direction> eff_cull_dir = face.cullface;
+                            if (!eff_cull_dir.has_value() && self_is_pane) {
+                                if (base_dir == assets::Direction::Up && std::fabs(hi[1] - 1.0f) < 1e-3f) {
+                                    eff_cull_dir = assets::Direction::Up;
+                                } else if (base_dir == assets::Direction::Down && std::fabs(lo[1]) < 1e-3f) {
+                                    eff_cull_dir = assets::Direction::Down;
+                                }
+                            }
 
                             // Face culling against rotated neighbor direction
-                            if (options.face_culling && face.cullface.has_value()) {
+                            if (options.face_culling && eff_cull_dir.has_value()) {
                                 const auto world_cull_dir = rotate_direction(
-                                    *face.cullface, part.rot_x, part.rot_y, part.rot_z);
+                                    *eff_cull_dir, part.rot_x, part.rot_y, part.rot_z);
                                 const auto off = direction_offset(world_cull_dir);
                                 const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
                                 if (n_sid != world::kAirStateId) {
                                     bool culled = is_full_opaque_occluder(n_sid);
-                                    // Cull internal faces between identical glass/ice/translucent blocks,
-                                    // but keep internal faces between leaves blocks (matches Minecraft Fancy leaves).
-                                    if (!culled && app.is_full_opaque_cube && !assets::is_leaves_block_id(st.id)) {
+                                    if (!culled) {
                                         const auto& n_st = block_interner.get(n_sid);
-                                        if (n_st.id == st.id) {
-                                            culled = true;
+                                        if (self_is_pane) {
+                                            // Cull internal pane edges between stacked/connected identical glass panes or bars
+                                            if (n_st.id == st.id) {
+                                                culled = true;
+                                            }
+                                        } else if (self_is_leaves) {
+                                            // In double-sided export mode (Blender Cycles), emit only 1 shared face
+                                            // between identical adjacent leaves (+X/+Y/+Z), eliminating coplanar Z-fighting.
+                                            if (options.deduplicate_double_sided_faces &&
+                                                n_st.id == st.id &&
+                                                is_negative_axis_dir(world_cull_dir)) {
+                                                culled = true;
+                                            }
+                                        } else if (!self_is_opaque && app.is_full_opaque_cube) {
+                                            // Cull internal faces ONLY between identical non-opaque full cubes (glass/ice/slime),
+                                            // NEVER culling opaque snow[layers=8] or slab[type=double] against partial variants!
+                                            if (n_st.id == st.id && is_full_geometry_cube(n_sid)) {
+                                                culled = true;
+                                            }
                                         }
                                     }
                                     if (culled) {
@@ -1129,28 +1465,31 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 shading_normal = {0.0f, 1.0f, 0.0f};
                             }
 
-                            // Micro-offset coplanar overlay faces (grass side overlay) and zero-thickness decals/posters
+                            // Micro-offset coplanar overlay faces (e.g. grass side overlay) ONLY.
+                            // Never offset zero-thickness cross plants in export mode (prevents Cycles back-plane shadow dots).
                             const bool is_overlay = (elem_idx > 0 && face.tintindex >= 0 && tint_kind != TintKind::None);
-                            const bool is_zero_thick_plane =
-                                (std::fabs(hi[0] - lo[0]) < 1e-4f) ||
-                                (std::fabs(hi[1] - lo[1]) < 1e-4f) ||
-                                (std::fabs(hi[2] - lo[2]) < 1e-4f);
-                            const float push = (is_overlay || is_zero_thick_plane) ? kOverlayEpsilon : 0.0f;
+                            const float push = is_overlay ? kOverlayEpsilon : 0.0f;
                             for (auto& p : corners) {
                                 p[0] += bx + normal[0] * push;
                                 p[1] += by + normal[1] * push;
                                 p[2] += bz + normal[2] * push;
                             }
 
-                            const auto uvs = build_face_uvs(face.uv, face.rotation);
+                            auto uvs = build_face_uvs(face.uv, face.rotation);
+                            if (part.uvlock && (part.rot_x != 0 || part.rot_y != 0 || part.rot_z != 0)) {
+                                apply_uvlock_to_face_uvs(uvs, base_dir, part.rot_x, part.rot_y, part.rot_z);
+                            }
                             const auto color = (face.tintindex >= 0 && tint_kind != TintKind::None)
                                 ? sample_blended_tint(wx, wy, wz, tint_kind, &st, face.tintindex)
                                 : std::array<std::uint8_t, 4>{255, 255, 255, 255};
 
-                            const std::optional<assets::AlphaClass> alpha_override =
-                                face.force_translucent
-                                    ? std::optional<assets::AlphaClass>(assets::AlphaClass::Translucent)
-                                    : std::nullopt;
+                            // Respect actual texture alpha: plain glass/glass_pane (0/255 alpha) stays Cutout
+                            // even if MC 26.x tags it force_translucent, preventing depth-write occlusion bugs & d=0.75 haze.
+                            std::optional<assets::AlphaClass> alpha_override = std::nullopt;
+                            if (face.force_translucent && is_genuinely_translucent_block(st.id)) {
+                                alpha_override = assets::AlphaClass::Translucent;
+                            }
+                            (void)world_face_dir;
                             collector.emit_quad(face.texture, alpha_override, corners, shading_normal, uvs, color);
                         }
                     }
@@ -1811,9 +2150,10 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
             const std::int32_t cell_wz0 = base_wz + gz * step;
             const bool is_border = (gx < 0 || gx >= grid_n || gz < 0 || gz >= grid_n);
 
-            // Внутри чанка усредняем 2 диагональные точки (или 4 при step=4) ради чистой палитры;
-            // на границе достаточно 1 выборки центра для высоты соседа.
-            std::int32_t best_y = std::numeric_limits<std::int32_t>::min();
+            // Внутри чанка берём медианную высоту по выборке (чтобы отдельные верхушки елей не раздували 4x4 столбы)
+            // и усредняем палитру; на границе берём 1 точку для плавных стыков склонов.
+            std::int32_t sample_ys[16];
+            int sample_y_cnt = 0;
             std::uint32_t sr = 0, sg = 0, sb = 0, scnt = 0;
             const int sample_step = is_border ? step : std::max(1, step / 2);
             for (int dz = 0; dz < step; dz += sample_step) {
@@ -1826,8 +2166,8 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
                     }
                     ++result.stats.blocks_visited;
                     ++result.stats.non_air_blocks;
-                    if (sy > best_y) {
-                        best_y = sy;
+                    if (sample_y_cnt < 16) {
+                        sample_ys[sample_y_cnt++] = sy;
                     }
                     if (!is_border) {
                         const auto& cinfo = resolve_state_color(ssid);
@@ -1857,10 +2197,12 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
                 }
             }
 
-            if (best_y > std::numeric_limits<std::int32_t>::min()) {
+            if (sample_y_cnt > 0) {
+                std::sort(sample_ys, sample_ys + sample_y_cnt);
+                const std::int32_t chosen_y = sample_ys[sample_y_cnt / 2];
                 LodCell& cell = grid[static_cast<std::size_t>((gz + 1) * stride + (gx + 1))];
                 cell.valid = true;
-                cell.top_y = best_y;
+                cell.top_y = chosen_y;
                 if (scnt > 0) {
                     cell.rgba = {
                         static_cast<std::uint8_t>(sr / scnt),

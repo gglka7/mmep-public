@@ -10,8 +10,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mmep::world {
@@ -118,6 +120,8 @@ public:
     [[nodiscard]] const EditLayer* find_layer(std::uint64_t id) const noexcept;
 
     std::uint64_t create_layer(std::string name);
+    bool rename_layer(std::uint64_t id, std::string new_name);
+    [[nodiscard]] std::optional<std::pair<BlockPos, BlockPos>> layer_bounds(std::uint64_t id) const noexcept;
     [[nodiscard]] bool can_edit_pos(BlockPos pos, std::string* reason = nullptr) const;
     void record_active_edit(BlockPos pos, RuntimeStateId before_state, RuntimeStateId after_state);
 
@@ -126,11 +130,30 @@ public:
         std::uint64_t id,
         bool visible);
 
+    // Moves layer in stack order (delta > 0 moves closer to top/front; delta < 0 moves closer to base).
+    // Recomputes overlapping visible blocks in WorldSession cleanly.
+    [[nodiscard]] io::Result<std::vector<ChunkPos>> move_layer(
+        WorldSession& session,
+        std::uint64_t id,
+        int delta);
+
+    // Clears all block edits recorded in this layer while keeping the layer in the stack.
+    [[nodiscard]] io::Result<std::vector<ChunkPos>> clear_layer(
+        WorldSession& session,
+        std::uint64_t id);
+
+    // Merges this layer down into the layer immediately below it (or flattens into base if lowest).
+    [[nodiscard]] bool merge_down(std::uint64_t id);
+
     [[nodiscard]] bool flatten_layer(std::uint64_t id);
+    void flatten_all() noexcept;
 
     [[nodiscard]] io::Result<std::vector<ChunkPos>> delete_layer(
         WorldSession& session,
         std::uint64_t id);
+
+    // Restores a previously serialized layer (for .mmep v2 session restore).
+    void restore_layer(EditLayer layer, bool make_active = false);
 
     void clear() noexcept;
 

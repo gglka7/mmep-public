@@ -203,8 +203,10 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     base_voxel.target_info.color_target_descriptions = &color_opaque_desc;
     pipeline_cutout_ = SDL_CreateGPUGraphicsPipeline(device_, &base_voxel);
 
-    // Pipeline Translucent (двусторонний, depth write OFF, alpha blend)
-    base_voxel.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    // Pipeline Translucent (backface culling ON как в RenderType.translucent() Minecraft —
+    // исключает двойное смешивание задних граней стеклянных панелей и водопадов;
+    // чанки сортируются back-to-front перед отрисовкой)
+    base_voxel.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
     base_voxel.depth_stencil_state.enable_depth_write = false;
     base_voxel.target_info.color_target_descriptions = &color_blend_desc;
     pipeline_translucent_ = SDL_CreateGPUGraphicsPipeline(device_, &base_voxel);
@@ -1672,14 +1674,15 @@ void VoxelRenderer::render_into_targets(
         emit_border_wall_z(bz1);
     }
 
-    // 1.7 Игроки мира в 3D («летающие головы» на высоте глаз + луч взгляда + X-Ray контур)
+    // 1.7 Игроки мира в 3D (силуэт в пропорциях Minecraft: голова + тело + ноги + луч взгляда + дальний маяк)
     if (params.show_player_markers && !params.player_markers.empty()) {
         constexpr double kPi = 3.14159265358979323846;
         for (const auto& pm : params.player_markers) {
             const double dx = pm.x - ref_origin.x;
             const double dy_feet = pm.y - ref_origin.y;
             const double dz = pm.z - ref_origin.z;
-            if (std::fabs(dx) > 16384.0 || std::fabs(dz) > 16384.0) {
+            const double horiz_dist = std::hypot(dx, dz);
+            if (horiz_dist > 32768.0) {
                 continue;
             }
             const glm::vec3 eye_rel(
@@ -1692,31 +1695,48 @@ void VoxelRenderer::render_into_targets(
                 static_cast<float>(dz));
 
             const std::array<std::uint8_t, 4> col_head = pm.is_singleplayer
-                ? std::array<std::uint8_t, 4>{255, 212, 74, 255}
+                ? std::array<std::uint8_t, 4>{255, 214, 72, 255}
                 : std::array<std::uint8_t, 4>{86, 226, 255, 255};
-            const std::array<std::uint8_t, 4> col_xray{col_head[0], col_head[1], col_head[2], 135};
+            const std::array<std::uint8_t, 4> col_body = pm.is_singleplayer
+                ? std::array<std::uint8_t, 4>{245, 178, 56, 235}
+                : std::array<std::uint8_t, 4>{68, 192, 240, 235};
+            const std::array<std::uint8_t, 4> col_xray{col_head[0], col_head[1], col_head[2], 145};
 
-            // Куб «летающей головы» 0.56 x 0.56 x 0.56 вокруг глаз игрока
-            const glm::vec3 h_lo = eye_rel - glm::vec3(0.28f, 0.28f, 0.28f);
-            const glm::vec3 h_hi = eye_rel + glm::vec3(0.28f, 0.28f, 0.28f);
+            // 1) Голова 0.50 x 0.50 x 0.50 (y: 1.40 .. 1.90)
+            const glm::vec3 h_lo(feet_rel.x - 0.25f, feet_rel.y + 1.40f, feet_rel.z - 0.25f);
+            const glm::vec3 h_hi(feet_rel.x + 0.25f, feet_rel.y + 1.90f, feet_rel.z + 0.25f);
             append_box_edges(depth_lines, h_lo, h_hi, col_head);
             append_box_edges(xray_lines, h_lo, h_hi, col_xray);
 
-            // Вертикальный маркер к ногам (показывает точный блок под игроком)
-            depth_lines.push_back(LineVertex{{feet_rel.x, feet_rel.y, feet_rel.z}, {col_head[0], col_head[1], col_head[2], 190}});
-            depth_lines.push_back(LineVertex{{eye_rel.x, eye_rel.y - 0.28f, eye_rel.z}, {col_head[0], col_head[1], col_head[2], 190}});
-            xray_lines.push_back(LineVertex{{feet_rel.x, feet_rel.y, feet_rel.z}, {col_head[0], col_head[1], col_head[2], 90}});
-            xray_lines.push_back(LineVertex{{eye_rel.x, eye_rel.y - 0.28f, eye_rel.z}, {col_head[0], col_head[1], col_head[2], 90}});
+            // 2) Туловище 0.50 x 0.68 x 0.28 (y: 0.72 .. 1.40) + ноги (y: 0.00 .. 0.72)
+            const glm::vec3 t_lo(feet_rel.x - 0.25f, feet_rel.y + 0.72f, feet_rel.z - 0.14f);
+            const glm::vec3 t_hi(feet_rel.x + 0.25f, feet_rel.y + 1.40f, feet_rel.z + 0.14f);
+            append_box_edges(depth_lines, t_lo, t_hi, col_body);
+            append_box_edges(xray_lines, t_lo, t_hi, {col_body[0], col_body[1], col_body[2], 105});
 
-            // Стрелка направления взгляда игрока (по Minecraft yaw/pitch)
+            const glm::vec3 l_lo(feet_rel.x - 0.22f, feet_rel.y, feet_rel.z - 0.13f);
+            const glm::vec3 l_hi(feet_rel.x + 0.22f, feet_rel.y + 0.72f, feet_rel.z + 0.13f);
+            append_box_edges(depth_lines, l_lo, l_hi, col_body);
+
+            // 3) Вертикальный луч-маяк над игроком (масштабируется с расстоянием, чтобы игрока было видно издалека!)
+            if (horiz_dist > 18.0 || std::fabs(dy_feet) > 18.0) {
+                const float beacon_h = static_cast<float>(std::clamp(horiz_dist * 0.14, 6.0, 96.0));
+                const std::array<std::uint8_t, 4> col_beam{col_head[0], col_head[1], col_head[2], 180};
+                depth_lines.push_back(LineVertex{{feet_rel.x, feet_rel.y + 1.92f, feet_rel.z}, {col_beam[0], col_beam[1], col_beam[2], col_beam[3]}});
+                depth_lines.push_back(LineVertex{{feet_rel.x, feet_rel.y + 1.92f + beacon_h, feet_rel.z}, {col_beam[0], col_beam[1], col_beam[2], 60}});
+                xray_lines.push_back(LineVertex{{feet_rel.x, feet_rel.y + 1.92f, feet_rel.z}, {col_beam[0], col_beam[1], col_beam[2], 110}});
+                xray_lines.push_back(LineVertex{{feet_rel.x, feet_rel.y + 1.92f + beacon_h, feet_rel.z}, {col_beam[0], col_beam[1], col_beam[2], 35}});
+            }
+
+            // 4) Стрелка направления взгляда игрока (по Minecraft yaw/pitch)
             const double yaw_r = static_cast<double>(pm.yaw_deg) * (kPi / 180.0);
             const double pitch_r = static_cast<double>(pm.pitch_deg) * (kPi / 180.0);
             const glm::vec3 look_dir(
                 static_cast<float>(-std::sin(yaw_r) * std::cos(pitch_r)),
                 static_cast<float>(-std::sin(pitch_r)),
                 static_cast<float>(std::cos(yaw_r) * std::cos(pitch_r)));
-            const glm::vec3 arrow_start = eye_rel + look_dir * 0.30f;
-            const glm::vec3 arrow_tip = eye_rel + look_dir * 1.45f;
+            const glm::vec3 arrow_start = eye_rel + look_dir * 0.28f;
+            const glm::vec3 arrow_tip = eye_rel + look_dir * 1.55f;
             const std::array<std::uint8_t, 4> col_look{255, 118, 84, 255};
             depth_lines.push_back(LineVertex{{arrow_start.x, arrow_start.y, arrow_start.z}, {col_look[0], col_look[1], col_look[2], 255}});
             depth_lines.push_back(LineVertex{{arrow_tip.x, arrow_tip.y, arrow_tip.z}, {col_look[0], col_look[1], col_look[2], 255}});
@@ -1789,11 +1809,26 @@ void VoxelRenderer::render_into_targets(
     SDL_Rect scissor{0, 0, static_cast<int>(width), static_cast<int>(height)};
     SDL_SetGPUScissor(pass, &scissor);
 
-    // 3. Отрисовка 3D воксельных бакетов по чанкам и LOD супер-чанкам (единый Frustum Culling + Opaque -> Cutout -> Translucent)
+    // 3. Отрисовка 3D воксельных бакетов по чанкам и LOD супер-чанкам
+    // (быстрый Gribb-Hartmann 6-plane Frustum Culling + Opaque -> Cutout -> back-to-front Translucent)
     scene_stats_.visible_chunks_last_frame = 0;
     if (scene_stats_.has_scene && atlas_texture_ != nullptr &&
         (!chunk_buckets_.empty() || !lod_super_buckets_.empty())) {
-        // 6-плоскостной clip-space Frustum Culling по AABB каждого чанка (совместим с Reverse-Z и ортографией)
+        // Извлекаем 6 плоскостей пирамиды видимости из матрицы VP (depth [0..1], Reverse-Z / Ortho)
+        const glm::vec4 row0(vp[0][0], vp[1][0], vp[2][0], vp[3][0]);
+        const glm::vec4 row1(vp[0][1], vp[1][1], vp[2][1], vp[3][1]);
+        const glm::vec4 row2(vp[0][2], vp[1][2], vp[2][2], vp[3][2]);
+        const glm::vec4 row3(vp[0][3], vp[1][3], vp[2][3], vp[3][3]);
+        const glm::vec4 planes[6] = {
+            row3 + row0, // Left:   x >= -w
+            row3 - row0, // Right:  x <=  w
+            row3 + row1, // Bottom: y >= -w
+            row3 - row1, // Top:    y <=  w
+            row2,        // Far (Reverse-Z):  z >= 0
+            row3 - row2, // Near (Reverse-Z): z <= w
+        };
+
+        // Позитивный-вершинный AABB тест (6 скалярных произведений вместо 8 умножений mat4*vec4)
         auto is_chunk_in_frustum = [&](const ChunkGpuBuckets& ch) noexcept -> bool {
             if (!ch.has_bounds) {
                 return true;
@@ -1805,32 +1840,20 @@ void VoxelRenderer::render_into_targets(
             const float y1 = static_cast<float>(static_cast<double>(ch.bounds_max.y + 1) - ref_origin.y) + 0.5f;
             const float z1 = static_cast<float>(static_cast<double>(ch.bounds_max.z + 1) - ref_origin.z) + 0.5f;
 
-            const glm::vec3 corners[8] = {
-                {x0, y0, z0}, {x1, y0, z0}, {x0, y1, z0}, {x1, y1, z0},
-                {x0, y0, z1}, {x1, y0, z1}, {x0, y1, z1}, {x1, y1, z1},
-            };
-
-            int out_left = 0, out_right = 0, out_bottom = 0, out_top = 0, out_far = 0, out_near = 0;
-            for (const glm::vec3& p : corners) {
-                const glm::vec4 c = vp * glm::vec4(p, 1.0f);
-                if (c.x < -c.w) ++out_left;
-                if (c.x >  c.w) ++out_right;
-                if (c.y < -c.w) ++out_bottom;
-                if (c.y >  c.w) ++out_top;
-                if (c.z < 0.0f) ++out_far;
-                if (c.z >  c.w) ++out_near;
+            for (const glm::vec4& pl : planes) {
+                const float px = (pl.x >= 0.0f) ? x1 : x0;
+                const float py = (pl.y >= 0.0f) ? y1 : y0;
+                const float pz = (pl.z >= 0.0f) ? z1 : z0;
+                if (pl.x * px + pl.y * py + pl.z * pz + pl.w < 0.0f) {
+                    return false;
+                }
             }
-            return !(out_left == 8 || out_right == 8 || out_bottom == 8 ||
-                     out_top == 8 || out_far == 8 || out_near == 8);
+            return true;
         };
 
-        const std::size_t total_buckets = chunk_buckets_.size() + lod_super_buckets_.size();
-        std::vector<const ChunkGpuBuckets*> vis_opaque;
-        std::vector<const ChunkGpuBuckets*> vis_cutout;
-        std::vector<const ChunkGpuBuckets*> vis_translucent;
-        vis_opaque.reserve(total_buckets);
-        vis_cutout.reserve(chunk_buckets_.size() / 2 + 16);
-        vis_translucent.reserve(chunk_buckets_.size() / 4 + 16);
+        vis_opaque_.clear();
+        vis_cutout_.clear();
+        vis_translucent_.clear();
 
         auto collect_visible = [&](const std::map<world::ChunkPos, ChunkGpuBuckets>& map_ref) {
             for (const auto& [cpos, chunk] : map_ref) {
@@ -1840,18 +1863,38 @@ void VoxelRenderer::render_into_targets(
                 }
                 ++scene_stats_.visible_chunks_last_frame;
                 if (chunk.opaque.index_count > 0 && chunk.opaque.vertex_buffer != nullptr) {
-                    vis_opaque.push_back(&chunk);
+                    vis_opaque_.push_back(&chunk);
                 }
                 if (chunk.cutout.index_count > 0 && chunk.cutout.vertex_buffer != nullptr) {
-                    vis_cutout.push_back(&chunk);
+                    vis_cutout_.push_back(&chunk);
                 }
                 if (chunk.translucent.index_count > 0 && chunk.translucent.vertex_buffer != nullptr) {
-                    vis_translucent.push_back(&chunk);
+                    const double cx = chunk.has_bounds
+                        ? (static_cast<double>(chunk.bounds_min.x) + static_cast<double>(chunk.bounds_max.x) + 1.0) * 0.5
+                        : static_cast<double>(chunk.origin.x) + 8.0;
+                    const double cy = chunk.has_bounds
+                        ? (static_cast<double>(chunk.bounds_min.y) + static_cast<double>(chunk.bounds_max.y) + 1.0) * 0.5
+                        : static_cast<double>(chunk.origin.y) + 64.0;
+                    const double cz = chunk.has_bounds
+                        ? (static_cast<double>(chunk.bounds_min.z) + static_cast<double>(chunk.bounds_max.z) + 1.0) * 0.5
+                        : static_cast<double>(chunk.origin.z) + 8.0;
+                    const double ddx = cx - ref_origin.x;
+                    const double ddy = cy - ref_origin.y;
+                    const double ddz = cz - ref_origin.z;
+                    vis_translucent_.emplace_back(ddx * ddx + ddy * ddy + ddz * ddz, &chunk);
                 }
             }
         };
         collect_visible(chunk_buckets_);
         collect_visible(lod_super_buckets_);
+
+        // Сортируем полупрозрачные чанки от дальних к ближним (back-to-front) для правильного наложения стекла и воды
+        if (vis_translucent_.size() > 1) {
+            std::sort(
+                vis_translucent_.begin(),
+                vis_translucent_.end(),
+                [](const auto& a, const auto& b) noexcept { return a.first > b.first; });
+        }
 
         SDL_GPUSampler* active_sampler =
             (params.use_mipmaps && atlas_mip_levels_ > 1U && mipmapped_sampler_ != nullptr)
@@ -1863,15 +1906,7 @@ void VoxelRenderer::render_into_targets(
         const float fog_enabled =
             (params.enable_fog && cam.mode() == CameraMode::Perspective) ? 1.0f : 0.0f;
 
-        auto draw_pass = [&](
-                             SDL_GPUGraphicsPipeline* pipe,
-                             const std::vector<const ChunkGpuBuckets*>& list,
-                             auto bucket_getter,
-                             float alpha_cutoff,
-                             float force_opaque) {
-            if (list.empty()) {
-                return;
-            }
+        auto bind_pass_state = [&](SDL_GPUGraphicsPipeline* pipe, float alpha_cutoff, float force_opaque) {
             SDL_BindGPUGraphicsPipeline(pass, pipe);
             VoxelFragUniforms fu{};
             fu.sun_dir = glm::vec4(0.45f, 0.82f, 0.35f, alpha_cutoff);
@@ -1886,46 +1921,45 @@ void VoxelRenderer::render_into_targets(
                 force_opaque,
                 0.0f);
             SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof(fu));
-
-            for (const ChunkGpuBuckets* chunk_ptr : list) {
-                const ChunkGpuBuckets& chunk = *chunk_ptr;
-                const GpuBucketBuffers& bucket = bucket_getter(chunk);
-                const glm::vec3 mesh_offset(
-                    static_cast<float>(static_cast<double>(chunk.origin.x) - ref_origin.x),
-                    static_cast<float>(static_cast<double>(chunk.origin.y) - ref_origin.y),
-                    static_cast<float>(static_cast<double>(chunk.origin.z) - ref_origin.z));
-
-                VoxelVertUniforms vu{};
-                vu.view_proj = vp;
-                vu.mesh_offset = glm::vec4(mesh_offset, 0.0f);
-                SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof(vu));
-
-                SDL_GPUBufferBinding vb_bind{bucket.vertex_buffer, 0};
-                SDL_BindGPUVertexBuffers(pass, 0, &vb_bind, 1);
-                SDL_GPUBufferBinding ib_bind{bucket.index_buffer, 0};
-                SDL_BindGPUIndexBuffer(pass, &ib_bind, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-                SDL_DrawGPUIndexedPrimitives(pass, bucket.index_count, 1, 0, 0, 0);
-            }
         };
 
-        draw_pass(
-            pipeline_opaque_,
-            vis_opaque,
-            [](const ChunkGpuBuckets& c) -> const GpuBucketBuffers& { return c.opaque; },
-            0.0f,
-            1.0f);
-        draw_pass(
-            pipeline_cutout_,
-            vis_cutout,
-            [](const ChunkGpuBuckets& c) -> const GpuBucketBuffers& { return c.cutout; },
-            0.5f,
-            0.0f);
-        draw_pass(
-            pipeline_translucent_,
-            vis_translucent,
-            [](const ChunkGpuBuckets& c) -> const GpuBucketBuffers& { return c.translucent; },
-            0.0f,
-            0.0f);
+        auto draw_chunk_bucket = [&](const ChunkGpuBuckets& chunk, const GpuBucketBuffers& bucket) {
+            const glm::vec3 mesh_offset(
+                static_cast<float>(static_cast<double>(chunk.origin.x) - ref_origin.x),
+                static_cast<float>(static_cast<double>(chunk.origin.y) - ref_origin.y),
+                static_cast<float>(static_cast<double>(chunk.origin.z) - ref_origin.z));
+
+            VoxelVertUniforms vu{};
+            vu.view_proj = vp;
+            vu.mesh_offset = glm::vec4(mesh_offset, 0.0f);
+            SDL_PushGPUVertexUniformData(cmd, 0, &vu, sizeof(vu));
+
+            SDL_GPUBufferBinding vb_bind{bucket.vertex_buffer, 0};
+            SDL_BindGPUVertexBuffers(pass, 0, &vb_bind, 1);
+            SDL_GPUBufferBinding ib_bind{bucket.index_buffer, 0};
+            SDL_BindGPUIndexBuffer(pass, &ib_bind, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            SDL_DrawGPUIndexedPrimitives(pass, bucket.index_count, 1, 0, 0, 0);
+        };
+
+        if (!vis_opaque_.empty()) {
+            bind_pass_state(pipeline_opaque_, 0.0f, 1.0f);
+            for (const ChunkGpuBuckets* chunk_ptr : vis_opaque_) {
+                draw_chunk_bucket(*chunk_ptr, chunk_ptr->opaque);
+            }
+        }
+        if (!vis_cutout_.empty()) {
+            bind_pass_state(pipeline_cutout_, 0.5f, 0.0f);
+            for (const ChunkGpuBuckets* chunk_ptr : vis_cutout_) {
+                draw_chunk_bucket(*chunk_ptr, chunk_ptr->cutout);
+            }
+        }
+        if (!vis_translucent_.empty()) {
+            bind_pass_state(pipeline_translucent_, 0.0f, 0.0f);
+            for (const auto& [dist2, chunk_ptr] : vis_translucent_) {
+                (void)dist2;
+                draw_chunk_bucket(*chunk_ptr, chunk_ptr->translucent);
+            }
+        }
     }
 
     // 4. Отрисовка 3D-сетки, рамки выделения и курсора

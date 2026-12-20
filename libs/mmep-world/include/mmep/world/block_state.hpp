@@ -30,6 +30,7 @@ struct BlockState {
     [[nodiscard]] std::string canonical_key() const;
     [[nodiscard]] std::string display_key() const;
     [[nodiscard]] bool is_air() const noexcept;
+    [[nodiscard]] static BlockState from_canonical_key(std::string_view key);
 };
 
 // Normalizes whitespace/case, prepends "minecraft:" if no namespace is present,
