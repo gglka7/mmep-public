@@ -486,11 +486,15 @@ void AppState::start_mojang_install_version(const mmep::net::MojangVersionEntry&
             } else {
                 const auto& r = inst.value();
                 mojang.ready_client_jar = r.client_jar;
+                if (r.programmer_art_installed && !r.programmer_art_zip.empty()) {
+                    mojang.ready_programmer_art_zip = r.programmer_art_zip;
+                }
                 mojang.completion_severity = StatusSeverity::Success;
                 mojang.completion_message =
                     "Клиент Minecraft " + r.version_id + " " +
                     (r.client_was_cached ? "подключён из кэша (SHA-1 OK)" : "скачан и проверен по SHA-1") +
-                    (r.ru_lang_installed ? " + ru_ru.json" : "") + ".";
+                    (r.ru_lang_installed ? " + ru_ru.json" : "") +
+                    (r.programmer_art_installed ? " + Programmer Art" : "") + ".";
             }
             mojang.has_completion_notice = true;
             mojang.running = false;

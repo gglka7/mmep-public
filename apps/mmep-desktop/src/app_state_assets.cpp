@@ -103,6 +103,45 @@ void AppState::set_vanilla_jar(const std::filesystem::path& jar_path) {
         "Подключен client.jar: " + mmep::io::path_to_utf8(jar_path.filename()));
 }
 
+void AppState::toggle_programmer_art(bool enabled) {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед переключением текстур.");
+        return;
+    }
+
+    if (enabled) {
+        std::error_code ec;
+        if (programmer_art_path.empty() || !std::filesystem::is_regular_file(programmer_art_path, ec) || ec) {
+            discovered_programmer_art_packs = discover_local_programmer_art_packs();
+            if (!discovered_programmer_art_packs.empty()) {
+                programmer_art_path = discovered_programmer_art_packs.front();
+            } else {
+                use_programmer_art = false;
+                settings.use_programmer_art = false;
+                log_status(
+                    StatusSeverity::Warning,
+                    "Официальный пак Programmer Art не найден локально. Скачайте любую версию в «Менеджер ресурсов → Клиент JAR (Mojang)» — programmer_art.zip загрузится автоматически.");
+                return;
+            }
+        }
+    }
+
+    if (use_programmer_art == enabled) {
+        return;
+    }
+    use_programmer_art = enabled;
+    settings.use_programmer_art = enabled;
+    settings.programmer_art_path = mmep::io::path_to_utf8(programmer_art_path);
+    save_settings();
+    rebuild_vfs();
+    log_status(
+        StatusSeverity::Success,
+        enabled ? "Текстуры переключены: Ванильный Programmer Art (классические текстуры поверх client.jar)."
+                : "Текстуры переключены: Современная Ванилла (client.jar).");
+}
+
 void AppState::add_mod_source(const std::filesystem::path& path) {
     add_mod_sources_batch({path});
 }
@@ -497,6 +536,27 @@ void AppState::rebuild_vfs() {
             "Предупреждение при монтировании Asset VFS: " + res.error().message);
     }
 
+    // Встроенный Mojang Programmer Art монтируется в слой VanillaBase (order=10):
+    // строго НАД современной ваниллой (order=0) и строго ПОД модами и ресурспаками (как в Minecraft!).
+    if (use_programmer_art && !programmer_art_path.empty()) {
+        std::error_code pa_ec;
+        if (std::filesystem::is_regular_file(programmer_art_path, pa_ec) && !pa_ec) {
+            mmep::assets::SourceDescriptor pa_desc{};
+            pa_desc.id = "vanilla:programmer_art";
+            pa_desc.display_name = "Programmer Art";
+            pa_desc.layer = mmep::assets::SourceLayer::VanillaBase;
+            pa_desc.path = programmer_art_path;
+            pa_desc.enabled = true;
+            pa_desc.order_in_layer = 10;
+            auto pa_res = fresh_vfs->add_path_source(std::move(pa_desc));
+            if (!pa_res) {
+                log_status(
+                    StatusSeverity::Warning,
+                    "Не удалось подключить Programmer Art: " + pa_res.error().message);
+            }
+        }
+    }
+
     vfs = std::move(fresh_vfs);
     vfs_indexed_files = vfs->indexed_file_count();
     reset_editor_asset_caches();
@@ -775,6 +835,29 @@ void AppState::set_local_mod_enabled(std::size_t idx, bool enabled) {
     rebuild_vfs();
 }
 
+void AppState::move_local_mod(std::size_t idx, int delta) {
+    if (idx >= local_mods.size()) {
+        return;
+    }
+    const int target = static_cast<int>(idx) + delta;
+    if (target < 0 || target >= static_cast<int>(local_mods.size())) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    std::swap(local_mods[idx], local_mods[static_cast<std::size_t>(target)]);
+    for (std::size_t i = 0; i < local_mods.size(); ++i) {
+        local_mods[i].order_in_layer = static_cast<int>(i);
+    }
+    if (selected_local_mod_idx == static_cast<int>(idx)) {
+        selected_local_mod_idx = target;
+    }
+    rebuild_vfs();
+}
+
 void AppState::remove_local_mod(std::size_t idx) {
     if (idx >= local_mods.size()) {
         return;
@@ -815,6 +898,25 @@ void AppState::set_local_resource_pack_enabled(std::size_t idx, bool enabled) {
         return;
     }
     local_resource_packs[idx].enabled = enabled;
+    rebuild_vfs();
+}
+
+void AppState::move_local_resource_pack(std::size_t idx, int delta) {
+    if (idx >= local_resource_packs.size()) {
+        return;
+    }
+    const int target = static_cast<int>(idx) + delta;
+    if (target < 0 || target >= static_cast<int>(local_resource_packs.size())) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    std::swap(
+        local_resource_packs[idx],
+        local_resource_packs[static_cast<std::size_t>(target)]);
     rebuild_vfs();
 }
 

@@ -86,7 +86,7 @@ void AppState::apply_export_preset(ExportPreset preset) {
             mesh_options.include_fluids = true;
             mesh_options.emit_missing_cubes = true;
             glb_options.scale = 1.0f;
-            glb_options.atlas_gutter_px = 1;
+            glb_options.atlas_gutter_px = 4;
             glb_options.embed_textures = true;
             glb_options.double_sided_transparent = true;
             break;
@@ -121,7 +121,7 @@ void AppState::apply_export_preset(ExportPreset preset) {
             mesh_options.include_fluids = true;
             mesh_options.emit_missing_cubes = true;
             glb_options.scale = 1.0f;
-            glb_options.atlas_gutter_px = 1;
+            glb_options.atlas_gutter_px = 4;
             glb_options.embed_textures = true;
             glb_options.double_sided_transparent = true;
             break;
@@ -148,7 +148,10 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
 
     const auto [lo, hi] = normalized_selection();
     const ExportFormat fmt = export_format;
-    const mmep::mesher::MeshOptions m_opts = mesh_options;
+    mmep::mesher::MeshOptions m_opts = mesh_options;
+    // Для Blender / Cycles (OBJ и GLB) убираем дублирующиеся копланарные грани крестов (сталактиты/цветы)
+    // и общих граней листвы, чтобы полностью исключить рябь (Z-fighting) и чёрные пиксели теней!
+    m_opts.deduplicate_double_sided_faces = (fmt == ExportFormat::Obj || fmt == ExportFormat::Glb);
     const mmep::exporter::GlbExportOptions g_opts = glb_options;
     const mmep::exporter::ObjExportOptions o_opts = obj_options;
     const mmep::exporter::SchemExportOptions s_opts = schem_options;

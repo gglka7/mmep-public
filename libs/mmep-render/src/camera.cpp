@@ -98,6 +98,11 @@ glm::dvec3 Camera::position() const noexcept {
     return iso_target_ - forward() * std::clamp(ortho_height_ * 1.5, 32.0, 2048.0);
 }
 
+void Camera::set_yaw_pitch_deg(double yaw, double pitch) noexcept {
+    yaw_deg_ = wrap_angle_deg(yaw);
+    pitch_deg_ = std::clamp(pitch, -89.0, 89.0);
+}
+
 void Camera::set_fov_y_deg(float deg) noexcept {
     fov_y_deg_ = std::clamp(deg, 30.0f, 150.0f);
 }

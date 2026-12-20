@@ -140,19 +140,25 @@ io::Result<ObjExportStats> export_mesh_to_obj(
             mtl_out << "Ka 0.0000 0.0000 0.0000\n";
             mtl_out << "Kd " << kd[0] << " " << kd[1] << " " << kd[2] << "\n";
             mtl_out << "Ks 0.0000 0.0000 0.0000\n";
-            mtl_out << "illum 2\n";
+            mtl_out << "Ns 0.0000\n";
+            mtl_out << "Pm 0.0000\n";
             if (batch.bucket == assets::AlphaClass::Translucent) {
-                mtl_out << "d 0.7500\n";
+                // Smooth low roughness for water/glass/ice; alpha comes directly from PNG alpha via map_d
+                mtl_out << "Pr 0.1500\n";
+                mtl_out << "illum 2\n";
             } else {
-                mtl_out << "d 1.0000\n";
+                // Matte roughness prevents blinding moving mirror glare on snow/stone/wood in Blender 4.x/5.x
+                mtl_out << "Pr 0.9500\n";
+                mtl_out << "illum 1\n";
             }
+            mtl_out << "d 1.0000\n";
 
             if (options.export_textures) {
                 if (!written_textures.contains(tex_file)) {
                     written_textures.insert(tex_file);
                     const auto dst_png = textures_dir / io::path_from_utf8(tex_file);
                     bool wrote_tex = false;
-                    if (!tex_id.empty() && tex_id != "mmep:missing") {
+                    if (!tex_id.empty() && tex_id != "mmep:missing" && tex_id != "mmep:solid_fallback") {
                         if (auto loaded = textures.load_texture(tex_id)) {
                             const auto& t = *loaded.value();
                             std::vector<std::uint8_t> rgba = t.rgba_first_frame;
@@ -167,6 +173,22 @@ io::Result<ObjExportStats> export_mesh_to_obj(
                                 wrote_tex = true;
                                 ++stats.textures_exported;
                             }
+                        }
+                    } else if (tex_id == "mmep:solid_fallback") {
+                        std::vector<std::uint8_t> solid(16ULL * 16ULL * 4ULL);
+                        const std::uint8_t r = static_cast<std::uint8_t>(std::clamp(kd[0] * 255.0f, 0.0f, 255.0f));
+                        const std::uint8_t g = static_cast<std::uint8_t>(std::clamp(kd[1] * 255.0f, 0.0f, 255.0f));
+                        const std::uint8_t b = static_cast<std::uint8_t>(std::clamp(kd[2] * 255.0f, 0.0f, 255.0f));
+                        const std::uint8_t a = (batch.bucket == assets::AlphaClass::Translucent) ? 175U : 255U;
+                        for (std::size_t pi = 0; pi < solid.size(); pi += 4) {
+                            solid[pi + 0] = r;
+                            solid[pi + 1] = g;
+                            solid[pi + 2] = b;
+                            solid[pi + 3] = a;
+                        }
+                        if (write_rgba_png_file(dst_png, 16, 16, solid).ok()) {
+                            wrote_tex = true;
+                            ++stats.textures_exported;
                         }
                     }
                     if (!wrote_tex) {

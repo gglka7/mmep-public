@@ -155,9 +155,9 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
         } else if (state.preferences_tab == 1) {
             ImGui::SeparatorText("Управление камерой 3D и лимиты скорости");
             if (begin_pref_table("##PrefNavTbl")) {
-                pref_row("Скорость полёта по умолчанию", "Также регулируется «ПКМ + Колесо» прямо во вьюпорте.", [&]() {
+                pref_row("Скорость полёта по умолчанию", "Также регулируется «ПКМ + Колесо» или «Shift + Колесо» прямо во вьюпорте.", [&]() {
                     const float lo = std::clamp(state.settings.camera_speed_min, 0.5f, 50.0f);
-                    const float hi = std::clamp(state.settings.camera_speed_max, std::max(lo + 1.0f, 50.0f), 5000.0f);
+                    const float hi = std::clamp(state.settings.camera_speed_max, std::max(lo + 1.0f, 50.0f), 50000.0f);
                     if (ImGui::SliderFloat("##PrefCamSpeed", &state.settings.default_camera_speed,
                                            lo, hi, "%.0f бл/с", ImGuiSliderFlags_Logarithmic)) {
                         state.camera_speed = state.settings.default_camera_speed;
@@ -170,12 +170,12 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                         }
                     }
                 });
-                pref_row("Максимум скорости камеры", "Верхний предел скорости полёта для огромных карт (до 5000 бл/с).", [&]() {
+                pref_row("Максимум скорости камеры", "Верхний предел скорости полёта для огромных карт (до 50 000 бл/с; двойной клик для ручного ввода).", [&]() {
                     ImGui::SliderFloat("##PrefCamMax", &state.settings.camera_speed_max,
-                                       50.0f, 5000.0f, "%.0f бл/с", ImGuiSliderFlags_Logarithmic);
+                                       50.0f, 50000.0f, "%.0f бл/с", ImGuiSliderFlags_Logarithmic);
                 });
-                pref_row("Ускорение камеры (Shift)", "Во сколько раз быстрее летит камера при удержании Shift.", [&]() {
-                    ImGui::SliderFloat("##PrefSprintMul", &state.settings.camera_sprint_multiplier, 1.5f, 10.0f, "x%.1f");
+                pref_row("Ускорение камеры (Shift)", "Во сколько раз быстрее летит камера при удержании Shift (до 20×).", [&]() {
+                    ImGui::SliderFloat("##PrefSprintMul", &state.settings.camera_sprint_multiplier, 1.5f, 20.0f, "x%.1f");
                 });
                 pref_row("Замедление камеры (Alt)", "Точное позиционирование при удержании Alt.", [&]() {
                     ImGui::SliderFloat("##PrefSlowMul", &state.settings.camera_slow_multiplier, 0.05f, 0.80f, "x%.2f");
@@ -276,25 +276,28 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                     if (gpu_vram_mb > 0) {
                         const float ratio = static_cast<float>(eff_v) / static_cast<float>(gpu_vram_mb);
                         if (static_cast<std::uint64_t>(eff_v) > gpu_vram_mb) {
-                            ImGui::TextColored(
-                                colors.status_err,
+                            ImGui::PushStyleColor(ImGuiCol_Text, colors.status_err);
+                            ImGui::TextWrapped(
                                 "Внимание: %d МиБ превышает физическую VRAM (%llu МиБ)! Возможны фризы (своп в RAM) или сбой драйвера.",
                                 eff_v,
                                 static_cast<unsigned long long>(gpu_vram_mb));
+                            ImGui::PopStyleColor();
                         } else if (ratio > 0.80f) {
-                            ImGui::TextColored(
-                                colors.status_warn,
+                            ImGui::PushStyleColor(ImGuiCol_Text, colors.status_warn);
+                            ImGui::TextWrapped(
                                 "Высоко: %d / %llu МиБ (%.0f%%) — оставьте запас системе и композитору.",
                                 eff_v,
                                 static_cast<unsigned long long>(gpu_vram_mb),
                                 ratio * 100.0f);
+                            ImGui::PopStyleColor();
                         } else {
-                            ImGui::TextColored(
-                                colors.status_ok,
+                            ImGui::PushStyleColor(ImGuiCol_Text, colors.status_ok);
+                            ImGui::TextWrapped(
                                 "Оптимально: %d / %llu МиБ (%.0f%% физической VRAM)",
                                 eff_v,
                                 static_cast<unsigned long long>(gpu_vram_mb),
                                 ratio * 100.0f);
+                            ImGui::PopStyleColor();
                         }
                     } else {
                         ImGui::TextDisabled("%.2f ГиБ (физический объём GPU не определён ОС)",
@@ -352,20 +355,23 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                         : state.settings.ram_budget_mb;
                     const float r_ratio = (sys_ram_mb > 0) ? (static_cast<float>(eff_r) / static_cast<float>(sys_ram_mb)) : 0.5f;
                     if (sys_ram_mb > 0 && r_ratio >= 0.88f) {
-                        ImGui::TextColored(
-                            colors.status_err,
+                        ImGui::PushStyleColor(ImGuiCol_Text, colors.status_err);
+                        ImGui::TextWrapped(
                             "Внимание: %d / %llu МиБ (%.0f%%) — высокий риск срабатывания OOM-killer ОС!",
                             eff_r, static_cast<unsigned long long>(sys_ram_mb), r_ratio * 100.0f);
+                        ImGui::PopStyleColor();
                     } else if (sys_ram_mb > 0 && r_ratio >= 0.72f) {
-                        ImGui::TextColored(
-                            colors.status_warn,
+                        ImGui::PushStyleColor(ImGuiCol_Text, colors.status_warn);
+                        ImGui::TextWrapped(
                             "Повышено: %d / %llu МиБ (%.0f%%) — возможен своп при открытом браузере.",
                             eff_r, static_cast<unsigned long long>(sys_ram_mb), r_ratio * 100.0f);
+                        ImGui::PopStyleColor();
                     } else {
-                        ImGui::TextColored(
-                            colors.status_ok,
+                        ImGui::PushStyleColor(ImGuiCol_Text, colors.status_ok);
+                        ImGui::TextWrapped(
                             "Безопасно: %d / %llu МиБ (%.0f%% ОЗУ системы)",
                             eff_r, static_cast<unsigned long long>(sys_ram_mb), r_ratio * 100.0f);
+                        ImGui::PopStyleColor();
                     }
                 });
                 pref_row("Кэш загруженных чанков (МиБ)",
@@ -416,9 +422,11 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                         state.settings.worker_threads = std::clamp(thr, 0, 128);
                     }
                     if (state.settings.worker_threads > static_cast<int>(hw_threads)) {
-                        ImGui::TextColored(colors.status_warn,
-                                           "Больше логических ядер (%u) — может вызывать лишние переключения контекста.",
-                                           hw_threads);
+                        ImGui::PushStyleColor(ImGuiCol_Text, colors.status_warn);
+                        ImGui::TextWrapped(
+                            "Больше логических ядер (%u) — может вызывать лишние переключения контекста.",
+                            hw_threads);
+                        ImGui::PopStyleColor();
                     } else {
                         ImGui::TextDisabled("Логических ядер CPU: %u (активно: %u)",
                                             hw_threads, state.resolved_worker_thread_count());

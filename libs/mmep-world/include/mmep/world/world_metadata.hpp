@@ -82,9 +82,103 @@ struct MmepLocalAssetEntry {
     bool enabled = true;
 };
 
-// Файл метаданных и истории изменений проекта MMEP (.mmep JSON).
+// Состояние камеры и 2D/3D вида в сессии .mmep v2.
+struct MmepSessionCamera {
+    int viewport_mode = 0; // 0=Map2D, 1=Perspective3D, 2=TopDownOrtho3D, 3=IsometricIndev
+    double pos[3] = {0.0, 80.0, 0.0};
+    double yaw_deg = -135.0;
+    double pitch_deg = -35.264389682754654;
+    double top_down_yaw_deg = 0.0;
+    float fov_y_deg = 65.0f;
+    double iso_target[3] = {0.0, 64.0, 0.0};
+    double ortho_height = 48.0;
+    float camera_speed = 24.0f;
+    bool walk_physics = false;
+    double map_center_x = 0.0;
+    double map_center_z = 0.0;
+    double map_pixels_per_block = 3.0;
+};
+
+// Состояние выделения, стриминга и фильтров 3D в сессии .mmep v2.
+struct MmepSessionViewport {
+    BlockPos selection_min{-16, 60, -16};
+    BlockPos selection_max{16, 96, 16};
+    BlockPos cursor_block{0, 64, 0};
+    int stream_radius_chunks = 16;
+    int surface_render_mode = 0;
+    bool stream_auto_follow_camera = false;
+    bool active_scene_whole_world = false;
+    bool has_loaded_3d_scene = false;
+    bool was_map_2d_loaded = false;
+    bool show_grid = true;
+    bool show_selection_box = true;
+    bool enable_fog = false;
+    bool enable_distant_lod = true;
+    int lod_distance_chunks = 20;
+    bool include_fluids = true;
+    bool show_barrier_blocks = true;
+    bool hide_plants = false;
+    bool hide_stone_and_deepslate = false;
+    int surface_margin_below = 8;
+    std::string only_block_substring;
+    std::vector<std::string> excluded_block_ids;
+};
+
+// Состояние базовых/глобальных ассетов в сессии .mmep v2.
+struct MmepSessionAssets {
+    std::string vanilla_client_jar;
+    bool use_programmer_art = false;
+    std::string programmer_art_path;
+    std::vector<MmepLocalAssetEntry> global_mods;
+    std::vector<MmepLocalAssetEntry> global_resource_packs;
+};
+
+// Состояние настроек экспорта и HD-скриншота в сессии .mmep v2.
+struct MmepSessionExport {
+    int export_format = 0;
+    int export_preset = 0;
+    float glb_scale = 1.0f;
+    int glb_gutter_px = 4;
+    bool glb_embed_textures = true;
+    bool glb_double_sided = true;
+    float obj_scale = 1.0f;
+    bool obj_export_textures = true;
+    bool obj_flip_v = true;
+    bool obj_split_groups = true;
+    bool schem_vanilla_only = false;
+    bool schem_include_be = true;
+    std::string schem_name = "mmep_export";
+    std::uint32_t hd_width = 3840;
+    std::uint32_t hd_height = 2160;
+    int hd_camera_mode = 0;
+    int hd_target_bounds = 0;
+    int hd_quarter_turn = 0;
+    bool hd_transparent_bg = true;
+};
+
+struct MmepSavedLayerDelta {
+    std::int32_t x = 0;
+    std::int32_t y = 0;
+    std::int32_t z = 0;
+    std::uint32_t base_idx = 0;
+    std::uint32_t layer_idx = 0;
+};
+
+struct MmepSavedEditLayer {
+    std::uint64_t id = 0;
+    std::string name;
+    bool visible = true;
+    bool locked = false;
+    bool has_clip_box = false;
+    BlockPos clip_min{0, 0, 0};
+    BlockPos clip_max{0, 0, 0};
+    std::vector<std::string> state_palette;
+    std::vector<MmepSavedLayerDelta> deltas;
+};
+
+// Файл метаданных и полной сессии проекта MMEP (.mmep JSON v1/v2).
 struct MmepProjectMetadata {
-    int format_version = 1;
+    int format_version = 2;
     std::string mmep_version = "0.0.1";
     std::string world_name;
     std::string world_path;
@@ -97,6 +191,15 @@ struct MmepProjectMetadata {
     std::vector<MmepLocalAssetEntry> local_mods;
     std::vector<MmepLocalAssetEntry> local_resource_packs;
     std::vector<WorldHistoryEntry> history;
+
+    // Полное состояние рабочей сессии (.mmep v2; обратно совместимо с v1)
+    bool has_session_state = false;
+    MmepSessionCamera session_camera{};
+    MmepSessionViewport session_viewport{};
+    MmepSessionAssets session_assets{};
+    MmepSessionExport session_export{};
+    std::uint64_t active_edit_layer_id = 0;
+    std::vector<MmepSavedEditLayer> edit_layers;
 };
 
 // Определяет ориентировочную версию Minecraft по DataVersion.

@@ -258,10 +258,11 @@ void draw_map_2d_canvas(
     if (SDL_GPUTexture* map_tex = renderer.map_2d_texture();
         map_tex != nullptr && state.map_2d_meta.valid &&
         state.map_2d_meta.width > 0 && state.map_2d_meta.height > 0) {
+        const double bpp = static_cast<double>(std::max(1, state.map_2d_meta.blocks_per_pixel));
         const double map_x0 = static_cast<double>(state.map_2d_meta.origin_block_x());
         const double map_z0 = static_cast<double>(state.map_2d_meta.origin_block_z());
-        const double map_x1 = map_x0 + static_cast<double>(state.map_2d_meta.width);
-        const double map_z1 = map_z0 + static_cast<double>(state.map_2d_meta.height);
+        const double map_x1 = map_x0 + static_cast<double>(state.map_2d_meta.width) * bpp;
+        const double map_z1 = map_z0 + static_cast<double>(state.map_2d_meta.height) * bpp;
 
         const double draw_x0 = std::max(map_x0, vis_x0);
         const double draw_x1 = std::min(map_x1, vis_x1);
@@ -454,8 +455,13 @@ void draw_map_2d_canvas(
             dl->AddRectFilled(h0, h1, IM_COL32(204, 158, 122, 255));
             dl->AddRectFilled(h0, ImVec2(h1.x, h0.y + 3.0f), p.is_singleplayer ? IM_COL32(88, 56, 36, 255) : IM_COL32(52, 78, 112, 255));
             dl->AddRect(h0, h1, col_p, 0.0f, 0, 1.5f);
-            if (view.pixels_per_block >= 0.2) {
-                dl->AddText(ImVec2(h1.x + 4.0f, pp.y - 7.0f), col_p, p.name.c_str());
+            if (view.pixels_per_block >= 0.04) {
+                const ImVec2 ts = ImGui::CalcTextSize(p.name.c_str());
+                const ImVec2 tp0(h1.x + 4.0f, pp.y - ts.y * 0.5f - 2.0f);
+                const ImVec2 tp1(tp0.x + ts.x + 8.0f, tp0.y + ts.y + 4.0f);
+                dl->AddRectFilled(tp0, tp1, IM_COL32(14, 17, 24, 205), 3.0f);
+                dl->AddRect(tp0, tp1, col_p, 3.0f, 0, 1.0f);
+                dl->AddText(ImVec2(tp0.x + 4.0f, tp0.y + 2.0f), IM_COL32(242, 246, 252, 255), p.name.c_str());
             }
         }
     }

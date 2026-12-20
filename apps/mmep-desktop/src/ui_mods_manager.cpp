@@ -370,7 +370,19 @@ void draw_resource_packs_tab_prism(SDL_Window* window, AppState& state, const Ui
     const float table_area_w = std::max(260.0f, ImGui::GetContentRegionAvail().x - actions_w - 10.0f);
 
     if (ImGui::BeginChild("##PrismRpLeft", ImVec2(table_area_w, body_h), ImGuiChildFlags_None)) {
-        ImGui::TextDisabled("Верхние ресурспаки имеют более высокий приоритет (как в Minecraft).");
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Базовые текстуры:");
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::BeginDisabled(non_stream_busy);
+        if (draw_icon_small_button(UiIcon::ResourcePack, "Современная Ванилла", colors, !state.use_programmer_art)) {
+            state.toggle_programmer_art(false);
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (draw_icon_small_button(UiIcon::ResourcePack, "Ванильный Programmer Art", colors, state.use_programmer_art)) {
+            state.toggle_programmer_art(true);
+        }
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("Верхние ресурспаки перекрывают нижние и применяются сразу к 3D и к экспорту.");
         ImGui::Spacing();
 
         int toggle_idx = -1;
@@ -522,8 +534,20 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
         open_native_dialog(window, state, DialogAction::SelectVanillaJar);
     }
     ImGui::SameLine();
-    if (draw_icon_button(UiIcon::Refresh, "Пересканировать", colors, false, ImVec2(160.0f, 28.0f))) {
+    if (draw_icon_button(UiIcon::Refresh, "Пересканировать", colors, false, ImVec2(150.0f, 28.0f))) {
         state.discovered_client_jars = discover_local_client_jars();
+        state.discovered_programmer_art_packs = discover_local_programmer_art_packs();
+        if (state.programmer_art_path.empty() && !state.discovered_programmer_art_packs.empty()) {
+            state.programmer_art_path = state.discovered_programmer_art_packs.front();
+        }
+    }
+    ImGui::SameLine(0.0f, 12.0f);
+    if (draw_icon_button(UiIcon::ResourcePack, "Ванилла##JarVan", colors, !state.use_programmer_art, ImVec2(105.0f, 28.0f))) {
+        state.toggle_programmer_art(false);
+    }
+    ImGui::SameLine(0.0f, 4.0f);
+    if (draw_icon_button(UiIcon::ResourcePack, "Programmer Art##JarPA", colors, state.use_programmer_art, ImVec2(150.0f, 28.0f))) {
+        state.toggle_programmer_art(true);
     }
     ImGui::EndDisabled();
 
@@ -923,10 +947,12 @@ void draw_local_world_assets_tab(SDL_Window* window, AppState& state, const UiCo
                    ImVec2(0.0f, half_h))) {
         ImGui::TableSetupColumn("Вкл", ImGuiTableColumnFlags_WidthFixed, 40.0f);
         ImGui::TableSetupColumn("Файл мода", ImGuiTableColumnFlags_WidthStretch, 2.0f);
-        ImGui::TableSetupColumn("Действие", ImGuiTableColumnFlags_WidthFixed, 82.0f);
+        ImGui::TableSetupColumn("Приоритет / Действие", ImGuiTableColumnFlags_WidthFixed, 134.0f);
         ImGui::TableHeadersRow();
 
         int remove_idx = -1;
+        int move_idx = -1;
+        int move_delta = 0;
         for (std::size_t i = 0; i < state.local_mods.size(); ++i) {
             auto& m = state.local_mods[i];
             ImGui::TableNextRow();
@@ -942,19 +968,30 @@ void draw_local_world_assets_tab(SDL_Window* window, AppState& state, const UiCo
                 ImGui::SetTooltip("%s", mmep::io::path_to_utf8(m.path).c_str());
             }
             ImGui::TableSetColumnIndex(2);
+            ImGui::BeginDisabled(i == 0);
+            if (ImGui::SmallButton("^")) { move_idx = static_cast<int>(i); move_delta = -1; }
+            ImGui::EndDisabled();
+            ImGui::SameLine(0.0f, 3.0f);
+            ImGui::BeginDisabled(i + 1 >= state.local_mods.size());
+            if (ImGui::SmallButton("v")) { move_idx = static_cast<int>(i); move_delta = +1; }
+            ImGui::EndDisabled();
+            ImGui::SameLine(0.0f, 6.0f);
             if (ImGui::SmallButton("Убрать")) {
                 remove_idx = static_cast<int>(i);
             }
             ImGui::PopID();
         }
         ImGui::EndTable();
+        if (move_idx >= 0) {
+            state.move_local_mod(static_cast<std::size_t>(move_idx), move_delta);
+        }
         if (remove_idx >= 0) {
             state.remove_local_mod(static_cast<std::size_t>(remove_idx));
         }
     }
 
     ImGui::Spacing();
-    ImGui::SeparatorText("Локальные ресурспаки этой карты");
+    ImGui::SeparatorText("Локальные ресурспаки этой карты (сверху вниз — приоритет)");
     if (state.local_resource_packs.empty()) {
         ImGui::TextDisabled("Нет локальных ресурспаков.");
     } else if (ImGui::BeginTable(
@@ -965,10 +1002,12 @@ void draw_local_world_assets_tab(SDL_Window* window, AppState& state, const UiCo
                    ImVec2(0.0f, 0.0f))) {
         ImGui::TableSetupColumn("Вкл", ImGuiTableColumnFlags_WidthFixed, 40.0f);
         ImGui::TableSetupColumn("Ресурспак", ImGuiTableColumnFlags_WidthStretch, 2.0f);
-        ImGui::TableSetupColumn("Действие", ImGuiTableColumnFlags_WidthFixed, 82.0f);
+        ImGui::TableSetupColumn("Приоритет / Действие", ImGuiTableColumnFlags_WidthFixed, 134.0f);
         ImGui::TableHeadersRow();
 
         int remove_rp = -1;
+        int move_rp = -1;
+        int move_rp_d = 0;
         for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
             auto& rp = state.local_resource_packs[i];
             ImGui::TableNextRow();
@@ -981,12 +1020,23 @@ void draw_local_world_assets_tab(SDL_Window* window, AppState& state, const UiCo
             ImGui::TableSetColumnIndex(1);
             ImGui::TextUnformatted(rp.display_name.c_str());
             ImGui::TableSetColumnIndex(2);
+            ImGui::BeginDisabled(i == 0);
+            if (ImGui::SmallButton("^")) { move_rp = static_cast<int>(i); move_rp_d = -1; }
+            ImGui::EndDisabled();
+            ImGui::SameLine(0.0f, 3.0f);
+            ImGui::BeginDisabled(i + 1 >= state.local_resource_packs.size());
+            if (ImGui::SmallButton("v")) { move_rp = static_cast<int>(i); move_rp_d = +1; }
+            ImGui::EndDisabled();
+            ImGui::SameLine(0.0f, 6.0f);
             if (ImGui::SmallButton("Убрать")) {
                 remove_rp = static_cast<int>(i);
             }
             ImGui::PopID();
         }
         ImGui::EndTable();
+        if (move_rp >= 0) {
+            state.move_local_resource_pack(static_cast<std::size_t>(move_rp), move_rp_d);
+        }
         if (remove_rp >= 0) {
             state.remove_local_resource_pack(static_cast<std::size_t>(remove_rp));
         }
