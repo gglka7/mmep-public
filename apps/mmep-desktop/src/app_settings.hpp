@@ -59,8 +59,8 @@ struct UserSettings {
     // 2. Навигация и Камера (настраиваемые лимиты скорости и ускорения)
     float default_camera_speed = 24.0f;
     float camera_speed_min = 1.0f;            // 0.5..50 бл/с
-    float camera_speed_max = 1000.0f;         // 50..5000 бл/с
-    float camera_sprint_multiplier = 3.0f;    // Shift ускорение (1.5..10.0x)
+    float camera_speed_max = 5000.0f;         // 50..50000 бл/с
+    float camera_sprint_multiplier = 3.0f;    // Shift ускорение (1.5..20.0x)
     float camera_slow_multiplier = 0.25f;     // Alt замедление (0.05..0.8x)
     float mouse_sensitivity = 0.22f;
     bool invert_mouse_y = false;
@@ -103,6 +103,8 @@ struct UserSettings {
     bool autosave_write_directly = false;
     std::string autosave_custom_dir;
     std::string default_vanilla_client_jar;
+    bool use_programmer_art = false;
+    std::string programmer_art_path;
     bool remember_mods_on_startup = true;
 
     // 5. Назначаемые горячие клавиши
@@ -124,5 +126,8 @@ void record_recent_world(UserSettings& settings, const std::filesystem::path& wo
 
 // Авто-поиск локально установленных client.jar (.minecraft, PrismLauncher, MultiMC и т.д.)
 [[nodiscard]] std::vector<std::filesystem::path> discover_local_client_jars();
+
+// Авто-поиск официального Mojang пака Programmer Art (из кэша MMEP или assets/indexes локальных лаунчеров)
+[[nodiscard]] std::vector<std::filesystem::path> discover_local_programmer_art_packs();
 
 } // namespace mmep::desktop

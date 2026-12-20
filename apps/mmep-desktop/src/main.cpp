@@ -403,7 +403,13 @@ int main(int argc, char** argv) {
             voxel_renderer.clear_scene();
             state.request_clear_gpu_scene = false;
             state.streaming_scene_initialized = false;
+            state.active_scene_batched_4x4 = false;
+            state.has_lod_upgrade_check = false;
             state.loaded_3d_chunks.clear();
+            state.loaded_3d_detailed_chunks.clear();
+            state.loaded_3d_lod_chunks.clear();
+            state.detailed_super_members_.clear();
+            state.lod_super_members_.clear();
             active_frames_remaining = std::max(active_frames_remaining, 2);
         }
 
@@ -489,6 +495,8 @@ int main(int argc, char** argv) {
             active_frames_remaining = std::max(active_frames_remaining, 2);
         }
 
+        // Динамический апгрейд ближайших 4x4 LOD-чанков до 1:1 деталей при подлёте камеры
+        state.maybe_upgrade_nearby_lod_chunks();
         // Авто-стриминг вокруг камеры при полёте (если включён пользователем)
         state.maybe_trigger_auto_camera_stream();
 

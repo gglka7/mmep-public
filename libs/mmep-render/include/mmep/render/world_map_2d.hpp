@@ -22,12 +22,17 @@
 namespace mmep::render {
 
 struct Map2DBuildOptions {
-    // Ограничение стороны карты в чанках (128 чанков = 2048 px при 16 px/чанк; до 512)
+    // Ограничение стороны карты в чанках при масштабе 1:1 (128 чанков = 2048 px при 16 px/чанк; до 512)
     int max_chunks_per_axis = 128;
+    // Максимальная сторона итоговой GPU-текстуры (пикселей) при адаптивном масштабировании больших миров
+    int max_texture_dim = 4096;
+    // Если true и мир шире max_chunks_per_axis, автоматически уменьшает разрешение (2/4/8/16 бл/пикс),
+    // чтобы показать ВСЕ острова и регионы мира без обрезки (до 4096x4096 чанков!).
+    bool fit_all_chunks_adaptive = true;
     // Для Незера (minecraft:the_nether) пропускаем потолок бедрока выше этого Y
     bool nether_mode = false;
     int nether_ceiling_y = 126;
-    // Центр окна при обрезке очень больших миров
+    // Центр окна при обрезке экстремально огромных миров (> max_texture_dim * 16 блоков)
     std::optional<world::ChunkPos> focus_chunk;
 };
 
@@ -40,9 +45,10 @@ struct Map2DImage {
     std::int32_t max_chunk_x = -1;
     std::int32_t max_chunk_z = -1;
 
-    // Размеры RGBA8-изображения (16x16 пикселей на чанк)
+    // Размеры RGBA8-изображения (при blocks_per_pixel==1: 16x16 пикс/чанк; при 2: 8x8; при 4: 4x4; при 8: 2x2; при 16: 1x1)
     int width = 0;
     int height = 0;
+    int blocks_per_pixel = 1;
 
     std::size_t chunks_rendered = 0;
     std::size_t chunks_total = 0;
@@ -50,10 +56,10 @@ struct Map2DImage {
     std::int32_t max_surface_y = 0;
 
     // RGBA8_UNORM (width * height * 4); отсутствующие чанки имеют alpha = 0.
-    // Пиксель (px, pz) соответствует блоку (min_chunk_x * 16 + px, min_chunk_z * 16 + pz).
+    // Пиксель (px, pz) соответствует блоку (min_chunk_x * 16 + px * blocks_per_pixel, min_chunk_z * 16 + pz * blocks_per_pixel).
     std::vector<std::uint8_t> rgba;
 
-    // Высота поверхности Y для каждого блока (width * height), kEmptyHeight для пустых столбцов.
+    // Высота поверхности Y для каждого пикселя (width * height), kEmptyHeight для пустых столбцов.
     std::vector<std::int16_t> heights;
 
     [[nodiscard]] bool empty() const noexcept {
@@ -74,8 +80,14 @@ struct Map2DImage {
         if (empty() || heights.size() != static_cast<std::size_t>(width) * static_cast<std::size_t>(height)) {
             return std::nullopt;
         }
-        const std::int64_t lx = static_cast<std::int64_t>(world_x) - static_cast<std::int64_t>(origin_block_x());
-        const std::int64_t lz = static_cast<std::int64_t>(world_z) - static_cast<std::int64_t>(origin_block_z());
+        const int bpp = (blocks_per_pixel > 0) ? blocks_per_pixel : 1;
+        const std::int64_t dx = static_cast<std::int64_t>(world_x) - static_cast<std::int64_t>(origin_block_x());
+        const std::int64_t dz = static_cast<std::int64_t>(world_z) - static_cast<std::int64_t>(origin_block_z());
+        if (dx < 0 || dz < 0) {
+            return std::nullopt;
+        }
+        const std::int64_t lx = dx / bpp;
+        const std::int64_t lz = dz / bpp;
         if (lx < 0 || lz < 0 || lx >= width || lz >= height) {
             return std::nullopt;
         }

@@ -275,6 +275,11 @@ private:
     SDL_GPUBuffer* lines_vb_ = nullptr;
     SDL_GPUTransferBuffer* lines_tb_ = nullptr;
     std::size_t lines_capacity_ = 0;
+
+    // Reusable per-frame visible bucket lists (zero heap reallocations during render loop)
+    std::vector<const ChunkGpuBuckets*> vis_opaque_;
+    std::vector<const ChunkGpuBuckets*> vis_cutout_;
+    std::vector<std::pair<double, const ChunkGpuBuckets*>> vis_translucent_;
 };
 
 } // namespace mmep::render

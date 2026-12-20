@@ -554,7 +554,7 @@ io::Result<BenchWorldReport> generate_bench_world(const BenchWorldOptions& opts)
     if (opts.preset == "debug-grid") {
         const auto palette = build_debug_grid_palette();
         const int cols = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(palette.size()))));
-        const auto barrier = b_int.intern_simple("minecraft:barrier");
+        const auto floor_block = b_int.intern_simple("minecraft:light_gray_concrete");
         const auto plains = bm_int.intern("minecraft:plains");
 
         std::map<ChunkPos, ChunkData> chunks;
@@ -567,7 +567,7 @@ io::Result<BenchWorldReport> generate_bench_world(const BenchWorldOptions& opts)
                 c.y_pos = 0;
                 c.storage_format = cfg.storage;
                 c.status = "minecraft:full";
-                c.fill_local_box(0, 15, 60, 60, 0, 15, barrier);
+                c.fill_local_box(0, 15, 60, 60, 0, 15, floor_block);
                 c.fill_biome_local_box(0, 15, 0, 95, 0, 15, plains);
             }
             return it->second;
@@ -589,20 +589,57 @@ io::Result<BenchWorldReport> generate_bench_world(const BenchWorldOptions& opts)
             place_world_block(gx, 70, gz, palette[i]);
         }
 
-        // Отдельный ряд двойных сундуков (ванильный + медный) для проверки стыка половин
-        const int double_row_z = (static_cast<int>(palette.size()) / std::max(1, cols) + 2) * 2 + 1;
-        if (auto p_l = parse_blockstate_string("minecraft:chest[facing=south,type=left]"); p_l) {
-            place_world_block(2, 70, double_row_z, p_l.value());
+        // Отдельный ряд тестовых сборок: двойные сундуки, стеклянные панели, стол со ступенями (uvlock),
+        // снег layers=8 рядом с layers=1, куст еловой листвы, сталактит, горшок с маком и наклонная вода/лава
+        const int showcase_z = (static_cast<int>(palette.size()) / std::max(1, cols) + 2) * 2 + 1;
+        auto place_spec = [&](int gx, int gy, int gz, std::string_view spec) {
+            if (auto p = parse_blockstate_string(spec)) {
+                place_world_block(gx, gy, gz, p.value());
+            }
+        };
+        place_spec(2, 70, showcase_z, "minecraft:chest[facing=south,type=left]");
+        place_spec(1, 70, showcase_z, "minecraft:chest[facing=south,type=right]");
+        place_spec(6, 70, showcase_z, "minecraft:copper_chest[facing=south,type=left]");
+        place_spec(5, 70, showcase_z, "minecraft:copper_chest[facing=south,type=right]");
+
+        // 3x2 окно из обычных и голубых стеклянных панелей (проверка стыков и прозрачности)
+        for (int dy = 0; dy < 2; ++dy) {
+            place_spec(9,  70 + dy, showcase_z, "minecraft:glass_pane[east=true,west=false,north=false,south=false]");
+            place_spec(10, 70 + dy, showcase_z, "minecraft:glass_pane[east=true,west=true,north=false,south=false]");
+            place_spec(11, 70 + dy, showcase_z, "minecraft:glass_pane[east=false,west=true,north=false,south=false]");
+            place_spec(13, 70 + dy, showcase_z, "minecraft:light_blue_stained_glass_pane[east=true,west=false,north=false,south=false]");
+            place_spec(14, 70 + dy, showcase_z, "minecraft:light_blue_stained_glass_pane[east=true,west=true,north=false,south=false]");
+            place_spec(15, 70 + dy, showcase_z, "minecraft:light_blue_stained_glass_pane[east=false,west=true,north=false,south=false]");
         }
-        if (auto p_r = parse_blockstate_string("minecraft:chest[facing=south,type=right]"); p_r) {
-            place_world_block(1, 70, double_row_z, p_r.value());
+
+        // Стол: перевёрнутые еловые ступени + плита + горшок с маком (проверка uvlock и cross без чёрных точек)
+        place_spec(17, 70, showcase_z, "minecraft:spruce_stairs[facing=east,half=top,shape=straight]");
+        place_spec(18, 70, showcase_z, "minecraft:spruce_slab[type=top]");
+        place_spec(19, 70, showcase_z, "minecraft:spruce_stairs[facing=west,half=top,shape=straight]");
+        place_spec(18, 71, showcase_z, "minecraft:potted_poppy");
+
+        // Снег layers=8 рядом с layers=1 (проверка отсутствия X-Ray дыр)
+        place_spec(21, 70, showcase_z, "minecraft:snow[layers=8]");
+        place_spec(22, 70, showcase_z, "minecraft:snow[layers=1]");
+
+        // 2x2x2 еловая листва (проверка отсутствия Z-fighting в Cycles) + сталактит
+        for (int dy = 0; dy < 2; ++dy) {
+            for (int dz = 0; dz < 2; ++dz) {
+                for (int dx = 0; dx < 2; ++dx) {
+                    place_spec(24 + dx, 70 + dy, showcase_z + dz, "minecraft:spruce_leaves[persistent=true]");
+                }
+            }
         }
-        if (auto p_cl = parse_blockstate_string("minecraft:copper_chest[facing=south,type=left]"); p_cl) {
-            place_world_block(6, 70, double_row_z, p_cl.value());
+        place_spec(27, 70, showcase_z, "minecraft:pointed_dripstone[thickness=base,vertical_direction=up]");
+        place_spec(27, 71, showcase_z, "minecraft:pointed_dripstone[thickness=tip,vertical_direction=up]");
+
+        // Наклонный поток воды и лавы (level 0..4) + старый ID minecraft:grass (проверка алиаса 1.20.1 -> 26.x)
+        for (int k = 0; k < 5; ++k) {
+            place_spec(1 + k, 70, showcase_z + 3, "minecraft:water[level=" + std::to_string(k) + "]");
+            place_spec(8 + k, 70, showcase_z + 3, "minecraft:lava[level=" + std::to_string(k) + "]");
         }
-        if (auto p_cr = parse_blockstate_string("minecraft:copper_chest[facing=south,type=right]"); p_cr) {
-            place_world_block(5, 70, double_row_z, p_cr.value());
-        }
+        place_spec(15, 70, showcase_z + 3, "minecraft:grass");
+        place_spec(17, 70, showcase_z + 3, "minecraft:chain[axis=y]");
 
         for (auto& [cp, c] : chunks) {
             (void)cp;

@@ -41,6 +41,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -187,6 +188,7 @@ enum class SurfaceRenderMode {
 struct Stream3DBatch {
     bool reset_scene = false;
     bool has_y_bounds = false;
+    bool batched_4x4 = false;
     int atlas_w = 0;
     int atlas_h = 0;
     mmep::world::BlockPos origin{0, 0, 0};
@@ -197,10 +199,13 @@ struct Stream3DBatch {
     std::vector<std::uint8_t> atlas_rgba_slice;
     std::size_t atlas_texture_count = 0;
     std::vector<mmep::render::PackedChunkMesh> chunks;
+    std::vector<mmep::world::ChunkPos> detailed_covered_chunks;
     std::vector<mmep::world::ChunkPos> evict_chunks;
+    std::vector<mmep::world::ChunkPos> evict_detailed_chunks;
     std::vector<mmep::render::PackedChunkMesh> lod_chunks;
     std::vector<mmep::world::ChunkPos> evict_lod_chunks;
     std::vector<mmep::world::ChunkPos> lod_covered_chunks;
+    std::vector<mmep::world::ChunkPos> lod_removed_covered_chunks;
 };
 
 struct BackgroundJobState {
@@ -302,6 +307,7 @@ struct MojangDownloaderState {
 
     std::optional<std::vector<mmep::net::MojangVersionEntry>> ready_manifest;
     std::optional<std::filesystem::path> ready_client_jar;
+    std::optional<std::filesystem::path> ready_programmer_art_zip;
 };
 
 struct Map2DViewState {
@@ -388,6 +394,7 @@ struct ActiveMap2DMetadata {
     std::int32_t max_chunk_z = -1;
     int width = 0;
     int height = 0;
+    int blocks_per_pixel = 1;
     std::size_t chunks_rendered = 0;
     std::size_t chunks_total = 0;
     std::int32_t min_surface_y = 0;
@@ -468,6 +475,9 @@ public:
     int active_doc_idx = -1;
     std::uint64_t next_doc_id = 1;
     std::vector<std::filesystem::path> discovered_client_jars;
+    std::vector<std::filesystem::path> discovered_programmer_art_packs;
+    bool use_programmer_art = false;
+    std::filesystem::path programmer_art_path;
 
     // Автосохранение и восстановление (в стиле Blender: по edit_revision + кольцевые версии)
     bool autosave_enabled = true;
@@ -494,6 +504,8 @@ public:
     std::vector<mmep::assets::SourceDescriptor> local_mods;
     std::vector<mmep::assets::SourceDescriptor> local_resource_packs;
     std::string new_layer_name_draft = "Слой правок";
+    std::uint64_t renaming_layer_id = 0;
+    std::string renaming_layer_draft;
 
     // Миры и лаунчеры
     std::vector<mmep::assets::DiscoveredInstance> local_instances;
@@ -556,11 +568,16 @@ public:
     bool active_scene_surface_only = false;
     bool active_scene_clip_xz = false;
     bool active_scene_whole_world = false;
+    bool active_scene_batched_4x4 = false;
     mmep::world::BlockPos active_scene_clip_lo{0, 0, 0};
     mmep::world::BlockPos active_scene_clip_hi{0, 0, 0};
     std::unordered_map<std::string, mmep::render::AtlasUvRect> active_atlas_uvs;
     std::vector<mmep::render::PackedChunkMesh> pending_chunk_updates;
     std::set<mmep::world::ChunkPos> loaded_3d_chunks;
+    std::set<mmep::world::ChunkPos> loaded_3d_detailed_chunks;
+    std::set<mmep::world::ChunkPos> loaded_3d_lod_chunks;
+    std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>> detailed_super_members_;
+    std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>> lod_super_members_;
     int stream_radius_chunks = 16;
     bool stream_auto_follow_camera = false;
     bool stream_cull_caves_auto = true;
@@ -568,6 +585,8 @@ public:
     std::size_t stream_max_gpu_mb = 1024;
     mmep::world::ChunkPos last_stream_center_chunk{0, 0};
     bool has_stream_center = false;
+    mmep::world::ChunkPos last_lod_upgrade_check_chunk{0, 0};
+    bool has_lod_upgrade_check = false;
     bool streaming_scene_initialized = false;
 
     // 3D-рейкаст под курсором и Ghost-превью
@@ -671,6 +690,7 @@ public:
 
     // Управление Asset VFS
     void set_vanilla_jar(const std::filesystem::path& jar_path);
+    void toggle_programmer_art(bool enabled);
     void add_mod_source(const std::filesystem::path& path);
     void add_mod_sources_batch(const std::vector<std::filesystem::path>& paths);
     void add_mods_from_directory(const std::filesystem::path& dir_path);
@@ -688,15 +708,23 @@ public:
     void add_local_mods_from_directory(const std::filesystem::path& dir_path);
     void add_local_resource_pack_source(const std::filesystem::path& path);
     void set_local_mod_enabled(std::size_t idx, bool enabled);
+    void move_local_mod(std::size_t idx, int delta);
     void remove_local_mod(std::size_t idx);
     void clear_local_mods();
     void set_local_resource_pack_enabled(std::size_t idx, bool enabled);
+    void move_local_resource_pack(std::size_t idx, int delta);
     void remove_local_resource_pack(std::size_t idx);
     void rebuild_vfs();
 
     // Слои правок пользователя (как в Photoshop)
     void create_edit_layer(std::string name);
     void toggle_edit_layer_visible(std::uint64_t layer_id);
+    void move_edit_layer(std::uint64_t layer_id, int delta);
+    void rename_edit_layer(std::uint64_t layer_id, std::string new_name);
+    void clear_edit_layer(std::uint64_t layer_id);
+    void merge_down_edit_layer(std::uint64_t layer_id);
+    void focus_edit_layer(std::uint64_t layer_id);
+    void select_edit_layer_bounds(std::uint64_t layer_id);
     void flatten_edit_layer(std::uint64_t layer_id);
     void delete_edit_layer(std::uint64_t layer_id);
 
@@ -729,6 +757,7 @@ public:
     void focus_camera_on_block(mmep::world::BlockPos target);
     void focus_map_2d_on_selection(float canvas_w = 800.0f, float canvas_h = 600.0f) noexcept;
     void ensure_regions_indexed_around(mmep::world::ChunkPos center_chunk, int radius_regions = 8);
+    void index_all_regions_up_to(std::size_t max_regions = 2048);
     void fit_map_2d_to_world(float canvas_w = 800.0f, float canvas_h = 600.0f) noexcept;
     void pick_eyedropper_at(mmep::world::BlockPos pos);
     void place_single_block_at(mmep::world::BlockPos pos);
@@ -799,6 +828,7 @@ public:
     void start_viewport_mesh_whole_world_surface();
     void start_viewport_mesh_job_for_bounds(mmep::world::BlockPos lo, mmep::world::BlockPos hi);
     void maybe_trigger_auto_camera_stream();
+    void maybe_upgrade_nearby_lod_chunks();
     void start_map_2d_job();
     [[nodiscard]] std::optional<Stream3DBatch> take_next_stream_batch();
     [[nodiscard]] bool has_pending_stream_batches() const;
@@ -841,7 +871,11 @@ private:
         bool reset_scene,
         mmep::world::ChunkPos center_chunk,
         bool force_surface_only = false,
-        bool quiet_log = false);
+        bool quiet_log = false,
+        std::vector<mmep::world::ChunkPos> evict_lod_keys = {},
+        std::vector<mmep::world::ChunkPos> rebuild_lod_targets = {},
+        std::vector<mmep::world::ChunkPos> evict_detailed_chunks = {},
+        std::vector<mmep::world::ChunkPos> lod_removed_covered = {});
     void join_worker_if_needed();
     void cancel_and_join_worker();
     void join_map_worker_if_needed();

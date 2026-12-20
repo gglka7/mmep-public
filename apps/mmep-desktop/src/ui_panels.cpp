@@ -663,7 +663,7 @@ void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColor
     // 5. Скорость камеры и курсор (свёрнуто, чтобы не захламлять)
     if (ImGui::CollapsingHeader("Камера и Курсор")) {
         const float min_s = std::clamp(state.settings.camera_speed_min, 0.5f, 50.0f);
-        const float max_s = std::clamp(state.settings.camera_speed_max, std::max(min_s + 1.0f, 50.0f), 5000.0f);
+        const float max_s = std::clamp(state.settings.camera_speed_max, std::max(min_s + 1.0f, 50.0f), 50000.0f);
         ImGui::SliderFloat(
             "Скорость полёта",
             &state.camera_speed,
@@ -671,6 +671,13 @@ void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColor
             max_s,
             "%.0f бл/с",
             ImGuiSliderFlags_Logarithmic);
+        if (ImGui::SmallButton("24"))   state.camera_speed = std::clamp(24.0f, min_s, max_s);
+        ImGui::SameLine(0.0f, 3.0f);
+        if (ImGui::SmallButton("150"))  state.camera_speed = std::clamp(150.0f, min_s, max_s);
+        ImGui::SameLine(0.0f, 3.0f);
+        if (ImGui::SmallButton("800"))  state.camera_speed = std::clamp(800.0f, min_s, max_s);
+        ImGui::SameLine(0.0f, 3.0f);
+        if (ImGui::SmallButton("3000")) state.camera_speed = std::clamp(3000.0f, min_s, max_s);
         if (ImGui::Checkbox("Физика ходьбы (гравитация и коллизия)", &state.camera_walk_physics)) {
             state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
             state.camera_on_ground = false;
@@ -938,6 +945,98 @@ void draw_inspector_export(
     }
 
     ImGui::Spacing();
+    if (state.export_format != ExportFormat::SchemV2) {
+        ImGui::SeparatorText("Текстуры в экспорте (приоритет сверху вниз)");
+        const float half_tog = std::max(80.0f, (ImGui::GetContentRegionAvail().x - 4.0f) * 0.5f);
+        if (draw_icon_button(UiIcon::ResourcePack, "Ванилла##ExpVan", colors, !state.use_programmer_art, ImVec2(half_tog, 24.0f))) {
+            state.toggle_programmer_art(false);
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (draw_icon_button(UiIcon::ResourcePack, "Programmer Art##ExpPA", colors, state.use_programmer_art, ImVec2(-1.0f, 24.0f))) {
+            state.toggle_programmer_art(true);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                state.programmer_art_path.empty()
+                    ? "Официальный классический пак Mojang (Programmer Art).\nНе найден локально — скачайте любую версию в Менеджере ресурсов → Клиент JAR."
+                    : "Классические текстуры Mojang (Programmer Art), применяются поверх Ваниллы и под ресурспаками.");
+        }
+
+        const std::size_t total_rps = state.local_resource_packs.size() + state.asset_profile.resource_packs.size();
+        const float rp_box_h = std::clamp(
+            static_cast<float>(total_rps + 1) * 24.0f + 10.0f,
+            52.0f,
+            132.0f);
+        int mv_lrp_idx = -1, mv_lrp_delta = 0;
+        int mv_grp_idx = -1, mv_grp_delta = 0;
+        if (ImGui::BeginChild("##ExportTexStackList", ImVec2(0.0f, rp_box_h), ImGuiChildFlags_Borders)) {
+            for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
+                const auto& lrp = state.local_resource_packs[i];
+                ImGui::PushID(static_cast<int>(i + 4000));
+                bool en = lrp.enabled;
+                if (ImGui::Checkbox("##en", &en)) {
+                    state.set_local_resource_pack_enabled(i, en);
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                ImGui::BeginDisabled(i == 0);
+                if (ImGui::SmallButton("^")) { mv_lrp_idx = static_cast<int>(i); mv_lrp_delta = -1; }
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, 2.0f);
+                ImGui::BeginDisabled(i + 1 >= state.local_resource_packs.size());
+                if (ImGui::SmallButton("v")) { mv_lrp_idx = static_cast<int>(i); mv_lrp_delta = +1; }
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, 5.0f);
+                ImGui::TextColored(
+                    en ? colors.accent_hover : colors.text_muted,
+                    "[Карта] %s", lrp.display_name.c_str());
+                ImGui::PopID();
+            }
+            for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
+                const auto& rp = state.asset_profile.resource_packs[i];
+                ImGui::PushID(static_cast<int>(i + 5000));
+                bool en = rp.enabled;
+                if (ImGui::Checkbox("##en", &en)) {
+                    state.set_resource_pack_enabled(i, en);
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                ImGui::BeginDisabled(i == 0);
+                if (ImGui::SmallButton("^")) { mv_grp_idx = static_cast<int>(i); mv_grp_delta = -1; }
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, 2.0f);
+                ImGui::BeginDisabled(i + 1 >= state.asset_profile.resource_packs.size());
+                if (ImGui::SmallButton("v")) { mv_grp_idx = static_cast<int>(i); mv_grp_delta = +1; }
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, 5.0f);
+                if (!en) {
+                    ImGui::TextDisabled("%s", rp.display_name.c_str());
+                } else {
+                    ImGui::TextUnformatted(rp.display_name.c_str());
+                }
+                ImGui::PopID();
+            }
+            ImGui::TextDisabled(
+                state.use_programmer_art ? "База: Programmer Art -> Ванилла (client.jar)"
+                                         : "База: Современная Ванилла (client.jar)");
+        }
+        ImGui::EndChild();
+        if (mv_lrp_idx >= 0) {
+            state.move_local_resource_pack(static_cast<std::size_t>(mv_lrp_idx), mv_lrp_delta);
+        }
+        if (mv_grp_idx >= 0) {
+            state.move_resource_pack(static_cast<std::size_t>(mv_grp_idx), mv_grp_delta);
+        }
+
+        if (draw_icon_small_button(UiIcon::Plus, "+ Пак (общий)", colors)) {
+            open_native_dialog(window, state, DialogAction::AddResourcePackFile);
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (draw_icon_small_button(UiIcon::ResourcePack, "Менеджер паков...", colors)) {
+            state.mods_manager_tab = 2;
+            state.show_mods_manager_modal = true;
+        }
+        ImGui::Spacing();
+    }
+
     ImGui::SeparatorText("Область экспорта");
     draw_selection_bounds_editor(state);
 
@@ -1438,10 +1537,26 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             int tp_idx = -1;
                             if (ImGui::BeginChild("##WorldPlayersList", ImVec2(0.0f, plist_h), ImGuiChildFlags_Borders)) {
                                 for (std::size_t pi = 0; pi < state.world_players.size(); ++pi) {
-                                    const auto& p = state.world_players[pi];
+                                    auto& p = state.world_players[pi];
                                     ImGui::PushID(static_cast<int>(pi + 9000));
                                     if (ImGui::SmallButton("ТП")) {
                                         tp_idx = static_cast<int>(pi);
+                                    }
+                                    ImGui::SameLine(0.0f, 4.0f);
+                                    if (ImGui::SmallButton("Имя")) {
+                                        ImGui::OpenPopup("##RenamePlayerPop");
+                                    }
+                                    if (ImGui::IsItemHovered()) {
+                                        ImGui::SetTooltip("Задать отображаемый ник игрока для 2D/3D");
+                                    }
+                                    if (ImGui::BeginPopup("##RenamePlayerPop")) {
+                                        ImGui::TextDisabled("Отображаемое имя игрока:");
+                                        ImGui::SetNextItemWidth(180.0f);
+                                        input_text_string("##PlayerAlias", p.name);
+                                        if (ImGui::SmallButton("Готово")) {
+                                            ImGui::CloseCurrentPopup();
+                                        }
+                                        ImGui::EndPopup();
                                     }
                                     ImGui::SameLine(0.0f, 6.0f);
                                     const ImVec4 pcol = p.is_singleplayer ? colors.status_warn : colors.accent_hover;
@@ -1503,144 +1618,261 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
             }
 
             // =================================================================
-            // Вкладка 2: СЛОИ ПРАВОК ПОЛЬЗОВАТЕЛЯ (как в Photoshop)
+            // Вкладка 2: СЛОИ ПРАВОК (компактный Outliner-стек в стиле Blender/Photoshop)
             // =================================================================
             char layers_tab_lbl[48];
             std::snprintf(layers_tab_lbl, sizeof(layers_tab_lbl), "Слои (%zu)###LeftLayersTab",
                           state.edit_layers.layers().size());
             if (ImGui::BeginTabItem(layers_tab_lbl, nullptr, tab_flags(1))) {
-                ImGui::TextWrapped(
-                    "Неразрушающие слои правок поверх мира. Можно скрывать/показывать слой, блокировать его или ограничить маской выделения.");
-                ImGui::Spacing();
-
                 const bool can_layers = (state.session != nullptr && !state.session->is_read_only() && !non_stream_busy);
                 ImGui::BeginDisabled(!can_layers);
 
-                ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - 92.0f));
-                input_text_string("##NewLayerName", state.new_layer_name_draft);
-                ImGui::SameLine(0.0f, 4.0f);
-                if (draw_icon_button(UiIcon::Plus, "Слой", colors, true, ImVec2(-1.0f, 0.0f))) {
-                    state.create_edit_layer(state.new_layer_name_draft);
+                const std::uint64_t active_lid = state.edit_layers.active_layer_id();
+                const auto& layers_vec = state.edit_layers.layers();
+                std::size_t active_idx = layers_vec.size();
+                for (std::size_t i = 0; i < layers_vec.size(); ++i) {
+                    if (layers_vec[i].id == active_lid) {
+                        active_idx = i;
+                        break;
+                    }
                 }
+                const bool has_active_layer = (active_idx < layers_vec.size());
+
+                // 1. Компактная верхняя панель инструментов стека слоёв
+                if (draw_icon_small_button(UiIcon::Plus, "Слой", colors, true)) {
+                    const std::string auto_name =
+                        "Слой " + std::to_string(layers_vec.size() + 1);
+                    state.create_edit_layer(auto_name);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Создать новый неразрушающий слой правок поверх текущего стека");
+                }
+                ImGui::SameLine(0.0f, 3.0f);
+                ImGui::BeginDisabled(!has_active_layer || active_idx + 1 >= layers_vec.size());
+                if (draw_icon_small_button(UiIcon::ArrowUp, "##LayUp", colors)) {
+                    state.move_edit_layer(active_lid, +1);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Поднять слой выше (повысить приоритет)");
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, 2.0f);
+                ImGui::BeginDisabled(!has_active_layer || active_idx == 0);
+                if (draw_icon_small_button(UiIcon::ArrowDown, "##LayDn", colors)) {
+                    state.move_edit_layer(active_lid, -1);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Опустить слой ниже");
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, 3.0f);
+                ImGui::BeginDisabled(!has_active_layer);
+                if (draw_icon_small_button(UiIcon::Search, "##LayFoc", colors)) {
+                    state.focus_edit_layer(active_lid);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Переместить камеру к правкам активного слоя");
+                ImGui::SameLine(0.0f, 2.0f);
+                if (draw_icon_small_button(UiIcon::Layers, "##LayMrg", colors)) {
+                    state.merge_down_edit_layer(active_lid);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Объединить активный слой с нижним слоем (или базовым миром)");
+                ImGui::SameLine(0.0f, 2.0f);
+                if (draw_icon_small_button(UiIcon::Trash, "##LayDel", colors)) {
+                    state.delete_edit_layer(active_lid);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Удалить активный слой и отменить все его правки");
+                ImGui::EndDisabled();
 
                 ImGui::Spacing();
-                ImGui::SeparatorText("Стек слоёв (верхний перекрывает нижние)");
 
+                // 2. Единый компактный Outliner-список слоёв (26px на строку, без громоздких карточек)
                 std::uint64_t toggle_vis_id = 0;
-                std::uint64_t flatten_id = 0;
-                std::uint64_t delete_id = 0;
+                const float footer_h = has_active_layer ? 116.0f : 48.0f;
+                const float list_h = std::max(140.0f, ImGui::GetContentRegionAvail().y - footer_h - 8.0f);
 
-                if (ImGui::BeginChild("##EditLayersStackList", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
+                auto format_delta_badge = [](std::size_t n) -> std::string {
+                    char buf[24];
+                    if (n == 0) return "пуст";
+                    if (n >= 1'000'000ULL) {
+                        std::snprintf(buf, sizeof(buf), "%.1fM", static_cast<double>(n) / 1'000'000.0);
+                    } else if (n >= 1'000ULL) {
+                        std::snprintf(buf, sizeof(buf), "%.1fk", static_cast<double>(n) / 1'000.0);
+                    } else {
+                        std::snprintf(buf, sizeof(buf), "%zu", n);
+                    }
+                    return buf;
+                };
+
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 4.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 2.0f));
+                if (ImGui::BeginChild("##EditLayersStackList", ImVec2(0.0f, list_h), ImGuiChildFlags_Borders)) {
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
                     const auto& layers = state.edit_layers.layers();
                     for (auto rit = layers.rbegin(); rit != layers.rend(); ++rit) {
                         const std::uint64_t lid = rit->id;
                         const bool is_active = (state.edit_layers.active_layer_id() == lid);
                         ImGui::PushID(static_cast<int>(lid));
-                        ImGui::PushStyleColor(
-                            ImGuiCol_ChildBg,
-                            is_active ? colors.accent_subtle : colors.bg_panel_alt);
-                        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
-                        if (ImGui::BeginChild(
-                                "##LayerRow",
-                                ImVec2(-1.0f, 0.0f),
-                                ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+
+                        const ImVec2 row_p0 = ImGui::GetCursorScreenPos();
+                        const float row_w = ImGui::GetContentRegionAvail().x;
+                        constexpr float kRowH = 26.0f;
+                        const ImVec2 row_p1(row_p0.x + row_w, row_p0.y + kRowH);
+                        if (is_active) {
+                            dl->AddRectFilled(row_p0, row_p1, ImGui::ColorConvertFloat4ToU32(colors.accent_subtle), 3.0f);
+                            dl->AddRectFilled(
+                                row_p0,
+                                ImVec2(row_p0.x + 3.0f, row_p1.y),
+                                ImGui::ColorConvertFloat4ToU32(colors.accent),
+                                1.0f);
+                        }
+
+                        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 5.0f);
+                        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 2.0f);
+                        if (draw_icon_small_button(
+                                rit->visible ? UiIcon::EyeOpen : UiIcon::EyeClosed,
+                                "##Vis",
+                                colors,
+                                rit->visible)) {
+                            toggle_vis_id = lid;
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip(rit->visible ? "Скрыть слой" : "Показать слой");
+                        }
+                        ImGui::SameLine(0.0f, 2.0f);
+                        if (auto* ml = state.edit_layers.find_layer(lid)) {
                             if (draw_icon_small_button(
-                                    rit->visible ? UiIcon::EyeOpen : UiIcon::EyeClosed,
-                                    "##Vis",
+                                    ml->locked ? UiIcon::Lock : UiIcon::Unlock,
+                                    "##Lock",
                                     colors,
-                                    rit->visible)) {
-                                toggle_vis_id = lid;
+                                    ml->locked)) {
+                                ml->locked = !ml->locked;
                             }
                             if (ImGui::IsItemHovered()) {
-                                ImGui::SetTooltip(rit->visible ? "Скрыть слой (временно откатить правки)" : "Показать слой");
+                                ImGui::SetTooltip(ml->locked ? "Разблокировать" : "Заблокировать от правок");
                             }
-                            ImGui::SameLine(0.0f, 3.0f);
-                            if (auto* mutable_layer = state.edit_layers.find_layer(lid)) {
-                                if (draw_icon_small_button(
-                                        mutable_layer->locked ? UiIcon::Lock : UiIcon::Unlock,
-                                        "##Lock",
-                                        colors,
-                                        mutable_layer->locked)) {
-                                    mutable_layer->locked = !mutable_layer->locked;
-                                }
-                                if (ImGui::IsItemHovered()) {
-                                    ImGui::SetTooltip(mutable_layer->locked ? "Разблокировать слой" : "Заблокировать от правок");
-                                }
+                        }
+
+                        ImGui::SameLine(0.0f, 5.0f);
+                        const std::string badge =
+                            (rit->has_clip_box ? std::string("[M] ") : std::string{}) +
+                            format_delta_badge(rit->delta_count());
+                        const float badge_w = ImGui::CalcTextSize(badge.c_str()).x + 8.0f;
+                        const float name_w = std::max(54.0f, ImGui::GetContentRegionAvail().x - badge_w);
+
+                        if (state.renaming_layer_id == lid) {
+                            ImGui::SetNextItemWidth(name_w);
+                            if (input_text_string(
+                                    "##RenameLayerInline",
+                                    state.renaming_layer_draft,
+                                    ImGuiInputTextFlags_EnterReturnsTrue)) {
+                                state.rename_edit_layer(lid, state.renaming_layer_draft);
+                                state.renaming_layer_id = 0;
                             }
-                            ImGui::SameLine(0.0f, 6.0f);
+                            if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                                state.renaming_layer_id = 0;
+                            }
+                        } else {
+                            if (!rit->visible) {
+                                ImGui::PushStyleColor(ImGuiCol_Text, colors.text_muted);
+                            }
                             if (ImGui::Selectable(
                                     (rit->name + "##SelLayer").c_str(),
                                     is_active,
-                                    ImGuiSelectableFlags_None,
-                                    ImVec2(std::max(60.0f, ImGui::GetContentRegionAvail().x - 4.0f), 0.0f))) {
+                                    ImGuiSelectableFlags_AllowDoubleClick,
+                                    ImVec2(name_w, kRowH - 4.0f))) {
                                 state.edit_layers.set_active_layer(lid);
-                            }
-
-                            ImGui::TextDisabled("Изменено блоков: %zu%s",
-                                                rit->delta_count(),
-                                                rit->has_clip_box ? " | [Маска]" : "");
-                            if (auto* mutable_layer = state.edit_layers.find_layer(lid)) {
-                                if (ImGui::SmallButton(mutable_layer->has_clip_box ? "Снять маску" : "Маска по выделению")) {
-                                    if (mutable_layer->has_clip_box) {
-                                        mutable_layer->has_clip_box = false;
-                                    } else {
-                                        const auto [lo, hi] = state.normalized_selection();
-                                        mutable_layer->clip_min = lo;
-                                        mutable_layer->clip_max = hi;
-                                        mutable_layer->has_clip_box = true;
-                                    }
+                                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                                    state.renaming_layer_id = lid;
+                                    state.renaming_layer_draft = rit->name;
                                 }
                             }
-                            ImGui::SameLine(0.0f, 4.0f);
-                            if (ImGui::SmallButton("Свести")) {
-                                flatten_id = lid;
+                            if (!rit->visible) {
+                                ImGui::PopStyleColor();
                             }
                             if (ImGui::IsItemHovered()) {
-                                ImGui::SetTooltip("Объединить правки этого слоя с базовым миром");
-                            }
-                            ImGui::SameLine(0.0f, 4.0f);
-                            if (ImGui::SmallButton("×##DelLayer")) {
-                                delete_id = lid;
-                            }
-                            if (ImGui::IsItemHovered()) {
-                                ImGui::SetTooltip("Удалить слой и отменить все его изменения");
+                                ImGui::SetTooltip("%s (двойной клик — переименовать)", rit->name.c_str());
                             }
                         }
-                        ImGui::EndChild();
-                        ImGui::PopStyleVar();
-                        ImGui::PopStyleColor();
-                        ImGui::Spacing();
+
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("%s", badge.c_str());
+                        ImGui::SetCursorScreenPos(ImVec2(row_p0.x, row_p1.y + 2.0f));
                         ImGui::PopID();
                     }
 
-                    // Базовый слой мира
-                    const bool base_active = (state.edit_layers.active_layer_id() == 0);
-                    ImGui::PushStyleColor(
-                        ImGuiCol_ChildBg,
-                        base_active ? colors.accent_subtle : colors.bg_panel_alt);
-                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
-                    if (ImGui::BeginChild(
-                            "##BaseWorldLayerRow",
-                            ImVec2(-1.0f, 0.0f),
-                            ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
-                        if (ImGui::Selectable("Базовый мир (напрямую)##BaseWorldSel", base_active)) {
-                            state.edit_layers.set_active_layer(0);
-                        }
-                        ImGui::TextDisabled("Правки идут напрямую в мир (отмена через Ctrl+Z).");
+                    // Базовый слой мира (всегда закреплён снизу стека)
+                    if (!layers.empty()) {
+                        ImGui::Separator();
                     }
-                    ImGui::EndChild();
-                    ImGui::PopStyleVar();
-                    ImGui::PopStyleColor();
+                    const bool base_active = (state.edit_layers.active_layer_id() == 0);
+                    const ImVec2 bp0 = ImGui::GetCursorScreenPos();
+                    const float bw = ImGui::GetContentRegionAvail().x;
+                    constexpr float kBaseH = 26.0f;
+                    const ImVec2 bp1(bp0.x + bw, bp0.y + kBaseH);
+                    if (base_active) {
+                        dl->AddRectFilled(bp0, bp1, ImGui::ColorConvertFloat4ToU32(colors.accent_subtle), 3.0f);
+                        dl->AddRectFilled(
+                            bp0,
+                            ImVec2(bp0.x + 3.0f, bp1.y),
+                            ImGui::ColorConvertFloat4ToU32(colors.accent),
+                            1.0f);
+                    }
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6.0f);
+                    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 3.0f);
+                    draw_ui_icon(
+                        dl,
+                        ImVec2(ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y + 2.0f),
+                        14.0f,
+                        UiIcon::World,
+                        ImGui::ColorConvertFloat4ToU32(base_active ? colors.accent : colors.text_muted));
+                    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 20.0f);
+                    if (ImGui::Selectable("Базовый мир (напрямую)##BaseWorldSel", base_active, 0, ImVec2(0.0f, kBaseH - 4.0f))) {
+                        state.edit_layers.set_active_layer(0);
+                        state.renaming_layer_id = 0;
+                    }
                 }
                 ImGui::EndChild();
+                ImGui::PopStyleVar(2);
 
                 if (toggle_vis_id != 0) {
                     state.toggle_edit_layer_visible(toggle_vis_id);
-                } else if (flatten_id != 0) {
-                    state.flatten_edit_layer(flatten_id);
-                } else if (delete_id != 0) {
-                    state.delete_edit_layer(delete_id);
                 }
+
+                // 3. Компактный инспектор свойств выбранного слоя
+                ImGui::Spacing();
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
+                if (ImGui::BeginChild("##ActiveLayerInspector", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
+                    if (auto* al = state.edit_layers.active_layer()) {
+                        ImGui::TextDisabled("Слой: %s (%zu бл., %zu ч.)",
+                                            al->name.c_str(),
+                                            al->delta_count(),
+                                            al->chunk_count());
+                        const float half_b = std::max(80.0f, (ImGui::GetContentRegionAvail().x - 4.0f) * 0.5f);
+                        if (ImGui::Button(al->has_clip_box ? "Снять маску" : "Маска выделения", ImVec2(half_b, 0.0f))) {
+                            if (al->has_clip_box) {
+                                al->has_clip_box = false;
+                            } else {
+                                const auto [lo, hi] = state.normalized_selection();
+                                al->clip_min = lo;
+                                al->clip_max = hi;
+                                al->has_clip_box = true;
+                            }
+                        }
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (ImGui::Button("Выделить слой", ImVec2(-1.0f, 0.0f))) {
+                            state.select_edit_layer_bounds(al->id);
+                        }
+                        if (ImGui::Button("Очистить блоки", ImVec2(half_b, 0.0f))) {
+                            state.clear_edit_layer(al->id);
+                        }
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (ImGui::Button("Свести в мир", ImVec2(-1.0f, 0.0f))) {
+                            state.flatten_edit_layer(al->id);
+                        }
+                    } else {
+                        ImGui::TextDisabled("Активен Базовый мир: правки идут напрямую (Ctrl+Z). Нажмите «+ Слой» для неразрушающих правок.");
+                    }
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
 
                 ImGui::EndDisabled();
                 ImGui::EndTabItem();
@@ -1665,8 +1897,8 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                 }
                 ImGui::Spacing();
 
-                // 1. Общие ресурсы (Ванила + глобальные моды/паки)
-                ImGui::SeparatorText("Общий слой (Ванила + общие)");
+                // 1. Общие ресурсы (Ванила / Programmer Art + порядок текстур)
+                ImGui::SeparatorText("Базовые текстуры (Ванилла / Классика)");
                 if (state.asset_profile.vanilla_client_jar.empty()) {
                     ImGui::TextColored(colors.status_warn, "client.jar не выбран (цветной режим)");
                 } else {
@@ -1674,6 +1906,22 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         colors.status_ok,
                         "client.jar: %s",
                         mmep::io::path_to_utf8(state.asset_profile.vanilla_client_jar.filename()).c_str());
+                }
+                {
+                    const float half_tog = std::max(80.0f, (ImGui::GetContentRegionAvail().x - 4.0f) * 0.5f);
+                    if (draw_icon_button(UiIcon::ResourcePack, "Ванилла##ResVan", colors, !state.use_programmer_art, ImVec2(half_tog, 24.0f))) {
+                        state.toggle_programmer_art(false);
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (draw_icon_button(UiIcon::ResourcePack, "Programmer Art##ResPA", colors, state.use_programmer_art, ImVec2(-1.0f, 24.0f))) {
+                        state.toggle_programmer_art(true);
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip(
+                            state.programmer_art_path.empty()
+                                ? "Официальный классический пак Mojang (Programmer Art).\nСкачайте любую версию через «Скачать (Mojang)» для автозагрузки."
+                                : "Переключить между современными текстурами (1.14+) и официальным Mojang Programmer Art.");
+                    }
                 }
                 if (draw_icon_small_button(UiIcon::JavaJar, "client.jar...", colors)) {
                     open_native_dialog(window, state, DialogAction::SelectVanillaJar);
@@ -1690,15 +1938,101 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                 if (draw_icon_small_button(UiIcon::Plus, "+ Общие моды", colors)) {
                     open_native_dialog(window, state, DialogAction::AddModFile);
                 }
-                ImGui::TextDisabled("Общих модов: %zu | Паков: %zu | VFS: %zu ф.",
-                                    state.asset_profile.mods.size(),
-                                    state.asset_profile.resource_packs.size(),
+                ImGui::TextDisabled("Модов: %zu | Паков: %zu | VFS: %zu ф.",
+                                    state.asset_profile.mods.size() + state.local_mods.size(),
+                                    state.asset_profile.resource_packs.size() + state.local_resource_packs.size(),
                                     state.vfs_indexed_files);
 
-                // 2. Локальный слой текущей карты (перекрывает общий!)
+                // 1b. Единый стек ресурспаков (приоритет сверху вниз для 3D и экспорта)
                 ImGui::Spacing();
-                ImGui::SeparatorText("Локальный слой этой карты");
-                ImGui::TextDisabled("Подключаются только для открытого мира.");
+                ImGui::SeparatorText("Порядок текстур (3D и Экспорт)");
+                if (draw_icon_small_button(UiIcon::Plus, "+ Пак (общ.)", colors, true)) {
+                    open_native_dialog(window, state, DialogAction::AddResourcePackFile);
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                if (draw_icon_small_button(UiIcon::ResourcePack, "+ Пак карты", colors)) {
+                    open_native_dialog(window, state, DialogAction::AddLocalResourcePackFile);
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                if (draw_icon_small_button(UiIcon::Folder, "Папка", colors)) {
+                    open_native_dialog(window, state, DialogAction::AddResourcePackFolder);
+                }
+
+                {
+                    int mv_lrp = -1, mv_lrp_d = 0, rm_lrp = -1;
+                    int mv_grp = -1, mv_grp_d = 0, rm_grp = -1;
+                    if (ImGui::BeginChild("##UnifiedRpOrderList", ImVec2(0.0f, 128.0f), ImGuiChildFlags_Borders)) {
+                        for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
+                            auto& lrp = state.local_resource_packs[i];
+                            ImGui::PushID(static_cast<int>(i + 2000));
+                            bool en = lrp.enabled;
+                            if (ImGui::Checkbox("##lrp_en", &en)) {
+                                state.set_local_resource_pack_enabled(i, en);
+                            }
+                            ImGui::SameLine(0.0f, 3.0f);
+                            ImGui::BeginDisabled(i == 0);
+                            if (ImGui::SmallButton("^")) { mv_lrp = static_cast<int>(i); mv_lrp_d = -1; }
+                            ImGui::EndDisabled();
+                            ImGui::SameLine(0.0f, 2.0f);
+                            ImGui::BeginDisabled(i + 1 >= state.local_resource_packs.size());
+                            if (ImGui::SmallButton("v")) { mv_lrp = static_cast<int>(i); mv_lrp_d = +1; }
+                            ImGui::EndDisabled();
+                            ImGui::SameLine(0.0f, 4.0f);
+                            ImGui::TextColored(
+                                en ? colors.accent_hover : colors.text_muted,
+                                "[Карта] %s", lrp.display_name.c_str());
+                            ImGui::SameLine();
+                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
+                            if (ImGui::SmallButton("×")) {
+                                rm_lrp = static_cast<int>(i);
+                            }
+                            ImGui::PopID();
+                        }
+                        for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
+                            auto& rp = state.asset_profile.resource_packs[i];
+                            ImGui::PushID(static_cast<int>(i + 3000));
+                            bool en = rp.enabled;
+                            if (ImGui::Checkbox("##grp_en", &en)) {
+                                state.set_resource_pack_enabled(i, en);
+                            }
+                            ImGui::SameLine(0.0f, 3.0f);
+                            ImGui::BeginDisabled(i == 0);
+                            if (ImGui::SmallButton("^")) { mv_grp = static_cast<int>(i); mv_grp_d = -1; }
+                            ImGui::EndDisabled();
+                            ImGui::SameLine(0.0f, 2.0f);
+                            ImGui::BeginDisabled(i + 1 >= state.asset_profile.resource_packs.size());
+                            if (ImGui::SmallButton("v")) { mv_grp = static_cast<int>(i); mv_grp_d = +1; }
+                            ImGui::EndDisabled();
+                            ImGui::SameLine(0.0f, 4.0f);
+                            if (!en) {
+                                ImGui::TextDisabled("%s", rp.display_name.c_str());
+                            } else {
+                                ImGui::TextUnformatted(rp.display_name.c_str());
+                            }
+                            ImGui::SameLine();
+                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
+                            if (ImGui::SmallButton("×")) {
+                                rm_grp = static_cast<int>(i);
+                            }
+                            ImGui::PopID();
+                        }
+                        if (state.local_resource_packs.empty() && state.asset_profile.resource_packs.empty()) {
+                            ImGui::TextDisabled("Ресурспаки не добавлены (верхний имеет высший приоритет).");
+                        }
+                        ImGui::TextDisabled(
+                            state.use_programmer_art ? "База: Programmer Art -> Ванилла"
+                                                     : "База: Современная Ванилла");
+                    }
+                    ImGui::EndChild();
+                    if (mv_lrp >= 0) state.move_local_resource_pack(static_cast<std::size_t>(mv_lrp), mv_lrp_d);
+                    if (rm_lrp >= 0) state.remove_local_resource_pack(static_cast<std::size_t>(rm_lrp));
+                    if (mv_grp >= 0) state.move_resource_pack(static_cast<std::size_t>(mv_grp), mv_grp_d);
+                    if (rm_grp >= 0) state.remove_resource_pack(static_cast<std::size_t>(rm_grp));
+                }
+
+                // 2. Локальные моды текущей карты (перекрывают общие!)
+                ImGui::Spacing();
+                ImGui::SeparatorText("Локальные моды этой карты");
                 if (draw_icon_small_button(UiIcon::Plus, "+ Мод карты", colors, true)) {
                     open_native_dialog(window, state, DialogAction::AddLocalModFile);
                 }
@@ -1706,15 +2040,12 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                 if (draw_icon_small_button(UiIcon::Folder, "+ Папка", colors)) {
                     open_native_dialog(window, state, DialogAction::AddLocalModsFolder);
                 }
-                ImGui::SameLine(0.0f, 4.0f);
-                if (draw_icon_small_button(UiIcon::ResourcePack, "+ Пак", colors)) {
-                    open_native_dialog(window, state, DialogAction::AddLocalResourcePackFile);
-                }
 
                 int rm_lmod = -1;
-                if (ImGui::BeginChild("##LocalModsMiniList", ImVec2(0.0f, 130.0f), ImGuiChildFlags_Borders)) {
-                    if (state.local_mods.empty() && state.local_resource_packs.empty()) {
-                        ImGui::TextDisabled("Локальные моды и ресурспаки для этой карты не заданы.");
+                int mv_lmod = -1, mv_lmod_d = 0;
+                if (ImGui::BeginChild("##LocalModsMiniList", ImVec2(0.0f, 96.0f), ImGuiChildFlags_Borders)) {
+                    if (state.local_mods.empty()) {
+                        ImGui::TextDisabled("Локальные моды для этой карты не заданы.");
                     } else {
                         for (std::size_t i = 0; i < state.local_mods.size(); ++i) {
                             auto& lm = state.local_mods[i];
@@ -1723,6 +2054,14 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             if (ImGui::Checkbox("##lm_en", &en)) {
                                 state.set_local_mod_enabled(i, en);
                             }
+                            ImGui::SameLine(0.0f, 3.0f);
+                            ImGui::BeginDisabled(i == 0);
+                            if (ImGui::SmallButton("^")) { mv_lmod = static_cast<int>(i); mv_lmod_d = -1; }
+                            ImGui::EndDisabled();
+                            ImGui::SameLine(0.0f, 2.0f);
+                            ImGui::BeginDisabled(i + 1 >= state.local_mods.size());
+                            if (ImGui::SmallButton("v")) { mv_lmod = static_cast<int>(i); mv_lmod_d = +1; }
+                            ImGui::EndDisabled();
                             ImGui::SameLine(0.0f, 4.0f);
                             ImGui::TextUnformatted(lm.display_name.c_str());
                             ImGui::SameLine();
@@ -1732,29 +2071,12 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             }
                             ImGui::PopID();
                         }
-                        int rm_lrp = -1;
-                        for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
-                            auto& lrp = state.local_resource_packs[i];
-                            ImGui::PushID(static_cast<int>(i + 1000));
-                            bool en = lrp.enabled;
-                            if (ImGui::Checkbox("##lrp_en", &en)) {
-                                state.set_local_resource_pack_enabled(i, en);
-                            }
-                            ImGui::SameLine(0.0f, 4.0f);
-                            ImGui::TextColored(colors.accent_hover, "[RP] %s", lrp.display_name.c_str());
-                            ImGui::SameLine();
-                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
-                            if (ImGui::SmallButton("×")) {
-                                rm_lrp = static_cast<int>(i);
-                            }
-                            ImGui::PopID();
-                        }
-                        if (rm_lrp >= 0) {
-                            state.remove_local_resource_pack(static_cast<std::size_t>(rm_lrp));
-                        }
                     }
                 }
                 ImGui::EndChild();
+                if (mv_lmod >= 0) {
+                    state.move_local_mod(static_cast<std::size_t>(mv_lmod), mv_lmod_d);
+                }
                 if (rm_lmod >= 0) {
                     state.remove_local_mod(static_cast<std::size_t>(rm_lmod));
                 }

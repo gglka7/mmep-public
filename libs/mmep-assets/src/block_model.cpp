@@ -554,6 +554,23 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     return const_model;
 }
 
+// Cross-version vanilla block ID aliases so opening an older world (e.g. 1.20.1 `minecraft:grass`)
+// with a newer client.jar (1.21+/26.x `minecraft:short_grass`), or vice versa, resolves seamlessly.
+std::string_view cross_version_blockstate_alias(std::string_view block_id) noexcept {
+    if (block_id == "minecraft:grass")       return "minecraft:short_grass";
+    if (block_id == "minecraft:short_grass") return "minecraft:grass";
+    if (block_id == "minecraft:chain")       return "minecraft:iron_chain";
+    if (block_id == "minecraft:iron_chain")  return "minecraft:chain";
+    if (block_id == "minecraft:grass_path")  return "minecraft:dirt_path";
+    if (block_id == "minecraft:dirt_path")   return "minecraft:grass_path";
+    if (block_id == "minecraft:sign")        return "minecraft:oak_sign";
+    if (block_id == "minecraft:wall_sign")   return "minecraft:oak_wall_sign";
+    if (block_id == "minecraft:standing_sign") return "minecraft:oak_sign";
+    if (block_id == "minecraft:potted_grass") return "minecraft:potted_short_grass";
+    if (block_id == "minecraft:potted_short_grass") return "minecraft:potted_grass";
+    return {};
+}
+
 std::shared_ptr<const ModelResolver::ParsedBlockState> ModelResolver::load_blockstate_locked(
     std::string_view raw_block_id) {
     const std::string block_id = normalize_resource_id(raw_block_id);
@@ -561,8 +578,14 @@ std::shared_ptr<const ModelResolver::ParsedBlockState> ModelResolver::load_block
         return it->second;
     }
 
-    const std::string vfs_path = resource_location_to_vfs_path(block_id, "assets", "blockstates", ".json");
+    std::string vfs_path = resource_location_to_vfs_path(block_id, "assets", "blockstates", ".json");
     auto text_res = vfs_.read_string(vfs_path);
+    if (!text_res) {
+        if (const std::string_view alias = cross_version_blockstate_alias(block_id); !alias.empty()) {
+            const std::string alias_path = resource_location_to_vfs_path(alias, "assets", "blockstates", ".json");
+            text_res = vfs_.read_string(alias_path);
+        }
+    }
     if (!text_res) {
         blockstate_cache_.emplace(block_id, nullptr);
         return nullptr;

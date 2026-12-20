@@ -29,6 +29,7 @@ struct MeshOptions {
     bool show_barrier_blocks = true;     // Render minecraft:barrier using authentic red prohibition sign (Cutout)
     bool emit_missing_cubes = true;      // Emit fallback proxy cube for missing/unloaded block models
     bool colorize_missing_blocks = true; // Use procedural block colors instead of magenta checkerboards when models are missing
+    bool deduplicate_double_sided_faces = false; // For Blender/OBJ/GLB raytracers: emit single sheet for cross plants & internal leaf seams (zero Z-fighting/shadow acne)
 
     // Опциональный фильтр видимости блоков (для 3D-вьюпорта и экспорта)
     bool hide_plants = false;            // Скрыть траву, цветы, листву, саженцы

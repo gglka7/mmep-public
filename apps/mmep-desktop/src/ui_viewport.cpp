@@ -424,10 +424,10 @@ void handle_viewport_camera_input(
 
     if ((canvas_hovered || state.relative_mouse_active) && std::fabs(io.MouseWheel) > 1e-4f) {
         state.camera_interaction_active = true;
-        if (!is_ortho && state.viewport_dragging_rmb) {
+        if (!is_ortho && (state.viewport_dragging_rmb || io.KeyShift)) {
             const float min_s = std::clamp(state.settings.camera_speed_min, 0.5f, 50.0f);
-            const float max_s = std::clamp(state.settings.camera_speed_max, std::max(min_s + 1.0f, 50.0f), 5000.0f);
-            const float scaled = state.camera_speed * std::pow(1.20f, io.MouseWheel);
+            const float max_s = std::clamp(state.settings.camera_speed_max, std::max(min_s + 1.0f, 50.0f), 50000.0f);
+            const float scaled = state.camera_speed * std::pow(1.25f, io.MouseWheel);
             state.camera_speed = std::clamp(scaled, min_s, max_s);
         } else if (!is_ortho) {
             const double dolly_step = std::max(4.0, static_cast<double>(state.camera_speed) * 0.25);
@@ -583,7 +583,7 @@ void handle_viewport_camera_input(
             ? std::max(static_cast<double>(state.camera_speed), state.camera.ortho_height() * 0.70)
             : static_cast<double>(state.camera_speed);
         if (io.KeyShift) {
-            speed *= std::clamp(static_cast<double>(state.settings.camera_sprint_multiplier), 1.5, 10.0);
+            speed *= std::clamp(static_cast<double>(state.settings.camera_sprint_multiplier), 1.5, 20.0);
         }
         if (io.KeyAlt) {
             speed *= std::clamp(static_cast<double>(state.settings.camera_slow_multiplier), 0.05, 0.8);
@@ -807,6 +807,31 @@ void handle_viewport_3d_editing(
     mmep::render::RaycastOptions ray_opts{};
     ray_opts.max_distance = state.camera.is_ortho() ? 8192.0 : 512.0;
     ray_opts.max_steps = state.camera.is_ortho() ? 4096 : 1024;
+    // Быстрый отсев на большой высоте (например, полёт на Y=3000+): не запускаем DDA по пустоте
+    if (!state.camera.is_ortho()) {
+        const double dx = (ray.origin.x < static_cast<double>(state.loaded_3d_min.x))
+            ? (static_cast<double>(state.loaded_3d_min.x) - ray.origin.x)
+            : ((ray.origin.x > static_cast<double>(state.loaded_3d_max.x + 1))
+                   ? (ray.origin.x - static_cast<double>(state.loaded_3d_max.x + 1))
+                   : 0.0);
+        const double dy = (ray.origin.y < static_cast<double>(state.loaded_3d_min.y))
+            ? (static_cast<double>(state.loaded_3d_min.y) - ray.origin.y)
+            : ((ray.origin.y > static_cast<double>(state.loaded_3d_max.y + 1))
+                   ? (ray.origin.y - static_cast<double>(state.loaded_3d_max.y + 1))
+                   : 0.0);
+        const double dz = (ray.origin.z < static_cast<double>(state.loaded_3d_min.z))
+            ? (static_cast<double>(state.loaded_3d_min.z) - ray.origin.z)
+            : ((ray.origin.z > static_cast<double>(state.loaded_3d_max.z + 1))
+                   ? (ray.origin.z - static_cast<double>(state.loaded_3d_max.z + 1))
+                   : 0.0);
+        const double limit = ray_opts.max_distance + 16.0;
+        if (dx * dx + dy * dy + dz * dz > limit * limit) {
+            state.hover_hit_3d.reset();
+            state.hover_block_label.clear();
+            state.hover_biome_label.clear();
+            return;
+        }
+    }
     // По умолчанию луч проходит сквозь воду/лаву, чтобы можно было легко выделять гравий/блоки на дне!
     ray_opts.include_fluids = state.settings.raycast_select_fluids && state.mesh_options.include_fluids;
     // КРИТИЧНО: никогда не читаем .mca с диска на ховере 60 FPS (исправляет просадку FPS после Stop!)
@@ -1159,8 +1184,8 @@ void draw_center_viewport(
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip(
                         state.settings.enable_distant_lod
-                            ? "Загрузить весь мир целиком (до 32 768 чанков: вблизи детали, вдали быстрые 4×4 LOD)"
-                            : "Загрузить до 8 192 чанков мира целиком в быстром режиме поверхности");
+                            ? "Загрузить весь мир целиком (до 65 536 чанков: вблизи детали 1:1, вдали 4×4 LOD с авто-детализацией при подлёте)"
+                            : "Загрузить весь мир целиком (до 65 536 чанков с 4×4 GPU-батчингом поверхности в пределах лимита VRAM/RAM)");
                 }
                 ImGui::EndDisabled();
 
@@ -1275,6 +1300,34 @@ void draw_center_viewport(
                 }
 
                 if (is_persp) {
+                    ImGui::SameLine();
+                    char spd_btn[32];
+                    std::snprintf(spd_btn, sizeof(spd_btn), "%.0f бл/с##SpdPopBtn", state.camera_speed);
+                    if (ImGui::Button(spd_btn)) {
+                        ImGui::OpenPopup("##CamSpeedQuickPopup");
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Скорость полёта (также «ПКМ + Колесо» или «Shift + Колесо», до %.0f бл/с)",
+                                          state.settings.camera_speed_max);
+                    }
+                    if (ImGui::BeginPopup("##CamSpeedQuickPopup")) {
+                        const float min_s = std::clamp(state.settings.camera_speed_min, 0.5f, 50.0f);
+                        const float max_s = std::clamp(state.settings.camera_speed_max, std::max(min_s + 1.0f, 50.0f), 50000.0f);
+                        ImGui::TextDisabled("Скорость полёта (бл/с):");
+                        ImGui::SetNextItemWidth(200.0f);
+                        ImGui::SliderFloat("##QuickSpdSld", &state.camera_speed, min_s, max_s, "%.0f", ImGuiSliderFlags_Logarithmic);
+                        static constexpr float kPresets[] = {12.0f, 32.0f, 120.0f, 500.0f, 2000.0f, 5000.0f};
+                        for (int pi = 0; pi < 6; ++pi) {
+                            if (pi > 0) ImGui::SameLine(0.0f, 4.0f);
+                            char pb[16];
+                            std::snprintf(pb, sizeof(pb), "%.0f", kPresets[pi]);
+                            if (ImGui::SmallButton(pb)) {
+                                state.camera_speed = std::clamp(kPresets[pi], min_s, max_s);
+                            }
+                        }
+                        ImGui::EndPopup();
+                    }
+
                     ImGui::SameLine();
                     if (draw_icon_small_button(UiIcon::PhysicsWalk, "Ходьба", colors, state.camera_walk_physics)) {
                         state.camera_walk_physics = !state.camera_walk_physics;
@@ -1636,9 +1689,9 @@ void draw_center_viewport(
                             continue;
                         }
                         const double dx = p.x - ref_orig.x;
-                        const double dy = (p.y + 2.25) - ref_orig.y;
+                        const double dy = (p.y + 2.35) - ref_orig.y;
                         const double dz = p.z - ref_orig.z;
-                        if (std::fabs(dx) > 16384.0 || std::fabs(dz) > 16384.0) {
+                        if (std::fabs(dx) > 32768.0 || std::fabs(dz) > 32768.0) {
                             continue;
                         }
                         const glm::vec4 clip = vp_mat * glm::vec4(
@@ -1655,17 +1708,26 @@ void draw_center_viewport(
                         const float sx = canvas_pos.x + (ndc_x * 0.5f + 0.5f) * canvas_size.x;
                         const float sy = canvas_pos.y + (0.5f - ndc_y * 0.5f) * canvas_size.y;
 
-                        const ImVec2 ts = ImGui::CalcTextSize(p.name.c_str());
+                        const double dist_m = std::sqrt(dx * dx + dy * dy + dz * dz);
+                        char tag_buf[128];
+                        if (dist_m >= 1000.0) {
+                            std::snprintf(tag_buf, sizeof(tag_buf), "%s  %.1fкм", p.name.c_str(), dist_m / 1000.0);
+                        } else {
+                            std::snprintf(tag_buf, sizeof(tag_buf), "%s  %.0fм", p.name.c_str(), dist_m);
+                        }
+
+                        const ImVec2 ts = ImGui::CalcTextSize(tag_buf);
                         constexpr float kHeadSz = 12.0f;
                         const float pill_w = kHeadSz + 6.0f + ts.x + 10.0f;
                         const float pill_h = std::max(kHeadSz + 4.0f, ts.y + 4.0f);
-                        const ImVec2 bp0(sx - pill_w * 0.5f, sy - pill_h);
+                        const ImVec2 bp0(sx - pill_w * 0.5f, sy - pill_h - 6.0f);
                         const ImVec2 bp1(bp0.x + pill_w, bp0.y + pill_h);
                         const ImU32 accent_col = p.is_singleplayer
                             ? IM_COL32(255, 212, 74, 240)
                             : IM_COL32(86, 226, 255, 240);
 
-                        dl->AddRectFilled(bp0, bp1, IM_COL32(14, 17, 24, 210), 3.0f);
+                        dl->AddLine(ImVec2(sx, bp1.y), ImVec2(sx, sy), accent_col, 1.25f);
+                        dl->AddRectFilled(bp0, bp1, IM_COL32(14, 17, 24, 220), 3.0f);
                         dl->AddRect(bp0, bp1, accent_col, 3.0f, 0, 1.0f);
 
                         // Стилизованная мини-голова Minecraft (волосы, лицо, глаза)
@@ -1677,7 +1739,7 @@ void draw_center_viewport(
                         dl->AddRectFilled(ImVec2(h1.x - 4.5f, h0.y + 5.0f), ImVec2(h1.x - 2.0f, h0.y + 7.2f), IM_COL32(42, 48, 72, 255));
                         dl->AddRect(h0, h1, IM_COL32(24, 24, 28, 220), 0.0f, 0, 1.0f);
 
-                        dl->AddText(ImVec2(h1.x + 5.0f, bp0.y + (pill_h - ts.y) * 0.5f), IM_COL32(240, 244, 252, 255), p.name.c_str());
+                        dl->AddText(ImVec2(h1.x + 5.0f, bp0.y + (pill_h - ts.y) * 0.5f), IM_COL32(240, 244, 252, 255), tag_buf);
                     }
                     dl->PopClipRect();
                 }
@@ -1883,12 +1945,23 @@ void draw_center_viewport(
                             scene_stats.translucent_triangles;
                         const double vram_mb =
                             static_cast<double>(scene_stats.gpu_geometry_bytes) / (1024.0 * 1024.0);
+                        const std::size_t det_chunks = state.loaded_3d_detailed_chunks.empty()
+                            ? scene_stats.chunk_count
+                            : state.loaded_3d_detailed_chunks.size();
                         if (scene_stats.lod_bucket_count > 0) {
                             ImGui::TextDisabled(
                                 "Сцена: %zu дет. + %zu LOD(4×4) [%zu ч.] | %.1fk треуг. | VRAM %.1f МиБ",
-                                scene_stats.chunk_count,
+                                det_chunks,
                                 scene_stats.lod_bucket_count,
                                 state.loaded_3d_chunks.size(),
+                                static_cast<double>(total_tris) / 1000.0,
+                                vram_mb);
+                        } else if (state.active_scene_batched_4x4) {
+                            ImGui::TextDisabled(
+                                "Сцена: %zu ч. (%zu/%zu батчей 4×4) | %.1fk треуг. | VRAM %.1f МиБ",
+                                det_chunks,
+                                scene_stats.visible_chunks_last_frame,
+                                scene_stats.chunk_count,
                                 static_cast<double>(total_tris) / 1000.0,
                                 vram_mb);
                         } else {
@@ -1901,6 +1974,15 @@ void draw_center_viewport(
                         }
                     } else {
                         ImGui::TextDisabled("Нажмите «Вокруг камеры» для прогрузки 3D");
+                    }
+
+                    if (const auto* act_layer = state.edit_layers.active_layer()) {
+                        ImGui::TextColored(
+                            colors.accent_hover,
+                            "Слой: %s (%zu бл.%s)",
+                            act_layer->name.c_str(),
+                            act_layer->delta_count(),
+                            act_layer->locked ? ", ЗАБЛОК." : (act_layer->visible ? "" : ", СКРЫТ"));
                     }
 
                     if (state.dragging_selection_face >= 0 || state.hovered_selection_face >= 0) {

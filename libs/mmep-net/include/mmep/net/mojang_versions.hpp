@@ -40,8 +40,10 @@ struct InstalledVersionResult {
     std::filesystem::path version_dir;
     std::filesystem::path client_jar;
     std::filesystem::path ru_lang_json;
+    std::filesystem::path programmer_art_zip;
     bool client_was_cached = false;
     bool ru_lang_installed = false;
+    bool programmer_art_installed = false;
 };
 
 using StatusCallback = std::function<void(std::string_view status_text)>;

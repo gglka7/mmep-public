@@ -34,6 +34,40 @@ bool BlockState::is_air() const noexcept {
     return id == "minecraft:air" || id == "minecraft:cave_air" || id == "minecraft:void_air";
 }
 
+BlockState BlockState::from_canonical_key(std::string_view key) {
+    BlockState st{};
+    if (key.ends_with("#c")) {
+        st.compact_string_form = true;
+        key.remove_suffix(2);
+    }
+    const auto lb = key.find('[');
+    if (lb == std::string_view::npos) {
+        st.id = key.empty() ? std::string("minecraft:air") : std::string(key);
+        return st;
+    }
+    st.id = std::string(key.substr(0, lb));
+    const auto rb = key.rfind(']');
+    if (rb != std::string_view::npos && rb > lb + 1) {
+        std::string_view props = key.substr(lb + 1, rb - lb - 1);
+        while (!props.empty()) {
+            const auto comma = props.find(',');
+            const std::string_view pair =
+                (comma == std::string_view::npos) ? props : props.substr(0, comma);
+            if (const auto eq = pair.find('='); eq != std::string_view::npos && eq > 0) {
+                st.properties.emplace(std::string(pair.substr(0, eq)), std::string(pair.substr(eq + 1)));
+            }
+            if (comma == std::string_view::npos) {
+                break;
+            }
+            props.remove_prefix(comma + 1);
+        }
+    }
+    if (st.id.empty()) {
+        st.id = "minecraft:air";
+    }
+    return st;
+}
+
 io::Result<std::string> normalize_and_validate_resource_id(std::string_view raw) {
     while (!raw.empty() &&
            (raw.front() == ' ' || raw.front() == '\t' || raw.front() == '\r' || raw.front() == '\n')) {

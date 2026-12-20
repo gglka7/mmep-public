@@ -350,6 +350,7 @@ struct SelectedChunkBounds {
     std::int32_t min_cz = 0;
     std::int32_t max_cx = -1;
     std::int32_t max_cz = -1;
+    int blocks_per_pixel = 1;
 };
 
 SelectedChunkBounds select_chunks_for_map(
@@ -364,7 +365,8 @@ SelectedChunkBounds select_chunks_for_map(
     std::sort(unique.begin(), unique.end());
     unique.erase(std::unique(unique.begin(), unique.end()), unique.end());
 
-    const int max_axis = std::clamp(options.max_chunks_per_axis, 1, 512);
+    const int max_tex = std::clamp(options.max_texture_dim, 256, 8192);
+    const int base_max_axis = std::clamp(options.max_chunks_per_axis, 1, max_tex / 16);
 
     std::int32_t raw_min_x = unique.front().x;
     std::int32_t raw_max_x = unique.front().x;
@@ -379,8 +381,10 @@ SelectedChunkBounds select_chunks_for_map(
 
     const std::int64_t span_x = static_cast<std::int64_t>(raw_max_x) - raw_min_x + 1;
     const std::int64_t span_z = static_cast<std::int64_t>(raw_max_z) - raw_min_z + 1;
+    const std::int64_t max_span = std::max(span_x, span_z);
 
-    if (span_x <= max_axis && span_z <= max_axis) {
+    if (span_x <= base_max_axis && span_z <= base_max_axis) {
+        out.blocks_per_pixel = 1;
         out.chunks = std::move(unique);
         out.min_cx = raw_min_x;
         out.max_cx = raw_max_x;
@@ -388,6 +392,32 @@ SelectedChunkBounds select_chunks_for_map(
         out.max_cz = raw_max_z;
         return out;
     }
+
+    // Адаптивное масштабирование (2, 4, 8, 16 бл/пикс), чтобы уместить ВСЕ острова/регионы мира в одну 2D-карту!
+    int chosen_bpp = 1;
+    if (options.fit_all_chunks_adaptive) {
+        for (const int cand : {2, 4, 8, 16}) {
+            const int px_per_chunk = 16 / cand;
+            if (max_span * px_per_chunk <= max_tex) {
+                chosen_bpp = cand;
+                break;
+            }
+            chosen_bpp = cand;
+        }
+        const int px_per_chunk = 16 / chosen_bpp;
+        if (max_span * px_per_chunk <= max_tex) {
+            out.blocks_per_pixel = chosen_bpp;
+            out.chunks = std::move(unique);
+            out.min_cx = raw_min_x;
+            out.max_cx = raw_max_x;
+            out.min_cz = raw_min_z;
+            out.max_cz = raw_max_z;
+            return out;
+        }
+    }
+
+    const int max_axis = options.fit_all_chunks_adaptive ? (max_tex / (16 / chosen_bpp)) : base_max_axis;
+    out.blocks_per_pixel = chosen_bpp;
 
     // Мир превышает окно max_axis x max_axis: центрируемся на focus_chunk (или медиане чанков)
     world::ChunkPos center{};
@@ -459,8 +489,10 @@ public:
         image_.min_chunk_z = bounds.min_cz;
         image_.max_chunk_x = bounds.max_cx;
         image_.max_chunk_z = bounds.max_cz;
-        image_.width = (bounds.max_cx - bounds.min_cx + 1) * 16;
-        image_.height = (bounds.max_cz - bounds.min_cz + 1) * 16;
+        image_.blocks_per_pixel = std::clamp(bounds.blocks_per_pixel, 1, 16);
+        const int ppc = 16 / image_.blocks_per_pixel;
+        image_.width = (bounds.max_cx - bounds.min_cx + 1) * ppc;
+        image_.height = (bounds.max_cz - bounds.min_cz + 1) * ppc;
         image_.chunks_total = total_chunks;
 
         const std::size_t px_count =
@@ -471,12 +503,14 @@ public:
         pixel_flags_.assign(px_count, 0);
     }
 
-    // Потокобезопасна для разных чанков: пишет только в непересекающийся тайл [base_px..+16) x [base_pz..+16)
+    // Потокобезопасна для разных чанков: пишет только в непересекающийся тайл [base_px..+ppc) x [base_pz..+ppc)
     [[nodiscard]] ChunkScanSummary scan_chunk(const world::ChunkData& chunk, BlockColorLookup& lookup) {
         ChunkScanSummary summary{};
-        const int base_px = (chunk.pos.x - image_.min_chunk_x) * 16;
-        const int base_pz = (chunk.pos.z - image_.min_chunk_z) * 16;
-        if (base_px < 0 || base_pz < 0 || base_px + 16 > image_.width || base_pz + 16 > image_.height) {
+        const int bpp = image_.blocks_per_pixel;
+        const int ppc = 16 / bpp;
+        const int base_px = (chunk.pos.x - image_.min_chunk_x) * ppc;
+        const int base_pz = (chunk.pos.z - image_.min_chunk_z) * ppc;
+        if (base_px < 0 || base_pz < 0 || base_px + ppc > image_.width || base_pz + ppc > image_.height) {
             return summary;
         }
 
@@ -632,18 +666,35 @@ public:
             }
         }
 
-        // Записываем итоговый цвет и высоту поверхности столбцов чанка
-        for (int lz = 0; lz < 16; ++lz) {
+        // Записываем итоговый цвет и высоту поверхности столбцов чанка (с шагом bpp при обзоре больших миров)
+        for (int tz = 0; tz < ppc; ++tz) {
+            const int z0 = tz * bpp;
+            const int lz_mid = z0 + (bpp / 2);
             const std::size_t dst_row =
-                static_cast<std::size_t>(base_pz + lz) * static_cast<std::size_t>(image_.width);
-            for (int lx = 0; lx < 16; ++lx) {
-                const auto& col = cols[static_cast<std::size_t>(lz * 16 + lx)];
+                static_cast<std::size_t>(base_pz + tz) * static_cast<std::size_t>(image_.width);
+            for (int tx = 0; tx < ppc; ++tx) {
+                const int x0 = tx * bpp;
+                const int lx_mid = x0 + (bpp / 2);
+                const ColumnState* chosen = &cols[static_cast<std::size_t>(lz_mid * 16 + lx_mid)];
+                if (!chosen->has_surface && !chosen->in_water && bpp > 1) {
+                    // Fallback: scan the bpp×bpp cell so thin structures/islands are never dropped at 1:2..1:16 scale
+                    for (int dz = 0; dz < bpp && !chosen->has_surface && !chosen->in_water; ++dz) {
+                        for (int dx = 0; dx < bpp; ++dx) {
+                            const auto& cand = cols[static_cast<std::size_t>((z0 + dz) * 16 + (x0 + dx))];
+                            if (cand.has_surface || cand.in_water) {
+                                chosen = &cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+                const auto& col = *chosen;
                 if (!col.has_surface && !col.in_water) {
                     continue;
                 }
 
                 summary.had_any_block = true;
-                const std::size_t px_idx = dst_row + static_cast<std::size_t>(base_px + lx);
+                const std::size_t px_idx = dst_row + static_cast<std::size_t>(base_px + tx);
 
                 std::array<std::uint8_t, 3> rgb{128, 128, 128};
                 int reported_y = col.surface_y;
