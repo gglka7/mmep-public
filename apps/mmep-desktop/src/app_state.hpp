@@ -156,6 +156,7 @@ enum class DialogAction {
     AddLocalModFile,
     AddLocalModsFolder,
     AddLocalResourcePackFile,
+    SelectSessionVanillaJar,
 };
 
 enum class HdScreenshotCameraMode {
@@ -394,6 +395,9 @@ struct WorldDocument {
     mmep::world::EditLayerStack edit_layers;
     std::vector<mmep::assets::SourceDescriptor> local_mods;
     std::vector<mmep::assets::SourceDescriptor> local_resource_packs;
+    bool session_isolate_global_assets = false;
+    std::filesystem::path session_client_jar;
+    std::optional<bool> session_use_programmer_art;
 
     ViewportMode viewport_mode = ViewportMode::Map2D;
     mmep::render::Camera camera;
@@ -468,6 +472,7 @@ public:
     StudioWorkspace active_workspace = StudioWorkspace::Editing;
     UiThumbnailCache thumbnails;
     bool show_about_modal = false;
+    bool show_benchmark_modal = false;
     bool show_save_confirm_modal = false;
     bool show_recovery_browser_modal = false;
     bool show_unsaved_close_tab_modal = false;
@@ -539,6 +544,9 @@ public:
     mmep::world::EditLayerStack edit_layers;
     std::vector<mmep::assets::SourceDescriptor> local_mods;
     std::vector<mmep::assets::SourceDescriptor> local_resource_packs;
+    bool session_isolate_global_assets = false;
+    std::filesystem::path session_client_jar;
+    std::optional<bool> session_use_programmer_art;
     std::string new_layer_name_draft = "Слой правок";
     std::uint64_t renaming_layer_id = 0;
     std::string renaming_layer_draft;
@@ -751,7 +759,16 @@ public:
     void move_resource_pack(std::size_t idx, int delta);
     void remove_mod(std::size_t idx);
     void remove_resource_pack(std::size_t idx);
-    // Локальные ресурсы текущей карты (не влияют на другие открытые миры)
+    // Локальные ресурсы текущей сессии мира (не влияют на другие открытые миры и settings.json)
+    [[nodiscard]] const std::filesystem::path& effective_vanilla_jar() const noexcept;
+    [[nodiscard]] bool effective_use_programmer_art() const noexcept;
+    void set_session_isolate_global_assets(bool isolate);
+    void set_session_vanilla_jar(const std::filesystem::path& jar_path);
+    void set_session_programmer_art(std::optional<bool> enabled);
+    void apply_instance_assets_to_session(
+        const mmep::assets::DiscoveredInstance& inst,
+        bool isolate_global = true);
+    void clear_session_assets();
     void add_local_mod_source(const std::filesystem::path& path);
     void add_local_mods_from_directory(const std::filesystem::path& dir_path);
     void add_local_resource_pack_source(const std::filesystem::path& path);

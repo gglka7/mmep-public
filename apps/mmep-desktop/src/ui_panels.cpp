@@ -1958,64 +1958,170 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
             }
 
             // =================================================================
-            // Вкладка 3: РЕСУРСЫ (Общие vs Локальные для текущей карты)
+            // Вкладка 3: РЕСУРСЫ (прямое управление сессией текущего мира «в лоб» + общий стек)
             // =================================================================
             char res_tab_label[64];
+            const std::size_t session_res_cnt =
+                state.local_mods.size() + state.local_resource_packs.size();
+            const std::size_t global_res_cnt =
+                state.session_isolate_global_assets
+                    ? 0
+                    : (state.asset_profile.mods.size() + state.asset_profile.resource_packs.size());
             std::snprintf(
                 res_tab_label,
                 sizeof(res_tab_label),
                 "Ресурсы (%zu)###LeftResTab",
-                state.asset_profile.mods.size() + state.asset_profile.resource_packs.size() +
-                    state.local_mods.size() + state.local_resource_packs.size());
+                session_res_cnt + global_res_cnt);
             if (ImGui::BeginTabItem(res_tab_label, nullptr, tab_flags(2))) {
                 ImGui::BeginDisabled(non_stream_busy);
 
-                if (draw_icon_button(UiIcon::ModPuzzle, "Открыть раздел «Ресурсы»...", colors, true, ImVec2(-1.0f, 28.0f))) {
-                    state.mods_manager_tab = 0;
+                // 0. Прямая панель управления ресурсами ТЕКУЩЕЙ СЕССИИ МИРА («в лоб»)
+                if (state.session != nullptr) {
+                    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
+                    if (ImGui::BeginChild(
+                            "##SessionAssetsDirectCard",
+                            ImVec2(0.0f, 0.0f),
+                            ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                        const std::string wname = mmep::io::path_to_utf8(state.current_world_dir.filename());
+                        ImGui::TextColored(colors.accent_hover, "Сессия мира: %s", wname.c_str());
+
+                        bool isolate = state.session_isolate_global_assets;
+                        if (ImGui::Checkbox("Только ресурсы этой карты (изолировать)", &isolate)) {
+                            state.set_session_isolate_global_assets(isolate);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip(
+                                "Если включено, глобальные моды и ресурспаки временно отключаются для ЭТОЙ вкладки мира.\n"
+                                "Удобно, когда одновременно открыты карты из разных сборок!");
+                        }
+
+                        // 1-клик подтянуть сборку из лаунчера прямо в эту сессию мира
+                        if (!state.local_instances.empty()) {
+                            ImGui::SetNextItemWidth(-1.0f);
+                            if (ImGui::BeginCombo("##ApplyInstToSessionCombo", "Подтянуть моды/паки из сборки...")) {
+                                for (std::size_t ii = 0; ii < state.local_instances.size(); ++ii) {
+                                    const auto& inst = state.local_instances[ii];
+                                    char ilbl[160];
+                                    std::snprintf(ilbl, sizeof(ilbl), "%s (м:%zu п:%zu)##SessInst_%zu",
+                                                  inst.name.c_str(),
+                                                  inst.mods.size(),
+                                                  inst.resource_packs.size(),
+                                                  ii);
+                                    if (ImGui::Selectable(ilbl)) {
+                                        state.apply_instance_assets_to_session(inst, true);
+                                    }
+                                }
+                                ImGui::EndCombo();
+                            }
+                        }
+
+                        // Быстрое добавление прямо в текущую сессию
+                        if (draw_icon_small_button(UiIcon::Plus, "+ Мод", colors, true)) {
+                            open_native_dialog(window, state, DialogAction::AddLocalModFile);
+                        }
+                        ImGui::SameLine(0.0f, 3.0f);
+                        if (draw_icon_small_button(UiIcon::Folder, "+ Папка", colors)) {
+                            open_native_dialog(window, state, DialogAction::AddLocalModsFolder);
+                        }
+                        ImGui::SameLine(0.0f, 3.0f);
+                        if (draw_icon_small_button(UiIcon::ResourcePack, "+ Пак", colors)) {
+                            open_native_dialog(window, state, DialogAction::AddLocalResourcePackFile);
+                        }
+                        const bool has_session_custom =
+                            !state.local_mods.empty() || !state.local_resource_packs.empty() ||
+                            state.session_isolate_global_assets || !state.session_client_jar.empty() ||
+                            state.session_use_programmer_art.has_value();
+                        if (has_session_custom) {
+                            ImGui::SameLine(0.0f, 3.0f);
+                            if (draw_icon_small_button(UiIcon::Trash, "Сброс##ClearSessRes", colors)) {
+                                state.clear_session_assets();
+                            }
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("Сбросить локальные моды/паки/JAR этой карты и вернуться к общему стеку");
+                            }
+                        }
+                    }
+                    ImGui::EndChild();
+                    ImGui::PopStyleVar();
+                    ImGui::PopStyleColor();
+                    ImGui::Spacing();
+                }
+
+                if (draw_icon_button(UiIcon::ModPuzzle, "Открыть менеджер «Ресурсы»...", colors, false, ImVec2(-1.0f, 26.0f))) {
+                    state.mods_manager_tab = (state.session != nullptr) ? 1 : 0;
                     state.set_studio_workspace(StudioWorkspace::Resources);
                 }
                 ImGui::Spacing();
 
-                // 1. Клиент и краткий статус (Ванилла/Programmer Art теперь в разделе «Ресурсы», без захламления!)
-                ImGui::SeparatorText("Клиент Minecraft");
-                if (state.asset_profile.vanilla_client_jar.empty()) {
+                // 1. Клиент Minecraft (учитывает локальный client.jar текущей сессии!)
+                ImGui::SeparatorText("Клиент и базовые текстуры");
+                const auto& eff_jar = state.effective_vanilla_jar();
+                const bool is_sess_jar = (state.session != nullptr && !state.session_client_jar.empty());
+                if (eff_jar.empty()) {
                     ImGui::TextColored(colors.status_warn, "client.jar не выбран (цветной режим)");
                 } else {
                     ImGui::TextColored(
-                        colors.status_ok,
-                        "client.jar: %s",
-                        mmep::io::path_to_utf8(state.asset_profile.vanilla_client_jar.filename()).c_str());
+                        is_sess_jar ? colors.accent_hover : colors.status_ok,
+                        "%s%s",
+                        is_sess_jar ? "[Карта] " : "client.jar: ",
+                        mmep::io::path_to_utf8(eff_jar.filename()).c_str());
                     ImGui::SameLine();
                     if (draw_icon_tool_button(UiIcon::Folder, "open_cjar_left", "Открыть папку client.jar", 18.0f, false, colors)) {
-                        const std::string url = "file://" + mmep::io::path_to_utf8(state.asset_profile.vanilla_client_jar.parent_path());
+                        const std::string url = "file://" + mmep::io::path_to_utf8(eff_jar.parent_path());
                         (void)SDL_OpenURL(url.c_str());
                     }
                 }
-                if (draw_icon_small_button(UiIcon::JavaJar, "client.jar...", colors)) {
-                    open_native_dialog(window, state, DialogAction::SelectVanillaJar);
+                if (state.session != nullptr) {
+                    if (draw_icon_small_button(UiIcon::JavaJar, "JAR карты...", colors)) {
+                        open_native_dialog(window, state, DialogAction::SelectSessionVanillaJar);
+                    }
+                    if (is_sess_jar) {
+                        ImGui::SameLine(0.0f, 3.0f);
+                        if (ImGui::SmallButton("Общий##ResetSessJar")) {
+                            state.set_session_vanilla_jar({});
+                        }
+                    }
+                    ImGui::SameLine(0.0f, 3.0f);
+                } else {
+                    if (draw_icon_small_button(UiIcon::JavaJar, "client.jar...", colors)) {
+                        open_native_dialog(window, state, DialogAction::SelectVanillaJar);
+                    }
+                    ImGui::SameLine(0.0f, 3.0f);
                 }
-                ImGui::SameLine(0.0f, 4.0f);
                 if (draw_icon_small_button(
                         UiIcon::DownloadCloud,
-                        "Скачать (Mojang)",
+                        "Mojang",
                         colors,
                         !state.has_vanilla_client_loaded())) {
                     state.open_mojang_downloader();
                 }
-                ImGui::TextDisabled("Модов: %zu | Паков: %zu | VFS: %zu ф.",
-                                    state.asset_profile.mods.size() + state.local_mods.size(),
-                                    state.asset_profile.resource_packs.size() + state.local_resource_packs.size(),
+
+                // Быстрое переключение Ванилла / Programmer Art прямо для текущей сессии
+                const bool eff_pa = state.effective_use_programmer_art();
+                if (draw_icon_small_button(UiIcon::ResourcePack, "Ванилла##LeftVan", colors, !eff_pa)) {
+                    if (state.session != nullptr) state.set_session_programmer_art(false);
+                    else state.toggle_programmer_art(false);
+                }
+                ImGui::SameLine(0.0f, 3.0f);
+                if (draw_icon_small_button(UiIcon::ResourcePack, "Prog. Art##LeftPA", colors, eff_pa)) {
+                    if (state.session != nullptr) state.set_session_programmer_art(true);
+                    else state.toggle_programmer_art(true);
+                }
+                ImGui::TextDisabled("Активно: м.%zu | п.%zu | VFS: %zu ф.",
+                                    state.local_mods.size() + (state.session_isolate_global_assets ? 0 : state.asset_profile.mods.size()),
+                                    state.local_resource_packs.size() + (state.session_isolate_global_assets ? 0 : state.asset_profile.resource_packs.size()),
                                     state.vfs_indexed_files);
 
                 // 1b. Единый стек ресурспаков (приоритет сверху вниз для 3D и экспорта)
                 ImGui::Spacing();
-                ImGui::SeparatorText("Порядок текстур (3D и Экспорт)");
-                if (draw_icon_small_button(UiIcon::Plus, "+ Пак (общ.)", colors, true)) {
-                    open_native_dialog(window, state, DialogAction::AddResourcePackFile);
+                ImGui::SeparatorText("Ресурспаки (приоритет сверху вниз)");
+                if (draw_icon_small_button(UiIcon::ResourcePack, "+ Пак карты", colors, true)) {
+                    open_native_dialog(window, state, DialogAction::AddLocalResourcePackFile);
                 }
                 ImGui::SameLine(0.0f, 4.0f);
-                if (draw_icon_small_button(UiIcon::ResourcePack, "+ Пак карты", colors)) {
-                    open_native_dialog(window, state, DialogAction::AddLocalResourcePackFile);
+                if (draw_icon_small_button(UiIcon::Plus, "+ Общий", colors)) {
+                    open_native_dialog(window, state, DialogAction::AddResourcePackFile);
                 }
                 ImGui::SameLine(0.0f, 4.0f);
                 if (draw_icon_small_button(UiIcon::Folder, "Папка", colors)) {
@@ -2025,7 +2131,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                 {
                     int mv_lrp = -1, mv_lrp_d = 0, rm_lrp = -1;
                     int mv_grp = -1, mv_grp_d = 0, rm_grp = -1;
-                    if (ImGui::BeginChild("##UnifiedRpOrderList", ImVec2(0.0f, 128.0f), ImGuiChildFlags_Borders)) {
+                    if (ImGui::BeginChild("##UnifiedRpOrderList", ImVec2(0.0f, 120.0f), ImGuiChildFlags_Borders)) {
                         for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
                             auto& lrp = state.local_resource_packs[i];
                             ImGui::PushID(static_cast<int>(i + 2000));
@@ -2052,40 +2158,42 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             }
                             ImGui::PopID();
                         }
-                        for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
-                            auto& rp = state.asset_profile.resource_packs[i];
-                            ImGui::PushID(static_cast<int>(i + 3000));
-                            bool en = rp.enabled;
-                            if (ImGui::Checkbox("##grp_en", &en)) {
-                                state.set_resource_pack_enabled(i, en);
+                        if (state.session_isolate_global_assets && !state.asset_profile.resource_packs.empty()) {
+                            ImGui::TextDisabled("--- Общие паки скрыты (изоляция ВКЛ) ---");
+                        } else {
+                            for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
+                                auto& rp = state.asset_profile.resource_packs[i];
+                                ImGui::PushID(static_cast<int>(i + 3000));
+                                bool en = rp.enabled;
+                                if (ImGui::Checkbox("##grp_en", &en)) {
+                                    state.set_resource_pack_enabled(i, en);
+                                }
+                                ImGui::SameLine(0.0f, 3.0f);
+                                ImGui::BeginDisabled(i == 0);
+                                if (ImGui::SmallButton("^")) { mv_grp = static_cast<int>(i); mv_grp_d = -1; }
+                                ImGui::EndDisabled();
+                                ImGui::SameLine(0.0f, 2.0f);
+                                ImGui::BeginDisabled(i + 1 >= state.asset_profile.resource_packs.size());
+                                if (ImGui::SmallButton("v")) { mv_grp = static_cast<int>(i); mv_grp_d = +1; }
+                                ImGui::EndDisabled();
+                                ImGui::SameLine(0.0f, 4.0f);
+                                if (!en) {
+                                    ImGui::TextDisabled("%s", rp.display_name.c_str());
+                                } else {
+                                    ImGui::TextUnformatted(rp.display_name.c_str());
+                                }
+                                ImGui::SameLine();
+                                ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
+                                if (ImGui::SmallButton("×")) {
+                                    rm_grp = static_cast<int>(i);
+                                }
+                                ImGui::PopID();
                             }
-                            ImGui::SameLine(0.0f, 3.0f);
-                            ImGui::BeginDisabled(i == 0);
-                            if (ImGui::SmallButton("^")) { mv_grp = static_cast<int>(i); mv_grp_d = -1; }
-                            ImGui::EndDisabled();
-                            ImGui::SameLine(0.0f, 2.0f);
-                            ImGui::BeginDisabled(i + 1 >= state.asset_profile.resource_packs.size());
-                            if (ImGui::SmallButton("v")) { mv_grp = static_cast<int>(i); mv_grp_d = +1; }
-                            ImGui::EndDisabled();
-                            ImGui::SameLine(0.0f, 4.0f);
-                            if (!en) {
-                                ImGui::TextDisabled("%s", rp.display_name.c_str());
-                            } else {
-                                ImGui::TextUnformatted(rp.display_name.c_str());
-                            }
-                            ImGui::SameLine();
-                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
-                            if (ImGui::SmallButton("×")) {
-                                rm_grp = static_cast<int>(i);
-                            }
-                            ImGui::PopID();
                         }
-                        if (state.local_resource_packs.empty() && state.asset_profile.resource_packs.empty()) {
+                        if (state.local_resource_packs.empty() &&
+                            (state.session_isolate_global_assets || state.asset_profile.resource_packs.empty())) {
                             ImGui::TextDisabled("Ресурспаки не добавлены (верхний имеет высший приоритет).");
                         }
-                        ImGui::TextDisabled(
-                            state.use_programmer_art ? "База: Programmer Art -> Ванилла"
-                                                     : "База: Современная Ванилла");
                     }
                     ImGui::EndChild();
                     if (mv_lrp >= 0) state.move_local_resource_pack(static_cast<std::size_t>(mv_lrp), mv_lrp_d);
@@ -2094,22 +2202,14 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                     if (rm_grp >= 0) state.remove_resource_pack(static_cast<std::size_t>(rm_grp));
                 }
 
-                // 2. Локальные моды текущей карты (перекрывают общие!)
+                // 2. Моды ЭТОЙ сессии карты (перекрывают общие!)
                 ImGui::Spacing();
-                ImGui::SeparatorText("Локальные моды этой карты");
-                if (draw_icon_small_button(UiIcon::Plus, "+ Мод карты", colors, true)) {
-                    open_native_dialog(window, state, DialogAction::AddLocalModFile);
-                }
-                ImGui::SameLine(0.0f, 4.0f);
-                if (draw_icon_small_button(UiIcon::Folder, "+ Папка", colors)) {
-                    open_native_dialog(window, state, DialogAction::AddLocalModsFolder);
-                }
-
+                ImGui::SeparatorText("Моды этой сессии карты");
                 int rm_lmod = -1;
                 int mv_lmod = -1, mv_lmod_d = 0;
                 if (ImGui::BeginChild("##LocalModsMiniList", ImVec2(0.0f, 96.0f), ImGuiChildFlags_Borders)) {
                     if (state.local_mods.empty()) {
-                        ImGui::TextDisabled("Локальные моды для этой карты не заданы.");
+                        ImGui::TextDisabled("Нажмите «+ Мод» / «+ Папка» или выберите сборку выше.");
                     } else {
                         for (std::size_t i = 0; i < state.local_mods.size(); ++i) {
                             auto& lm = state.local_mods[i];
@@ -2145,11 +2245,12 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                     state.remove_local_mod(static_cast<std::size_t>(rm_lmod));
                 }
 
-                // 3. Общие моды (быстрый просмотр и вкл/выкл)
+                // 3. Общие моды (отключаются, если включена изоляция сессии)
                 ImGui::Spacing();
-                ImGui::SeparatorText("Общие моды");
+                ImGui::SeparatorText(state.session_isolate_global_assets ? "Общие моды (выкл. изоляцией)" : "Общие моды");
                 int remove_mod_idx = -1;
-                const float gmod_h = std::max(100.0f, ImGui::GetContentRegionAvail().y - 36.0f);
+                const float gmod_h = std::max(84.0f, ImGui::GetContentRegionAvail().y - 34.0f);
+                ImGui::BeginDisabled(state.session_isolate_global_assets);
                 if (ImGui::BeginChild("##VfsModsList", ImVec2(0.0f, gmod_h), ImGuiChildFlags_Borders)) {
                     if (state.asset_profile.mods.empty()) {
                         ImGui::TextDisabled("Общие моды не добавлены.");
@@ -2179,6 +2280,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                     }
                 }
                 ImGui::EndChild();
+                ImGui::EndDisabled();
                 if (remove_mod_idx >= 0) {
                     state.remove_mod(static_cast<std::size_t>(remove_mod_idx));
                 }

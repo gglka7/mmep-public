@@ -883,7 +883,7 @@ AppState::AppState()
 }
 
 bool AppState::has_vanilla_client_loaded() const noexcept {
-    if (!asset_profile.vanilla_client_jar.empty()) {
+    if (!effective_vanilla_jar().empty()) {
         return true;
     }
     if (vfs != nullptr && vfs->exists("assets/minecraft/blockstates/stone.json")) {
@@ -1116,6 +1116,9 @@ void AppState::clear_active_world_fields() {
     edit_layers.clear();
     local_mods.clear();
     local_resource_packs.clear();
+    session_isolate_global_assets = false;
+    session_client_jar.clear();
+    session_use_programmer_art.reset();
     selected_local_mod_idx = -1;
     hd_screenshot.show_frame_overlay = false;
     pending_autosave_recovery.reset();
@@ -1156,6 +1159,9 @@ void AppState::stash_active_doc() {
     doc.edit_layers = std::move(edit_layers);
     doc.local_mods = local_mods;
     doc.local_resource_packs = local_resource_packs;
+    doc.session_isolate_global_assets = session_isolate_global_assets;
+    doc.session_client_jar = session_client_jar;
+    doc.session_use_programmer_art = session_use_programmer_art;
     doc.viewport_mode = viewport_mode;
     doc.camera = camera;
     doc.map_2d_view = map_2d_view;
@@ -1174,11 +1180,14 @@ void AppState::stash_active_doc() {
 }
 
 void AppState::restore_doc_to_active(int doc_index) {
-    const bool had_local_assets = !local_mods.empty() || !local_resource_packs.empty();
+    const bool had_session_assets =
+        !local_mods.empty() || !local_resource_packs.empty() ||
+        session_isolate_global_assets || !session_client_jar.empty() ||
+        session_use_programmer_art.has_value();
     clear_active_world_fields();
     if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
         active_doc_idx = -1;
-        if (had_local_assets) {
+        if (had_session_assets) {
             rebuild_vfs();
         }
         return;
@@ -1204,6 +1213,9 @@ void AppState::restore_doc_to_active(int doc_index) {
     edit_layers = std::move(doc.edit_layers);
     local_mods = doc.local_mods;
     local_resource_packs = doc.local_resource_packs;
+    session_isolate_global_assets = doc.session_isolate_global_assets;
+    session_client_jar = doc.session_client_jar;
+    session_use_programmer_art = doc.session_use_programmer_art;
     // При переключении вкладок не запускаем тяжёлый авто-рендер 3D сразу — безопасно возвращаем 2D-карту
     viewport_mode = ViewportMode::Map2D;
     camera = doc.camera;
@@ -1221,11 +1233,14 @@ void AppState::restore_doc_to_active(int doc_index) {
     map_2d_radius_chunks = doc.map_2d_radius_chunks;
     huge_world_banner_dismissed = doc.huge_world_banner_dismissed;
 
-    const bool has_local_assets = !local_mods.empty() || !local_resource_packs.empty();
+    const bool has_session_assets =
+        !local_mods.empty() || !local_resource_packs.empty() ||
+        session_isolate_global_assets || !session_client_jar.empty() ||
+        session_use_programmer_art.has_value();
     if (session != nullptr) {
         const int fmt = infer_pack_format(session->world_data_version());
         asset_profile.target_pack_format = fmt;
-        if (had_local_assets || has_local_assets) {
+        if (had_session_assets || has_session_assets) {
             rebuild_vfs();
         } else if (vfs != nullptr) {
             vfs->set_target_pack_format(fmt);
@@ -1313,6 +1328,9 @@ void AppState::set_studio_workspace(StudioWorkspace ws) noexcept {
         show_left_panel = true;
         show_right_panel = true;
         right_panel_tab_request = 0; // Вкладка Редактор
+    } else if (ws == StudioWorkspace::Resources && session != nullptr) {
+        // В разделе «Ресурсы» при открытом мире сразу открываем управление ресурсами ЭТОЙ сессии мира
+        mods_manager_tab = 1;
     }
 }
 

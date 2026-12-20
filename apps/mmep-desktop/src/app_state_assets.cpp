@@ -489,9 +489,18 @@ void AppState::rebuild_vfs() {
         return;
     }
 
-    // Объединяем Общие ресурсы (Ванила + глобальные моды/паки) и Локальные ресурсы текущей карты
-    // Локальные ресурсы карты имеют более высокий приоритет, чем общие!
+    // Объединяем Общие ресурсы (Ванила + глобальные моды/паки) и Локальные ресурсы текущей сессии мира.
+    // При session_isolate_global_assets==true текущая сессия полностью изолирована от глобальных модов/паков!
     mmep::assets::AssetProfile combined = asset_profile;
+    if (session != nullptr) {
+        if (!session_client_jar.empty()) {
+            combined.vanilla_client_jar = session_client_jar;
+        }
+        if (session_isolate_global_assets) {
+            combined.mods.clear();
+            combined.resource_packs.clear();
+        }
+    }
 
     const int global_mod_cnt = static_cast<int>(combined.mods.size());
     for (int i = 0; i < global_mod_cnt; ++i) {
@@ -507,10 +516,12 @@ void AppState::rebuild_vfs() {
 
     const int global_rp_cnt = static_cast<int>(combined.resource_packs.size());
     const int local_rp_cnt = static_cast<int>(local_resource_packs.size());
+    for (std::size_t i = 0; i < asset_profile.resource_packs.size(); ++i) {
+        asset_profile.resource_packs[i].layer = mmep::assets::SourceLayer::ResourcePack;
+        asset_profile.resource_packs[i].order_in_layer =
+            static_cast<int>(asset_profile.resource_packs.size()) - static_cast<int>(i);
+    }
     for (int i = 0; i < global_rp_cnt; ++i) {
-        asset_profile.resource_packs[static_cast<std::size_t>(i)].layer =
-            mmep::assets::SourceLayer::ResourcePack;
-        asset_profile.resource_packs[static_cast<std::size_t>(i)].order_in_layer = global_rp_cnt - i;
         combined.resource_packs[static_cast<std::size_t>(i)].layer =
             mmep::assets::SourceLayer::ResourcePack;
         combined.resource_packs[static_cast<std::size_t>(i)].order_in_layer = global_rp_cnt - i;
@@ -538,7 +549,8 @@ void AppState::rebuild_vfs() {
 
     // Встроенный Mojang Programmer Art монтируется в слой VanillaBase (order=10):
     // строго НАД современной ваниллой (order=0) и строго ПОД модами и ресурспаками (как в Minecraft!).
-    if (use_programmer_art && !programmer_art_path.empty()) {
+    const bool active_prog_art = effective_use_programmer_art();
+    if (active_prog_art && !programmer_art_path.empty()) {
         std::error_code pa_ec;
         if (std::filesystem::is_regular_file(programmer_art_path, pa_ec) && !pa_ec) {
             mmep::assets::SourceDescriptor pa_desc{};
@@ -701,8 +713,156 @@ void AppState::load_asset_profile(const std::filesystem::path& json_path) {
 }
 
 // ============================================================================
-// Локальные ресурсы текущей карты (отделены от глобального стека модов/паков)
+// Локальные ресурсы текущей сессии мира (отделены от глобального стека и settings.json)
 // ============================================================================
+
+const std::filesystem::path& AppState::effective_vanilla_jar() const noexcept {
+    if (session != nullptr && !session_client_jar.empty()) {
+        return session_client_jar;
+    }
+    return asset_profile.vanilla_client_jar;
+}
+
+bool AppState::effective_use_programmer_art() const noexcept {
+    if (session != nullptr && session_use_programmer_art.has_value()) {
+        return *session_use_programmer_art;
+    }
+    return use_programmer_art;
+}
+
+void AppState::set_session_isolate_global_assets(bool isolate) {
+    if (session == nullptr || session_isolate_global_assets == isolate) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед сменой ресурсов сессии.");
+        return;
+    }
+    session_isolate_global_assets = isolate;
+    mark_session_modified();
+    rebuild_vfs();
+    log_status(
+        StatusSeverity::Info,
+        isolate ? "Сессия карты изолирована: используются только локальные моды и ресурспаки этой карты."
+                : "Сессия карты объединена с общим стеком модов и ресурспаков.");
+}
+
+void AppState::set_session_vanilla_jar(const std::filesystem::path& jar_path) {
+    if (session == nullptr) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед сменой client.jar сессии.");
+        return;
+    }
+    session_client_jar = jar_path;
+    mark_session_modified();
+    rebuild_vfs();
+    if (jar_path.empty()) {
+        log_status(StatusSeverity::Info, "Для текущей карты возвращён общий client.jar.");
+    } else {
+        log_status(
+            StatusSeverity::Success,
+            "Локальный client.jar для этой карты: " + mmep::io::path_to_utf8(jar_path.filename()));
+    }
+}
+
+void AppState::set_session_programmer_art(std::optional<bool> enabled) {
+    if (session == nullptr) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    if (enabled.has_value() && *enabled) {
+        std::error_code ec;
+        if (programmer_art_path.empty() || !std::filesystem::is_regular_file(programmer_art_path, ec) || ec) {
+            discovered_programmer_art_packs = discover_local_programmer_art_packs();
+            if (!discovered_programmer_art_packs.empty()) {
+                programmer_art_path = discovered_programmer_art_packs.front();
+            } else {
+                log_status(
+                    StatusSeverity::Warning,
+                    "Официальный пак Programmer Art не найден локально. Скачайте любую версию клиента в «Ресурсы → Клиент JAR (Mojang)».");
+                return;
+            }
+        }
+    }
+    session_use_programmer_art = enabled;
+    mark_session_modified();
+    rebuild_vfs();
+    if (!enabled.has_value()) {
+        log_status(StatusSeverity::Info, "Для карты возвращён общий стиль ванильных текстур.");
+    } else {
+        log_status(
+            StatusSeverity::Success,
+            *enabled ? "Для этой карты включён Programmer Art (не меняет другие вкладки)."
+                     : "Для этой карты выбрана Современная Ванилла (не меняет другие вкладки).");
+    }
+}
+
+void AppState::apply_instance_assets_to_session(
+    const mmep::assets::DiscoveredInstance& inst,
+    bool isolate_global) {
+    if (session == nullptr) {
+        apply_instance_assets(inst);
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед сменой ресурсов сессии.");
+        return;
+    }
+
+    auto prof = mmep::assets::build_profile_from_instance(inst);
+    local_mods = std::move(prof.mods);
+    local_resource_packs = std::move(prof.resource_packs);
+    for (std::size_t i = 0; i < local_mods.size(); ++i) {
+        local_mods[i].id = "lmod:" + std::to_string(i) + ":" + local_mods[i].display_name;
+    }
+    for (std::size_t i = 0; i < local_resource_packs.size(); ++i) {
+        local_resource_packs[i].id = "lrp:" + std::to_string(i) + ":" + local_resource_packs[i].display_name;
+    }
+    if (!prof.vanilla_client_jar.empty()) {
+        session_client_jar = prof.vanilla_client_jar;
+    }
+    session_isolate_global_assets = isolate_global;
+    selected_local_mod_idx = -1;
+    mark_session_modified();
+    rebuild_vfs();
+    log_status(
+        StatusSeverity::Success,
+        "В сессию карты подключена сборка «" + inst.name + "» (" +
+            std::to_string(local_mods.size()) + " модов, " +
+            std::to_string(local_resource_packs.size()) + " паков" +
+            (isolate_global ? ", изоляция от общих ВКЛ" : "") + ").");
+}
+
+void AppState::clear_session_assets() {
+    if (session == nullptr) {
+        return;
+    }
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        return;
+    }
+    local_mods.clear();
+    local_resource_packs.clear();
+    session_isolate_global_assets = false;
+    session_client_jar.clear();
+    session_use_programmer_art.reset();
+    selected_local_mod_idx = -1;
+    rebuild_vfs();
+    log_status(StatusSeverity::Info, "Локальные ресурсы сессии сброшены (используется общий стек).");
+}
 
 void AppState::add_local_mod_source(const std::filesystem::path& path) {
     if (session == nullptr || path.empty()) {

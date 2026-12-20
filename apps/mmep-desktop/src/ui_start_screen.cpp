@@ -278,6 +278,14 @@ void draw_start_home_workspace(
             if (draw_icon_button(UiIcon::SettingsGear, "Настройки", colors, false, ImVec2(120.0f, 32.0f))) {
                 state.show_preferences_modal = true;
             }
+            ImGui::SameLine(0.0f, 6.0f);
+            if (draw_icon_button(UiIcon::Refresh, "Бенчмарк ПК", colors, false, ImVec2(142.0f, 32.0f),
+                                 ImGui::ColorConvertFloat4ToU32(colors.status_ok))) {
+                state.show_benchmark_modal = true;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Запустить настоящий тест производительности движка MMEP (Anvil, 3D-мешер MT, 2D-карта, GLB, Bulk-редактор)");
+            }
 
             ImGui::SameLine(0.0f, 14.0f);
             if (ImGui::Checkbox("Безопасная копия", &state.settings.safe_world_copy_mode)) {
@@ -639,7 +647,19 @@ void draw_start_home_workspace(
             }
 
             ImGui::Spacing();
-            ImGui::SeparatorText("Тестовые и бенчмарк-миры");
+            ImGui::SeparatorText("Бенчмарк производительности");
+            if (draw_icon_button(
+                    UiIcon::Refresh,
+                    "Запустить бенчмарк ПК (6 этапов)...",
+                    colors,
+                    true,
+                    ImVec2(-1.0f, 28.0f))) {
+                state.show_benchmark_modal = true;
+            }
+            ImGui::TextDisabled("Anvil, 3D-мешер 1T vs MT, 2D-карта, GLB, Bulk 1M.");
+
+            ImGui::Spacing();
+            ImGui::SeparatorText("Тестовые миры (стенды)");
             static bool s_force_regen_bench = false;
             const auto& bench_presets = mmep::world::bench_world_presets();
             const std::filesystem::path bench_root = state.bench_worlds_dir();
