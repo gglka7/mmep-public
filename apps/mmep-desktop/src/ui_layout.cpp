@@ -4,6 +4,7 @@
 #include "ui_layout.hpp"
 #include "ui_layout_internal.hpp"
 
+#include "ui_export_studio.hpp"
 #include "ui_icons.hpp"
 #include "ui_mods_manager.hpp"
 #include "ui_panels.hpp"
@@ -176,10 +177,11 @@ void draw_autocad_document_tab_bar(
             const bool is_active = (i == state.active_doc_idx);
             const auto* sess = is_active ? state.session.get() : doc.session.get();
             const std::size_t dirty = (sess != nullptr) ? sess->dirty_chunk_count() : 0;
+            const bool sess_mod = state.doc_has_unsaved_session(i);
             const bool is_ro = (sess != nullptr) ? sess->is_read_only() : doc.read_only;
 
             std::string label = truncate_utf8(doc.display_name, 18);
-            if (dirty > 0) {
+            if (dirty > 0 || sess_mod) {
                 label += " *";
             } else if (is_ro) {
                 label += " [RO]";
@@ -243,56 +245,91 @@ void draw_autocad_document_tab_bar(
             state.activate_doc_tab(tab_to_activate);
         }
 
-        // 3. Правая часть полосы: измерение, Моды (Prism), Отмена/Повтор/Сохранить, панели и Настройки
+        // 3. Правая часть полосы: измерение (с авто-шириной без обрезки Overworld!), Отмена/Повтор/Сохранить, панели и Настройки
         const bool has_active_world = (state.active_doc_idx >= 0 && state.session != nullptr);
         const std::size_t undo_cnt = has_active_world ? state.session->undo_count() : 0;
         const std::size_t redo_cnt = has_active_world ? state.session->redo_count() : 0;
         const std::size_t dirty_cnt = has_active_world ? state.session->dirty_chunk_count() : 0;
 
-        char mods_bar_lbl[40];
-        std::snprintf(
-            mods_bar_lbl,
-            sizeof(mods_bar_lbl),
-            "Моды (%zu)##BarMods",
-            state.asset_profile.mods.size() + state.local_mods.size());
+        // Вкладки режимов работы в стиле Blender (Обзор | Редактирование | Ресурсы | Экспорт)
+        if (has_active_world) {
+            ImGui::SameLine(0.0f, 12.0f);
+            ImGui::TextDisabled("|");
+            struct WsBtn { StudioWorkspace ws; const char* lbl; };
+            static constexpr WsBtn kWsBtns[] = {
+                {StudioWorkspace::Overview,  "Обзор##WsOv"},
+                {StudioWorkspace::Editing,   "Редактирование##WsEd"},
+                {StudioWorkspace::Resources, "Ресурсы##WsRes"},
+                {StudioWorkspace::Export,    "Экспорт##WsExp"},
+            };
+            for (const auto& wb : kWsBtns) {
+                ImGui::SameLine(0.0f, 3.0f);
+                const bool act = (state.active_workspace == wb.ws);
+                if (act) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.99f, 1.0f, 1.0f));
+                } else {
+                    ImGui::PushStyleColor(ImGuiCol_Button, colors.bg_header);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.bg_subpanel);
+                    ImGui::PushStyleColor(ImGuiCol_Text, colors.text_muted);
+                }
+                if (ImGui::SmallButton(wb.lbl)) {
+                    state.set_studio_workspace(wb.ws);
+                }
+                ImGui::PopStyleColor(3);
+            }
+        }
+
+        const char* active_short_dim = "";
+        float dim_combo_w = 0.0f;
+        if (has_active_world && !state.dimensions.empty()) {
+            const std::string& cur_dim =
+                state.dimensions[static_cast<std::size_t>(state.selected_dimension_idx)].id;
+            active_short_dim = cur_dim.c_str();
+            if (cur_dim == "minecraft:overworld") active_short_dim = "Overworld";
+            else if (cur_dim == "minecraft:the_nether") active_short_dim = "Nether";
+            else if (cur_dim == "minecraft:the_end") active_short_dim = "The End";
+            dim_combo_w = std::clamp(ImGui::CalcTextSize(active_short_dim).x + 42.0f, 120.0f, 190.0f);
+        }
 
         const ImGuiStyle& style = ImGui::GetStyle();
-        float right_w = 108.0f + 104.0f + 62.0f + style.WindowPadding.x + 20.0f; // Моды + Настройки + Логи
+        float right_w = 104.0f + 62.0f + style.WindowPadding.x + 16.0f; // Настройки + Лог
         if (has_active_world) {
-            right_w += 108.0f + 6.0f; // Combo измерения
-            right_w += 250.0f;        // Отмена / Повтор / Сохранить
-            right_w += 155.0f;        // Проект / Свойства
+            right_w += dim_combo_w + 8.0f; // Combo измерения (авто-ширина, не обрезается!)
+            right_w += 225.0f;             // Отмена / Повтор / Сохранить
+            if (state.active_workspace == StudioWorkspace::Overview ||
+                state.active_workspace == StudioWorkspace::Editing) {
+                right_w += 150.0f;         // Проект / Свойства
+            }
+        } else {
+            right_w += 116.0f;             // Кнопка Моды на стартовом экране
         }
 
         const float target_x = std::max(ImGui::GetCursorPosX() + 12.0f, width - right_w);
         ImGui::SameLine();
         ImGui::SetCursorPosX(target_x);
 
-        if (draw_icon_small_button(UiIcon::ModPuzzle, mods_bar_lbl, colors, false,
-                                   ImGui::ColorConvertFloat4ToU32(colors.accent))) {
-            state.mods_manager_tab = 0;
-            state.show_mods_manager_modal = true;
+        if (!has_active_world) {
+            char mods_bar_lbl[40];
+            std::snprintf(
+                mods_bar_lbl,
+                sizeof(mods_bar_lbl),
+                "Моды (%zu)##BarMods",
+                state.asset_profile.mods.size() + state.local_mods.size());
+            if (draw_icon_small_button(UiIcon::ModPuzzle, mods_bar_lbl, colors, false,
+                                       ImGui::ColorConvertFloat4ToU32(colors.accent))) {
+                state.mods_manager_tab = 0;
+                state.show_mods_manager_modal = true;
+            }
+            ImGui::SameLine(0.0f, 6.0f);
         }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Менеджер модов, ресурспаков, client.jar и сборок (Ctrl+M)");
-        }
-        ImGui::SameLine(0.0f, 6.0f);
 
         if (has_active_world) {
             if (!state.dimensions.empty()) {
                 ImGui::BeginDisabled(non_stream_busy);
-                const std::string& cur_dim =
-                    state.dimensions[static_cast<std::size_t>(state.selected_dimension_idx)].id;
-                const char* short_dim = cur_dim.c_str();
-                if (cur_dim == "minecraft:overworld") {
-                    short_dim = "Overworld";
-                } else if (cur_dim == "minecraft:the_nether") {
-                    short_dim = "Nether";
-                } else if (cur_dim == "minecraft:the_end") {
-                    short_dim = "The End";
-                }
-                ImGui::SetNextItemWidth(104.0f);
-                if (ImGui::BeginCombo("##DocBarDimCombo", short_dim)) {
+                ImGui::SetNextItemWidth(dim_combo_w);
+                if (ImGui::BeginCombo("##DocBarDimCombo", active_short_dim)) {
                     for (int di = 0; di < static_cast<int>(state.dimensions.size()); ++di) {
                         const bool sel = (di == state.selected_dimension_idx);
                         if (ImGui::Selectable(
@@ -343,11 +380,16 @@ void draw_autocad_document_tab_bar(
             }
             ImGui::EndDisabled();
 
-            ImGui::SameLine(0.0f, 8.0f);
-            draw_compact_toggle("Проект", state.show_left_panel, colors);
-            ImGui::SameLine(0.0f, 2.0f);
-            draw_compact_toggle("Свойства", state.show_right_panel, colors);
-            ImGui::SameLine(0.0f, 4.0f);
+            if (state.active_workspace == StudioWorkspace::Overview ||
+                state.active_workspace == StudioWorkspace::Editing) {
+                ImGui::SameLine(0.0f, 8.0f);
+                draw_compact_toggle("Проект", state.show_left_panel, colors);
+                ImGui::SameLine(0.0f, 2.0f);
+                draw_compact_toggle("Свойства", state.show_right_panel, colors);
+                ImGui::SameLine(0.0f, 4.0f);
+            } else {
+                ImGui::SameLine(0.0f, 6.0f);
+            }
         }
 
         if (draw_icon_small_button(UiIcon::SettingsGear, "Настр.##BarPrefs", colors)) {
@@ -1032,6 +1074,11 @@ bool draw_desktop_ui(
             ImGui::Separator();
 
             const bool can_hd_png = (state.session != nullptr && !busy);
+            if (ImGui::MenuItem("Студия экспорта (GLB / OBJ / .schem)...", nullptr,
+                                state.active_workspace == StudioWorkspace::Export,
+                                state.session != nullptr)) {
+                state.set_studio_workspace(StudioWorkspace::Export);
+            }
             if (ImGui::MenuItem("Сохранить HD-скриншот (.png)...", nullptr, false, can_hd_png)) {
                 open_native_dialog(window, state, DialogAction::ExportIndevPng);
             }
@@ -1166,9 +1213,13 @@ bool draw_desktop_ui(
     const ImVec2 work_pos(viewport->WorkPos.x, viewport->WorkPos.y + tab_bar_h);
     const ImVec2 work_size(viewport->WorkSize.x, work_h);
 
-    // 3. Либо полноэкранный Photoshop-style «Старт», либо рабочее пространство активной карты
+    // 3. Полноэкранный «Старт», либо выбранное рабочее пространство (Обзор / Редактирование / Ресурсы / Экспорт)
     if (state.active_doc_idx < 0 || state.session == nullptr) {
         draw_start_home_workspace(window, state, colors, work_pos, work_size);
+    } else if (state.active_workspace == StudioWorkspace::Resources) {
+        draw_mods_manager_workspace(window, state, colors, work_pos, work_size);
+    } else if (state.active_workspace == StudioWorkspace::Export) {
+        draw_export_studio_workspace(window, state, renderer, colors, work_pos, work_size);
     } else {
         ImGui::SetNextWindowPos(work_pos);
         ImGui::SetNextWindowSize(work_size);
@@ -1288,23 +1339,41 @@ bool draw_desktop_ui(
         if (idx >= 0 && idx < static_cast<int>(state.open_docs.size())) {
             const auto& doc = *state.open_docs[static_cast<std::size_t>(idx)];
             const std::size_t dirty = state.doc_dirty_chunk_count(idx);
-            ImGui::TextColored(
-                colors.status_warn,
-                "Во вкладке «%s» есть несохранённые правки (%zu ч.).",
-                doc.display_name.c_str(),
-                dirty);
-            ImGui::TextDisabled("При закрытии без сохранения правки останутся в авто-снимке восстановления (quit).");
+            const bool sess_mod = state.doc_has_unsaved_session(idx);
+            if (dirty > 0) {
+                ImGui::TextColored(
+                    colors.status_warn,
+                    "Во вкладке «%s» есть несохранённые правки блоков (%zu ч.).",
+                    doc.display_name.c_str(),
+                    dirty);
+            }
+            if (sess_mod) {
+                ImGui::TextColored(
+                    colors.accent_hover,
+                    "Во вкладке «%s» изменены область выделения / границы / настройки сессии.",
+                    doc.display_name.c_str());
+            }
+            ImGui::TextDisabled("Вы можете сохранить мир, сохранить сессию проекта (.mmep) или закрыть без сохранения.");
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
 
-            if (draw_icon_button(UiIcon::Save, "Сохранить и закрыть", colors, true, ImVec2(185.0f, 0.0f))) {
-                state.save_doc_tab_and_close(idx);
-                state.pending_close_doc_idx = -1;
+            if (dirty > 0) {
+                if (draw_icon_button(UiIcon::Save, "Сохранить мир", colors, true, ImVec2(165.0f, 0.0f))) {
+                    state.save_doc_tab_and_close(idx);
+                    state.pending_close_doc_idx = -1;
+                    ImGui::CloseCurrentPopup();
+                }
+                ImGui::SameLine();
+            }
+            if (draw_icon_button(UiIcon::History, "Сохранить .mmep...", colors, dirty == 0, ImVec2(180.0f, 0.0f))) {
+                state.activate_doc_tab(idx);
+                state.close_tab_after_mmep_save = true;
+                open_native_dialog(window, state, DialogAction::SaveMmepProjectFile);
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
-            if (ImGui::Button("Закрыть без сохранения", ImVec2(185.0f, 0.0f))) {
+            if (ImGui::Button("Не сохранять", ImVec2(130.0f, 0.0f))) {
                 state.close_doc_tab(idx);
                 state.pending_close_doc_idx = -1;
                 ImGui::CloseCurrentPopup();
@@ -1332,31 +1401,45 @@ bool draw_desktop_ui(
         const std::size_t total_dirty = state.total_dirty_chunk_count();
         ImGui::TextColored(
             colors.status_warn,
-            "Есть несохранённые правки (%zu чанков).",
+            total_dirty > 0
+                ? "Есть несохранённые изменения в мирах (%zu чанков)."
+                : "Есть несохранённые изменения области выделения / сессии проекта.",
             total_dirty);
         for (int i = 0; i < static_cast<int>(state.open_docs.size()); ++i) {
             const std::size_t d = state.doc_dirty_chunk_count(i);
-            if (d > 0) {
+            const bool sm = state.doc_has_unsaved_session(i);
+            if (d > 0 || sm) {
                 ImGui::BulletText(
-                    "%s — %zu ч.",
+                    "%s — %s",
                     state.open_docs[static_cast<std::size_t>(i)]->display_name.c_str(),
-                    d);
+                    d > 0 ? (std::to_string(d) + " изменённых ч.").c_str()
+                          : "изменена область / сессия");
             }
         }
         ImGui::Spacing();
-        ImGui::TextDisabled("При выходе без сохранения будет создан quit-снимок для «Файл → Восстановить».");
+        ImGui::TextDisabled("При выходе без сохранения изменённые блоки попадут в quit-снимок для «Файл → Восстановить».");
         ImGui::Spacing();
         ImGui::Separator();
         ImGui::Spacing();
 
-        if (draw_icon_button(UiIcon::Save, "Сохранить всё и выйти", colors, true, ImVec2(195.0f, 0.0f))) {
-            if (state.save_all_unsaved_docs()) {
-                state.force_exit_confirmed = true;
-                keep_running = false;
+        if (total_dirty > 0) {
+            if (draw_icon_button(UiIcon::Save, "Сохранить миры и выйти", colors, true, ImVec2(205.0f, 0.0f))) {
+                if (state.save_all_unsaved_docs()) {
+                    state.force_exit_confirmed = true;
+                    keep_running = false;
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            ImGui::SameLine();
+        }
+        if (state.active_doc_idx >= 0) {
+            if (draw_icon_button(UiIcon::History, "Сохранить .mmep и выйти", colors, total_dirty == 0, ImVec2(205.0f, 0.0f))) {
+                state.exit_after_mmep_save = true;
+                open_native_dialog(window, state, DialogAction::SaveMmepProjectFile);
                 ImGui::CloseCurrentPopup();
             }
+            ImGui::SameLine();
         }
-        ImGui::SameLine();
         if (ImGui::Button("Выйти без сохранения", ImVec2(175.0f, 0.0f))) {
             state.force_exit_confirmed = true;
             keep_running = false;

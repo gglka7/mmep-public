@@ -46,6 +46,28 @@ struct RawBlockEntity {
     std::vector<std::uint8_t> raw_nbt;
 };
 
+// Lightweight parsed world entity (loaded read-only from entities/r.X.Z.mca in 1.17+ or chunk Entities in <=1.16)
+// for 3D rendering and GLB/OBJ export (paintings, item frames, boats, armor stands, minecarts).
+struct WorldEntity {
+    std::string id;
+    double x = 0.0;
+    double y = 0.0;
+    double z = 0.0;
+    float yaw_deg = 0.0f;
+    float pitch_deg = 0.0f;
+    bool has_tile_pos = false;
+    BlockPos tile_pos{0, 0, 0};
+    // Normalized 3D facing: 0=Down, 1=Up, 2=North(-Z), 3=South(+Z), 4=West(-X), 5=East(+X), -1=unset
+    int facing = -1;
+    std::string variant;       // Painting motif/variant or Boat wood type
+    std::string item_id;       // Displayed item inside ItemFrame / GlowItemFrame
+    int item_rotation = 0;     // ItemFrame rotation 0..7
+    bool invisible = false;
+    bool show_arms = false;    // ArmorStand ShowArms
+    bool no_base_plate = false;// ArmorStand NoBasePlate
+    bool is_small = false;     // ArmorStand Small
+};
+
 struct ChunkData {
     ChunkPos pos;
     std::int32_t data_version = 0;
@@ -67,6 +89,7 @@ struct ChunkData {
 
     std::map<std::int8_t, std::shared_ptr<const ChunkSection>> sections;
     std::vector<RawBlockEntity> block_entities;
+    std::vector<WorldEntity> entities;    // Read-only parsed entities for 3D rendering & export
     nbt::NbtCompound passthrough_root;
 
     [[nodiscard]] bool is_proto_chunk() const noexcept {
@@ -114,6 +137,10 @@ struct ChunkData {
 
     [[nodiscard]] std::size_t approximate_memory_bytes() const noexcept;
 };
+
+[[nodiscard]] std::vector<WorldEntity> parse_entities_nbt_list(
+    const nbt::NbtList& list,
+    std::int32_t data_version = 4189);
 
 [[nodiscard]] io::Result<ChunkData> decode_chunk_nbt(
     const nbt::NamedTag& root,

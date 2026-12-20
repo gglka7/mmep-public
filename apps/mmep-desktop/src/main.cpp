@@ -235,6 +235,7 @@ int main(int argc, char** argv) {
     io.IniFilename = nullptr; // Всегда чистая программная раскладка без мусорного imgui.ini в репо
 
     mmep::desktop::AppState state;
+    state.thumbnails.init(gpu_device);
     state.active_log_path = active_log_path;
     active_present_mode = apply_swapchain_present_mode(state.settings.vsync_mode, state.active_present_mode_label);
     state.request_swapchain_sync = false;
@@ -804,6 +805,7 @@ int main(int argc, char** argv) {
     }
 
     SDL_WaitForGPUIdle(gpu_device);
+    state.thumbnails.shutdown();
     voxel_renderer.shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui_ImplSDLGPU3_Shutdown();

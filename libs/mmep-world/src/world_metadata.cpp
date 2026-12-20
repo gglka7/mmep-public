@@ -100,8 +100,7 @@ std::string normalize_player_dimension(const nbt::NbtCompound& comp) {
 bool parse_player_compound(
     const nbt::NbtCompound& comp,
     WorldPlayerInfo& out,
-    const std::unordered_map<std::string, std::string>& uuid_to_name,
-    const std::string& active_launcher_username) {
+    const std::unordered_map<std::string, std::string>& uuid_to_name) {
     const auto* pos = comp.get_list("Pos");
     if (pos == nullptr || pos->size() < 3) {
         return false;
@@ -142,7 +141,9 @@ bool parse_player_compound(
         }
     }
 
-    // Приоритет имени: usercache/usernamecache/ops/whitelist/лаунчер по UUID -> bukkit.lastKnownName -> активный профиль лаунчера (одиночная) -> UUID
+    // Приоритет имени: строго по ТОЧНОМУ совпадению UUID (usercache/usernamecache/ops/whitelist/аккаунты лаунчера)
+    // -> bukkit.lastKnownName -> безопасный стандартный ярлык.
+    // НИКОГДА не подставляем случайный ник активного лаунчера при отсутствии или несовпадении UUID!
     const std::string norm_uuid = normalize_uuid_key(out.uuid);
     if (!norm_uuid.empty()) {
         if (auto it = uuid_to_name.find(norm_uuid); it != uuid_to_name.end()) {
@@ -156,9 +157,6 @@ bool parse_player_compound(
             }
         }
     }
-    if (out.name.empty() && out.is_singleplayer && !active_launcher_username.empty()) {
-        out.name = active_launcher_username;
-    }
     if (out.name.empty()) {
         if (out.is_singleplayer) {
             out.name = "Игрок (одиночная)";
@@ -168,6 +166,7 @@ bool parse_player_compound(
             out.name = "Игрок";
         }
     }
+    out.original_name = out.name;
     return true;
 }
 
@@ -214,8 +213,7 @@ void load_usercache_file(
 
 void load_prism_accounts_file(
     const std::filesystem::path& path,
-    std::unordered_map<std::string, std::string>& out_map,
-    std::string& active_username) {
+    std::unordered_map<std::string, std::string>& out_map) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) {
         return;
@@ -229,7 +227,6 @@ void load_prism_accounts_file(
         if (!j.is_object() || !j.contains("accounts") || !j["accounts"].is_array()) {
             return;
         }
-        std::string first_name;
         for (const auto& acc : j["accounts"]) {
             if (!acc.is_object() || !acc.contains("profile") || !acc["profile"].is_object()) {
                 continue;
@@ -237,29 +234,16 @@ void load_prism_accounts_file(
             const auto& prof = acc["profile"];
             const std::string id = prof.value("id", std::string{});
             const std::string name = prof.value("name", std::string{});
-            if (name.empty()) {
-                continue;
-            }
-            if (!id.empty()) {
+            if (!id.empty() && !name.empty()) {
                 out_map[normalize_uuid_key(id)] = name;
             }
-            if (first_name.empty()) {
-                first_name = name;
-            }
-            if (acc.value("active", false) && active_username.empty()) {
-                active_username = name;
-            }
-        }
-        if (active_username.empty() && !first_name.empty()) {
-            active_username = first_name;
         }
     } catch (...) {}
 }
 
 void load_official_launcher_accounts_file(
     const std::filesystem::path& path,
-    std::unordered_map<std::string, std::string>& out_map,
-    std::string& active_username) {
+    std::unordered_map<std::string, std::string>& out_map) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) {
         return;
@@ -273,7 +257,6 @@ void load_official_launcher_accounts_file(
         if (!j.is_object()) {
             return;
         }
-        const std::string active_id = j.value("activeAccountLocalId", std::string{});
         if (j.contains("accounts") && j["accounts"].is_object()) {
             for (auto it = j["accounts"].begin(); it != j["accounts"].end(); ++it) {
                 if (!it.value().is_object()) continue;
@@ -284,38 +267,33 @@ void load_official_launcher_accounts_file(
                 if (!id.empty() && !name.empty()) {
                     out_map[normalize_uuid_key(id)] = name;
                 }
-                if (!name.empty() && active_username.empty() &&
-                    (it.key() == active_id || active_id.empty())) {
-                    active_username = name;
-                }
             }
         }
     } catch (...) {}
 }
 
 void load_local_launcher_usernames(
-    std::unordered_map<std::string, std::string>& out_map,
-    std::string& active_username) {
+    std::unordered_map<std::string, std::string>& out_map) {
 #ifdef _WIN32
     if (const std::string appdata = read_env_meta("APPDATA"); !appdata.empty()) {
         const auto ad = io::path_from_utf8(appdata);
-        load_prism_accounts_file(ad / "PrismLauncher" / "accounts.json", out_map, active_username);
-        load_prism_accounts_file(ad / "PolyMC" / "accounts.json", out_map, active_username);
-        load_official_launcher_accounts_file(ad / ".minecraft" / "launcher_accounts.json", out_map, active_username);
+        load_prism_accounts_file(ad / "PrismLauncher" / "accounts.json", out_map);
+        load_prism_accounts_file(ad / "PolyMC" / "accounts.json", out_map);
+        load_official_launcher_accounts_file(ad / ".minecraft" / "launcher_accounts.json", out_map);
     }
 #else
     if (const std::string home = read_env_meta("HOME"); !home.empty()) {
         const auto h = io::path_from_utf8(home);
         load_prism_accounts_file(
             h / ".var" / "app" / "org.prismlauncher.PrismLauncher" / "data" / "PrismLauncher" / "accounts.json",
-            out_map, active_username);
-        load_prism_accounts_file(h / ".local" / "share" / "PrismLauncher" / "accounts.json", out_map, active_username);
+            out_map);
+        load_prism_accounts_file(h / ".local" / "share" / "PrismLauncher" / "accounts.json", out_map);
         load_prism_accounts_file(
             h / ".var" / "app" / "org.polymc.PolyMC" / "data" / "PolyMC" / "accounts.json",
-            out_map, active_username);
-        load_prism_accounts_file(h / ".local" / "share" / "PolyMC" / "accounts.json", out_map, active_username);
-        load_prism_accounts_file(h / ".local" / "share" / "multimc" / "accounts.json", out_map, active_username);
-        load_official_launcher_accounts_file(h / ".minecraft" / "launcher_accounts.json", out_map, active_username);
+            out_map);
+        load_prism_accounts_file(h / ".local" / "share" / "PolyMC" / "accounts.json", out_map);
+        load_prism_accounts_file(h / ".local" / "share" / "multimc" / "accounts.json", out_map);
+        load_official_launcher_accounts_file(h / ".minecraft" / "launcher_accounts.json", out_map);
     }
 #endif
 }
@@ -607,8 +585,7 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
 
     // 1. Загружаем имена игроков из локальных кэшей сервера/инстанса и аккаунтов лаунчеров (read-only)
     std::unordered_map<std::string, std::string> uuid_to_name;
-    std::string active_launcher_username;
-    load_local_launcher_usernames(uuid_to_name, active_launcher_username);
+    load_local_launcher_usernames(uuid_to_name);
     if (world_dir.has_parent_path()) {
         const auto parent = world_dir.parent_path();
         load_usercache_file(parent / "usercache.json", uuid_to_name);
@@ -635,7 +612,7 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
                     if (const auto* sp = data->get_compound("Player")) {
                         WorldPlayerInfo p{};
                         p.is_singleplayer = true;
-                        if (parse_player_compound(*sp, p, uuid_to_name, active_launcher_username)) {
+                        if (parse_player_compound(*sp, p, uuid_to_name)) {
                             const std::string key = normalize_uuid_key(p.uuid);
                             if (!key.empty()) {
                                 seen_uuid_index[key] = players.size();
@@ -679,7 +656,7 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
             WorldPlayerInfo p{};
             p.uuid = stem;
             p.is_singleplayer = false;
-            if (!parse_player_compound(*root, p, uuid_to_name, active_launcher_username)) {
+            if (!parse_player_compound(*root, p, uuid_to_name)) {
                 continue;
             }
             const auto lwt = entry.last_write_time(fec);

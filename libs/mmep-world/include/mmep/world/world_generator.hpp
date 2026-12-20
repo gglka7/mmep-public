@@ -13,6 +13,9 @@
 
 namespace mmep::world {
 
+/// Версия генератора тестовых миров (автоматически пересоздаёт устаревшие кэшированные миры).
+inline constexpr std::string_view kBenchWorldGeneratorVersion = "v3";
+
 /// Описание встроенного пресета тестового / бенчмарк-мира.
 struct BenchWorldPresetInfo {
     std::string_view id;
@@ -24,9 +27,9 @@ struct BenchWorldPresetInfo {
 /// Параметры процедурной генерации тестового или бенчмарк-мира Minecraft Java.
 struct BenchWorldOptions {
     std::filesystem::path output_dir;
-    std::string preset = "standard"; // standard|debug-grid|book-ban|legacy-1.16|legacy-1.12|megaworld
-    int chunks = 64;                 // для standard / legacy-1.16 / legacy-1.12
-    int regions_side = 5;            // для megaworld (5 -> 5x5 = 25 регионов .mca)
+    std::string preset = "standard"; // standard|debug-grid|megaworld|modern-26|april-fools|legacy-1.16|legacy-1.12|book-ban
+    int chunks = 64;                 // для standard / legacy-1.16 / legacy-1.12 / modern-26 / april-fools
+    int regions_side = 5;            // для megaworld (непрерывный континент + дальние острова LOD)
     std::uint64_t seed = 202604ULL;
 };
 

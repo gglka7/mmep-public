@@ -694,13 +694,56 @@ ResolvedBlockAppearance ModelResolver::resolve(
     };
 
     if (bs->is_multipart) {
-        std::uint64_t part_idx = 0;
-        for (const auto& rule : bs->multipart) {
-            if (rule.when.evaluate(properties)) {
-                const auto& chosen = pick_weighted_variant(rule.apply, position_hash ^ (part_idx * 0x9E3779B97F4A7C15ULL));
-                attach_variant(chosen);
+        auto eval_multipart = [&](const std::map<std::string, std::string>& props_map) {
+            std::uint64_t part_idx = 0;
+            for (const auto& rule : bs->multipart) {
+                if (rule.when.evaluate(props_map)) {
+                    const auto& chosen = pick_weighted_variant(
+                        rule.apply, position_hash ^ (part_idx * 0x9E3779B97F4A7C15ULL));
+                    attach_variant(chosen);
+                }
+                ++part_idx;
             }
-            ++part_idx;
+        };
+
+        eval_multipart(properties);
+
+        // If a multipart block (e.g. pink_petals, leaf_litter, wildflowers) was placed with omitted
+        // default properties, synthesize standard Minecraft defaults ONLY for omitted keys.
+        if (result.parts.empty() && !model_load_failed && !bs->relevant_properties.empty()) {
+            std::map<std::string, std::string> filled = properties;
+            bool added_any = false;
+            for (const auto& key : bs->relevant_properties) {
+                if (filled.find(key) != filled.end()) {
+                    continue;
+                }
+                if (key == "facing") {
+                    filled.emplace(key, "north");
+                    added_any = true;
+                } else if (key == "flower_amount" || key == "segment_amount" || key == "candles" ||
+                           key == "pickles" || key == "eggs" || key == "layers") {
+                    filled.emplace(key, "1");
+                    added_any = true;
+                } else if (key == "age" || key == "level" || key == "power" || key == "stage") {
+                    filled.emplace(key, "0");
+                    added_any = true;
+                } else if (key == "axis") {
+                    filled.emplace(key, "y");
+                    added_any = true;
+                } else if (key == "half") {
+                    filled.emplace(key, "lower");
+                    added_any = true;
+                } else if (key == "part") {
+                    filled.emplace(key, "foot");
+                    added_any = true;
+                } else if (key == "up" && properties.empty()) {
+                    filled.emplace(key, "true");
+                    added_any = true;
+                }
+            }
+            if (added_any) {
+                eval_multipart(filled);
+            }
         }
     } else {
         const ParsedBlockState::VariantRule* matched = nullptr;

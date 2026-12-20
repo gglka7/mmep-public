@@ -1674,9 +1674,17 @@ void VoxelRenderer::render_into_targets(
         emit_border_wall_z(bz1);
     }
 
-    // 1.7 Игроки мира в 3D (силуэт в пропорциях Minecraft: голова + тело + ноги + луч взгляда + дальний маяк)
+    // 1.7 Игроки мира в 3D (аккуратный студийный 3D-маркер: кольцо на земле + октаэдр-маяк + указатель взгляда)
     if (params.show_player_markers && !params.player_markers.empty()) {
         constexpr double kPi = 3.14159265358979323846;
+        auto push_seg = [&](std::vector<LineVertex>& dst,
+                            const glm::vec3& a,
+                            const glm::vec3& b,
+                            std::array<std::uint8_t, 4> c) {
+            dst.push_back(LineVertex{{a.x, a.y, a.z}, {c[0], c[1], c[2], c[3]}});
+            dst.push_back(LineVertex{{b.x, b.y, b.z}, {c[0], c[1], c[2], c[3]}});
+        };
+
         for (const auto& pm : params.player_markers) {
             const double dx = pm.x - ref_origin.x;
             const double dy_feet = pm.y - ref_origin.y;
@@ -1694,54 +1702,74 @@ void VoxelRenderer::render_into_targets(
                 static_cast<float>(dy_feet),
                 static_cast<float>(dz));
 
-            const std::array<std::uint8_t, 4> col_head = pm.is_singleplayer
-                ? std::array<std::uint8_t, 4>{255, 214, 72, 255}
-                : std::array<std::uint8_t, 4>{86, 226, 255, 255};
-            const std::array<std::uint8_t, 4> col_body = pm.is_singleplayer
-                ? std::array<std::uint8_t, 4>{245, 178, 56, 235}
-                : std::array<std::uint8_t, 4>{68, 192, 240, 235};
-            const std::array<std::uint8_t, 4> col_xray{col_head[0], col_head[1], col_head[2], 145};
+            const std::array<std::uint8_t, 4> col_main = pm.is_singleplayer
+                ? std::array<std::uint8_t, 4>{255, 210, 76, 255}
+                : std::array<std::uint8_t, 4>{86, 220, 255, 255};
+            const std::array<std::uint8_t, 4> col_soft{col_main[0], col_main[1], col_main[2], 145};
+            const std::array<std::uint8_t, 4> col_ring{col_main[0], col_main[1], col_main[2], 210};
 
-            // 1) Голова 0.50 x 0.50 x 0.50 (y: 1.40 .. 1.90)
-            const glm::vec3 h_lo(feet_rel.x - 0.25f, feet_rel.y + 1.40f, feet_rel.z - 0.25f);
-            const glm::vec3 h_hi(feet_rel.x + 0.25f, feet_rel.y + 1.90f, feet_rel.z + 0.25f);
-            append_box_edges(depth_lines, h_lo, h_hi, col_head);
-            append_box_edges(xray_lines, h_lo, h_hi, col_xray);
-
-            // 2) Туловище 0.50 x 0.68 x 0.28 (y: 0.72 .. 1.40) + ноги (y: 0.00 .. 0.72)
-            const glm::vec3 t_lo(feet_rel.x - 0.25f, feet_rel.y + 0.72f, feet_rel.z - 0.14f);
-            const glm::vec3 t_hi(feet_rel.x + 0.25f, feet_rel.y + 1.40f, feet_rel.z + 0.14f);
-            append_box_edges(depth_lines, t_lo, t_hi, col_body);
-            append_box_edges(xray_lines, t_lo, t_hi, {col_body[0], col_body[1], col_body[2], 105});
-
-            const glm::vec3 l_lo(feet_rel.x - 0.22f, feet_rel.y, feet_rel.z - 0.13f);
-            const glm::vec3 l_hi(feet_rel.x + 0.22f, feet_rel.y + 0.72f, feet_rel.z + 0.13f);
-            append_box_edges(depth_lines, l_lo, l_hi, col_body);
-
-            // 3) Вертикальный луч-маяк над игроком (масштабируется с расстоянием, чтобы игрока было видно издалека!)
-            if (horiz_dist > 18.0 || std::fabs(dy_feet) > 18.0) {
-                const float beacon_h = static_cast<float>(std::clamp(horiz_dist * 0.14, 6.0, 96.0));
-                const std::array<std::uint8_t, 4> col_beam{col_head[0], col_head[1], col_head[2], 180};
-                depth_lines.push_back(LineVertex{{feet_rel.x, feet_rel.y + 1.92f, feet_rel.z}, {col_beam[0], col_beam[1], col_beam[2], col_beam[3]}});
-                depth_lines.push_back(LineVertex{{feet_rel.x, feet_rel.y + 1.92f + beacon_h, feet_rel.z}, {col_beam[0], col_beam[1], col_beam[2], 60}});
-                xray_lines.push_back(LineVertex{{feet_rel.x, feet_rel.y + 1.92f, feet_rel.z}, {col_beam[0], col_beam[1], col_beam[2], 110}});
-                xray_lines.push_back(LineVertex{{feet_rel.x, feet_rel.y + 1.92f + beacon_h, feet_rel.z}, {col_beam[0], col_beam[1], col_beam[2], 35}});
+            // 1) Аккуратное кольцо-подсветка у ног игрока (16 сегментов)
+            constexpr int kRingSegs = 16;
+            constexpr float kRingR = 0.42f;
+            for (int si = 0; si < kRingSegs; ++si) {
+                const float a0 = static_cast<float>(si) * (2.0f * static_cast<float>(kPi) / static_cast<float>(kRingSegs));
+                const float a1 = static_cast<float>(si + 1) * (2.0f * static_cast<float>(kPi) / static_cast<float>(kRingSegs));
+                const glm::vec3 p0(feet_rel.x + std::cos(a0) * kRingR, feet_rel.y + 0.04f, feet_rel.z + std::sin(a0) * kRingR);
+                const glm::vec3 p1(feet_rel.x + std::cos(a1) * kRingR, feet_rel.y + 0.04f, feet_rel.z + std::sin(a1) * kRingR);
+                push_seg(depth_lines, p0, p1, col_ring);
+                push_seg(xray_lines, p0, p1, {col_main[0], col_main[1], col_main[2], 95});
             }
 
-            // 4) Стрелка направления взгляда игрока (по Minecraft yaw/pitch)
+            // 2) Минималистичный 3D-пин (ось от земли до ромба на высоте глаз)
+            push_seg(depth_lines, glm::vec3(feet_rel.x, feet_rel.y + 0.04f, feet_rel.z), glm::vec3(eye_rel.x, eye_rel.y - 0.32f, eye_rel.z), col_soft);
+            const float r_gem = 0.28f;
+            const glm::vec3 g_top(eye_rel.x, eye_rel.y + 0.34f, eye_rel.z);
+            const glm::vec3 g_bot(eye_rel.x, eye_rel.y - 0.34f, eye_rel.z);
+            const std::array<glm::vec3, 4> g_mid{{
+                {eye_rel.x + r_gem, eye_rel.y, eye_rel.z},
+                {eye_rel.x, eye_rel.y, eye_rel.z + r_gem},
+                {eye_rel.x - r_gem, eye_rel.y, eye_rel.z},
+                {eye_rel.x, eye_rel.y, eye_rel.z - r_gem},
+            }};
+            for (std::size_t k = 0; k < 4; ++k) {
+                const auto& a = g_mid[k];
+                const auto& b = g_mid[(k + 1) % 4];
+                push_seg(depth_lines, g_top, a, col_main);
+                push_seg(depth_lines, g_bot, a, col_main);
+                push_seg(depth_lines, a, b, col_main);
+                push_seg(xray_lines, g_top, a, col_soft);
+                push_seg(xray_lines, g_bot, a, col_soft);
+            }
+
+            // 3) Дальний тонкий маяк над игроком при большом удалении
+            if (horiz_dist > 24.0 || std::fabs(dy_feet) > 24.0) {
+                const float beacon_h = static_cast<float>(std::clamp(horiz_dist * 0.12, 6.0, 80.0));
+                push_seg(depth_lines, glm::vec3(eye_rel.x, eye_rel.y + 0.40f, eye_rel.z),
+                         glm::vec3(eye_rel.x, eye_rel.y + 0.40f + beacon_h, eye_rel.z), {col_main[0], col_main[1], col_main[2], 140});
+                push_seg(xray_lines, glm::vec3(eye_rel.x, eye_rel.y + 0.40f, eye_rel.z),
+                         glm::vec3(eye_rel.x, eye_rel.y + 0.40f + beacon_h, eye_rel.z), {col_main[0], col_main[1], col_main[2], 70});
+            }
+
+            // 4) Аккуратная V-стрелка направления взгляда игрока (по Minecraft yaw/pitch)
             const double yaw_r = static_cast<double>(pm.yaw_deg) * (kPi / 180.0);
             const double pitch_r = static_cast<double>(pm.pitch_deg) * (kPi / 180.0);
             const glm::vec3 look_dir(
                 static_cast<float>(-std::sin(yaw_r) * std::cos(pitch_r)),
                 static_cast<float>(-std::sin(pitch_r)),
                 static_cast<float>(std::cos(yaw_r) * std::cos(pitch_r)));
-            const glm::vec3 arrow_start = eye_rel + look_dir * 0.28f;
-            const glm::vec3 arrow_tip = eye_rel + look_dir * 1.55f;
-            const std::array<std::uint8_t, 4> col_look{255, 118, 84, 255};
-            depth_lines.push_back(LineVertex{{arrow_start.x, arrow_start.y, arrow_start.z}, {col_look[0], col_look[1], col_look[2], 255}});
-            depth_lines.push_back(LineVertex{{arrow_tip.x, arrow_tip.y, arrow_tip.z}, {col_look[0], col_look[1], col_look[2], 255}});
-            xray_lines.push_back(LineVertex{{arrow_start.x, arrow_start.y, arrow_start.z}, {col_look[0], col_look[1], col_look[2], 165}});
-            xray_lines.push_back(LineVertex{{arrow_tip.x, arrow_tip.y, arrow_tip.z}, {col_look[0], col_look[1], col_look[2], 165}});
+            const glm::vec3 right_dir(
+                static_cast<float>(std::cos(yaw_r)),
+                0.0f,
+                static_cast<float>(std::sin(yaw_r)));
+            const glm::vec3 arrow_start = eye_rel + look_dir * 0.34f;
+            const glm::vec3 arrow_tip = eye_rel + look_dir * 1.25f;
+            const glm::vec3 wing_l = arrow_tip - look_dir * 0.28f - right_dir * 0.20f;
+            const glm::vec3 wing_r = arrow_tip - look_dir * 0.28f + right_dir * 0.20f;
+            const std::array<std::uint8_t, 4> col_look{255, 128, 86, 255};
+            push_seg(depth_lines, arrow_start, arrow_tip, col_look);
+            push_seg(depth_lines, arrow_tip, wing_l, col_look);
+            push_seg(depth_lines, arrow_tip, wing_r, col_look);
+            push_seg(xray_lines, arrow_start, arrow_tip, {col_look[0], col_look[1], col_look[2], 150});
         }
     }
 

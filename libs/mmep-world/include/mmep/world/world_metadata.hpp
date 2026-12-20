@@ -35,9 +35,13 @@ struct WorldBorderInfo {
 };
 
 // Позиция и данные игрока мира (одиночная игра level.dat/Data/Player и серверные playerdata/*.dat).
+// Оригинальное имя игрока (original_name / name) никогда не изменяется в сохранениях мира;
+// custom_alias хранит опциональную локальную метку только для отображения в интерфейсе MMEP.
 struct WorldPlayerInfo {
     std::string uuid;
-    std::string name;
+    std::string name;          // Read-only оригинальное имя (из usercache/UUID или «Игрок ...»)
+    std::string original_name; // Дубликат оригинального имени для гарантированной сохранности
+    std::string custom_alias;  // Опциональная UI-метка (не влияет на сохран мира)
     bool is_singleplayer = false;
     double x = 0.0;
     double y = 64.0;
@@ -47,6 +51,13 @@ struct WorldPlayerInfo {
     std::string dimension = "minecraft:overworld";
     int game_type = -1; // 0=Survival, 1=Creative, 2=Adventure, 3=Spectator
     std::int64_t last_modified_unix = 0;
+
+    [[nodiscard]] const std::string& display_name() const noexcept {
+        if (!custom_alias.empty()) {
+            return custom_alias;
+        }
+        return !original_name.empty() ? original_name : name;
+    }
 };
 
 // Краткая сводка по миру Minecraft (для панели информации и метаданных .mmep).

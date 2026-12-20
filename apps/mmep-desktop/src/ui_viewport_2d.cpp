@@ -204,6 +204,7 @@ void draw_map_2d_canvas(
         }
         state.camera_interaction_active = true;
     } else if (was_dragging_select) {
+        state.mark_session_modified();
         // При отпускании рамки: если область не покрыта 2D-картой — дозондируем точные блоки Y напрямую
         if (!map_y_matched && state.session != nullptr && !state.is_job_running()) {
             const auto [lo, hi] = state.normalized_selection();
@@ -456,12 +457,13 @@ void draw_map_2d_canvas(
             dl->AddRectFilled(h0, ImVec2(h1.x, h0.y + 3.0f), p.is_singleplayer ? IM_COL32(88, 56, 36, 255) : IM_COL32(52, 78, 112, 255));
             dl->AddRect(h0, h1, col_p, 0.0f, 0, 1.5f);
             if (view.pixels_per_block >= 0.04) {
-                const ImVec2 ts = ImGui::CalcTextSize(p.name.c_str());
+                const std::string& p_disp = p.display_name();
+                const ImVec2 ts = ImGui::CalcTextSize(p_disp.c_str());
                 const ImVec2 tp0(h1.x + 4.0f, pp.y - ts.y * 0.5f - 2.0f);
                 const ImVec2 tp1(tp0.x + ts.x + 8.0f, tp0.y + ts.y + 4.0f);
                 dl->AddRectFilled(tp0, tp1, IM_COL32(14, 17, 24, 205), 3.0f);
                 dl->AddRect(tp0, tp1, col_p, 3.0f, 0, 1.0f);
-                dl->AddText(ImVec2(tp0.x + 4.0f, tp0.y + 2.0f), IM_COL32(242, 246, 252, 255), p.name.c_str());
+                dl->AddText(ImVec2(tp0.x + 4.0f, tp0.y + 2.0f), IM_COL32(242, 246, 252, 255), p_disp.c_str());
             }
         }
     }

@@ -211,15 +211,32 @@ io::Result<ObjExportStats> export_mesh_to_obj(
         }
         obj_out << "usemtl " << mat_name << "\n";
 
+        const int rot_turns = ((options.rotate_y_turns % 4) + 4) % 4;
+        auto transform_vec = [&](float x, float y, float z) noexcept -> std::array<float, 3> {
+            float rx = x, ry = y, rz = z;
+            for (int t = 0; t < rot_turns; ++t) {
+                const float nx = -rz;
+                const float nz = rx;
+                rx = nx;
+                rz = nz;
+            }
+            if (options.up_axis_z) {
+                return {rx, -rz, ry};
+            }
+            return {rx, ry, rz};
+        };
+
         for (const auto& v : batch.vertices) {
-            obj_out << "v " << (v.pos[0] * options.scale) << " " << (v.pos[1] * options.scale) << " " << (v.pos[2] * options.scale) << "\n";
+            const auto tp = transform_vec(v.pos[0] * options.scale, v.pos[1] * options.scale, v.pos[2] * options.scale);
+            obj_out << "v " << tp[0] << " " << tp[1] << " " << tp[2] << "\n";
         }
         for (const auto& v : batch.vertices) {
             const float out_v = options.flip_v ? (1.0f - v.uv[1]) : v.uv[1];
             obj_out << "vt " << v.uv[0] << " " << out_v << "\n";
         }
         for (const auto& v : batch.vertices) {
-            obj_out << "vn " << v.normal[0] << " " << v.normal[1] << " " << v.normal[2] << "\n";
+            const auto tn = transform_vec(v.normal[0], v.normal[1], v.normal[2]);
+            obj_out << "vn " << tn[0] << " " << tn[1] << " " << tn[2] << "\n";
         }
 
         std::size_t i = 0;
