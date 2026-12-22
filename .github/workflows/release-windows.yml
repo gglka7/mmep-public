@@ -84,25 +84,29 @@ jobs:
             exit 1
           }
           Write-Host "DXC (Direct3D 12 DXIL): $($dxc.Source)"
-          $glslang = Get-Command glslangValidator.exe -ErrorAction SilentlyContinue
+          $glslang = Get-Command glslangValidator.exe,glslang.exe -ErrorAction SilentlyContinue | Select-Object -First 1
           if (-not $glslang) {
             $glslangDir = Join-Path $env:RUNNER_TEMP "glslang"
             $glslangZip = Join-Path $env:RUNNER_TEMP "glslang.zip"
             Write-Host "Downloading official Khronos glslang 16.7.0 so Windows builds ship BOTH Direct3D 12 (DXIL) and Vulkan (SPIR-V) shaders..."
             Invoke-WebRequest -Uri "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip" -OutFile $glslangZip
             Expand-Archive -Path $glslangZip -DestinationPath $glslangDir -Force
-            $binDir = Join-Path $glslangDir "bin"
-            if (Test-Path (Join-Path $binDir "glslangValidator.exe")) {
+            $foundExe = Get-ChildItem -Path $glslangDir -Recurse -File |
+              Where-Object { $_.Name -ieq "glslangValidator.exe" -or $_.Name -ieq "glslang.exe" } |
+              Select-Object -First 1
+            if ($foundExe) {
+              $binDir = $foundExe.DirectoryName
               Add-Content -Path $env:GITHUB_PATH -Value $binDir
               $env:PATH = "$binDir;$env:PATH"
-              $glslang = Get-Command glslangValidator.exe -ErrorAction SilentlyContinue
+              $glslang = Get-Command $foundExe.Name -ErrorAction SilentlyContinue
             }
           }
-          if ($glslang) {
-            Write-Host "glslangValidator (Vulkan SPIR-V): $($glslang.Source)"
-          } else {
-            Write-Host "glslangValidator unavailable; shipping Direct3D 12 DXIL shaders only."
+          if (-not $glslang) {
+            Write-Error "Neither glslang.exe nor glslangValidator.exe found after extracting Khronos glslang archive!"
+            exit 1
           }
+          Write-Host "SPIR-V shader compiler (Vulkan): $($glslang.Source)"
+          & $glslang.Source --version
 
       - name: Configure
         run: cmake --preset ${{ steps.meta.outputs.preset }}
@@ -134,6 +138,14 @@ jobs:
           $cliExe = Join-Path $buildDir "apps\mmep-cli\mmep-cli.exe"
           if (-not (Test-Path $desktopExe)) { throw "Missing $desktopExe" }
           if (-not (Test-Path $cliExe)) { throw "Missing $cliExe" }
+
+          $shaderHdr = Join-Path $buildDir "libs\mmep-render\generated_shaders\mmep_render_shaders.hpp"
+          if (-not (Test-Path $shaderHdr) -or
+              -not (Select-String -Path $shaderHdr -Pattern "kVoxelVertSpv_data" -Quiet) -or
+              -not (Select-String -Path $shaderHdr -Pattern "kVoxelVertDxil_data" -Quiet)) {
+            throw "Expected BOTH SPIR-V (Vulkan) and DXIL (Direct3D 12) shaders embedded in $shaderHdr"
+          }
+          Write-Host "Verified dual-backend embedded shaders (Direct3D 12 DXIL + Vulkan SPIR-V)."
 
           Copy-Item -Path $desktopExe -Destination $stageDir
           Copy-Item -Path $cliExe -Destination $stageDir
@@ -182,10 +194,10 @@ jobs:
           NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 
           Quick Start:
-            - Double-click mmep-desktop.exe to launch the 3D World Editor & Exporter (Direct3D 12).
+            - Double-click mmep-desktop.exe to launch the 3D World Editor & Exporter (Direct3D 12 default, Vulkan supported).
             - Optional CLI flags for mmep-desktop.exe:
                 mmep-desktop.exe --world="C:\path\to\world" --read-only
-                mmep-desktop.exe --backend=d3d12
+                mmep-desktop.exe --backend=d3d12 | --backend=vulkan | --backend=auto
                 mmep-desktop.exe --view=2d | --view=3d | --view=ortho | --view=indev
             - CLI utility:
                 mmep-cli.exe version
