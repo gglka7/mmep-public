@@ -1299,7 +1299,8 @@ bool AppState::has_any_unsaved_docs() const noexcept {
     return false;
 }
 
-void AppState::set_studio_workspace(StudioWorkspace ws) noexcept {
+void AppState::set_studio_workspace(StudioWorkspace ws, int preferred_resources_tab) noexcept {
+    const StudioWorkspace prev = active_workspace;
     active_workspace = ws;
     if (ws == StudioWorkspace::Overview) {
         // Обзор: инспекция мира, навигация, игроки и 3D-фильтры видимости (без инструментов кисти/заливки)
@@ -1312,9 +1313,13 @@ void AppState::set_studio_workspace(StudioWorkspace ws) noexcept {
         show_left_panel = true;
         show_right_panel = true;
         right_panel_tab_request = 0; // Вкладка Редактор
-    } else if (ws == StudioWorkspace::Resources && session != nullptr) {
-        // В разделе «Ресурсы» при открытом мире сразу открываем управление ресурсами ЭТОЙ сессии мира
-        mods_manager_tab = 1;
+    } else if (ws == StudioWorkspace::Resources) {
+        if (preferred_resources_tab >= 0) {
+            mods_manager_tab = preferred_resources_tab;
+        } else if (prev != StudioWorkspace::Resources && session != nullptr) {
+            // При переходе в «Ресурсы» из верхней панели открываем ресурсы ЭТОЙ карты
+            mods_manager_tab = 1;
+        }
     }
 }
 
@@ -2471,6 +2476,9 @@ void AppState::poll_background_job() {
             modrinth.versions.clear();
             modrinth.versions_project_id.clear();
             modrinth.selected_version_idx = 0;
+            if (modrinth.hits.size() == 1 && !is_modrinth_job_running()) {
+                start_modrinth_fetch_versions(0);
+            }
         }
     }
     if (ready_versions.has_value()) {

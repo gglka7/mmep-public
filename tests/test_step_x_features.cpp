@@ -11,6 +11,7 @@
 #include "mmep/io/zip_archive.hpp"
 #include "mmep/mesher/world_mesher.hpp"
 #include "mmep/nbt/nbt_io.hpp"
+#include "mmep/net/modrinth_client.hpp"
 #include "mmep/world/chunk.hpp"
 #include "mmep/world/world_metadata.hpp"
 
@@ -316,4 +317,50 @@ TEST_CASE("Step X: Pre-1.16 UUIDMost/UUIDLeast singleplayer UUID extraction", "[
     CHECK(players[0].is_singleplayer);
     CHECK(players[0].uuid == "12345678-9abc-def0-0fed-cba987654321");
     CHECK(players[0].name == "Игрок (одиночная)");
+}
+
+TEST_CASE("Step X: Modrinth version dependency parsing (required/optional/single version)", "[step-x][net][modrinth]") {
+    constexpr std::string_view kJson = R"([
+      {
+        "id": "v_main_1",
+        "project_id": "p_main",
+        "name": "Main Mod 1.0",
+        "version_number": "1.0.0",
+        "version_type": "release",
+        "game_versions": ["1.20.1"],
+        "loaders": ["fabric"],
+        "files": [
+          {"filename": "main-1.0.jar", "url": "https://cdn.modrinth.com/data/p_main/main-1.0.jar", "primary": true, "size": 1234, "hashes": {"sha512": "abc"}}
+        ],
+        "dependencies": [
+          {"version_id": null, "project_id": "P7dR8mSH", "file_name": null, "dependency_type": "required"},
+          {"version_id": "v_pin_9", "project_id": "p_core", "file_name": "core.jar", "dependency_type": "required"},
+          {"version_id": null, "project_id": "p_opt", "dependency_type": "optional"}
+        ]
+      }
+    ])";
+
+    auto parsed = mmep::net::parse_modrinth_versions_response(kJson);
+    REQUIRE(parsed.ok());
+    REQUIRE(parsed.value().size() == 1);
+    const auto& v = parsed.value()[0];
+    CHECK(v.dependencies.size() == 3);
+    CHECK(v.required_dependency_count() == 2);
+    CHECK(v.dependencies[0].project_id == "P7dR8mSH");
+    CHECK(v.dependencies[0].dependency_type == "required");
+    CHECK(v.dependencies[1].version_id == "v_pin_9");
+    CHECK(v.dependencies[2].dependency_type == "optional");
+
+    constexpr std::string_view kSingleJson = R"({
+      "id": "v_pin_9",
+      "project_id": "p_core",
+      "version_number": "2.1.0",
+      "version_type": "release",
+      "files": [{"filename": "core-2.1.jar", "url": "https://cdn.modrinth.com/data/p_core/core-2.1.jar", "primary": true}],
+      "dependencies": []
+    })";
+    auto single = mmep::net::parse_modrinth_version_response(kSingleJson);
+    REQUIRE(single.ok());
+    CHECK(single.value().id == "v_pin_9");
+    CHECK(single.value().required_dependency_count() == 0);
 }

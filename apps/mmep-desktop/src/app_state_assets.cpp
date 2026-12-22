@@ -899,7 +899,11 @@ void AppState::clear_session_assets() {
 }
 
 void AppState::add_local_mod_source(const std::filesystem::path& path) {
-    if (session == nullptr || path.empty()) {
+    add_local_mod_sources_batch({path});
+}
+
+void AppState::add_local_mod_sources_batch(const std::vector<std::filesystem::path>& paths) {
+    if (session == nullptr || paths.empty()) {
         return;
     }
     if (is_streaming_3d_running()) {
@@ -907,25 +911,50 @@ void AppState::add_local_mod_source(const std::filesystem::path& path) {
     } else if (is_job_running()) {
         return;
     }
-    std::error_code ec;
-    const auto norm = std::filesystem::weakly_canonical(path, ec);
-    const auto& final_p = ec ? path : norm;
-    for (const auto& existing : local_mods) {
-        if (existing.path == final_p) {
-            return;
+    std::size_t added = 0;
+    std::string last_fname;
+    for (const auto& path : paths) {
+        if (path.empty()) {
+            continue;
         }
+        std::error_code ec;
+        const auto norm = std::filesystem::weakly_canonical(path, ec);
+        const auto& final_p = ec ? path : norm;
+        bool dup = false;
+        for (const auto& existing : local_mods) {
+            if (existing.path == final_p) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        const std::string fname = mmep::io::path_to_utf8(final_p.filename());
+        mmep::assets::SourceDescriptor desc{};
+        desc.id = make_unique_source_id(local_mods, "lmod", fname);
+        desc.display_name = fname;
+        desc.layer = mmep::assets::SourceLayer::Mod;
+        desc.path = final_p;
+        desc.enabled = true;
+        desc.order_in_layer = static_cast<int>(local_mods.size());
+        local_mods.push_back(std::move(desc));
+        last_fname = fname;
+        ++added;
     }
-    const std::string fname = mmep::io::path_to_utf8(final_p.filename());
-    mmep::assets::SourceDescriptor desc{};
-    desc.id = make_unique_source_id(local_mods, "lmod", fname);
-    desc.display_name = fname;
-    desc.layer = mmep::assets::SourceLayer::Mod;
-    desc.path = final_p;
-    desc.enabled = true;
-    desc.order_in_layer = static_cast<int>(local_mods.size());
-    local_mods.push_back(std::move(desc));
+    if (added == 0) {
+        return;
+    }
+    mark_session_modified();
     rebuild_vfs();
-    log_status(StatusSeverity::Success, "Локальный мод карты добавлен: " + fname);
+    if (added == 1) {
+        log_status(StatusSeverity::Success, "Локальный мод карты добавлен: " + last_fname);
+    } else {
+        log_status(
+            StatusSeverity::Success,
+            "Локальные моды карты добавлены: +" + std::to_string(added) +
+                " (всего: " + std::to_string(local_mods.size()) + ")");
+    }
 }
 
 void AppState::add_local_mods_from_directory(const std::filesystem::path& dir_path) {
@@ -980,6 +1009,7 @@ void AppState::add_local_mods_from_directory(const std::filesystem::path& dir_pa
         ++added;
     }
     if (added > 0) {
+        mark_session_modified();
         rebuild_vfs();
         log_status(
             StatusSeverity::Success,
@@ -988,7 +1018,11 @@ void AppState::add_local_mods_from_directory(const std::filesystem::path& dir_pa
 }
 
 void AppState::add_local_resource_pack_source(const std::filesystem::path& path) {
-    if (session == nullptr || path.empty()) {
+    add_local_resource_pack_sources_batch({path});
+}
+
+void AppState::add_local_resource_pack_sources_batch(const std::vector<std::filesystem::path>& paths) {
+    if (session == nullptr || paths.empty()) {
         return;
     }
     if (is_streaming_3d_running()) {
@@ -996,24 +1030,46 @@ void AppState::add_local_resource_pack_source(const std::filesystem::path& path)
     } else if (is_job_running()) {
         return;
     }
-    std::error_code ec;
-    const auto norm = std::filesystem::weakly_canonical(path, ec);
-    const auto& final_p = ec ? path : norm;
-    for (const auto& existing : local_resource_packs) {
-        if (existing.path == final_p) {
-            return;
+    std::size_t added = 0;
+    std::string last_fname;
+    for (const auto& path : paths) {
+        if (path.empty()) {
+            continue;
         }
+        std::error_code ec;
+        const auto norm = std::filesystem::weakly_canonical(path, ec);
+        const auto& final_p = ec ? path : norm;
+        bool dup = false;
+        for (const auto& existing : local_resource_packs) {
+            if (existing.path == final_p) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        const std::string fname = mmep::io::path_to_utf8(final_p.filename());
+        mmep::assets::SourceDescriptor desc{};
+        desc.id = make_unique_source_id(local_resource_packs, "lrp", fname);
+        desc.display_name = fname;
+        desc.layer = mmep::assets::SourceLayer::ResourcePack;
+        desc.path = final_p;
+        desc.enabled = true;
+        local_resource_packs.insert(local_resource_packs.begin(), std::move(desc));
+        last_fname = fname;
+        ++added;
     }
-    const std::string fname = mmep::io::path_to_utf8(final_p.filename());
-    mmep::assets::SourceDescriptor desc{};
-    desc.id = make_unique_source_id(local_resource_packs, "lrp", fname);
-    desc.display_name = fname;
-    desc.layer = mmep::assets::SourceLayer::ResourcePack;
-    desc.path = final_p;
-    desc.enabled = true;
-    local_resource_packs.insert(local_resource_packs.begin(), std::move(desc));
+    if (added == 0) {
+        return;
+    }
+    mark_session_modified();
     rebuild_vfs();
-    log_status(StatusSeverity::Success, "Локальный ресурспак карты добавлен: " + fname);
+    if (added == 1) {
+        log_status(StatusSeverity::Success, "Локальный ресурспак карты добавлен: " + last_fname);
+    } else {
+        log_status(StatusSeverity::Success, "Локальные ресурспаки карты добавлены: +" + std::to_string(added));
+    }
 }
 
 void AppState::set_local_mod_enabled(std::size_t idx, bool enabled) {
@@ -1331,14 +1387,16 @@ void AppState::open_modrinth_for_resource_packs(bool target_session) {
     if (modrinth.game_version.empty() && session != nullptr) {
         modrinth.game_version = infer_world_mc_version_id();
     }
-    mods_manager_tab = 4;
-    set_studio_workspace(StudioWorkspace::Resources);
+    set_studio_workspace(StudioWorkspace::Resources, 4);
     start_modrinth_search();
 }
 
 void AppState::open_modrinth_for_missing_mod(std::string_view mod_namespace, bool target_session) {
     modrinth.project_type = mmep::net::ModrinthProjectType::Mod;
-    modrinth.query = std::string(mod_namespace);
+    std::string q(mod_namespace);
+    std::replace(q.begin(), q.end(), '_', ' ');
+    modrinth.query = std::move(q);
+    modrinth.loader_idx = 0;
     modrinth.category_idx = 0;
     modrinth.offset = 0;
     modrinth.append_next_results = false;
@@ -1348,8 +1406,7 @@ void AppState::open_modrinth_for_missing_mod(std::string_view mod_namespace, boo
             modrinth.game_version = ver;
         }
     }
-    mods_manager_tab = 4;
-    set_studio_workspace(StudioWorkspace::Resources);
+    set_studio_workspace(StudioWorkspace::Resources, 4);
     start_modrinth_search();
 }
 

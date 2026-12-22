@@ -164,6 +164,16 @@ const ModrinthVersionFile* ModrinthVersion::primary_file() const noexcept {
     return files.empty() ? nullptr : &files.front();
 }
 
+std::size_t ModrinthVersion::required_dependency_count() const noexcept {
+    std::size_t n = 0;
+    for (const auto& d : dependencies) {
+        if (d.dependency_type == "required" && (!d.project_id.empty() || !d.version_id.empty())) {
+            ++n;
+        }
+    }
+    return n;
+}
+
 std::string url_encode(std::string_view input) {
     static constexpr char kHex[] = "0123456789ABCDEF";
     std::string out;
@@ -387,6 +397,79 @@ io::Result<ModrinthSearchResult> parse_modrinth_search_response(std::string_view
     }
 }
 
+namespace {
+
+ModrinthVersion parse_modrinth_version_object(const nlohmann::json& item) {
+    ModrinthVersion v;
+    v.id = item.value("id", "");
+    v.project_id = item.value("project_id", "");
+    v.name = item.value("name", "");
+    v.version_number = item.value("version_number", "");
+    v.version_type = item.value("version_type", "");
+    v.date_published = item.value("date_published", "");
+
+    if (item.contains("game_versions") && item["game_versions"].is_array()) {
+        for (const auto& gv : item["game_versions"]) {
+            if (gv.is_string()) {
+                v.game_versions.push_back(gv.get<std::string>());
+            }
+        }
+    }
+    if (item.contains("loaders") && item["loaders"].is_array()) {
+        for (const auto& ld : item["loaders"]) {
+            if (ld.is_string()) {
+                v.loaders.push_back(ld.get<std::string>());
+            }
+        }
+    }
+    if (item.contains("files") && item["files"].is_array()) {
+        for (const auto& fobj : item["files"]) {
+            if (!fobj.is_object()) {
+                continue;
+            }
+            ModrinthVersionFile vf;
+            vf.filename = fobj.value("filename", "");
+            vf.url = fobj.value("url", "");
+            vf.size = fobj.value("size", 0ULL);
+            vf.primary = fobj.value("primary", false);
+            if (fobj.contains("hashes") && fobj["hashes"].is_object()) {
+                const auto& h = fobj["hashes"];
+                vf.sha512 = h.value("sha512", "");
+                vf.sha1 = h.value("sha1", "");
+            }
+            if (!vf.filename.empty() && !vf.url.empty()) {
+                v.files.push_back(std::move(vf));
+            }
+        }
+    }
+    if (item.contains("dependencies") && item["dependencies"].is_array()) {
+        for (const auto& dobj : item["dependencies"]) {
+            if (!dobj.is_object()) {
+                continue;
+            }
+            ModrinthDependency dep;
+            if (dobj.contains("version_id") && dobj["version_id"].is_string()) {
+                dep.version_id = dobj["version_id"].get<std::string>();
+            }
+            if (dobj.contains("project_id") && dobj["project_id"].is_string()) {
+                dep.project_id = dobj["project_id"].get<std::string>();
+            }
+            if (dobj.contains("file_name") && dobj["file_name"].is_string()) {
+                dep.file_name = dobj["file_name"].get<std::string>();
+            }
+            if (dobj.contains("dependency_type") && dobj["dependency_type"].is_string()) {
+                dep.dependency_type = to_lower_ascii(dobj["dependency_type"].get<std::string>());
+            }
+            if (!dep.dependency_type.empty() && (!dep.project_id.empty() || !dep.version_id.empty())) {
+                v.dependencies.push_back(std::move(dep));
+            }
+        }
+    }
+    return v;
+}
+
+} // namespace
+
 io::Result<std::vector<ModrinthVersion>> parse_modrinth_versions_response(std::string_view json_text) {
     try {
         const auto j = nlohmann::json::parse(json_text);
@@ -400,48 +483,7 @@ io::Result<std::vector<ModrinthVersion>> parse_modrinth_versions_response(std::s
             if (!item.is_object()) {
                 continue;
             }
-            ModrinthVersion v;
-            v.id = item.value("id", "");
-            v.project_id = item.value("project_id", "");
-            v.name = item.value("name", "");
-            v.version_number = item.value("version_number", "");
-            v.version_type = item.value("version_type", "");
-            v.date_published = item.value("date_published", "");
-
-            if (item.contains("game_versions") && item["game_versions"].is_array()) {
-                for (const auto& gv : item["game_versions"]) {
-                    if (gv.is_string()) {
-                        v.game_versions.push_back(gv.get<std::string>());
-                    }
-                }
-            }
-            if (item.contains("loaders") && item["loaders"].is_array()) {
-                for (const auto& ld : item["loaders"]) {
-                    if (ld.is_string()) {
-                        v.loaders.push_back(ld.get<std::string>());
-                    }
-                }
-            }
-            if (item.contains("files") && item["files"].is_array()) {
-                for (const auto& fobj : item["files"]) {
-                    if (!fobj.is_object()) {
-                        continue;
-                    }
-                    ModrinthVersionFile vf;
-                    vf.filename = fobj.value("filename", "");
-                    vf.url = fobj.value("url", "");
-                    vf.size = fobj.value("size", 0ULL);
-                    vf.primary = fobj.value("primary", false);
-                    if (fobj.contains("hashes") && fobj["hashes"].is_object()) {
-                        const auto& h = fobj["hashes"];
-                        vf.sha512 = h.value("sha512", "");
-                        vf.sha1 = h.value("sha1", "");
-                    }
-                    if (!vf.filename.empty() && !vf.url.empty()) {
-                        v.files.push_back(std::move(vf));
-                    }
-                }
-            }
+            ModrinthVersion v = parse_modrinth_version_object(item);
             if (!v.id.empty()) {
                 out.push_back(std::move(v));
             }
@@ -449,6 +491,22 @@ io::Result<std::vector<ModrinthVersion>> parse_modrinth_versions_response(std::s
         return out;
     } catch (const std::exception& e) {
         return io::make_error(std::string("Failed parsing Modrinth versions JSON: ") + e.what());
+    }
+}
+
+io::Result<ModrinthVersion> parse_modrinth_version_response(std::string_view json_text) {
+    try {
+        const auto j = nlohmann::json::parse(json_text);
+        if (!j.is_object()) {
+            return io::make_error("Modrinth single version response is not a JSON object");
+        }
+        ModrinthVersion v = parse_modrinth_version_object(j);
+        if (v.id.empty()) {
+            return io::make_error("Modrinth single version response missing 'id'");
+        }
+        return v;
+    } catch (const std::exception& e) {
+        return io::make_error(std::string("Failed parsing Modrinth version JSON: ") + e.what());
     }
 }
 
@@ -589,6 +647,26 @@ io::Result<std::vector<ModrinthVersion>> fetch_modrinth_versions(
         return body.error();
     }
     return parse_modrinth_versions_response(body.value());
+}
+
+io::Result<ModrinthVersion> fetch_modrinth_version_by_id(
+    std::string_view version_id,
+    const HttpOptions& http_options) {
+    const std::string vid = trim_ascii(version_id);
+    if (vid.empty()) {
+        return io::make_error("Empty Modrinth version ID");
+    }
+    std::string url(kModrinthApiBaseUrl);
+    while (!url.empty() && url.back() == '/') {
+        url.pop_back();
+    }
+    url += "/version/";
+    url += url_encode(vid);
+    auto body = http_get_string(url, http_options);
+    if (!body) {
+        return body.error();
+    }
+    return parse_modrinth_version_response(body.value());
 }
 
 io::Result<std::filesystem::path> download_modrinth_file(

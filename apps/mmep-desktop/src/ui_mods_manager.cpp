@@ -1069,7 +1069,7 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
     ImGui::Spacing();
     const bool can_load_more = (!busy && state.modrinth.hits.size() < state.modrinth.total_hits);
     const float load_more_h = can_load_more ? 30.0f : 0.0f;
-    const float tbl_h = std::max(130.0f, ImGui::GetContentRegionAvail().y - 125.0f - load_more_h);
+    const float tbl_h = std::max(130.0f, ImGui::GetContentRegionAvail().y - 148.0f - load_more_h);
     if (ImGui::BeginTable(
             "##MrModalTable",
             4,
@@ -1160,11 +1160,22 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
             }
             ImGui::SameLine();
             ImGui::BeginDisabled(busy);
-            const char* dl_lbl = (state.modrinth.mount_into_session && state.session != nullptr)
+            const std::size_t req_deps = (hit.project_type == "mod") ? v.required_dependency_count() : 0;
+            std::string dl_lbl = (state.modrinth.mount_into_session && state.session != nullptr)
                 ? "Скачать в эту карту"
                 : "Скачать и подключить";
-            if (draw_icon_button(UiIcon::DownloadCloud, dl_lbl, colors, true, ImVec2(-1.0f, 0.0f))) {
+            if (req_deps > 0 && state.modrinth.download_required_deps) {
+                dl_lbl += " (+" + std::to_string(req_deps) + " завис.)";
+            }
+            if (draw_icon_button(UiIcon::DownloadCloud, dl_lbl.c_str(), colors, true, ImVec2(-1.0f, 0.0f))) {
                 state.start_modrinth_download_and_mount(state.modrinth.selected_version_idx);
+            }
+            if (hit.project_type == "mod") {
+                ImGui::Checkbox("Скачивать обязательные зависимости (как в Prism)", &state.modrinth.download_required_deps);
+                if (req_deps > 0) {
+                    ImGui::SameLine(0.0f, 10.0f);
+                    ImGui::TextColored(colors.accent_hover, "Обязательных зависимостей: %zu", req_deps);
+                }
             }
             ImGui::EndDisabled();
         } else {

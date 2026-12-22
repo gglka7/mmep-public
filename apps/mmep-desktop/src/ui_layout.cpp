@@ -948,9 +948,7 @@ void process_pending_dialogs(AppState& state) {
                 break;
             case DialogAction::AddLocalModFile:
                 if (!ev.paths.empty()) {
-                    for (const auto& p : ev.paths) {
-                        state.add_local_mod_source(p);
-                    }
+                    state.add_local_mod_sources_batch(ev.paths);
                 } else {
                     state.add_local_mod_source(ev.path);
                 }
@@ -960,7 +958,11 @@ void process_pending_dialogs(AppState& state) {
                 break;
             case DialogAction::AddLocalResourcePackFile:
             case DialogAction::AddLocalResourcePackFolder:
-                state.add_local_resource_pack_source(ev.path);
+                if (!ev.paths.empty()) {
+                    state.add_local_resource_pack_sources_batch(ev.paths);
+                } else {
+                    state.add_local_resource_pack_source(ev.path);
+                }
                 break;
             case DialogAction::SelectBenchmarkWorldFolder:
                 state.benchmark_custom_world_dir = ev.path;

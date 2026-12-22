@@ -297,6 +297,7 @@ struct ModrinthBrowserState {
     std::uint32_t offset = 0;
     bool append_next_results = false;
     bool mount_into_session = false; // Подключать скачанное напрямую в текущую карту (сессию)
+    bool download_required_deps = true; // Автоматически докачивать обязательные зависимости (как в Prism Launcher)
     bool focus_tab_requested = false;
 
     // Результаты поиска и версий (UI-поток)
@@ -791,7 +792,7 @@ public:
     [[nodiscard]] std::size_t total_dirty_chunk_count() const noexcept;
     [[nodiscard]] bool has_any_unsaved_docs() const noexcept;
     void mark_session_modified() noexcept { session_modified = true; }
-    void set_studio_workspace(StudioWorkspace ws) noexcept;
+    void set_studio_workspace(StudioWorkspace ws, int preferred_resources_tab = -1) noexcept;
     [[nodiscard]] bool is_huge_world() const noexcept {
         return world_existing_chunks.size() > 2048 || world_region_files.size() > 32;
     }
@@ -827,8 +828,10 @@ public:
         bool isolate_global = true);
     void clear_session_assets();
     void add_local_mod_source(const std::filesystem::path& path);
+    void add_local_mod_sources_batch(const std::vector<std::filesystem::path>& paths);
     void add_local_mods_from_directory(const std::filesystem::path& dir_path);
     void add_local_resource_pack_source(const std::filesystem::path& path);
+    void add_local_resource_pack_sources_batch(const std::vector<std::filesystem::path>& paths);
     void set_local_mod_enabled(std::size_t idx, bool enabled);
     void move_local_mod(std::size_t idx, int delta);
     void remove_local_mod(std::size_t idx);

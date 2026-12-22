@@ -79,6 +79,13 @@ struct ModrinthVersionFile {
     bool primary = false;
 };
 
+struct ModrinthDependency {
+    std::string version_id;
+    std::string project_id;
+    std::string file_name;
+    std::string dependency_type; // "required", "optional", "incompatible", "embedded"
+};
+
 struct ModrinthVersion {
     std::string id;
     std::string project_id;
@@ -89,8 +96,10 @@ struct ModrinthVersion {
     std::vector<std::string> game_versions;
     std::vector<std::string> loaders;
     std::vector<ModrinthVersionFile> files;
+    std::vector<ModrinthDependency> dependencies;
 
     [[nodiscard]] const ModrinthVersionFile* primary_file() const noexcept;
+    [[nodiscard]] std::size_t required_dependency_count() const noexcept;
 };
 
 // Modrinth .mrpack (modrinth.index.json) data model
@@ -149,6 +158,9 @@ struct MrpackInstallResult {
 [[nodiscard]] io::Result<std::vector<ModrinthVersion>> parse_modrinth_versions_response(
     std::string_view json_text);
 
+[[nodiscard]] io::Result<ModrinthVersion> parse_modrinth_version_response(
+    std::string_view json_text);
+
 [[nodiscard]] io::Result<MrpackIndex> parse_mrpack_index(
     std::string_view json_text);
 
@@ -167,6 +179,10 @@ struct MrpackInstallResult {
     std::string_view project_id_or_slug,
     std::string_view game_version = {},
     std::string_view loader = {},
+    const HttpOptions& http_options = {});
+
+[[nodiscard]] io::Result<ModrinthVersion> fetch_modrinth_version_by_id(
+    std::string_view version_id,
     const HttpOptions& http_options = {});
 
 // Downloads a Modrinth version file into dest_dir/<sanitized filename> with mandatory
