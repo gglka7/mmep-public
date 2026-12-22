@@ -443,7 +443,11 @@ std::filesystem::path AppState::bench_worlds_dir() const {
 void AppState::open_mojang_downloader() {
     mods_manager_tab = 3;
     show_mods_manager_modal = true;
-    if (mojang.all_versions.empty() && !is_mojang_job_running()) {
+    if (mojang.all_versions.empty()) {
+        mojang.all_versions = mmep::net::frozen_mojang_manifest_entries();
+        mojang.manifest_source = mmep::net::ManifestSource::FrozenBuildSnapshot;
+    }
+    if (!mojang.auto_fetch_attempted && !is_mojang_job_running()) {
         mojang.auto_fetch_attempted = true;
         start_mojang_fetch_manifest();
     }
@@ -456,28 +460,52 @@ void AppState::start_mojang_fetch_manifest() {
         return;
     }
 
+    const std::filesystem::path cache_file = mojang_data_dir() / "version_manifest_cache.json";
+
     {
         std::lock_guard lock(mojang.mutex);
         mojang.running = true;
         mojang.worker_finished = false;
-        mojang.stage = "Загрузка списка версий с piston-meta.mojang.com...";
+        mojang.stage = "Загрузка манифеста версий (Mojang Live → резервные зеркала → кэш)...";
         mojang.progress_now = 0;
         mojang.progress_total = 0;
     }
 
-    mojang_worker_thread_ = std::thread([this]() {
-        auto res = mmep::net::fetch_mojang_manifest();
+    mojang_worker_thread_ = std::thread([this, cache_file]() {
+        auto res = mmep::net::fetch_mojang_manifest_resilient(cache_file);
         {
             std::lock_guard lock(mojang.mutex);
-            if (!res) {
-                mojang.completion_severity = StatusSeverity::Error;
-                mojang.completion_message = "Ошибка загрузки списка версий Mojang: " + res.error().message;
-            } else {
-                const std::size_t total = res.value().size();
-                mojang.ready_manifest = std::move(res.value());
-                mojang.completion_severity = StatusSeverity::Success;
-                mojang.completion_message =
-                    "Загружен официальный манифест Mojang: версий " + std::to_string(total) + ".";
+            const std::size_t total = res.versions.size();
+            const auto src = res.source;
+            mojang.ready_manifest = std::move(res);
+            switch (src) {
+                case mmep::net::ManifestSource::LiveMojangPiston:
+                    mojang.completion_severity = StatusSeverity::Success;
+                    mojang.completion_message =
+                        "Загружен официальный манифест Mojang Live: версий " + std::to_string(total) + ".";
+                    break;
+                case mmep::net::ManifestSource::MirrorLauncherMeta:
+                    mojang.completion_severity = StatusSeverity::Info;
+                    mojang.completion_message =
+                        "Манифест загружен через резерв launchermeta.mojang.com: версий " + std::to_string(total) + ".";
+                    break;
+                case mmep::net::ManifestSource::MirrorPrismMeta:
+                    mojang.completion_severity = StatusSeverity::Info;
+                    mojang.completion_message =
+                        "Манифест загружен через резерв Prism Meta: версий " + std::to_string(total) + ".";
+                    break;
+                case mmep::net::ManifestSource::LocalDiskCache:
+                    mojang.completion_severity = StatusSeverity::Warning;
+                    mojang.completion_message =
+                        "Нет доступа к серверам манифестов — открыт локальный кэш (" + std::to_string(total) + " версий).";
+                    break;
+                case mmep::net::ManifestSource::FrozenBuildSnapshot:
+                    mojang.completion_severity = StatusSeverity::Warning;
+                    mojang.completion_message =
+                        "Нет доступа к сети — открыт встроенный каталог сборки (" +
+                        std::string(mmep::net::kFrozenMojangLatestRelease) + ", " +
+                        std::to_string(total) + " версий).";
+                    break;
             }
             mojang.has_completion_notice = true;
             mojang.running = false;

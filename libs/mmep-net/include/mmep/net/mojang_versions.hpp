@@ -8,6 +8,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -16,6 +17,23 @@ namespace mmep::net {
 
 inline constexpr std::string_view kMojangManifestUrl =
     "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+inline constexpr std::string_view kMojangLauncherMetaManifestUrl =
+    "https://launchermeta.mojang.com/mc/game/version_manifest_v2.json";
+inline constexpr std::string_view kPrismMetaMinecraftIndexUrl =
+    "https://meta.prismlauncher.org/v1/net.minecraft/index.json";
+inline constexpr std::string_view kPrismMetaMinecraftBaseUrl =
+    "https://meta.prismlauncher.org/v1/net.minecraft/";
+inline constexpr std::string_view kFrozenMojangLatestRelease = "26.4.1";
+
+enum class ManifestSource {
+    LiveMojangPiston = 0,
+    MirrorLauncherMeta,
+    MirrorPrismMeta,
+    LocalDiskCache,
+    FrozenBuildSnapshot,
+};
+
+[[nodiscard]] std::string_view manifest_source_name(ManifestSource source) noexcept;
 
 struct MojangVersionEntry {
     std::string id;
@@ -23,6 +41,14 @@ struct MojangVersionEntry {
     std::string url;
     std::string release_time; // ISO-8601 UTC timestamp
     std::string sha1;
+    std::string direct_client_url;  // Optional direct Mojang CDN client.jar fallback URL
+    std::string direct_client_sha1; // Mandatory SHA-1 when using direct_client_url
+};
+
+struct ManifestFetchResult {
+    std::vector<MojangVersionEntry> versions;
+    ManifestSource source = ManifestSource::LiveMojangPiston;
+    std::string diagnostic_note;
 };
 
 struct VersionFilterOptions {
@@ -52,11 +78,31 @@ using StatusCallback = std::function<void(std::string_view status_text)>;
 [[nodiscard]] io::Result<std::vector<MojangVersionEntry>> parse_mojang_manifest(
     std::string_view json_text);
 
+[[nodiscard]] io::Result<std::vector<MojangVersionEntry>> parse_prism_meta_index(
+    std::string_view json_text);
+
+// Build-time frozen catalog of official Mojang CDN URLs + SHA-1 hashes (1.12.2 .. 26.4.1).
+// Contains metadata only (0 bytes of Mojang binaries or assets).
+[[nodiscard]] std::vector<MojangVersionEntry> frozen_mojang_manifest_entries();
+[[nodiscard]] std::optional<MojangVersionEntry> find_frozen_mojang_entry(std::string_view version_id);
+
+[[nodiscard]] io::Result<std::vector<MojangVersionEntry>> load_cached_mojang_manifest(
+    const std::filesystem::path& cache_file);
+[[nodiscard]] io::Result<bool> save_cached_mojang_manifest(
+    const std::filesystem::path& cache_file,
+    const std::vector<MojangVersionEntry>& entries);
+
 [[nodiscard]] std::vector<MojangVersionEntry> filter_and_sort_versions(
     const std::vector<MojangVersionEntry>& all_versions,
     const VersionFilterOptions& options);
 
 // Network operations (only invoked on explicit user action)
+// Resilient manifest fetch: Live Piston Meta -> LauncherMeta mirror -> Prism Meta mirror ->
+// local disk cache -> build-time frozen catalog (never fails completely).
+[[nodiscard]] ManifestFetchResult fetch_mojang_manifest_resilient(
+    const std::filesystem::path& cache_file = {},
+    const HttpOptions& http_options = {});
+
 [[nodiscard]] io::Result<std::vector<MojangVersionEntry>> fetch_mojang_manifest(
     const HttpOptions& http_options = {});
 

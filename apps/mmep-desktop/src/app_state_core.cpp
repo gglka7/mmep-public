@@ -2550,7 +2550,7 @@ void AppState::poll_background_job() {
     bool has_mj_notice = false;
     StatusSeverity mj_sev = StatusSeverity::Info;
     std::string mj_msg;
-    std::optional<std::vector<mmep::net::MojangVersionEntry>> ready_manifest;
+    std::optional<mmep::net::ManifestFetchResult> ready_manifest;
     std::optional<std::filesystem::path> ready_client_jar;
     std::optional<std::filesystem::path> ready_pa_zip;
     {
@@ -2575,7 +2575,9 @@ void AppState::poll_background_job() {
         }
     }
     if (ready_manifest.has_value()) {
-        mojang.all_versions = std::move(*ready_manifest);
+        mojang.manifest_source = ready_manifest->source;
+        mojang.manifest_source_note = std::move(ready_manifest->diagnostic_note);
+        mojang.all_versions = std::move(ready_manifest->versions);
         if (mojang.selected_version_id.empty()) {
             for (const auto& v : mojang.all_versions) {
                 if (v.type == "release") {

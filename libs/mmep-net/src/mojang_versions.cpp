@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/net/mojang_versions.hpp"
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/path_utf8.hpp"
 
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <sstream>
 
 namespace mmep::net {
 namespace {
@@ -58,7 +60,49 @@ bool verify_file_sha1(const std::filesystem::path& path, std::string_view expect
     return to_lower_ascii(actual.value()) == to_lower_ascii(expected_sha1);
 }
 
+bool extract_client_download_from_json(
+    const nlohmann::json& detail,
+    std::string& out_client_url,
+    std::string& out_client_sha1,
+    std::string& out_asset_index_url) {
+    // 1. Official Mojang version JSON: downloads.client.{url, sha1}
+    if (detail.contains("downloads") && detail["downloads"].is_object() &&
+        detail["downloads"].contains("client") && detail["downloads"]["client"].is_object() &&
+        detail["downloads"]["client"].contains("url") && detail["downloads"]["client"]["url"].is_string()) {
+        out_client_url = detail["downloads"]["client"]["url"].get<std::string>();
+        out_client_sha1 = detail["downloads"]["client"].value("sha1", "");
+    }
+    // 2. Prism Launcher Meta JSON: mainJar.downloads.artifact.{url, sha1}
+    else if (detail.contains("mainJar") && detail["mainJar"].is_object() &&
+             detail["mainJar"].contains("downloads") && detail["mainJar"]["downloads"].is_object() &&
+             detail["mainJar"]["downloads"].contains("artifact") && detail["mainJar"]["downloads"]["artifact"].is_object() &&
+             detail["mainJar"]["downloads"]["artifact"].contains("url") &&
+             detail["mainJar"]["downloads"]["artifact"]["url"].is_string()) {
+        out_client_url = detail["mainJar"]["downloads"]["artifact"]["url"].get<std::string>();
+        out_client_sha1 = detail["mainJar"]["downloads"]["artifact"].value("sha1", "");
+    } else {
+        return false;
+    }
+
+    if (detail.contains("assetIndex") && detail["assetIndex"].is_object() &&
+        detail["assetIndex"].contains("url") && detail["assetIndex"]["url"].is_string()) {
+        out_asset_index_url = detail["assetIndex"]["url"].get<std::string>();
+    }
+    return !out_client_url.empty();
+}
+
 } // namespace
+
+std::string_view manifest_source_name(ManifestSource source) noexcept {
+    switch (source) {
+        case ManifestSource::LiveMojangPiston:    return "Mojang Live (piston-meta)";
+        case ManifestSource::MirrorLauncherMeta:  return "Mojang Mirror (launchermeta)";
+        case ManifestSource::MirrorPrismMeta:     return "Prism Meta Mirror";
+        case ManifestSource::LocalDiskCache:      return "Local Disk Cache";
+        case ManifestSource::FrozenBuildSnapshot: return "Built-in Frozen Catalog";
+    }
+    return "Unknown";
+}
 
 io::Result<std::vector<MojangVersionEntry>> parse_mojang_manifest(std::string_view json_text) {
     try {
@@ -78,7 +122,9 @@ io::Result<std::vector<MojangVersionEntry>> parse_mojang_manifest(std::string_vi
             e.url = item.value("url", "");
             e.release_time = item.value("releaseTime", "");
             e.sha1 = item.value("sha1", "");
-            if (!e.id.empty() && !e.url.empty()) {
+            e.direct_client_url = item.value("directClientUrl", "");
+            e.direct_client_sha1 = item.value("directClientSha1", "");
+            if (!e.id.empty() && (!e.url.empty() || !e.direct_client_url.empty())) {
                 out.push_back(std::move(e));
             }
         }
@@ -86,6 +132,240 @@ io::Result<std::vector<MojangVersionEntry>> parse_mojang_manifest(std::string_vi
     } catch (const std::exception& e) {
         return io::make_error(std::string("Failed parsing Mojang manifest JSON: ") + e.what());
     }
+}
+
+io::Result<std::vector<MojangVersionEntry>> parse_prism_meta_index(std::string_view json_text) {
+    try {
+        const auto j = nlohmann::json::parse(json_text);
+        if (!j.contains("versions") || !j["versions"].is_array()) {
+            return io::make_error("Prism Meta index missing 'versions' array");
+        }
+        std::vector<MojangVersionEntry> out;
+        out.reserve(j["versions"].size());
+        for (const auto& item : j["versions"]) {
+            if (!item.is_object()) {
+                continue;
+            }
+            MojangVersionEntry e;
+            e.id = item.value("version", "");
+            e.type = item.value("type", "");
+            e.release_time = item.value("releaseTime", "");
+            if (!e.id.empty()) {
+                e.url = std::string(kPrismMetaMinecraftBaseUrl) + e.id + ".json";
+                out.push_back(std::move(e));
+            }
+        }
+        if (out.empty()) {
+            return io::make_error("Prism Meta index contained zero versions");
+        }
+        return out;
+    } catch (const std::exception& e) {
+        return io::make_error(std::string("Failed parsing Prism Meta index JSON: ") + e.what());
+    }
+}
+
+std::vector<MojangVersionEntry> frozen_mojang_manifest_entries() {
+    // Official Mojang CDN metadata snapshot frozen at build time (no copyrighted binaries/assets).
+    // Covers popular modding milestones from 1.12.2 through current 26.4.1.
+    return {
+        {
+            "26.4.1", "release",
+            "https://piston-meta.mojang.com/v1/packages/2e78ccd27d8b41f8450ba452a9d47689ee544578/26.4.1.json",
+            "2026-12-17T14:36:40+00:00", "2e78ccd27d8b41f8450ba452a9d47689ee544578",
+            "https://piston-data.mojang.com/v1/objects/c51ee711a01fe08367403248f57ab6be85b372ac/client.jar",
+            "c51ee711a01fe08367403248f57ab6be85b372ac"
+        },
+        {
+            "26.4", "release",
+            "https://piston-meta.mojang.com/v1/packages/939140a66838424aa7b3e2e2457bdfba2577f29c/26.4.json",
+            "2026-12-08T09:55:40+00:00", "939140a66838424aa7b3e2e2457bdfba2577f29c",
+            "https://piston-data.mojang.com/v1/objects/4c2bf9e253762186ec9d85a4583ace96caa2a82e/client.jar",
+            "4c2bf9e253762186ec9d85a4583ace96caa2a82e"
+        },
+        {
+            "26.4-snapshot-2", "snapshot",
+            "https://piston-meta.mojang.com/v1/packages/be98c7c4f948d9cd3599b281cfb0aa28d6fecca7/26.4-snapshot-2.json",
+            "2026-09-29T11:32:57+00:00", "be98c7c4f948d9cd3599b281cfb0aa28d6fecca7",
+            "https://piston-data.mojang.com/v1/objects/57390e151851510972714846a752c6b8307f7fae/client.jar",
+            "57390e151851510972714846a752c6b8307f7fae"
+        },
+        {
+            "26.3", "release",
+            "https://piston-meta.mojang.com/v1/packages/8a56e718e635b6285e362744be29149f3402cc6c/26.3.json",
+            "2026-09-15T11:23:02+00:00", "8a56e718e635b6285e362744be29149f3402cc6c",
+            "https://piston-data.mojang.com/v1/objects/e877b6a07acd633fb3bb475002175cec036e7b87/client.jar",
+            "e877b6a07acd633fb3bb475002175cec036e7b87"
+        },
+        {
+            "26.2", "release",
+            "https://piston-meta.mojang.com/v1/packages/fee09fdb5a5345b3299abdf8c3bf3510ecbb145a/26.2.json",
+            "2026-06-16T12:03:33+00:00", "fee09fdb5a5345b3299abdf8c3bf3510ecbb145a",
+            "https://piston-data.mojang.com/v1/objects/2dc72797acbc1b63fc16a11c4ac393605f453754/client.jar",
+            "2dc72797acbc1b63fc16a11c4ac393605f453754"
+        },
+        {
+            "26.1.2", "release",
+            "https://piston-meta.mojang.com/v1/packages/b3013c0ca7ee49df3f76426290d178dab9bfd01e/26.1.2.json",
+            "2026-04-09T10:12:23+00:00", "b3013c0ca7ee49df3f76426290d178dab9bfd01e",
+            "https://piston-data.mojang.com/v1/objects/4e618f09a0c649dde3fdf829df443ce0b8831e65/client.jar",
+            "4e618f09a0c649dde3fdf829df443ce0b8831e65"
+        },
+        {
+            "1.21.11", "release",
+            "https://piston-meta.mojang.com/v1/packages/4d5135cf09ae5cffc9af649d7a5ab24934ebca7b/1.21.11.json",
+            "2025-12-09T12:23:30+00:00", "4d5135cf09ae5cffc9af649d7a5ab24934ebca7b",
+            "https://piston-data.mojang.com/v1/objects/ba2df812c2d12e0219c489c4cd9a5e1f0760f5bd/client.jar",
+            "ba2df812c2d12e0219c489c4cd9a5e1f0760f5bd"
+        },
+        {
+            "1.21.8", "release",
+            "https://piston-meta.mojang.com/v1/packages/80d62686a577c7f19fe0dc2abce2cbcea524d774/1.21.8.json",
+            "2025-07-17T12:04:02+00:00", "80d62686a577c7f19fe0dc2abce2cbcea524d774",
+            "https://piston-data.mojang.com/v1/objects/a19d9badbea944a4369fd0059e53bf7286597576/client.jar",
+            "a19d9badbea944a4369fd0059e53bf7286597576"
+        },
+        {
+            "1.21.5", "release",
+            "https://piston-meta.mojang.com/v1/packages/cbed808d267492ef7afb8a2576640c9f4ea317db/1.21.5.json",
+            "2025-03-25T12:14:58+00:00", "cbed808d267492ef7afb8a2576640c9f4ea317db",
+            "https://piston-data.mojang.com/v1/objects/b88808bbb3da8d9f453694b5d8f74a3396f1a533/client.jar",
+            "b88808bbb3da8d9f453694b5d8f74a3396f1a533"
+        },
+        {
+            "1.21.4", "release",
+            "https://piston-meta.mojang.com/v1/packages/a564ad80fc1a102f6a85be5e02489b972abc51f7/1.21.4.json",
+            "2024-12-03T10:12:57+00:00", "a564ad80fc1a102f6a85be5e02489b972abc51f7",
+            "https://piston-data.mojang.com/v1/objects/a7e5a6024bfd3cd614625aa05629adf760020304/client.jar",
+            "a7e5a6024bfd3cd614625aa05629adf760020304"
+        },
+        {
+            "1.21.1", "release",
+            "https://piston-meta.mojang.com/v1/packages/467f556e32880aa59b8eb2d209e83d96202cf94a/1.21.1.json",
+            "2024-08-08T12:24:45+00:00", "467f556e32880aa59b8eb2d209e83d96202cf94a",
+            "https://piston-data.mojang.com/v1/objects/30c73b1c5da787909b2f73340419fdf13b9def88/client.jar",
+            "30c73b1c5da787909b2f73340419fdf13b9def88"
+        },
+        {
+            "1.20.6", "release",
+            "https://piston-meta.mojang.com/v1/packages/2518df1b7e3054b24a09ccf8d22b2cdab74a42a5/1.20.6.json",
+            "2024-04-29T12:40:45+00:00", "2518df1b7e3054b24a09ccf8d22b2cdab74a42a5",
+            "https://piston-data.mojang.com/v1/objects/05b6f1c6b46a29d6ea82b4e0d42190e42402030f/client.jar",
+            "05b6f1c6b46a29d6ea82b4e0d42190e42402030f"
+        },
+        {
+            "1.20.4", "release",
+            "https://piston-meta.mojang.com/v1/packages/3a2363d905815b524c8853f60d7b38cb264309c6/1.20.4.json",
+            "2023-12-07T12:56:20+00:00", "3a2363d905815b524c8853f60d7b38cb264309c6",
+            "https://piston-data.mojang.com/v1/objects/fd19469fed4a4b4c15b2d5133985f0e3e7816a8a/client.jar",
+            "fd19469fed4a4b4c15b2d5133985f0e3e7816a8a"
+        },
+        {
+            "1.20.1", "release",
+            "https://piston-meta.mojang.com/v1/packages/7d22ec1fc932b4fcd0606ad7d076e47c31bb98c9/1.20.1.json",
+            "2023-06-12T13:25:51+00:00", "7d22ec1fc932b4fcd0606ad7d076e47c31bb98c9",
+            "https://piston-data.mojang.com/v1/objects/0c3ec587af28e5a785c0b4a7b8a30f9a8f78f838/client.jar",
+            "0c3ec587af28e5a785c0b4a7b8a30f9a8f78f838"
+        },
+        {
+            "1.19.4", "release",
+            "https://piston-meta.mojang.com/v1/packages/b9e082c2eab298e272a48877fd5c51deea627ecb/1.19.4.json",
+            "2023-03-14T12:56:18+00:00", "b9e082c2eab298e272a48877fd5c51deea627ecb",
+            "https://piston-data.mojang.com/v1/objects/958928a560c9167687bea0cefeb7375da1e552a8/client.jar",
+            "958928a560c9167687bea0cefeb7375da1e552a8"
+        },
+        {
+            "1.19.2", "release",
+            "https://piston-meta.mojang.com/v1/packages/9ffd2bd611f007a11d9f1429f74b3d01bb8e84eb/1.19.2.json",
+            "2022-08-05T11:57:05+00:00", "9ffd2bd611f007a11d9f1429f74b3d01bb8e84eb",
+            "https://piston-data.mojang.com/v1/objects/055b30d860ead928cba3849ba920c88b6950b654/client.jar",
+            "055b30d860ead928cba3849ba920c88b6950b654"
+        },
+        {
+            "1.18.2", "release",
+            "https://piston-meta.mojang.com/v1/packages/1a561f13f2d007d968f01636e726bbb5aabbf01f/1.18.2.json",
+            "2022-02-28T10:42:45+00:00", "1a561f13f2d007d968f01636e726bbb5aabbf01f",
+            "https://piston-data.mojang.com/v1/objects/2e9a3e3107cca00d6bc9c97bf7d149cae163ef21/client.jar",
+            "2e9a3e3107cca00d6bc9c97bf7d149cae163ef21"
+        },
+        {
+            "1.16.5", "release",
+            "https://piston-meta.mojang.com/v1/packages/fba9f7833e858a1257d810d21a3a9e3c967f9077/1.16.5.json",
+            "2021-01-14T16:05:32+00:00", "fba9f7833e858a1257d810d21a3a9e3c967f9077",
+            "https://piston-data.mojang.com/v1/objects/37fd3c903861eeff3bc24b71eed48f828b5269c8/client.jar",
+            "37fd3c903861eeff3bc24b71eed48f828b5269c8"
+        },
+        {
+            "1.12.2", "release",
+            "https://piston-meta.mojang.com/v1/packages/832d95b9f40699d4961394dcf6cf549e65f15dc5/1.12.2.json",
+            "2017-09-18T08:39:46+00:00", "832d95b9f40699d4961394dcf6cf549e65f15dc5",
+            "https://piston-data.mojang.com/v1/objects/0f275bc1547d01fa5f56ba34bdc87d981ee12daf/client.jar",
+            "0f275bc1547d01fa5f56ba34bdc87d981ee12daf"
+        },
+    };
+}
+
+std::optional<MojangVersionEntry> find_frozen_mojang_entry(std::string_view version_id) {
+    const auto frozen = frozen_mojang_manifest_entries();
+    for (const auto& e : frozen) {
+        if (e.id == version_id) {
+            return e;
+        }
+    }
+    return std::nullopt;
+}
+
+io::Result<std::vector<MojangVersionEntry>> load_cached_mojang_manifest(
+    const std::filesystem::path& cache_file) {
+    std::error_code ec;
+    if (cache_file.empty() || !std::filesystem::is_regular_file(cache_file, ec) || ec) {
+        return io::make_error("Manifest cache file does not exist");
+    }
+    std::ifstream in(cache_file, std::ios::binary);
+    if (!in) {
+        return io::make_error("Cannot open manifest cache file");
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string text = ss.str();
+    if (auto parsed = parse_mojang_manifest(text); parsed.ok() && !parsed.value().empty()) {
+        return parsed;
+    }
+    return parse_prism_meta_index(text);
+}
+
+io::Result<bool> save_cached_mojang_manifest(
+    const std::filesystem::path& cache_file,
+    const std::vector<MojangVersionEntry>& entries) {
+    if (cache_file.empty() || entries.empty()) {
+        return false;
+    }
+    nlohmann::json arr = nlohmann::json::array();
+    for (const auto& e : entries) {
+        nlohmann::json obj = {
+            {"id", e.id},
+            {"type", e.type},
+            {"url", e.url},
+            {"releaseTime", e.release_time},
+            {"sha1", e.sha1}
+        };
+        if (!e.direct_client_url.empty()) {
+            obj["directClientUrl"] = e.direct_client_url;
+        }
+        if (!e.direct_client_sha1.empty()) {
+            obj["directClientSha1"] = e.direct_client_sha1;
+        }
+        arr.push_back(std::move(obj));
+    }
+    nlohmann::json root = {{"versions", std::move(arr)}};
+    const std::string dumped = root.dump();
+    std::error_code ec;
+    if (cache_file.has_parent_path()) {
+        std::filesystem::create_directories(cache_file.parent_path(), ec);
+    }
+    const std::span<const std::uint8_t> bytes(
+        reinterpret_cast<const std::uint8_t*>(dumped.data()),
+        dumped.size());
+    return io::write_file_atomic_durable(cache_file, bytes);
 }
 
 std::vector<MojangVersionEntry> filter_and_sort_versions(
@@ -128,12 +408,88 @@ std::vector<MojangVersionEntry> filter_and_sort_versions(
     return out;
 }
 
-io::Result<std::vector<MojangVersionEntry>> fetch_mojang_manifest(const HttpOptions& http_options) {
-    auto body = http_get_string(kMojangManifestUrl, http_options);
-    if (!body) {
-        return body.error();
+ManifestFetchResult fetch_mojang_manifest_resilient(
+    const std::filesystem::path& cache_file,
+    const HttpOptions& http_options) {
+    std::string first_err;
+
+    // 1. Primary official Mojang Piston Meta
+    if (auto body = http_get_string(kMojangManifestUrl, http_options)) {
+        if (auto parsed = parse_mojang_manifest(body.value()); parsed.ok() && !parsed.value().empty()) {
+            (void)save_cached_mojang_manifest(cache_file, parsed.value());
+            return ManifestFetchResult{
+                std::move(parsed.value()),
+                ManifestSource::LiveMojangPiston,
+                {}
+            };
+        } else if (!parsed.ok()) {
+            first_err = "piston-meta parse: " + parsed.error().message;
+        }
+    } else {
+        first_err = "piston-meta: " + body.error().message;
     }
-    return parse_mojang_manifest(body.value());
+
+    // 2. Reserve mirror 1: Official Mojang LauncherMeta
+    if (auto body = http_get_string(kMojangLauncherMetaManifestUrl, http_options)) {
+        if (auto parsed = parse_mojang_manifest(body.value()); parsed.ok() && !parsed.value().empty()) {
+            (void)save_cached_mojang_manifest(cache_file, parsed.value());
+            return ManifestFetchResult{
+                std::move(parsed.value()),
+                ManifestSource::MirrorLauncherMeta,
+                "Primary API failed (" + first_err + "); loaded via launchermeta.mojang.com"
+            };
+        }
+    }
+
+    // 3. Reserve mirror 2: Prism Launcher Meta (official Mojang CDN links + SHA-1)
+    if (auto body = http_get_string(kPrismMetaMinecraftIndexUrl, http_options)) {
+        if (auto parsed = parse_prism_meta_index(body.value()); parsed.ok() && !parsed.value().empty()) {
+            (void)save_cached_mojang_manifest(cache_file, parsed.value());
+            return ManifestFetchResult{
+                std::move(parsed.value()),
+                ManifestSource::MirrorPrismMeta,
+                "Mojang manifests failed (" + first_err + "); loaded via meta.prismlauncher.org"
+            };
+        }
+    }
+
+    // 4. Local disk cache from previous successful fetch
+    if (!cache_file.empty()) {
+        if (auto cached = load_cached_mojang_manifest(cache_file); cached.ok() && !cached.value().empty()) {
+            return ManifestFetchResult{
+                std::move(cached.value()),
+                ManifestSource::LocalDiskCache,
+                "All online manifest endpoints unreachable (" + first_err + "); using local disk cache"
+            };
+        }
+    }
+
+    // 5. Guaranteed build-time frozen catalog fallback
+    return ManifestFetchResult{
+        frozen_mojang_manifest_entries(),
+        ManifestSource::FrozenBuildSnapshot,
+        "Online manifests unreachable (" + first_err + "); using built-in frozen catalog (" +
+            std::string(kFrozenMojangLatestRelease) + ")"
+    };
+}
+
+io::Result<std::vector<MojangVersionEntry>> fetch_mojang_manifest(const HttpOptions& http_options) {
+    // Try primary + official/Prism mirrors before failing (preserves strict error return for CLI callers)
+    std::string err;
+    if (auto body = http_get_string(kMojangManifestUrl, http_options)) {
+        auto parsed = parse_mojang_manifest(body.value());
+        if (parsed.ok()) return parsed;
+        err = parsed.error().message;
+    } else {
+        err = body.error().message;
+    }
+    if (auto body = http_get_string(kMojangLauncherMetaManifestUrl, http_options)) {
+        if (auto parsed = parse_mojang_manifest(body.value()); parsed.ok()) return parsed;
+    }
+    if (auto body = http_get_string(kPrismMetaMinecraftIndexUrl, http_options)) {
+        if (auto parsed = parse_prism_meta_index(body.value()); parsed.ok()) return parsed;
+    }
+    return io::make_error("All Mojang manifest endpoints failed: " + err);
 }
 
 io::Result<InstalledVersionResult> install_mojang_version(
@@ -148,26 +504,60 @@ io::Result<InstalledVersionResult> install_mojang_version(
         }
     };
 
+    std::string client_url;
+    std::string client_sha1;
+    std::string asset_index_url;
+    std::string last_meta_err;
+
+    auto try_fetch_detail = [&](std::string_view url) -> bool {
+        if (url.empty()) return false;
+        auto body = http_get_string(url, http_options);
+        if (!body) {
+            last_meta_err = body.error().message;
+            return false;
+        }
+        try {
+            const auto detail = nlohmann::json::parse(body.value());
+            return extract_client_download_from_json(detail, client_url, client_sha1, asset_index_url);
+        } catch (const std::exception& e) {
+            last_meta_err = e.what();
+            return false;
+        }
+    };
+
     notify("Fetching version metadata for " + entry.id + "...");
-    auto detail_body = http_get_string(entry.url, http_options);
-    if (!detail_body) {
-        return detail_body.error();
+    bool resolved = try_fetch_detail(entry.url);
+
+    // Reserve mirror fallback for version metadata (Prism Meta)
+    if (!resolved) {
+        const std::string prism_ver_url = std::string(kPrismMetaMinecraftBaseUrl) + entry.id + ".json";
+        if (entry.url != prism_ver_url) {
+            notify("Primary metadata unavailable, trying Prism Meta mirror for " + entry.id + "...");
+            resolved = try_fetch_detail(prism_ver_url);
+        }
     }
 
-    nlohmann::json detail;
-    try {
-        detail = nlohmann::json::parse(detail_body.value());
-    } catch (const std::exception& e) {
-        return io::make_error(std::string("Invalid version metadata JSON: ") + e.what());
+    // Direct build-time frozen CDN link fallback (if all JSON metadata endpoints changed/failed)
+    if (!resolved) {
+        if (!entry.direct_client_url.empty() && !entry.direct_client_sha1.empty()) {
+            client_url = entry.direct_client_url;
+            client_sha1 = entry.direct_client_sha1;
+            resolved = true;
+            notify("Using frozen direct Mojang CDN metadata for " + entry.id + "...");
+        } else if (auto frozen = find_frozen_mojang_entry(entry.id);
+                   frozen.has_value() && !frozen->direct_client_url.empty() && !frozen->direct_client_sha1.empty()) {
+            client_url = frozen->direct_client_url;
+            client_sha1 = frozen->direct_client_sha1;
+            resolved = true;
+            notify("Using built-in frozen Mojang CDN metadata for " + entry.id + "...");
+        }
     }
 
-    if (!detail.contains("downloads") || !detail["downloads"].contains("client") ||
-        !detail["downloads"]["client"].contains("url")) {
-        return io::make_error("Version " + entry.id + " has no client.jar download in Mojang manifest");
+    if (!resolved || client_url.empty()) {
+        return io::make_error(
+            "Cannot resolve client.jar download metadata for " + entry.id +
+            (last_meta_err.empty() ? "" : (": " + last_meta_err)));
     }
-
-    const std::string client_url = detail["downloads"]["client"]["url"].get<std::string>();
-    const std::string client_sha1 = detail["downloads"]["client"].value("sha1", "");
 
     InstalledVersionResult res;
     res.version_id = entry.id;
@@ -197,12 +587,10 @@ io::Result<InstalledVersionResult> install_mojang_version(
         }
     }
 
-    // Best-effort download of Russian localization (minecraft/lang/ru_ru.json) via assetIndex
-    if (detail.contains("assetIndex") && detail["assetIndex"].is_object() &&
-        detail["assetIndex"].contains("url") && detail["assetIndex"]["url"].is_string()) {
-        const std::string idx_url = detail["assetIndex"]["url"].get<std::string>();
+    // Best-effort download of Russian localization (minecraft/lang/ru_ru.json) + Programmer Art via assetIndex
+    if (!asset_index_url.empty()) {
         notify("Checking assetIndex for ru_ru.json...");
-        if (auto idx_body = http_get_string(idx_url, http_options)) {
+        if (auto idx_body = http_get_string(asset_index_url, http_options)) {
             try {
                 const auto idx_json = nlohmann::json::parse(idx_body.value());
                 if (idx_json.contains("objects") && idx_json["objects"].is_object()) {
@@ -252,7 +640,7 @@ io::Result<InstalledVersionResult> install_mojang_version(
         }
     }
 
-    // Save compact version metadata JSON
+    // Save compact version metadata JSON atomically
     nlohmann::json meta = {
         {"id", entry.id},
         {"type", entry.type},
@@ -261,10 +649,12 @@ io::Result<InstalledVersionResult> install_mojang_version(
         {"ru_lang_installed", res.ru_lang_installed},
         {"programmer_art_installed", res.programmer_art_installed}
     };
-    std::ofstream meta_out(res.version_dir / "meta.json", std::ios::binary | std::ios::trunc);
-    if (meta_out) {
-        meta_out << meta.dump(2) << '\n';
-    }
+    const std::string meta_str = meta.dump(2) + "\n";
+    (void)io::write_file_atomic_durable(
+        res.version_dir / "meta.json",
+        std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(meta_str.data()),
+            meta_str.size()));
 
     return res;
 }

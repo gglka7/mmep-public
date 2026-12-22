@@ -66,6 +66,48 @@ TEST_CASE("Mojang manifest parser, chronological sort, and normalized search (11
         REQUIRE(rb.size() == 1);
         REQUIRE(rb[0].id == "b1.7.3");
     }
+
+    SECTION("Built-in frozen catalog, Prism Meta index parser, and disk cache round-trip") {
+        const auto frozen = frozen_mojang_manifest_entries();
+        REQUIRE(frozen.size() >= 15);
+
+        const auto latest = find_frozen_mojang_entry("26.4.1");
+        REQUIRE(latest.has_value());
+        REQUIRE(latest->type == "release");
+        REQUIRE(latest->direct_client_url.starts_with("https://piston-data.mojang.com/"));
+        REQUIRE(latest->direct_client_sha1.size() == 40);
+
+        REQUIRE(find_frozen_mojang_entry("1.20.1").has_value());
+        REQUIRE(find_frozen_mojang_entry("1.12.2").has_value());
+        REQUIRE_FALSE(find_frozen_mojang_entry("nonexistent-ver").has_value());
+
+        const std::string prism_json = R"({
+            "formatVersion": 1,
+            "name": "Minecraft",
+            "uid": "net.minecraft",
+            "versions": [
+                { "version": "26.4.1", "type": "release", "releaseTime": "2026-12-17T14:36:40+00:00", "recommended": true },
+                { "version": "26.4-snapshot-2", "type": "snapshot", "releaseTime": "2026-09-29T11:32:57+00:00" }
+            ]
+        })";
+        auto prism = parse_prism_meta_index(prism_json);
+        REQUIRE(prism.ok());
+        REQUIRE(prism.value().size() == 2);
+        REQUIRE(prism.value()[0].id == "26.4.1");
+        REQUIRE(prism.value()[0].url == "https://meta.prismlauncher.org/v1/net.minecraft/26.4.1.json");
+
+        const auto cache_path =
+            std::filesystem::temp_directory_path() / "mmep_test_manifest_cache.json";
+        std::error_code ec;
+        std::filesystem::remove(cache_path, ec);
+        REQUIRE(save_cached_mojang_manifest(cache_path, frozen).ok());
+        auto loaded = load_cached_mojang_manifest(cache_path);
+        REQUIRE(loaded.ok());
+        REQUIRE(loaded.value().size() == frozen.size());
+        REQUIRE(loaded.value()[0].id == "26.4.1");
+        REQUIRE(loaded.value()[0].direct_client_sha1 == latest->direct_client_sha1);
+        std::filesystem::remove(cache_path, ec);
+    }
 }
 
 TEST_CASE("Modrinth API v2 URL builders, parsers, security checks, and .mrpack installer", "[net][modrinth]") {

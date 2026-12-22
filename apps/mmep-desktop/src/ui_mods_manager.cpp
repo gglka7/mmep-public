@@ -693,37 +693,100 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
         }
     }
 
-    // 2. Встроенный загрузчик официальных client.jar Mojang (Piston Meta + SHA-1 + кэш)
-    if (state.mojang.all_versions.empty() && !mj_busy && !state.mojang.auto_fetch_attempted) {
+    // 2. Встроенный загрузчик официальных client.jar Mojang (Live → Зеркала → Кэш → Встроенный каталог сборки)
+    if (state.mojang.all_versions.empty()) {
+        state.mojang.all_versions = mmep::net::frozen_mojang_manifest_entries();
+        state.mojang.manifest_source = mmep::net::ManifestSource::FrozenBuildSnapshot;
+    }
+    if (!mj_busy && !state.mojang.auto_fetch_attempted) {
         state.mojang.auto_fetch_attempted = true;
         state.start_mojang_fetch_manifest();
         mj_busy = true;
     }
     ImGui::Spacing();
-    ImGui::SeparatorText("Скачать официальный client.jar с серверов Mojang");
-    ImGui::TextDisabled("Источник: piston-meta.mojang.com | Проверка SHA-1 | Автоустановка ru_ru.json | Кэш: %s",
-                        mmep::io::path_to_utf8(state.mojang_data_dir() / "versions").c_str());
+    ImGui::SeparatorText("Скачать официальный client.jar (Mojang + резерв)");
+
+    // Бейдж активного источника манифеста
+    {
+        const char* src_label = "Встроенный каталог сборки";
+        ImVec4 src_col = colors.status_warn;
+        switch (state.mojang.manifest_source) {
+            case mmep::net::ManifestSource::LiveMojangPiston:
+                src_label = "Источник: Mojang Live";
+                src_col = colors.status_ok;
+                break;
+            case mmep::net::ManifestSource::MirrorLauncherMeta:
+                src_label = "Источник: Резерв (LauncherMeta)";
+                src_col = colors.accent_hover;
+                break;
+            case mmep::net::ManifestSource::MirrorPrismMeta:
+                src_label = "Источник: Резерв (Prism Meta)";
+                src_col = colors.accent_hover;
+                break;
+            case mmep::net::ManifestSource::LocalDiskCache:
+                src_label = "Источник: Локальный кэш";
+                src_col = colors.status_warn;
+                break;
+            case mmep::net::ManifestSource::FrozenBuildSnapshot:
+                src_label = "Источник: Встроенный каталог сборки (26.4.1)";
+                src_col = colors.status_warn;
+                break;
+        }
+        ImGui::TextColored(src_col, "%s", src_label);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Цепочка отказоустойчивости:\n"
+                "1) piston-meta.mojang.com (Live)\n"
+                "2) launchermeta.mojang.com (резерв)\n"
+                "3) meta.prismlauncher.org (резерв)\n"
+                "4) Локальный кэш на диске\n"
+                "5) Встроенный каталог сборки (1.12.2–26.4.1, только URL + SHA-1)%s%s",
+                state.mojang.manifest_source_note.empty() ? "" : "\n\nДиагностика: ",
+                state.mojang.manifest_source_note.c_str());
+        }
+        ImGui::SameLine(0.0f, 10.0f);
+        ImGui::TextDisabled("| Проверка SHA-1 | ru_ru.json | Кэш: %s",
+                            mmep::io::path_to_utf8(state.mojang_data_dir() / "versions").c_str());
+    }
 
     ImGui::BeginDisabled(mj_busy);
-    const float fetch_btn_w = 215.0f;
-    const float snap_w = 110.0f;
-    ImGui::SetNextItemWidth(std::max(140.0f, ImGui::GetContentRegionAvail().x - fetch_btn_w - snap_w - 16.0f));
+    const std::string world_mc_ver = state.infer_world_mc_version_id();
+    const float auto_btn_w = world_mc_ver.empty() ? 0.0f : 165.0f;
+    const float fetch_btn_w = 175.0f;
+    const float snap_w = 104.0f;
+    ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - fetch_btn_w - snap_w - auto_btn_w - 22.0f));
     input_text_mod("##MojangVerFilter", state.mojang.search_query);
     if (state.mojang.search_query.empty() && !ImGui::IsItemActive()) {
         const ImVec2 r0 = ImGui::GetItemRectMin();
         ImGui::GetWindowDrawList()->AddText(
             ImVec2(r0.x + 8.0f, r0.y + 4.0f),
             ImGui::ColorConvertFloat4ToU32(colors.text_muted),
-            "Поиск версии (напр. 1.21.4, 1.20.1, 26.1)...");
+            "Поиск версии (1.21.4, 1.20.1, 26.4.1)...");
     }
-    ImGui::SameLine();
+    if (!world_mc_ver.empty()) {
+        ImGui::SameLine(0.0f, 4.0f);
+        char abtn[72];
+        std::snprintf(abtn, sizeof(abtn), "Под карту (%s)##MojangAutoMapVer", world_mc_ver.c_str());
+        if (ImGui::Button(abtn, ImVec2(auto_btn_w, 0.0f))) {
+            state.mojang.search_query = world_mc_ver;
+            state.mojang.selected_version_id = world_mc_ver;
+            if (world_mc_ver.find("snapshot") != std::string::npos ||
+                world_mc_ver.find('w') != std::string::npos) {
+                state.mojang.show_snapshots = true;
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Автоматически подобрать версию client.jar под открытую карту (%s)", world_mc_ver.c_str());
+        }
+    }
+    ImGui::SameLine(0.0f, 6.0f);
     ImGui::Checkbox("Снапшоты", &state.mojang.show_snapshots);
-    ImGui::SameLine();
+    ImGui::SameLine(0.0f, 6.0f);
     if (draw_icon_button(
-            UiIcon::DownloadCloud,
-            state.mojang.all_versions.empty() ? "Загрузить список версий" : "Обновить список",
+            UiIcon::Refresh,
+            "Обновить список",
             colors,
-            state.mojang.all_versions.empty(),
+            false,
             ImVec2(fetch_btn_w, 0.0f))) {
         state.start_mojang_fetch_manifest();
     }

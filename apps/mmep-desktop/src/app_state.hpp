@@ -330,10 +330,12 @@ struct MojangDownloaderState {
     std::string search_query;
     bool show_snapshots = false;
     bool auto_fetch_attempted = false;
+    mmep::net::ManifestSource manifest_source = mmep::net::ManifestSource::FrozenBuildSnapshot;
+    std::string manifest_source_note;
     std::vector<mmep::net::MojangVersionEntry> all_versions;
     std::string selected_version_id;
 
-    // Фоновый поток загрузки с piston-meta.mojang.com
+    // Фоновый поток загрузки с piston-meta.mojang.com + резервные зеркала и кэш
     mutable std::mutex mutex;
     bool running = false;
     bool worker_finished = false;
@@ -345,7 +347,7 @@ struct MojangDownloaderState {
     StatusSeverity completion_severity = StatusSeverity::Info;
     std::string completion_message;
 
-    std::optional<std::vector<mmep::net::MojangVersionEntry>> ready_manifest;
+    std::optional<mmep::net::ManifestFetchResult> ready_manifest;
     std::optional<std::filesystem::path> ready_client_jar;
     std::optional<std::filesystem::path> ready_programmer_art_zip;
 };
