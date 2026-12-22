@@ -930,7 +930,7 @@ void AppState::apply_settings_to_runtime() {
                ? std::clamp<std::size_t>(safe_rss_budget_bytes / 5ULL, 128ULL * 1024ULL * 1024ULL, 2048ULL * 1024ULL * 1024ULL)
                : (512ULL * 1024ULL * 1024ULL));
     const auto copy_mode = settings.world_copy_zero_write
-        ? mmep::world::WorldCopyMode::HardlinkOrReflink
+        ? mmep::world::WorldCopyMode::ReflinkOrCopy
         : mmep::world::WorldCopyMode::FullCopy;
 
     if (session != nullptr && !is_job_running()) {
@@ -1554,7 +1554,7 @@ bool AppState::open_world(
     opts.reuse_existing_region_backup = settings.reuse_existing_region_backup;
     opts.incremental_autosave = settings.incremental_autosave;
     opts.world_copy_mode = settings.world_copy_zero_write
-        ? mmep::world::WorldCopyMode::HardlinkOrReflink
+        ? mmep::world::WorldCopyMode::ReflinkOrCopy
         : mmep::world::WorldCopyMode::FullCopy;
     opts.max_cache_bytes =
         static_cast<std::size_t>(std::clamp(settings.world_cache_mb, 128, 262144)) * 1024ULL * 1024ULL;

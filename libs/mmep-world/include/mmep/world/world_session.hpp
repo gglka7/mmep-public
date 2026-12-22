@@ -35,8 +35,9 @@ struct DimensionInfo {
 };
 
 enum class WorldCopyMode : std::uint8_t {
-    HardlinkOrReflink = 0, // Zero-write-amplification: CoW reflink / hardlink for unchanged files (atomic rename protects source)
+    ReflinkOrCopy     = 0, // Safe default: true CoW reflink (Btrfs/XFS, 0 SSD bytes) or independent copy on ext4/NTFS so Minecraft in-place writes NEVER mutate source!
     FullCopy          = 1, // Traditional full byte-for-byte copy of every file
+    HardlinkOrReflink = 2, // Explicit opt-in for read-only archives only (unsafe if Minecraft opens the copy in write mode on ext4/NTFS)
 };
 
 struct WorldSessionOptions {
@@ -47,7 +48,7 @@ struct WorldSessionOptions {
     bool allow_proto_chunk_edits = false;             // Guard ungenerated proto-chunks (Status != minecraft:full)
     bool invalidate_neighbor_lighting_on_save = true; // Reset lighting on 1-chunk neighbor ring when border blocks change
     bool incremental_autosave = true;                 // Reuse unchanged dirty chunks in autosave snapshots to reduce SSD wear
-    WorldCopyMode world_copy_mode = WorldCopyMode::HardlinkOrReflink;
+    WorldCopyMode world_copy_mode = WorldCopyMode::ReflinkOrCopy;
     std::size_t max_cache_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB LRU cap
     std::size_t max_undo_steps = 128;
     std::size_t max_undo_bytes = 512ULL * 1024ULL * 1024ULL; // 512 MiB adaptive COW undo memory budget

@@ -93,7 +93,7 @@ struct UserSettings {
 
     // 4. Файлы, Безопасность, SSD и Автосохранение
     bool safe_world_copy_mode = true;         // Защищает оригинальный мир (сохранение в копию по умолчанию)
-    bool world_copy_zero_write = true;        // Reflink/Hardlink для нетронутых файлов при копировании (экономия SSD)
+    bool world_copy_zero_write = true;        // CoW Reflink для нетронутых файлов при копировании (Btrfs/XFS; на ext4/NTFS независимая копия)
     bool incremental_autosave = true;         // Писать в автосейв только изменившиеся чанки (экономия SSD)
     bool reuse_existing_region_backup = true; // Создавать .mmep.bak один раз, не перезаписывать повторно
     bool verbose_debug_logs = false;          // Подробные диагностические логи (в релизе выкл по умолчанию)

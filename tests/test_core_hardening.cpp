@@ -830,7 +830,7 @@ TEST_CASE("SSD write-amplification guards: zero-copy world copy, incremental aut
     WorldSessionOptions opts;
     opts.safe_copy_mode = true;
     opts.incremental_autosave = true;
-    opts.world_copy_mode = WorldCopyMode::HardlinkOrReflink;
+    opts.world_copy_mode = WorldCopyMode::ReflinkOrCopy;
     auto ws_res = WorldSession::open(src_dir, "minecraft:overworld", opts);
     REQUIRE(ws_res.ok());
     auto& ws = *ws_res.value();
@@ -841,7 +841,25 @@ TEST_CASE("SSD write-amplification guards: zero-copy world copy, incremental aut
         REQUIRE(ws.set_block(BlockPos{cx * 16 + 2, 64, 2}, gold).ok());
     }
 
-    // 1. WorldCopyMode::HardlinkOrReflink vs FullCopy write amplification
+    // 1a. Default safe WorldCopyMode::ReflinkOrCopy MUST isolate untouched regions even when Minecraft
+    // opens the copy with RandomAccessFile("rw") and overwrites bytes IN PLACE!
+    const auto safe_copy_dir = tmp.dir / "copy_safe_reflink_or_copy";
+    auto safe_res = ws.save_as_world_copy(safe_copy_dir, WorldCopyMode::ReflinkOrCopy);
+    REQUIRE(safe_res.ok());
+    {
+        // Simulate Minecraft opening untouched copy/region/r.1.0.mca in-place (rw) and mutating header bytes
+        std::fstream mc_rw(safe_copy_dir / "region" / "r.1.0.mca", std::ios::binary | std::ios::in | std::ios::out);
+        REQUIRE(mc_rw.is_open());
+        const char mutated[8] = {'M', 'C', '_', 'R', 'W', '!', '!', '!'};
+        mc_rw.seekp(0);
+        mc_rw.write(mutated, 8);
+        mc_rw.flush();
+    }
+    // Original source world MUST remain 100% byte-for-byte untouched!
+    REQUIRE(mmep::io::read_file_bytes(src_dir / "region" / "r.0.0.mca").value() == orig_r0.value());
+    REQUIRE(mmep::io::read_file_bytes(src_dir / "region" / "r.1.0.mca").value() == orig_r1.value());
+
+    // 1b. Explicit archive-only WorldCopyMode::HardlinkOrReflink vs FullCopy write amplification
     mmep::io::reset_session_bytes_written();
     auto full_res = ws.save_as_world_copy(tmp.dir / "copy_full", WorldCopyMode::FullCopy);
     REQUIRE(full_res.ok());

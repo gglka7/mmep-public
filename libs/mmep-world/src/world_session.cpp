@@ -1678,8 +1678,9 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
     SaveStats stats;
 
     // Clone source world files safely (skip session.lock and backup files).
-    // HardlinkOrReflink uses zero-copy CoW reflinks / hardlinks for unchanged files (0 bytes SSD write!),
-    // while dirty regions below are written via atomic temp+rename which creates fresh inodes and never mutates source.
+    // ReflinkOrCopy uses true CoW reflinks (FICLONE on Btrfs/XFS, 0 SSD bytes & isolated from Minecraft's
+    // in-place RandomAccessFile writes) and falls back to an independent copy on ext4/NTFS.
+    // HardlinkOrReflink is only used when explicitly requested for archive-only copies.
     for (auto it = std::filesystem::recursive_directory_iterator(
              world_dir_, std::filesystem::directory_options::skip_permission_denied, ec);
          !ec && it != std::filesystem::recursive_directory_iterator();
@@ -1700,9 +1701,11 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
                 return io::make_error("Failed creating directory in world copy: " + ec.message());
             }
         } else if (it->is_regular_file(ec)) {
-            if (copy_mode == WorldCopyMode::HardlinkOrReflink) {
+            if (copy_mode == WorldCopyMode::ReflinkOrCopy ||
+                copy_mode == WorldCopyMode::HardlinkOrReflink) {
+                const bool allow_hardlink = (copy_mode == WorldCopyMode::HardlinkOrReflink);
                 bool zero_copy = false;
-                auto cl = io::clone_or_link_file(it->path(), dst_path, true, &zero_copy);
+                auto cl = io::clone_or_link_file(it->path(), dst_path, allow_hardlink, &zero_copy);
                 if (!cl) {
                     return cl.error();
                 }

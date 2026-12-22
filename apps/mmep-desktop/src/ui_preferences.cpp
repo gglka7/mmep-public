@@ -549,8 +549,8 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                     }
                 });
                 pref_row("Копирование мира без износа SSD",
-                         "Использует CoW Reflink / Hardlink для нетронутых файлов .mca (0 Б записи на SSD; изменённые регионы пишутся атомарно в новые файлы).", [&]() {
-                    if (ImGui::Checkbox("Reflink / Hardlink для нетронутых файлов##PrefZeroCopy",
+                         "На ФС с поддержкой CoW (Btrfs/XFS) использует Reflink для нетронутых .mca (0 Б записи на SSD и полная изоляция). На ext4/NTFS безопасно создаёт независимую копию (hardlink отключён, т.к. Minecraft пишет в .mca поверх файла).", [&]() {
+                    if (ImGui::Checkbox("CoW Reflink для нетронутых файлов (Btrfs/XFS)##PrefZeroCopy",
                                         &state.settings.world_copy_zero_write)) {
                         state.apply_settings_to_runtime();
                     }
