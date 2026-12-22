@@ -138,6 +138,80 @@ bool try_pack_shelves(
     return out_used_h <= max_h;
 }
 
+// Заполняет RGB у полностью прозрачных пикселей (alpha==0) средним цветом соседних непрозрачных,
+// сохраняя alpha==0. Полностью устраняет чёрные ореолы/черноту листвы и травы на дальних мипах!
+bool dilate_transparent_rgb_if_needed(
+    const std::uint8_t* src_rgba,
+    int w,
+    int h,
+    int passes,
+    std::vector<std::uint8_t>& out_buf) {
+    if (src_rgba == nullptr || w <= 0 || h <= 0) {
+        return false;
+    }
+    const std::size_t n_px = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    bool has_zero_alpha = false;
+    bool has_non_zero = false;
+    for (std::size_t i = 0; i < n_px; ++i) {
+        if (src_rgba[i * 4ULL + 3ULL] == 0) has_zero_alpha = true;
+        else has_non_zero = true;
+        if (has_zero_alpha && has_non_zero) break;
+    }
+    if (!has_zero_alpha || !has_non_zero) {
+        return false;
+    }
+
+    out_buf.assign(src_rgba, src_rgba + n_px * 4ULL);
+    std::vector<std::uint8_t> valid(n_px, 0);
+    for (std::size_t i = 0; i < n_px; ++i) {
+        if (out_buf[i * 4ULL + 3ULL] > 0) {
+            valid[i] = 1;
+        }
+    }
+
+    std::vector<std::uint8_t> next_buf = out_buf;
+    std::vector<std::uint8_t> next_valid = valid;
+    for (int pass = 0; pass < passes; ++pass) {
+        bool any_filled = false;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x);
+                if (valid[idx]) continue;
+                std::uint32_t sr = 0, sg = 0, sb = 0, cnt = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const int ny = y + dy;
+                    if (ny < 0 || ny >= h) continue;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) continue;
+                        const int nx = x + dx;
+                        if (nx < 0 || nx >= w) continue;
+                        const std::size_t nidx = static_cast<std::size_t>(ny) * static_cast<std::size_t>(w) + static_cast<std::size_t>(nx);
+                        if (valid[nidx]) {
+                            sr += out_buf[nidx * 4ULL + 0ULL];
+                            sg += out_buf[nidx * 4ULL + 1ULL];
+                            sb += out_buf[nidx * 4ULL + 2ULL];
+                            ++cnt;
+                        }
+                    }
+                }
+                if (cnt > 0) {
+                    next_buf[idx * 4ULL + 0ULL] = static_cast<std::uint8_t>((sr + cnt / 2U) / cnt);
+                    next_buf[idx * 4ULL + 1ULL] = static_cast<std::uint8_t>((sg + cnt / 2U) / cnt);
+                    next_buf[idx * 4ULL + 2ULL] = static_cast<std::uint8_t>((sb + cnt / 2U) / cnt);
+                    next_valid[idx] = 1;
+                    any_filled = true;
+                }
+            }
+        }
+        out_buf.swap(next_buf);
+        valid.swap(next_valid);
+        if (!any_filled) break;
+        next_buf = out_buf;
+        next_valid = valid;
+    }
+    return true;
+}
+
 void blit_tile_with_gutter(
     std::vector<std::uint8_t>& atlas_rgba,
     int atlas_w,
@@ -145,11 +219,16 @@ void blit_tile_with_gutter(
     const TileSource& src,
     const TilePlacement& dst,
     int gutter_px) {
+    std::vector<std::uint8_t> dilated;
+    const std::uint8_t* effective_rgba =
+        dilate_transparent_rgb_if_needed(src.rgba, src.width, src.height, 3, dilated)
+            ? dilated.data()
+            : src.rgba;
     auto sample_src = [&](int sx, int sy) -> const std::uint8_t* {
         const int cx = std::clamp(sx, 0, src.width - 1);
         const int cy = std::clamp(sy, 0, src.height - 1);
-        return src.rgba + (static_cast<std::size_t>(cy) * static_cast<std::size_t>(src.width) +
-                           static_cast<std::size_t>(cx)) * 4ULL;
+        return effective_rgba + (static_cast<std::size_t>(cy) * static_cast<std::size_t>(src.width) +
+                                 static_cast<std::size_t>(cx)) * 4ULL;
     };
 
     for (int ly = -gutter_px; ly < src.height + gutter_px; ++ly) {
@@ -610,7 +689,12 @@ AtlasUvRect DynamicTextureAtlas::allocate_and_blit(
         return fallback_uv_;
     }
 
-    const TileSource src{0, tile_w, tile_h, tile_rgba};
+    std::vector<std::uint8_t> dilated_tile;
+    const std::uint8_t* effective_rgba =
+        dilate_transparent_rgb_if_needed(tile_rgba, tile_w, tile_h, 3, dilated_tile)
+            ? dilated_tile.data()
+            : tile_rgba;
+    const TileSource src{0, tile_w, tile_h, effective_rgba};
     const TilePlacement dst{
         chosen->cursor_x + gutter_px_,
         chosen->y + gutter_px_,
@@ -776,7 +860,18 @@ std::vector<std::uint8_t> downsample_atlas_mip_rgba(
                     ? static_cast<std::uint8_t>(std::min<std::uint32_t>(255U, (avg_a * 290U) / 256U))
                     : static_cast<std::uint8_t>(avg_a);
             } else {
-                out[0] = out[1] = out[2] = out[3] = 0;
+                // Сохраняем средний предзаполненный RGB даже при alpha==0, чтобы билинейная фильтрация
+                // между мип-уровнями не подмешивала чистый чёрный (0,0,0) к листве и траве!
+                std::uint32_t fr = 0, fg = 0, fb = 0;
+                for (const auto* px : p) {
+                    fr += px[0];
+                    fg += px[1];
+                    fb += px[2];
+                }
+                out[0] = static_cast<std::uint8_t>((fr + 2U) / 4U);
+                out[1] = static_cast<std::uint8_t>((fg + 2U) / 4U);
+                out[2] = static_cast<std::uint8_t>((fb + 2U) / 4U);
+                out[3] = 0;
             }
         }
     }

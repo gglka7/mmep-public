@@ -560,7 +560,10 @@ io::Result<MeshResult> mesh_snapshot_box(
     const std::int32_t x0 = std::min(min_pos.x, max_pos.x);
     const std::int32_t x1 = std::max(min_pos.x, max_pos.x);
     const std::int32_t y0 = std::min(min_pos.y, max_pos.y);
-    const std::int32_t y1 = std::max(min_pos.y, max_pos.y);
+    const std::int32_t raw_y1 = std::max(min_pos.y, max_pos.y);
+    const std::int32_t y1 = options.custom_y_cut_enabled
+        ? std::min(raw_y1, options.custom_y_cut_max)
+        : raw_y1;
     const std::int32_t z0 = std::min(min_pos.z, max_pos.z);
     const std::int32_t z1 = std::max(min_pos.z, max_pos.z);
 
@@ -570,8 +573,14 @@ io::Result<MeshResult> mesh_snapshot_box(
     } else {
         result.origin = world::BlockPos{x0, y0, z0};
     }
+    if (y1 < y0) {
+        return result;
+    }
 
     auto get_block_fast = [&](std::int32_t wx, std::int32_t wy, std::int32_t wz) -> world::RuntimeStateId {
+        if (options.custom_y_cut_enabled && wy > options.custom_y_cut_max) {
+            return world::kAirStateId;
+        }
         const world::ChunkPos cp{world::block_to_chunk(wx), world::block_to_chunk(wz)};
         auto it = chunk_cache.find(cp);
         if (it == chunk_cache.end() || it->second == nullptr) {
@@ -2946,8 +2955,11 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
     const int step = (cell_size <= 2) ? 2 : 4;
     const int grid_n = 16 / step; // 8 or 4 cells per axis
     const std::int32_t y0 = std::min(min_y, max_y);
-    const std::int32_t y1 = std::max(min_y, max_y);
-    const std::int32_t scan_y_hi = options.surface_skip_nether_ceiling
+    const std::int32_t raw_y1 = std::max(min_y, max_y);
+    const std::int32_t y1 = options.custom_y_cut_enabled
+        ? std::min(raw_y1, options.custom_y_cut_max)
+        : raw_y1;
+    const std::int32_t scan_y_hi = (options.surface_skip_nether_ceiling && !options.custom_y_cut_enabled)
         ? std::min<std::int32_t>(y1, 126)
         : y1;
 

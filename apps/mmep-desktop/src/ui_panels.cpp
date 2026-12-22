@@ -809,7 +809,34 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     if (filter_surface_on) {
         ImGui::Spacing();
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::SliderInt("##SurfMargin", &state.mesh_options.surface_margin_below, 2, 32, "Глубина обрывов: %d бл.");
+        ImGui::SliderInt("##SurfMargin", &state.mesh_options.surface_margin_below, 2, 256, "Глубина обрывов: %d бл.");
+        state.mesh_options.surface_margin_below = std::clamp(state.mesh_options.surface_margin_below, 2, 384);
+    }
+
+    // Пользовательский горизонтальный срез по высоте Y (работает во всех измерениях: Незер, Обычный, Энд)
+    ImGui::Spacing();
+    if (ImGui::Checkbox("Срез по высоте (Макс. Y)", &state.mesh_options.custom_y_cut_enabled)) {
+        if (state.mesh_options.custom_y_cut_enabled) {
+            const bool is_nether = (state.session != nullptr && state.session->dimension().id == "minecraft:the_nether");
+            state.mesh_options.custom_y_cut_max = is_nether
+                ? 126
+                : std::clamp(state.mesh_options.custom_y_cut_max, state.world_bounds_min_y, state.world_bounds_max_y);
+        }
+    }
+    if (state.mesh_options.custom_y_cut_enabled) {
+        const int y_lo = std::min(state.world_bounds_min_y, -64);
+        const int y_hi = std::max(state.world_bounds_max_y, 320);
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderInt("##CustomYCutMax", &state.mesh_options.custom_y_cut_max, y_lo, y_hi, "Срез выше Y = %d");
+        if (state.session != nullptr && state.session->dimension().id == "minecraft:the_nether") {
+            if (ImGui::SmallButton("Под бедроком (126)")) {
+                state.mesh_options.custom_y_cut_max = 126;
+            }
+            ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::SmallButton("С крышей (255)")) {
+                state.mesh_options.custom_y_cut_max = 255;
+            }
+        }
     }
 
     // 2. Показать только совпадающие (с быстрыми тегами-примерами)

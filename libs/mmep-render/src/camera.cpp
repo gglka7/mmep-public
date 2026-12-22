@@ -200,6 +200,17 @@ void Camera::pan_screen(double dx_pixels, double dy_pixels, float viewport_heigh
             ? (ortho_height_ / vh)
             : (0.04 * std::max(1.0, ortho_height_ / 32.0));
 
+    if (mode_ == CameraMode::IsometricOrtho) {
+        // В 2.5D-изометрии панорамируем строго по горизонтальной плоскости карты,
+        // чтобы iso_target_.y не улетал в небо (Y=600+) и прогрузка всегда шла по центру экрана!
+        const double sin_pitch = std::max(0.25, std::abs(std::sin(pitch_deg_ * kDegToRad)));
+        const glm::dvec3 shift =
+            right() * (-dx_pixels * world_per_pixel) +
+            horizontal_forward() * (dy_pixels * world_per_pixel / sin_pitch);
+        iso_target_ += shift;
+        return;
+    }
+
     const glm::dvec3 shift =
         right() * (-dx_pixels * world_per_pixel) +
         up() * (dy_pixels * world_per_pixel);

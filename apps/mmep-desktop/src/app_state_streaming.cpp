@@ -33,6 +33,42 @@ using namespace mmep::desktop::detail;
 
 namespace {
 
+// Вычисляет реальный центр видимой карты в мировых координатах XZ.
+// В 2.5D-изометрии, если точка iso_target оказалась высоко над миром, проецирует центральный луч
+// камеры на среднюю высоту рельефа, чтобы прогрузка всегда шла строго вокруг середины экрана!
+std::pair<double, double> resolve_streaming_focus_xz(
+    const AppState& state) noexcept {
+    if (state.viewport_mode == ViewportMode::Map2D) {
+        return {state.map_2d_view.center_x, state.map_2d_view.center_z};
+    }
+    if (state.camera.mode() == mmep::render::CameraMode::IsometricOrtho) {
+        const glm::dvec3 tgt = state.camera.iso_target();
+        const double lo_y = static_cast<double>(state.world_bounds_min_y);
+        const double hi_y = static_cast<double>(state.world_bounds_max_y);
+        if (tgt.y < lo_y - 16.0 || tgt.y > hi_y + 16.0) {
+            const double mid_y = std::clamp(
+                state.world_spawn.has_value() ? static_cast<double>(state.world_spawn->y) : (lo_y + hi_y) * 0.5,
+                lo_y,
+                hi_y);
+            const glm::dvec3 fwd = state.camera.forward();
+            if (std::abs(fwd.y) > 0.05) {
+                const double t = (mid_y - tgt.y) / fwd.y;
+                const glm::dvec3 hit = tgt + fwd * t;
+                return {hit.x, hit.z};
+            }
+        }
+        return {tgt.x, tgt.z};
+    }
+    if (state.camera.is_ortho()) {
+        return {state.camera.iso_target().x, state.camera.iso_target().z};
+    }
+    return {state.camera.position().x, state.camera.position().z};
+}
+
+} // namespace
+
+namespace {
+
 [[nodiscard]] constexpr std::int32_t floor_div_4(std::int32_t v) noexcept {
     return (v >= 0) ? (v / 4) : ((v - 3) / 4);
 }
@@ -250,8 +286,7 @@ void AppState::remesh_chunks_incremental(
     // в многопотоке без сброса всей 3D-сцены и без пересборки остальных тысяч чанков!
     if (streaming_scene_initialized && streaming_atlas_ != nullptr &&
         (targets.size() > 16 || active_scene_batched_4x4)) {
-        const double ref_x = camera.is_ortho() ? camera.iso_target().x : camera.position().x;
-        const double ref_z = camera.is_ortho() ? camera.iso_target().z : camera.position().z;
+        const auto [ref_x, ref_z] = resolve_streaming_focus_xz(*this);
         const mmep::world::ChunkPos center_chunk{
             mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_x))),
             mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_z))),
@@ -297,7 +332,7 @@ void AppState::remesh_chunks_incremental(
     const bool is_nether = (session->dimension().id == "minecraft:the_nether");
     mmep::mesher::MeshOptions v_opts = mesh_options;
     v_opts.surface_only = active_scene_surface_only;
-    v_opts.surface_skip_nether_ceiling = is_nether;
+    v_opts.surface_skip_nether_ceiling = (is_nether && v_opts.surface_only && !v_opts.custom_y_cut_enabled);
     if (is_nether && v_opts.surface_only) {
         v_opts.surface_margin_below = std::max(v_opts.surface_margin_below, 6);
     }
@@ -416,18 +451,7 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
     }
 
     // Определяем опорную точку камеры/карты (в блоках)
-    double ref_x = 0.0;
-    double ref_z = 0.0;
-    if (viewport_mode == ViewportMode::Map2D) {
-        ref_x = map_2d_view.center_x;
-        ref_z = map_2d_view.center_z;
-    } else if (camera.is_ortho()) {
-        ref_x = camera.iso_target().x;
-        ref_z = camera.iso_target().z;
-    } else {
-        ref_x = camera.position().x;
-        ref_z = camera.position().z;
-    }
+    const auto [ref_x, ref_z] = resolve_streaming_focus_xz(*this);
 
     const mmep::world::ChunkPos center_chunk{
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_x))),
@@ -629,12 +653,7 @@ void AppState::start_viewport_mesh_whole_world_surface() {
         return;
     }
 
-    double ref_x = camera.is_ortho() ? camera.iso_target().x : camera.position().x;
-    double ref_z = camera.is_ortho() ? camera.iso_target().z : camera.position().z;
-    if (viewport_mode == ViewportMode::Map2D) {
-        ref_x = map_2d_view.center_x;
-        ref_z = map_2d_view.center_z;
-    }
+    const auto [ref_x, ref_z] = resolve_streaming_focus_xz(*this);
     const mmep::world::ChunkPos center_chunk{
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_x))),
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_z))),
@@ -706,8 +725,7 @@ void AppState::maybe_upgrade_nearby_lod_chunks() {
         return;
     }
 
-    const double ref_x = camera.is_ortho() ? camera.iso_target().x : camera.position().x;
-    const double ref_z = camera.is_ortho() ? camera.iso_target().z : camera.position().z;
+    const auto [ref_x, ref_z] = resolve_streaming_focus_xz(*this);
     const mmep::world::ChunkPos cur_c{
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_x))),
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_z))),
@@ -833,8 +851,7 @@ void AppState::maybe_trigger_auto_camera_stream() {
         return;
     }
 
-    const double ref_x = camera.is_ortho() ? camera.iso_target().x : camera.position().x;
-    const double ref_z = camera.is_ortho() ? camera.iso_target().z : camera.position().z;
+    const auto [ref_x, ref_z] = resolve_streaming_focus_xz(*this);
     const mmep::world::ChunkPos cur_c{
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_x))),
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_z))),
@@ -879,8 +896,7 @@ void AppState::start_viewport_mesh_job_for_bounds(
     double ref_x = (static_cast<double>(lo.x) + static_cast<double>(hi.x)) * 0.5;
     double ref_z = (static_cast<double>(lo.z) + static_cast<double>(hi.z)) * 0.5;
     if (viewport_mode != ViewportMode::Map2D) {
-        const double cam_x = camera.is_ortho() ? camera.iso_target().x : camera.position().x;
-        const double cam_z = camera.is_ortho() ? camera.iso_target().z : camera.position().z;
+        const auto [cam_x, cam_z] = resolve_streaming_focus_xz(*this);
         if (cam_x >= static_cast<double>(lo.x) && cam_x <= static_cast<double>(hi.x) &&
             cam_z >= static_cast<double>(lo.z) && cam_z <= static_cast<double>(hi.z)) {
             ref_x = cam_x;
@@ -998,7 +1014,7 @@ void AppState::start_streaming_3d_chunks(
             force_surface_only || mesh_options.surface_only ||
             (reset_scene ? auto_surface : active_scene_surface_only);
     }
-    m_opts.surface_skip_nether_ceiling = is_nether;
+    m_opts.surface_skip_nether_ceiling = (is_nether && m_opts.surface_only && !m_opts.custom_y_cut_enabled);
     if (m_opts.surface_only) {
         m_opts.surface_margin_below = std::max(m_opts.surface_margin_below, 8);
     }

@@ -554,7 +554,8 @@ void draw_export_studio_workspace(
                     ImGui::Checkbox("Только поверхность (Surface-Only)", &state.mesh_options.surface_only);
                     if (state.mesh_options.surface_only) {
                         ImGui::SetNextItemWidth(-1.0f);
-                        ImGui::SliderInt("##StudioSurfDepth", &state.mesh_options.surface_margin_below, 2, 32, "Глубина обрывов: %d бл.");
+                        ImGui::SliderInt("##StudioSurfDepth", &state.mesh_options.surface_margin_below, 2, 256, "Глубина обрывов: %d бл.");
+                        state.mesh_options.surface_margin_below = std::clamp(state.mesh_options.surface_margin_below, 2, 384);
                     }
                     ImGui::Checkbox("Дедупликация 2-сторонних граней (для Cycles)", &state.mesh_options.deduplicate_double_sided_faces);
                     if (ImGui::IsItemHovered()) {

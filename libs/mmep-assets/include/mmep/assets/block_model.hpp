@@ -34,6 +34,7 @@ enum class Direction : std::uint8_t {
 
 struct ModelFace {
     std::array<float, 4> uv = {0.0f, 0.0f, 16.0f, 16.0f}; // Minecraft [u1, v1, u2, v2] in 0..16
+    std::string raw_texture;                              // Unresolved #var or resource location (preserved for child inheritance)
     std::string texture;                                  // Resolved texture resource location
     std::optional<Direction> cullface;
     int rotation = 0;                                     // 0, 90, 180, 270

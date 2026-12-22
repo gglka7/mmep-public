@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/assets/asset_vfs.hpp"
+#include "mmep/assets/block_model.hpp"
 #include "mmep/io/zip_archive.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -236,4 +237,82 @@ TEST_CASE("Instance scanner parses PrismLauncher layout, .jar/.jar.disabled, and
         }
     }
     REQUIRE(vfs.exists("assets/extra/models/block/pillar.json"));
+}
+
+TEST_CASE("ModelResolver preserves parent #texture variables for child overrides and resolves MC 26.3+ default end_rod", "[assets][model]") {
+    using namespace mmep::assets;
+
+    auto zip = mmep::io::create_zip_in_memory({
+        {"assets/mymod/models/template/half_slab.json", to_bytes(R"({
+            "textures": {
+                "sides": "mymod:block/template_yellow",
+                "top": "mymod:block/template_yellow"
+            },
+            "elements": [{
+                "from": [0, 0, 0],
+                "to": [16, 4, 16],
+                "faces": {
+                    "up": { "texture": "#top" },
+                    "north": { "texture": "#sides" }
+                }
+            }]
+        })")},
+        {"assets/mymod/models/block/grass_half_slab.json", to_bytes(R"({
+            "parent": "mymod:template/half_slab",
+            "textures": {
+                "top": "mymod:block/grass_top",
+                "sides": "mymod:block/grass_side"
+            }
+        })")},
+        {"assets/mymod/blockstates/grass_half_slab.json", to_bytes(R"({
+            "variants": { "": { "model": "mymod:block/grass_half_slab" } }
+        })")},
+        {"assets/minecraft/models/block/end_rod.json", to_bytes(R"({
+            "textures": { "end_rod": "minecraft:block/end_rod" },
+            "elements": [{
+                "from": [7, 0, 7],
+                "to": [9, 16, 9],
+                "faces": { "up": { "texture": "#end_rod" } }
+            }]
+        })")},
+        {"assets/minecraft/blockstates/end_rod.json", to_bytes(R"({
+            "variants": {
+                "facing=down":  { "model": "minecraft:block/end_rod", "x": 180 },
+                "facing=east":  { "model": "minecraft:block/end_rod", "x": 90, "y": 90 },
+                "facing=north": { "model": "minecraft:block/end_rod", "x": 90 },
+                "facing=south": { "model": "minecraft:block/end_rod", "x": 90, "y": 180 },
+                "facing=up":    { "model": "minecraft:block/end_rod" },
+                "facing=west":  { "model": "minecraft:block/end_rod", "x": 90, "y": 270 }
+            }
+        })")},
+    });
+    REQUIRE(zip.ok());
+
+    AssetVfs vfs;
+    SourceDescriptor sd{};
+    sd.id = "test_zip";
+    sd.layer = SourceLayer::Mod;
+    REQUIRE(vfs.add_memory_zip_source(sd, zip.value()).ok());
+
+    ModelResolver resolver(vfs);
+
+    // Load parent first to populate cache, then resolve child: child must get grass_top, NOT template_yellow!
+    auto parent_res = resolver.load_model("mymod:template/half_slab");
+    REQUIRE(parent_res.ok());
+    REQUIRE(parent_res.value()->elements[0].faces[static_cast<std::size_t>(Direction::Up)]->texture ==
+            "mymod:block/template_yellow");
+
+    auto child_app = resolver.resolve("mymod:grass_half_slab", {}, 0);
+    REQUIRE_FALSE(child_app.is_missing_fallback);
+    REQUIRE(child_app.parts.size() == 1);
+    const auto& child_elem = child_app.parts[0].model->elements[0];
+    REQUIRE(child_elem.faces[static_cast<std::size_t>(Direction::Up)]->texture == "mymod:block/grass_top");
+    REQUIRE(child_elem.faces[static_cast<std::size_t>(Direction::North)]->texture == "mymod:block/grass_side");
+
+    // MC 26.3+ compact string palette stores default end_rod with empty properties -> must resolve facing=up (rot_x=0)!
+    auto rod_app = resolver.resolve("minecraft:end_rod", {}, 0);
+    REQUIRE_FALSE(rod_app.is_missing_fallback);
+    REQUIRE(rod_app.parts.size() == 1);
+    REQUIRE(rod_app.parts[0].rot_x == 0);
+    REQUIRE(rod_app.parts[0].rot_y == 0);
 }

@@ -271,11 +271,9 @@ bool probe_chunk_non_air_y(
         if (!sec || !sec->has_block_states()) {
             continue;
         }
+        (void)nether_mode;
         const std::int32_t base_y = static_cast<std::int32_t>(sec_y) * 16;
-        if (nether_mode && base_y > 126) {
-            continue;
-        }
-        const int max_ly = (nether_mode && base_y + 15 > 126) ? (126 - base_y) : 15;
+        constexpr int max_ly = 15;
 
         if (sec->is_uniform_blocks()) {
             const auto only_sid = sec->block_palette().empty()
@@ -373,11 +371,9 @@ bool probe_box_non_air_y(
                 if (!sec || !sec->has_block_states()) {
                     continue;
                 }
+                (void)nether_mode;
                 const std::int32_t base_y = static_cast<std::int32_t>(sec_y) * 16;
-                if (nether_mode && base_y > 126) {
-                    continue;
-                }
-                const int max_ly = (nether_mode && base_y + 15 > 126) ? (126 - base_y) : 15;
+                constexpr int max_ly = 15;
 
                 if (sec->is_uniform_blocks()) {
                     const auto only_sid = sec->block_palette().empty()
@@ -3089,7 +3085,7 @@ void AppState::load_mmep_project(const std::filesystem::path& mmep_path) {
         mesh_options.show_barrier_blocks = sv.show_barrier_blocks;
         mesh_options.hide_plants = sv.hide_plants;
         mesh_options.hide_stone_and_deepslate = sv.hide_stone_and_deepslate;
-        mesh_options.surface_margin_below = std::clamp(sv.surface_margin_below, 2, 32);
+        mesh_options.surface_margin_below = std::clamp(sv.surface_margin_below, 2, 384);
         mesh_options.only_block_substring = sv.only_block_substring;
         mesh_options.excluded_block_ids.clear();
         for (const auto& bid : sv.excluded_block_ids) {
