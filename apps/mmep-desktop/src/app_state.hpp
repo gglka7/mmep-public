@@ -436,6 +436,33 @@ struct WorldDocument {
     bool huge_world_banner_dismissed = false;
 };
 
+struct GpuBenchmarkState {
+    bool active = false;
+    bool completed = false;
+    bool cancelled = false;
+    double duration_sec = 2.5;
+    double elapsed_sec = 0.0;
+    std::vector<double> frame_times_ms;
+
+    ViewportMode saved_viewport_mode = ViewportMode::Perspective3D;
+    mmep::render::Camera saved_camera{};
+    double orbit_base_yaw = 0.0;
+    double orbit_base_pitch = -35.0;
+
+    // Измеренные метрики GPU
+    double avg_fps = 0.0;
+    double p1_low_fps = 0.0;
+    double avg_frame_ms = 0.0;
+    std::size_t frame_count = 0;
+    std::uint64_t triangles = 0;
+    std::uint64_t vram_bytes = 0;
+    std::uint64_t rss_bytes = 0;
+    std::uint32_t viewport_w = 0;
+    std::uint32_t viewport_h = 0;
+    std::string driver_name;
+    std::string present_mode;
+};
+
 struct ActiveMap2DMetadata {
     bool valid = false;
     std::int32_t min_chunk_x = 0;
@@ -733,11 +760,12 @@ public:
     std::deque<StatusEntry> status_log;
     static constexpr std::size_t kMaxLogEntries = 128;
 
-    // Фоновый экспорт / мешинг, 2D-карта, Modrinth API v2 и Mojang client.jar
+    // Фоновый экспорт / мешинг, 2D-карта, Modrinth API v2, Mojang client.jar и GPU-бенчмарк
     BackgroundJobState job;
     Map2DJobState map_job;
     ModrinthBrowserState modrinth;
     MojangDownloaderState mojang;
+    GpuBenchmarkState gpu_bench;
 
     // Управление логом
     void log_status(StatusSeverity severity, std::string message);

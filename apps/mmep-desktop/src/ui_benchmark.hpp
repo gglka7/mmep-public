@@ -6,10 +6,16 @@
 #include "app_state.hpp"
 #include "ui_theme.hpp"
 
+#include "mmep/render/voxel_renderer.hpp"
+
 #include <SDL3/SDL.h>
 
 namespace mmep::desktop {
 
-void draw_benchmark_modal(SDL_Window* window, AppState& state, const UiColors& colors);
+void draw_benchmark_modal(
+    SDL_Window* window,
+    AppState& state,
+    const mmep::render::VoxelRenderer& renderer,
+    const UiColors& colors);
 
 } // namespace mmep::desktop

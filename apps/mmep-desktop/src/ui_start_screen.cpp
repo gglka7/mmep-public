@@ -7,7 +7,6 @@
 #include "ui_panels.hpp"
 
 #include "mmep/io/path_utf8.hpp"
-#include "mmep/world/world_generator.hpp"
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -647,56 +646,16 @@ void draw_start_home_workspace(
             }
 
             ImGui::Spacing();
-            ImGui::SeparatorText("Бенчмарк производительности");
+            ImGui::SeparatorText("Бенчмарк реальной карты");
             if (draw_icon_button(
                     UiIcon::Refresh,
-                    "Запустить бенчмарк ПК (6 этапов)...",
+                    "Бенчмарк карты (CPU + GPU)...",
                     colors,
                     true,
                     ImVec2(-1.0f, 28.0f))) {
                 state.show_benchmark_modal = true;
             }
-            ImGui::TextDisabled("Anvil, 3D-мешер 1T vs MT, 2D-карта, GLB, Bulk 1M.");
-
-            ImGui::Spacing();
-            ImGui::SeparatorText("Тестовые миры (стенды)");
-            static bool s_force_regen_bench = false;
-            const auto& bench_presets = mmep::world::bench_world_presets();
-            const std::filesystem::path bench_root = state.bench_worlds_dir();
-            const float col_w = std::max(100.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f);
-            std::error_code bec;
-            for (std::size_t bi = 0; bi < bench_presets.size(); ++bi) {
-                const auto& p = bench_presets[bi];
-                if ((bi % 2) == 1) {
-                    ImGui::SameLine(0.0f, 6.0f);
-                }
-                const std::filesystem::path pdir = bench_root / mmep::io::path_from_utf8(p.folder_name);
-                const bool exists = std::filesystem::is_regular_file(pdir / "level.dat", bec) && !bec;
-                std::string btn_lbl = std::string(p.display_name) + "##BenchPreset_" + std::string(p.id);
-                if (draw_icon_button(
-                        exists ? UiIcon::World : UiIcon::Plus,
-                        btn_lbl.c_str(),
-                        colors,
-                        false,
-                        ImVec2((bi % 2) == 0 ? col_w : -1.0f, 25.0f),
-                        exists ? ImGui::ColorConvertFloat4ToU32(colors.status_ok) : 0U)) {
-                    state.generate_and_open_bench_world(p.id, s_force_regen_bench);
-                }
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip(
-                        "%.*s\n%s\nПапка: %s",
-                        static_cast<int>(p.description.size()),
-                        p.description.data(),
-                        exists ? "Готов (устаревшие версии обновляются автоматически)" : "Будет создан и открыт автоматически",
-                        mmep::io::path_to_utf8(pdir).c_str());
-                }
-            }
-            ImGui::Checkbox("Пересоздать заново##BenchForceRegen", &s_force_regen_bench);
-            ImGui::SameLine();
-            if (draw_icon_small_button(UiIcon::Folder, "Папка##OpenBenchDir", colors)) {
-                std::filesystem::create_directories(bench_root, bec);
-                open_dir_in_os(bench_root, state);
-            }
+            ImGui::TextDisabled("Read-Only замер на реальном мире: .mca, декодер, 1T/MT мешер, 2D, GLB, GPU FPS.");
 
             ImGui::Spacing();
             ImGui::SeparatorText("Открытые вкладки карт");
