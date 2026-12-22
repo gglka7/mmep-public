@@ -20,7 +20,7 @@ inline constexpr std::int32_t kMinFlatteningDataVersion = 1451;    // Minecraft 
 inline constexpr std::int32_t kMin3DBiomeDataVersion = 2203;       // Minecraft 1.15 (19w36a)
 inline constexpr std::int32_t kMinPaddedLongsDataVersion = 2529;   // Minecraft 1.16 (20w17a)
 inline constexpr std::int32_t kMinTier1DataVersion = 2825;         // Minecraft 1.18 (21w37a)
-inline constexpr std::int32_t kMinPerBlockBiomeDataVersion = 5136; // Minecraft 26.4 16x16x16 per-block biomes
+inline constexpr std::int32_t kMinPerBlockBiomeDataVersion = 5119; // Minecraft 26.4-snapshot-1+ 16x16x16 per-block biomes
 inline constexpr std::int32_t kMaxVerifiedDataVersion = 5200;
 
 enum class ChunkStorageFormat : std::uint8_t {

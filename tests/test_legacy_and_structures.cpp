@@ -311,8 +311,9 @@ TEST_CASE("Legacy pre-flattening 1.2-1.12.2 (Blocks/Add/Data nibbles + ByteArray
     REQUIRE(bi.get(chunk.get_block(6, 64, 0)).properties.at("meta") == "7");
     REQUIRE(bmi.get(chunk.get_biome(0, 64, 0)) == "minecraft:desert");
 
-    // Edit & re-encode back to pre-flattening Anvil
+    // Edit & re-encode back to pre-flattening Anvil (also add block in a brand new section Y=9 / world Y=150)
     chunk.set_block(7, 64, 0, bi.intern_simple("minecraft:gold_block"));
+    chunk.set_block(2, 150, 3, bi.intern_simple("minecraft:glowstone"));
     auto enc = encode_chunk_nbt(chunk, bi, bmi);
     REQUIRE(enc.ok());
     const auto* eroot = enc.value().tag.as_compound();
@@ -322,7 +323,26 @@ TEST_CASE("Legacy pre-flattening 1.2-1.12.2 (Blocks/Add/Data nibbles + ByteArray
     REQUIRE(elvl->get_byte("LightPopulated") == 0);
     REQUIRE(elvl->get("Biomes")->as_byte_array()->size() == 256);
 
-    // Re-decode and verify 100% round-trip including modded ID 512!
+    // MC 1.12.2 AnvilChunkLoader strictly requires HeightMap[256] and BlockLight[2048]/SkyLight[2048] on every section!
+    const auto* ehm = elvl->get("HeightMap");
+    REQUIRE(ehm != nullptr);
+    REQUIRE(ehm->as_int_array() != nullptr);
+    REQUIRE(ehm->as_int_array()->size() == 256);
+    REQUIRE((*ehm->as_int_array())[0] == 65);          // (0,0) highest non-air at Y=64 -> heightmap=65
+    REQUIRE((*ehm->as_int_array())[3 * 16 + 2] == 151); // (2,3) highest non-air at Y=150 -> heightmap=151
+    const auto* esecs = elvl->get_list("Sections");
+    REQUIRE(esecs != nullptr);
+    REQUIRE(esecs->items.size() == 2);
+    for (const auto& s_item : esecs->items) {
+        const auto* sc = s_item.as_compound();
+        REQUIRE(sc != nullptr);
+        REQUIRE(sc->get("BlockLight") != nullptr);
+        REQUIRE(sc->get("BlockLight")->as_byte_array()->size() == 2048);
+        REQUIRE(sc->get("SkyLight") != nullptr);
+        REQUIRE(sc->get("SkyLight")->as_byte_array()->size() == 2048);
+    }
+
+    // Re-decode and verify 100% round-trip including modded ID 512 and new upper section!
     auto dec2 = decode_chunk_nbt(enc.value(), bi, bmi);
     REQUIRE(dec2.ok());
     REQUIRE(bi.get(dec2.value().get_block(0, 64, 0)).id == "minecraft:diorite");
@@ -330,6 +350,7 @@ TEST_CASE("Legacy pre-flattening 1.2-1.12.2 (Blocks/Add/Data nibbles + ByteArray
     REQUIRE(bi.get(dec2.value().get_block(6, 64, 0)).id == "legacy:block_512");
     REQUIRE(bi.get(dec2.value().get_block(6, 64, 0)).properties.at("meta") == "7");
     REQUIRE(bi.get(dec2.value().get_block(7, 64, 0)).id == "minecraft:gold_block");
+    REQUIRE(bi.get(dec2.value().get_block(2, 150, 3)).id == "minecraft:glowstone");
 
     // Check version labels
     REQUIRE(data_version_to_mc_label(1343) == "1.12.x");
