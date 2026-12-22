@@ -3,6 +3,7 @@
 
 #include "cmd_schem.hpp"
 #include "mmep/export/structure_importer.hpp"
+#include "mmep/io/path_utf8.hpp"
 #include "mmep/world/clipboard.hpp"
 #include "mmep/world/world_session.hpp"
 
@@ -31,7 +32,7 @@ int cmd_schem_info(int argc, char** argv) {
         return 1;
     }
 
-    const std::filesystem::path schem_path = argv[2];
+    const std::filesystem::path schem_path = io::path_from_utf8(argv[2]);
     auto imp = mmep::exporter::import_any_structure_file(schem_path);
     if (!imp) {
         spdlog::error("schem-info failed: {}", imp.error().message);
@@ -40,7 +41,7 @@ int cmd_schem_info(int argc, char** argv) {
 
     const auto& clip = imp.value().clipboard;
     nlohmann::json out = {
-        {"file", schem_path.filename().string()},
+        {"file", io::path_to_utf8(schem_path.filename())},
         {"format", mmep::exporter::structure_format_name(imp.value().format)},
         {"format_version", imp.value().format_version},
         {"regions", imp.value().region_count},
@@ -71,8 +72,8 @@ int cmd_paste_schem(int argc, char** argv) {
         return 1;
     }
 
-    const std::filesystem::path world_dir = argv[2];
-    const std::filesystem::path schem_path = argv[3];
+    const std::filesystem::path world_dir = io::path_from_utf8(argv[2]);
+    const std::filesystem::path schem_path = io::path_from_utf8(argv[3]);
     std::string dimension = "minecraft:overworld";
     int x = 0;
     int y = 64;

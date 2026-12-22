@@ -102,6 +102,7 @@ elseif(UNIX AND NOT APPLE)
 endif()
 
 if(MSVC)
+    target_sources(mmep-desktop PRIVATE "${CMAKE_SOURCE_DIR}/cmake/mmep-win-utf8.manifest")
     # В Release-сборке запускаем mmep-desktop.exe как чистое GUI-приложение без консольного окна,
     # сохраняя стандартную точку входа main(argc, argv) для CLI-флагов (--backend, --world и т.д.).
     target_link_options(mmep-desktop PRIVATE

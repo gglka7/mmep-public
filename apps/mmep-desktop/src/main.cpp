@@ -23,9 +23,11 @@
 #include <exception>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -46,10 +48,10 @@ struct LaunchOptions {
     bool whole_world = false;
 };
 
-LaunchOptions parse_launch_options(int argc, char** argv) {
+LaunchOptions parse_launch_options(std::span<const std::string> args) {
     LaunchOptions opts{};
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg = argv[i];
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        const std::string_view arg = args[i];
         if (arg == "--backend=vulkan") {
             opts.requested_driver = "vulkan";
             opts.gpu_pref = mmep::desktop::GpuBackendPreference::Vulkan;
@@ -103,7 +105,8 @@ LaunchOptions parse_launch_options(int argc, char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const LaunchOptions launch = parse_launch_options(argc, argv);
+    const std::vector<std::string> utf8_args = mmep::io::get_cli_args_utf8(argc, argv);
+    const LaunchOptions launch = parse_launch_options(utf8_args);
 
     // КРИТИЧНО для Linux X11 (KDE Plasma / KWin + NVIDIA): не отключаем композитор рабочего стола
     // (SDL3 по умолчанию ставит _NET_WM_BYPASS_COMPOSITOR=1, что вызывает полосу сдвига / screen tearing даже при VSync/FIFO!).

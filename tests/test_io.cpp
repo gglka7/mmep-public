@@ -4,6 +4,7 @@
 #include "mmep/io/compression.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/jar_classifier.hpp"
+#include "mmep/io/path_utf8.hpp"
 #include "mmep/io/zip_archive.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -211,7 +212,24 @@ TEST_CASE("ZipArchive and JarClassifier detect Vanilla, Mods, Modpacks, and Serv
             {"assets/minecraft/textures/block/oak_planks.png", to_bytes("PNG")}
         });
         REQUIRE(rp_zip.ok());
-        auto rp = mmep::io::ZipArchive::open_memory(rp_zip.value());
+        const auto rp = mmep::io::ZipArchive::open_memory(rp_zip.value());
         REQUIRE(mmep::io::classify_archive(rp.value()).kind == mmep::io::JarKind::ResourcePack);
     }
+}
+
+TEST_CASE("UTF-8 path helpers and CLI argument retrieval preserve Cyrillic and spaces", "[io][utf8]") {
+    const std::string sample = "Рабочий стол/Тестовый Мир 2026/region/r.0.0.mca";
+    const std::filesystem::path p = mmep::io::path_from_utf8(sample);
+    REQUIRE(mmep::io::path_to_utf8(p) == sample);
+
+    std::string a0 = "mmep-desktop";
+    std::string a1 = "--world=Z:/Тест/Мир Кириллица";
+    char* fake_argv[] = {a0.data(), a1.data(), nullptr};
+    const auto args = mmep::io::get_cli_args_utf8(2, fake_argv);
+    REQUIRE_FALSE(args.empty());
+#ifndef _WIN32
+    REQUIRE(args.size() == 2);
+    REQUIRE(args[0] == a0);
+    REQUIRE(args[1] == a1);
+#endif
 }
