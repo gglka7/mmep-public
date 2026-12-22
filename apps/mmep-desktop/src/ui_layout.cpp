@@ -822,6 +822,9 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
         case DialogAction::AddResourcePackFolder:
         case DialogAction::SaveWorldCopyFolder:
         case DialogAction::AddLocalModsFolder:
+        case DialogAction::AddLocalResourcePackFolder:
+        case DialogAction::SelectBenchmarkWorldFolder:
+        case DialogAction::SelectBenchmarkModsFolder:
             SDL_ShowOpenFolderDialog(on_sdl_dialog_completed, ctx, window, nullptr, false);
             break;
 
@@ -957,7 +960,14 @@ void process_pending_dialogs(AppState& state) {
                 state.add_local_mods_from_directory(ev.path);
                 break;
             case DialogAction::AddLocalResourcePackFile:
+            case DialogAction::AddLocalResourcePackFolder:
                 state.add_local_resource_pack_source(ev.path);
+                break;
+            case DialogAction::SelectBenchmarkWorldFolder:
+                state.benchmark_custom_world_dir = ev.path;
+                break;
+            case DialogAction::SelectBenchmarkModsFolder:
+                state.benchmark_custom_mods_dir = ev.path;
                 break;
             case DialogAction::None:
                 break;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 MMEP Contributors
 
+#include "mmep/io/atomic_file.hpp"
+#include "mmep/io/compression.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/block_state.hpp"
 #include "mmep/world/chunk.hpp"
@@ -9,9 +11,11 @@
 #include "mmep/world/palette_codec.hpp"
 #include "mmep/world/region_file.hpp"
 #include "mmep/world/session_lock.hpp"
+#include "mmep/world/world_metadata.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -341,4 +345,61 @@ TEST_CASE("Chunk codec supports 26.3 mixed compound and empty-key wrapped palett
     REQUIRE(decoded.value().palette_schema == PaletteSchema::ModernIdProperties);
     REQUIRE(b_int.get(decoded.value().get_block(0, 0, 0)).id == "minecraft:oak_stairs");
     REQUIRE(b_int.get(decoded.value().get_block(1, 0, 0)).id == "minecraft:stone");
+}
+
+TEST_CASE("inspect_world_summary extracts declared mod IDs from DataPacks and FML", "[world][metadata]") {
+    using namespace mmep::world;
+    TempDirGuard tmp("declared_mods");
+
+    mmep::nbt::NbtCompound root;
+    mmep::nbt::NbtCompound data;
+    data.set("DataVersion", mmep::nbt::NbtTag(static_cast<std::int32_t>(3465)));
+    data.set("LevelName", mmep::nbt::NbtTag(std::string("ModdedWorld")));
+
+    mmep::nbt::NbtCompound dp;
+    mmep::nbt::NbtList enabled;
+    enabled.element_type = mmep::nbt::TagType::String;
+    enabled.items.push_back(mmep::nbt::NbtTag(std::string("vanilla")));
+    enabled.items.push_back(mmep::nbt::NbtTag(std::string("mod:create")));
+    enabled.items.push_back(mmep::nbt::NbtTag(std::string("fabric/sodium")));
+    enabled.items.push_back(mmep::nbt::NbtTag(std::string("mod:fabric-api-base-v0")));
+    enabled.items.push_back(mmep::nbt::NbtTag(std::string("file/custom_datapack.zip")));
+    dp.set("Enabled", mmep::nbt::NbtTag(std::move(enabled)));
+    data.set("DataPacks", mmep::nbt::NbtTag(std::move(dp)));
+    root.set("Data", mmep::nbt::NbtTag(std::move(data)));
+
+    mmep::nbt::NbtCompound fml;
+    mmep::nbt::NbtList mlist;
+    mlist.element_type = mmep::nbt::TagType::Compound;
+    auto push_fml_mod = [&](const char* mod_id) {
+        mmep::nbt::NbtCompound c;
+        c.set("ModId", mmep::nbt::NbtTag(std::string(mod_id)));
+        mlist.items.push_back(mmep::nbt::NbtTag(std::move(c)));
+    };
+    push_fml_mod("minecraft");
+    push_fml_mod("forge");
+    push_fml_mod("botania");
+    push_fml_mod("Create");
+    fml.set("ModList", mmep::nbt::NbtTag(std::move(mlist)));
+    root.set("FML", mmep::nbt::NbtTag(std::move(fml)));
+
+    auto raw_nbt = mmep::nbt::serialize_nbt(mmep::nbt::NamedTag{"", mmep::nbt::NbtTag(std::move(root))});
+    REQUIRE(raw_nbt.ok());
+    auto gz = mmep::io::gzip_compress(raw_nbt.value());
+    REQUIRE(gz.ok());
+    REQUIRE(mmep::io::write_file_atomic_durable(tmp.path / "level.dat", gz.value()).ok());
+
+    const auto summary = inspect_world_summary(tmp.path, "minecraft:overworld", 0);
+    const auto& mods = summary.declared_mod_ids;
+    auto has = [&](std::string_view id) {
+        return std::find(mods.begin(), mods.end(), id) != mods.end();
+    };
+    REQUIRE(has("create"));
+    REQUIRE(has("sodium"));
+    REQUIRE(has("botania"));
+    REQUIRE_FALSE(has("vanilla"));
+    REQUIRE_FALSE(has("minecraft"));
+    REQUIRE_FALSE(has("forge"));
+    REQUIRE_FALSE(has("fabric-api-base-v0"));
+    REQUIRE(mods.size() == 3);
 }

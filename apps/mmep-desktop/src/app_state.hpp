@@ -156,7 +156,10 @@ enum class DialogAction {
     AddLocalModFile,
     AddLocalModsFolder,
     AddLocalResourcePackFile,
+    AddLocalResourcePackFolder,
     SelectSessionVanillaJar,
+    SelectBenchmarkWorldFolder,
+    SelectBenchmarkModsFolder,
 };
 
 enum class HdScreenshotCameraMode {
@@ -274,13 +277,26 @@ struct Map2DJobState {
     std::optional<mmep::render::Map2DImage> ready_map;
 };
 
+struct MissingModReport {
+    std::string mod_namespace;
+    std::size_t missing_blocks = 0; // Кол-во блоков без модели в последней 3D-сцене
+    std::size_t unique_ids = 0;     // Уникальных ID блоков этого namespace в загруженных чанках
+    std::vector<std::string> sample_blocks;
+    bool declared_in_level_dat = false;
+    bool mounted_in_vfs = false;
+};
+
 struct ModrinthBrowserState {
     // Поля фильтров (UI-поток)
     std::string query;
     mmep::net::ModrinthProjectType project_type = mmep::net::ModrinthProjectType::Mod;
     std::string game_version;
-    int loader_idx = 0; // 0=Любой, 1=fabric, 2=forge, 3=neoforge, 4=quilt
+    int loader_idx = 0;    // 0=Любой, 1=fabric, 2=forge, 3=neoforge, 4=quilt
+    int category_idx = 0;  // 0=Любая категория (список зависит от типа: моды vs ресурспаки)
     mmep::net::ModrinthSortIndex sort = mmep::net::ModrinthSortIndex::Relevance;
+    std::uint32_t offset = 0;
+    bool append_next_results = false;
+    bool mount_into_session = false; // Подключать скачанное напрямую в текущую карту (сессию)
     bool focus_tab_requested = false;
 
     // Результаты поиска и версий (UI-поток)
@@ -494,6 +510,15 @@ public:
     int selected_local_mod_idx = -1;
     int selected_rp_idx = -1;
     std::string mod_list_filter;
+    std::string rp_list_filter;
+    int mod_loader_filter = 0;   // 0=Все, 1=Fabric, 2=Forge, 3=NeoForge, 4=Quilt
+    int mod_status_filter = 0;   // 0=Все, 1=Вкл, 2=Выкл, 3=С моделями/текстурами
+    int left_res_subtab = 0;     // 0=Моды, 1=Паки, 2=Не хватает
+    std::string left_res_search;
+    int left_res_status_filter = 0; // 0=Все, 1=Вкл, 2=Выкл, 3=Только карта, 4=С ассетами
+    int left_res_loader_filter = 0; // 0=Все, 1=Fabric, 2=Forge, 3=NeoForge, 4=Quilt
+    std::filesystem::path benchmark_custom_world_dir;
+    std::filesystem::path benchmark_custom_mods_dir;
     bool show_log_panel = false;
     bool show_left_panel = true;
     bool show_right_panel = true;
@@ -571,7 +596,9 @@ public:
     mmep::assets::AssetProfile asset_profile;
     std::shared_ptr<mmep::assets::AssetVfs> vfs;
     std::size_t vfs_indexed_files = 0;
+    std::uint64_t vfs_generation = 0;
     std::vector<std::string> vfs_block_ids;
+    std::set<std::string> vfs_mounted_namespaces;
     ModMetadataCache mod_meta_cache;
 
     // Режим вьюпорта, 3D-камера и 2D-карта
@@ -780,6 +807,11 @@ public:
     void move_local_resource_pack(std::size_t idx, int delta);
     void remove_local_resource_pack(std::size_t idx);
     void rebuild_vfs();
+    [[nodiscard]] std::string infer_world_mc_version_id() const;
+    [[nodiscard]] std::vector<MissingModReport> compute_missing_mods_report() const;
+    [[nodiscard]] const std::vector<MissingModReport>& cached_missing_mods_report() const;
+    void open_modrinth_for_resource_packs(bool target_session = false);
+    void open_modrinth_for_missing_mod(std::string_view mod_namespace, bool target_session = true);
 
     // Слои правок пользователя (как в Photoshop)
     void create_edit_layer(std::string name);
@@ -958,6 +990,19 @@ private:
     std::thread map_worker_thread_;
     std::thread modrinth_worker_thread_;
     std::thread mojang_worker_thread_;
+
+    struct MissingModsCacheKey {
+        const void* session_ptr = nullptr;
+        std::size_t interner_size = 0;
+        std::uint64_t vfs_gen = 0;
+        std::size_t declared_count = 0;
+        std::size_t missing_total = 0;
+        std::size_t missing_unique = 0;
+        bool operator==(const MissingModsCacheKey&) const noexcept = default;
+    };
+    mutable MissingModsCacheKey missing_mods_cache_key_{};
+    mutable bool missing_mods_cache_valid_ = false;
+    mutable std::vector<MissingModReport> missing_mods_cache_;
 };
 
 } // namespace mmep::desktop

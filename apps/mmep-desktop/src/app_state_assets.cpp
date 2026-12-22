@@ -607,12 +607,32 @@ void AppState::ensure_streaming_atlas() {
 }
 
 void AppState::rebuild_vfs_block_index() {
+    ++vfs_generation;
+    vfs_mounted_namespaces.clear();
+    missing_mods_cache_valid_ = false;
+
+    auto collect_mod_ids = [&](const std::vector<mmep::assets::SourceDescriptor>& mods) {
+        for (const auto& m : mods) {
+            if (!m.enabled || m.path.empty()) {
+                continue;
+            }
+            const auto& meta = mod_meta_cache.get(m.path);
+            if (!meta.mod_id.empty()) {
+                vfs_mounted_namespaces.insert(to_lower_ascii(meta.mod_id));
+            }
+        }
+    };
+    collect_mod_ids(local_mods);
+    if (session == nullptr || !session_isolate_global_assets) {
+        collect_mod_ids(asset_profile.mods);
+    }
+
     if (vfs == nullptr || vfs_indexed_files == 0) {
         vfs_block_ids = default_fallback_block_ids();
         return;
     }
 
-    const auto paths = vfs->list_paths("assets/", ".json");
+    const auto paths = vfs->list_paths("assets/");
     std::set<std::string> unique_blocks;
     unique_blocks.insert("minecraft:air");
 
@@ -622,17 +642,26 @@ void AppState::rebuild_vfs_block_index() {
 
     for (const auto& p : paths) {
         const std::string_view sv(p);
-        if (!sv.starts_with(kAssetsPrefix) || !sv.ends_with(kJsonExt)) {
+        if (!sv.starts_with(kAssetsPrefix)) {
             continue;
         }
-        const std::size_t seg_pos = sv.find(kBlockstatesSeg, kAssetsPrefix.size());
-        if (seg_pos == std::string_view::npos) {
+        const std::size_t first_slash = sv.find('/', kAssetsPrefix.size());
+        if (first_slash == std::string_view::npos || first_slash == kAssetsPrefix.size()) {
             continue;
         }
-        const std::string_view ns = sv.substr(kAssetsPrefix.size(), seg_pos - kAssetsPrefix.size());
-        const std::size_t name_start = seg_pos + kBlockstatesSeg.size();
+        const std::string_view ns = sv.substr(kAssetsPrefix.size(), first_slash - kAssetsPrefix.size());
+        vfs_mounted_namespaces.insert(to_lower_ascii(ns));
+
+        if (!sv.ends_with(kJsonExt)) {
+            continue;
+        }
+        const std::string_view after_ns = sv.substr(first_slash);
+        if (!after_ns.starts_with(kBlockstatesSeg)) {
+            continue;
+        }
+        const std::size_t name_start = first_slash + kBlockstatesSeg.size();
         const std::size_t name_len = sv.size() - name_start - kJsonExt.size();
-        if (ns.empty() || name_len == 0) {
+        if (name_len == 0) {
             continue;
         }
         const std::string_view block_name = sv.substr(name_start, name_len);
@@ -1091,6 +1120,232 @@ void AppState::remove_local_resource_pack(std::size_t idx) {
     }
     local_resource_packs.erase(local_resource_packs.begin() + static_cast<std::ptrdiff_t>(idx));
     rebuild_vfs();
+}
+
+std::string AppState::infer_world_mc_version_id() const {
+    if (session == nullptr) {
+        return {};
+    }
+
+    auto normalize_ver_label = [](std::string s) -> std::string {
+        auto trim = [](std::string& v) {
+            while (!v.empty() && std::isspace(static_cast<unsigned char>(v.front()))) v.erase(v.begin());
+            while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back()))) v.pop_back();
+        };
+        trim(s);
+        if (s.empty()) {
+            return {};
+        }
+        auto replace_all_ci = [](std::string& target, std::string_view from_lower, std::string_view to) {
+            for (;;) {
+                std::string low = to_lower_ascii(target);
+                const std::size_t pos = low.find(from_lower);
+                if (pos == std::string::npos) {
+                    break;
+                }
+                target.replace(pos, from_lower.size(), to);
+            }
+        };
+        replace_all_ci(s, " snapshot ", "-snapshot-");
+        replace_all_ci(s, " pre-release ", "-pre");
+        replace_all_ci(s, " release candidate ", "-rc");
+        trim(s);
+
+        // Отсекаем описательные диапазоны вроде "1.20.x", "26.4+ (Snapshot)", "1.2 – 1.8.9"
+        if (s.find(' ') != std::string::npos || s.find('x') != std::string::npos ||
+            s.find('X') != std::string::npos || s.find('+') != std::string::npos ||
+            s.find('(') != std::string::npos) {
+            return {};
+        }
+        bool has_digit = false;
+        for (unsigned char c : s) {
+            if (std::isdigit(c)) {
+                has_digit = true;
+            } else if (!(std::isalpha(c) || c == '.' || c == '-' || c == '_')) {
+                return {};
+            }
+        }
+        if (!has_digit || s == "26.4-snapshot") {
+            return {};
+        }
+        return s;
+    };
+
+    if (std::string v = normalize_ver_label(world_summary.mc_version_label); !v.empty()) {
+        return v;
+    }
+
+    const std::int32_t dv = (world_summary.data_version > 0)
+        ? world_summary.data_version
+        : session->world_data_version();
+    switch (dv) {
+        case 5141: return "26.4.1";
+        case 5136: return "26.4";
+        case 5120: return "26.4-snapshot-2";
+        case 5119: return "26.4-snapshot-1";
+        case 5023: return "26.3";
+        case 4903: return "26.2";
+        case 4790: return "26.1.2";
+        case 4440: return "1.21.8";
+        case 4189: return "1.21.4";
+        case 3955: return "1.21.1";
+        case 3839: return "1.20.6";
+        case 3700: return "1.20.4";
+        case 3465: return "1.20.1";
+        case 3337: return "1.19.4";
+        case 2975: return "1.18.2";
+        case 2586: return "1.16.5";
+        case 1343: return "1.12.2";
+        default:   return {};
+    }
+}
+
+std::vector<MissingModReport> AppState::compute_missing_mods_report() const {
+    std::vector<MissingModReport> out;
+    if (session == nullptr) {
+        return out;
+    }
+
+    auto extract_non_vanilla_ns = [](std::string_view block_id) -> std::string {
+        const std::size_t colon = block_id.find(':');
+        if (colon == std::string_view::npos || colon == 0) {
+            return {};
+        }
+        std::string ns = to_lower_ascii(block_id.substr(0, colon));
+        if (ns.empty() || ns == "minecraft" || ns == "legacy" || ns == "realms" || ns == "vanilla") {
+            return {};
+        }
+        return ns;
+    };
+
+    std::map<std::string, MissingModReport> by_ns;
+    std::map<std::string, std::set<std::string>> unique_ids_by_ns;
+
+    auto push_sample = [](MissingModReport& rep, const std::string& block_id) {
+        if (rep.sample_blocks.size() >= 5) {
+            return;
+        }
+        if (std::find(rep.sample_blocks.begin(), rep.sample_blocks.end(), block_id) == rep.sample_blocks.end()) {
+            rep.sample_blocks.push_back(block_id);
+        }
+    };
+
+    // 1. Заявленные моды из level.dat (DataPacks/Enabled и FML/ModList)
+    for (const auto& raw_id : world_summary.declared_mod_ids) {
+        const std::string ns = to_lower_ascii(raw_id);
+        if (ns.empty() || ns == "minecraft" || ns == "vanilla" || ns == "realms" || ns == "legacy") {
+            continue;
+        }
+        auto& rep = by_ns[ns];
+        rep.mod_namespace = ns;
+        rep.declared_in_level_dat = true;
+    }
+
+    // 2. Все неванильные пространства имён из загруженных чанков сессии (BlockStateInterner)
+    const auto& interner = session->block_interner();
+    const std::size_t n_states = interner.size();
+    for (std::size_t i = 0; i < n_states; ++i) {
+        const auto& bs = interner.get(static_cast<mmep::world::RuntimeStateId>(i));
+        const std::string ns = extract_non_vanilla_ns(bs.id);
+        if (ns.empty()) {
+            continue;
+        }
+        unique_ids_by_ns[ns].insert(bs.id);
+        auto& rep = by_ns[ns];
+        rep.mod_namespace = ns;
+        push_sample(rep, bs.id);
+    }
+    for (auto& [ns, ids] : unique_ids_by_ns) {
+        by_ns[ns].unique_ids = ids.size();
+    }
+
+    // 3. Недостающие модели блоков из последней 3D-сцены (Mesher missing_block_counts)
+    std::map<std::string, std::size_t> missing_snapshot;
+    {
+        std::lock_guard lock(job.mutex);
+        if (job.has_mesh_stats) {
+            missing_snapshot = job.last_mesh_stats.missing_block_counts;
+        }
+    }
+    for (const auto& [block_id, cnt] : missing_snapshot) {
+        const std::string ns = extract_non_vanilla_ns(block_id);
+        if (ns.empty()) {
+            continue;
+        }
+        auto& rep = by_ns[ns];
+        rep.mod_namespace = ns;
+        rep.missing_blocks += cnt;
+        push_sample(rep, block_id);
+    }
+
+    // 4. Сверка со смонтированными пространствами имён в Asset VFS
+    for (auto& [ns, rep] : by_ns) {
+        rep.mounted_in_vfs = vfs_mounted_namespaces.contains(ns);
+        if (!rep.mounted_in_vfs || rep.missing_blocks > 0) {
+            out.push_back(std::move(rep));
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const MissingModReport& a, const MissingModReport& b) {
+        if (a.missing_blocks != b.missing_blocks) return a.missing_blocks > b.missing_blocks;
+        if (a.mounted_in_vfs != b.mounted_in_vfs) return !a.mounted_in_vfs && b.mounted_in_vfs;
+        if (a.unique_ids != b.unique_ids) return a.unique_ids > b.unique_ids;
+        if (a.declared_in_level_dat != b.declared_in_level_dat) return a.declared_in_level_dat && !b.declared_in_level_dat;
+        return a.mod_namespace < b.mod_namespace;
+    });
+    return out;
+}
+
+const std::vector<MissingModReport>& AppState::cached_missing_mods_report() const {
+    MissingModsCacheKey key{};
+    key.session_ptr = session.get();
+    key.interner_size = (session != nullptr) ? session->block_interner().size() : 0;
+    key.vfs_gen = vfs_generation;
+    key.declared_count = world_summary.declared_mod_ids.size();
+    {
+        std::lock_guard lock(job.mutex);
+        if (job.has_mesh_stats) {
+            key.missing_total = job.last_mesh_stats.missing_model_blocks;
+            key.missing_unique = job.last_mesh_stats.missing_block_counts.size();
+        }
+    }
+    if (!missing_mods_cache_valid_ || !(key == missing_mods_cache_key_)) {
+        missing_mods_cache_ = compute_missing_mods_report();
+        missing_mods_cache_key_ = key;
+        missing_mods_cache_valid_ = true;
+    }
+    return missing_mods_cache_;
+}
+
+void AppState::open_modrinth_for_resource_packs(bool target_session) {
+    modrinth.project_type = mmep::net::ModrinthProjectType::ResourcePack;
+    modrinth.category_idx = 0;
+    modrinth.offset = 0;
+    modrinth.append_next_results = false;
+    modrinth.mount_into_session = (target_session && session != nullptr);
+    if (modrinth.game_version.empty() && session != nullptr) {
+        modrinth.game_version = infer_world_mc_version_id();
+    }
+    mods_manager_tab = 4;
+    set_studio_workspace(StudioWorkspace::Resources);
+    start_modrinth_search();
+}
+
+void AppState::open_modrinth_for_missing_mod(std::string_view mod_namespace, bool target_session) {
+    modrinth.project_type = mmep::net::ModrinthProjectType::Mod;
+    modrinth.query = std::string(mod_namespace);
+    modrinth.category_idx = 0;
+    modrinth.offset = 0;
+    modrinth.append_next_results = false;
+    modrinth.mount_into_session = (target_session && session != nullptr);
+    if (session != nullptr) {
+        if (const std::string ver = infer_world_mc_version_id(); !ver.empty()) {
+            modrinth.game_version = ver;
+        }
+    }
+    mods_manager_tab = 4;
+    set_studio_workspace(StudioWorkspace::Resources);
+    start_modrinth_search();
 }
 
 
