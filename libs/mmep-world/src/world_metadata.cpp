@@ -45,19 +45,7 @@ std::string normalize_uuid_key(std::string_view s) {
 }
 
 std::string read_env_meta(const char* name) {
-#ifdef _MSC_VER
-    char* buf = nullptr;
-    std::size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
-        std::string val(buf);
-        std::free(buf);
-        return val;
-    }
-    return {};
-#else
-    const char* v = std::getenv(name);
-    return (v != nullptr) ? std::string(v) : std::string{};
-#endif
+    return io::get_env_utf8(name);
 }
 
 std::string format_uuid_from_int_array(const std::vector<std::int32_t>& arr) {

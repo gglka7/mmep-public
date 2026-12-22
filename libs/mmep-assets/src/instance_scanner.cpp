@@ -18,24 +18,11 @@ namespace mmep::assets {
 namespace {
 
 std::optional<std::filesystem::path> get_env_path(const char* var_name) {
-#ifdef _MSC_VER
-    char* buf = nullptr;
-    std::size_t len = 0;
-    if (_dupenv_s(&buf, &len, var_name) == 0 && buf != nullptr) {
-        std::string val(buf);
-        std::free(buf);
-        if (!val.empty()) {
-            return io::path_from_utf8(val);
-        }
-    }
-    return std::nullopt;
-#else
-    const char* val = std::getenv(var_name);
-    if (val == nullptr || val[0] == '\0') {
+    const std::string val = io::get_env_utf8(var_name);
+    if (val.empty()) {
         return std::nullopt;
     }
     return io::path_from_utf8(val);
-#endif
 }
 
 std::optional<std::string> read_text_file(const std::filesystem::path& path) {
@@ -126,10 +113,14 @@ void scan_mods_folder(const std::filesystem::path& mods_dir, std::vector<Discove
     }
 
     for (const auto& entry : std::filesystem::directory_iterator(mods_dir, ec)) {
-        if (!entry.is_regular_file()) {
+        if (ec) {
+            break;
+        }
+        std::error_code fec;
+        if (!entry.is_regular_file(fec) || fec) {
             continue;
         }
-        const std::string fname = entry.path().filename().string();
+        const std::string fname = io::path_to_utf8(entry.path().filename());
         bool enabled = true;
         if (fname.ends_with(".jar")) {
             enabled = true;
@@ -177,11 +168,15 @@ void scan_resourcepacks_folder(
     }
 
     for (const auto& entry : std::filesystem::directory_iterator(rp_dir, ec)) {
-        const std::string fname = entry.path().filename().string();
-        if (entry.is_regular_file() && fname.ends_with(".zip")) {
+        if (ec) {
+            break;
+        }
+        std::error_code fec;
+        const std::string fname = io::path_to_utf8(entry.path().filename());
+        if (entry.is_regular_file(fec) && !fec && fname.ends_with(".zip")) {
             out.push_back(DiscoveredResourcePack{fname, entry.path(), false});
-        } else if (entry.is_directory() &&
-                   std::filesystem::is_regular_file(entry.path() / "pack.mcmeta", ec)) {
+        } else if (entry.is_directory(fec) && !fec &&
+                   std::filesystem::is_regular_file(entry.path() / "pack.mcmeta", fec) && !fec) {
             out.push_back(DiscoveredResourcePack{fname, entry.path(), false});
         }
     }
@@ -198,17 +193,21 @@ void scan_saves_folder(const std::filesystem::path& saves_dir, std::vector<Disco
     }
 
     for (const auto& entry : std::filesystem::directory_iterator(saves_dir, ec)) {
-        if (!entry.is_directory()) {
+        if (ec) {
+            break;
+        }
+        std::error_code fec;
+        if (!entry.is_directory(fec) || fec) {
             continue;
         }
         const auto p = entry.path();
         const bool has_region =
-            std::filesystem::is_directory(p / "region", ec) ||
-            std::filesystem::is_directory(p / "DIM-1" / "region", ec) ||
-            std::filesystem::is_directory(p / "DIM1" / "region", ec) ||
-            std::filesystem::is_directory(p / "dimensions", ec);
+            std::filesystem::is_directory(p / "region", fec) ||
+            std::filesystem::is_directory(p / "DIM-1" / "region", fec) ||
+            std::filesystem::is_directory(p / "DIM1" / "region", fec) ||
+            std::filesystem::is_directory(p / "dimensions", fec);
         if (has_region) {
-            out.push_back(DiscoveredWorld{p.filename().string(), p});
+            out.push_back(DiscoveredWorld{io::path_to_utf8(p.filename()), p});
         }
     }
 
@@ -249,12 +248,12 @@ std::string_view launcher_kind_name(LauncherKind kind) noexcept {
 io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::path& instance_dir) {
     std::error_code ec;
     if (!std::filesystem::is_directory(instance_dir, ec) || ec) {
-        return io::make_error("Instance directory does not exist: " + instance_dir.string());
+        return io::make_error("Instance directory does not exist: " + io::path_to_utf8(instance_dir));
     }
 
     DiscoveredInstance inst;
     inst.root_dir = instance_dir;
-    inst.name = instance_dir.filename().string();
+    inst.name = io::path_to_utf8(instance_dir.filename());
     inst.game_dir = instance_dir;
 
     // PrismLauncher / MultiMC instance layout
@@ -335,7 +334,11 @@ std::vector<DiscoveredInstance> discover_local_instances() {
             return;
         }
         for (const auto& entry : std::filesystem::directory_iterator(parent_dir, ec)) {
-            if (!entry.is_directory()) {
+            if (ec) {
+                break;
+            }
+            std::error_code fec;
+            if (!entry.is_directory(fec) || fec) {
                 continue;
             }
             if (!mark_seen(entry.path())) {

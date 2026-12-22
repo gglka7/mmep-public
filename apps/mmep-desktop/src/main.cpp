@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <filesystem>
 #include <optional>
 #include <sstream>
@@ -115,7 +116,23 @@ int main(int argc, char** argv) {
 
     const std::filesystem::path active_log_path =
         mmep::desktop::init_desktop_logging(launch.log_file);
+    const bool is_headless_export = !launch.export_indev_png.empty();
 
+    auto report_fatal_error = [&](SDL_Window* parent_win, const char* title, const std::string& detail) {
+        spdlog::error("{}: {}", title, detail);
+        if (auto lg = spdlog::default_logger(); lg != nullptr) {
+            lg->flush();
+        }
+        if (!is_headless_export) {
+            std::string body = detail;
+            if (!active_log_path.empty()) {
+                body += "\n\nLog file:\n" + mmep::io::path_to_utf8(active_log_path);
+            }
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, body.c_str(), parent_win);
+        }
+    };
+
+    try {
     const float display_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
     const float ui_scale = (display_scale > 0.5f) ? display_scale : 1.0f;
 
@@ -126,24 +143,26 @@ int main(int argc, char** argv) {
         static_cast<int>(920.0f * ui_scale),
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window == nullptr) {
-        spdlog::error("SDL_CreateWindow failed: {}", SDL_GetError());
+        report_fatal_error(nullptr, "MMEP Startup Error", std::string("SDL_CreateWindow failed: ") + SDL_GetError());
         SDL_Quit();
         return 1;
     }
 
+    const SDL_GPUShaderFormat shader_formats =
+        mmep::render::VoxelRenderer::embedded_shader_formats() | SDL_GPU_SHADERFORMAT_MSL;
     SDL_GPUDevice* gpu_device = SDL_CreateGPUDevice(
-        SDL_GPU_SHADERFORMAT_SPIRV | SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_MSL,
+        shader_formats,
         false,
         launch.requested_driver);
     if (gpu_device == nullptr) {
-        spdlog::error("SDL_CreateGPUDevice failed: {}", SDL_GetError());
+        report_fatal_error(window, "MMEP GPU Error", std::string("SDL_CreateGPUDevice failed: ") + SDL_GetError());
         SDL_DestroyWindow(window);
         SDL_Quit();
         return 1;
     }
 
     if (!SDL_ClaimWindowForGPUDevice(gpu_device, window)) {
-        spdlog::error("SDL_ClaimWindowForGPUDevice failed: {}", SDL_GetError());
+        report_fatal_error(window, "MMEP GPU Error", std::string("SDL_ClaimWindowForGPUDevice failed: ") + SDL_GetError());
         SDL_DestroyGPUDevice(gpu_device);
         SDL_DestroyWindow(window);
         SDL_Quit();
@@ -174,13 +193,15 @@ int main(int argc, char** argv) {
         }
         // Строгий 1 кадр в очереди для VSync/FIFO исключает рассинхронизацию present-очереди и микро-сдвиги на X11/NVIDIA
         SDL_SetGPUAllowedFramesInFlight(gpu_device, (effective == SDL_GPU_PRESENTMODE_VSYNC) ? 1 : 2);
-        const bool ok = SDL_SetGPUSwapchainParameters(
-            gpu_device,
-            window,
-            SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
-            effective);
-        if (!ok) {
-            spdlog::warn("SDL_SetGPUSwapchainParameters failed: {}", SDL_GetError());
+        if (SDL_WindowSupportsGPUSwapchainComposition(gpu_device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR)) {
+            const bool ok = SDL_SetGPUSwapchainParameters(
+                gpu_device,
+                window,
+                SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+                effective);
+            if (!ok) {
+                spdlog::warn("SDL_SetGPUSwapchainParameters failed: {}", SDL_GetError());
+            }
         }
         switch (effective) {
             case SDL_GPU_PRESENTMODE_IMMEDIATE: out_label = "Без VSync (Immediate)"; break;
@@ -219,7 +240,7 @@ int main(int argc, char** argv) {
 
     mmep::render::VoxelRenderer voxel_renderer;
     if (auto init_res = voxel_renderer.init(gpu_device); !init_res) {
-        spdlog::error("VoxelRenderer init failed: {}", init_res.error().message);
+        report_fatal_error(window, "MMEP Renderer Error", "VoxelRenderer init failed: " + init_res.error().message);
         SDL_ReleaseWindowFromGPUDevice(gpu_device, window);
         SDL_DestroyGPUDevice(gpu_device);
         SDL_DestroyWindow(window);
@@ -821,4 +842,13 @@ int main(int argc, char** argv) {
     SDL_DestroyWindow(window);
     SDL_Quit();
     return 0;
+    } catch (const std::exception& ex) {
+        report_fatal_error(nullptr, "MMEP Unexpected Crash", std::string("Unhandled exception: ") + ex.what());
+        SDL_Quit();
+        return 1;
+    } catch (...) {
+        report_fatal_error(nullptr, "MMEP Unexpected Crash", "Unknown unhandled C++ exception.");
+        SDL_Quit();
+        return 1;
+    }
 }

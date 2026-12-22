@@ -5,6 +5,7 @@
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/compression.hpp"
 #include "mmep/io/hash.hpp"
+#include "mmep/io/path_utf8.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -69,7 +70,7 @@ std::filesystem::path external_mcc_path(const std::filesystem::path& region_path
 }
 
 std::optional<RegionPos> parse_region_filename(const std::filesystem::path& path) {
-    const std::string name = path.filename().string();
+    const std::string name = io::path_to_utf8(path.filename());
     if (!name.starts_with("r.") || !name.ends_with(".mca")) return std::nullopt;
     const std::string_view mid(name.data() + 2, name.size() - 6);
     const auto dot = mid.find('.');

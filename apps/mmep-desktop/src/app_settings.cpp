@@ -39,19 +39,7 @@ namespace mmep::desktop {
 namespace {
 
 std::string read_env_str(const char* name) {
-#ifdef _MSC_VER
-    char* buf = nullptr;
-    std::size_t len = 0;
-    if (_dupenv_s(&buf, &len, name) == 0 && buf != nullptr) {
-        std::string val(buf);
-        std::free(buf);
-        return val;
-    }
-    return {};
-#else
-    const char* v = std::getenv(name);
-    return (v != nullptr) ? std::string(v) : std::string{};
-#endif
+    return mmep::io::get_env_utf8(name);
 }
 
 } // namespace

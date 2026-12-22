@@ -121,15 +121,23 @@ std::vector<DimensionInfo> discover_dimensions(const std::filesystem::path& worl
     const auto dims_root = world_dir / "dimensions";
     if (std::filesystem::is_directory(dims_root, ec) && !ec) {
         for (const auto& ns_entry : std::filesystem::directory_iterator(dims_root, ec)) {
-            if (!ns_entry.is_directory()) {
+            if (ec) {
+                break;
+            }
+            std::error_code nsec;
+            if (!ns_entry.is_directory(nsec) || nsec) {
                 continue;
             }
-            const std::string ns = ns_entry.path().filename().string();
-            for (const auto& dim_entry : std::filesystem::directory_iterator(ns_entry.path(), ec)) {
-                if (!dim_entry.is_directory()) {
+            const std::string ns = io::path_to_utf8(ns_entry.path().filename());
+            for (const auto& dim_entry : std::filesystem::directory_iterator(ns_entry.path(), nsec)) {
+                if (nsec) {
+                    break;
+                }
+                std::error_code dec;
+                if (!dim_entry.is_directory(dec) || dec) {
                     continue;
                 }
-                const std::string dim_name = dim_entry.path().filename().string();
+                const std::string dim_name = io::path_to_utf8(dim_entry.path().filename());
                 add_if_valid(ns + ":" + dim_name, dim_entry.path());
             }
         }
@@ -142,11 +150,11 @@ std::vector<DimensionInfo> discover_dimensions(const std::filesystem::path& worl
 
     // 3. Paper / Spigot / Bukkit server sibling folders (<world>_nether/DIM-1, <world>_the_end/DIM1)
     if (world_dir.has_parent_path()) {
-        const std::string base_name = world_dir.filename().string();
+        const std::string base_name = io::path_to_utf8(world_dir.filename());
         if (!base_name.empty()) {
             const auto parent = world_dir.parent_path();
-            add_if_valid("minecraft:the_nether", parent / (base_name + "_nether") / "DIM-1");
-            add_if_valid("minecraft:the_end", parent / (base_name + "_the_end") / "DIM1");
+            add_if_valid("minecraft:the_nether", parent / io::path_from_utf8(base_name + "_nether") / "DIM-1");
+            add_if_valid("minecraft:the_end", parent / io::path_from_utf8(base_name + "_the_end") / "DIM1");
         }
     }
 
@@ -166,7 +174,7 @@ io::Result<std::unique_ptr<WorldSession>> WorldSession::open(
     const WorldSessionOptions& options) {
     std::error_code ec;
     if (!std::filesystem::is_directory(world_dir, ec) || ec) {
-        return io::make_error("World directory does not exist: " + world_dir.string());
+        return io::make_error("World directory does not exist: " + io::path_to_utf8(world_dir));
     }
 
     const auto dims = discover_dimensions(world_dir);
@@ -179,7 +187,7 @@ io::Result<std::unique_ptr<WorldSession>> WorldSession::open(
     }
     if (!chosen.has_value()) {
         return io::make_error(
-            "Dimension '" + std::string(dimension_id) + "' not found in " + world_dir.string());
+            "Dimension '" + std::string(dimension_id) + "' not found in " + io::path_to_utf8(world_dir));
     }
 
     std::unique_ptr<WorldSession> session(new WorldSession());
