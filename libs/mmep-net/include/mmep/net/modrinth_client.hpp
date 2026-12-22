@@ -43,6 +43,7 @@ struct ModrinthSearchQuery {
     ModrinthProjectType project_type = ModrinthProjectType::Mod;
     std::string game_version; // Optional Minecraft version, e.g. "1.20.1"
     std::string loader;       // Optional loader, e.g. "fabric", "forge", "neoforge", "quilt"
+    std::string category;     // Optional Modrinth category slug, e.g. "16x", "vanilla-like", "decoration"
     ModrinthSortIndex sort = ModrinthSortIndex::Relevance;
     std::uint32_t limit = 20;
     std::uint32_t offset = 0;

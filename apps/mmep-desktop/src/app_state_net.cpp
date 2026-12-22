@@ -31,6 +31,32 @@
 namespace mmep::desktop {
 using namespace mmep::desktop::detail;
 
+namespace {
+
+std::string_view modrinth_category_slug(mmep::net::ModrinthProjectType type, int idx) noexcept {
+    if (idx <= 0) {
+        return {};
+    }
+    if (type == mmep::net::ModrinthProjectType::ResourcePack) {
+        static constexpr std::string_view kRpCats[] = {
+            "", "16x", "32x", "64x", "128x", "vanilla-like", "realistic", "simplistic", "modded", "gui", "tweaks"
+        };
+        if (idx < static_cast<int>(std::size(kRpCats))) {
+            return kRpCats[idx];
+        }
+        return {};
+    }
+    static constexpr std::string_view kModCats[] = {
+        "", "decoration", "technology", "worldgen", "magic", "storage", "library", "utility", "optimization"
+    };
+    if (idx < static_cast<int>(std::size(kModCats))) {
+        return kModCats[idx];
+    }
+    return {};
+}
+
+} // namespace
+
 bool AppState::is_modrinth_job_running() const {
     std::lock_guard lock(modrinth.mutex);
     return modrinth.running;
@@ -78,9 +104,13 @@ void AppState::start_modrinth_search() {
     q.query = modrinth.query;
     q.project_type = modrinth.project_type;
     q.game_version = modrinth.game_version;
-    q.loader = std::string(loader_index_to_slug(modrinth.loader_idx));
+    q.loader = (modrinth.project_type == mmep::net::ModrinthProjectType::ResourcePack)
+        ? std::string{}
+        : std::string(loader_index_to_slug(modrinth.loader_idx));
+    q.category = std::string(modrinth_category_slug(modrinth.project_type, modrinth.category_idx));
     q.sort = modrinth.sort;
     q.limit = 25;
+    q.offset = modrinth.offset;
 
     {
         std::lock_guard lock(modrinth.mutex);
@@ -130,7 +160,8 @@ void AppState::start_modrinth_fetch_versions(int hit_index) {
     const std::string title = hit.title;
     const std::string game_ver = modrinth.game_version;
     const std::string loader =
-        (hit.project_type == "resourcepack")
+        (hit.project_type == "resourcepack" ||
+         modrinth.project_type == mmep::net::ModrinthProjectType::ResourcePack)
             ? std::string{}
             : std::string(loader_index_to_slug(modrinth.loader_idx));
 
@@ -145,6 +176,14 @@ void AppState::start_modrinth_fetch_versions(int hit_index) {
 
     modrinth_worker_thread_ = std::thread([this, project_id, title, game_ver, loader]() {
         auto res = mmep::net::fetch_modrinth_versions(project_id, game_ver, loader);
+        bool fell_back_all_mc = false;
+        if (res.ok() && res.value().empty() && !game_ver.empty()) {
+            auto fallback = mmep::net::fetch_modrinth_versions(project_id, {}, loader);
+            if (fallback.ok() && !fallback.value().empty()) {
+                res = std::move(fallback);
+                fell_back_all_mc = true;
+            }
+        }
         {
             std::lock_guard lock(modrinth.mutex);
             if (!res) {
@@ -156,7 +195,8 @@ void AppState::start_modrinth_fetch_versions(int hit_index) {
                 modrinth.ready_versions = std::make_pair(project_id, std::move(res.value()));
                 modrinth.completion_severity = StatusSeverity::Info;
                 modrinth.completion_message =
-                    "Modrinth (" + title + "): доступно версий — " + std::to_string(cnt);
+                    "Modrinth (" + title + "): доступно версий — " + std::to_string(cnt) +
+                    (fell_back_all_mc ? " (для " + game_ver + " нет точного совпадения, показаны все версии MC)" : "");
             }
             modrinth.has_completion_notice = true;
             modrinth.running = false;

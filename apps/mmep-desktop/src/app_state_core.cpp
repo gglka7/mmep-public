@@ -2454,12 +2454,28 @@ void AppState::poll_background_job() {
     }
 
     if (ready_search.has_value()) {
-        modrinth.hits = std::move(ready_search->hits);
-        modrinth.total_hits = ready_search->total_hits;
-        modrinth.selected_hit_idx = modrinth.hits.empty() ? -1 : 0;
-        modrinth.versions.clear();
-        modrinth.versions_project_id.clear();
-        modrinth.selected_version_idx = 0;
+        if (modrinth.append_next_results) {
+            for (auto& hit : ready_search->hits) {
+                const bool dup = std::any_of(
+                    modrinth.hits.begin(),
+                    modrinth.hits.end(),
+                    [&](const auto& ex) {
+                        return !hit.project_id.empty() && ex.project_id == hit.project_id;
+                    });
+                if (!dup) {
+                    modrinth.hits.push_back(std::move(hit));
+                }
+            }
+            modrinth.total_hits = ready_search->total_hits;
+            modrinth.append_next_results = false;
+        } else {
+            modrinth.hits = std::move(ready_search->hits);
+            modrinth.total_hits = ready_search->total_hits;
+            modrinth.selected_hit_idx = modrinth.hits.empty() ? -1 : 0;
+            modrinth.versions.clear();
+            modrinth.versions_project_id.clear();
+            modrinth.selected_version_idx = 0;
+        }
     }
     if (ready_versions.has_value()) {
         modrinth.versions_project_id = std::move(ready_versions->first);
@@ -2468,47 +2484,62 @@ void AppState::poll_background_job() {
     }
 
     bool vfs_changed = false;
+    const bool mount_to_session = (modrinth.mount_into_session && session != nullptr);
+    auto& target_mods = mount_to_session ? local_mods : asset_profile.mods;
+    auto& target_rps = mount_to_session ? local_resource_packs : asset_profile.resource_packs;
+    const std::string_view mod_prefix = mount_to_session ? "lmod" : "mod";
+    const std::string_view rp_prefix = mount_to_session ? "lrp" : "rp";
+
     for (const auto& mod_path : mount_mods) {
         const bool already_present = std::any_of(
-            asset_profile.mods.begin(),
-            asset_profile.mods.end(),
+            target_mods.begin(),
+            target_mods.end(),
             [&](const auto& existing) { return existing.path == mod_path; });
         if (already_present) {
             continue;
         }
         const std::string filename = mmep::io::path_to_utf8(mod_path.filename());
         mmep::assets::SourceDescriptor desc{};
-        desc.id = make_unique_source_id(asset_profile.mods, "mod", filename);
+        desc.id = make_unique_source_id(target_mods, mod_prefix, filename);
         desc.display_name = filename;
         desc.layer = mmep::assets::SourceLayer::Mod;
         desc.path = mod_path;
         desc.enabled = true;
-        desc.order_in_layer = static_cast<int>(asset_profile.mods.size());
-        asset_profile.mods.push_back(std::move(desc));
+        desc.order_in_layer = static_cast<int>(target_mods.size());
+        target_mods.push_back(std::move(desc));
         vfs_changed = true;
     }
     for (const auto& rp_path : mount_rps) {
         const bool already_present = std::any_of(
-            asset_profile.resource_packs.begin(),
-            asset_profile.resource_packs.end(),
+            target_rps.begin(),
+            target_rps.end(),
             [&](const auto& existing) { return existing.path == rp_path; });
         if (already_present) {
             continue;
         }
         const std::string filename = mmep::io::path_to_utf8(rp_path.filename());
         mmep::assets::SourceDescriptor desc{};
-        desc.id = make_unique_source_id(asset_profile.resource_packs, "rp", filename);
+        desc.id = make_unique_source_id(target_rps, rp_prefix, filename);
         desc.display_name = filename;
         desc.layer = mmep::assets::SourceLayer::ResourcePack;
         desc.path = rp_path;
         desc.enabled = true;
-        desc.order_in_layer = static_cast<int>(asset_profile.resource_packs.size());
-        asset_profile.resource_packs.push_back(std::move(desc));
+        // Вставляем в начало списка (наивысший приоритет, как в Minecraft)
+        target_rps.insert(target_rps.begin(), std::move(desc));
         vfs_changed = true;
     }
-    if (vfs_changed && !is_job_running()) {
-        persist_asset_stack_if_enabled();
-        rebuild_vfs();
+    if (vfs_changed) {
+        if (mount_to_session) {
+            mark_session_modified();
+        } else {
+            persist_asset_stack_if_enabled();
+        }
+        if (is_streaming_3d_running()) {
+            cancel_and_join_worker();
+        }
+        if (!is_job_running()) {
+            rebuild_vfs();
+        }
     }
 
     if (has_mr_notice) {

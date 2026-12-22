@@ -93,6 +93,18 @@ TEST_CASE("Modrinth API v2 URL builders, parsers, security checks, and .mrpack i
         REQUIRE(vurl.starts_with("https://api.modrinth.com/v2/project/sodium/version?"));
         REQUIRE(vurl.find("loaders=%5B%22fabric%22%5D") != std::string::npos);
         REQUIRE(vurl.find("game_versions=%5B%221.20.1%22%5D") != std::string::npos);
+
+        // ResourcePack searches must include category facet and omit mod loader facet
+        ModrinthSearchQuery rpq;
+        rpq.query = "faithful";
+        rpq.project_type = ModrinthProjectType::ResourcePack;
+        rpq.game_version = "1.21.4";
+        rpq.loader = "fabric";
+        rpq.category = "32x";
+        const std::string rp_url = build_modrinth_search_url(rpq);
+        REQUIRE(rp_url.find("project_type%3Aresourcepack") != std::string::npos);
+        REQUIRE(rp_url.find("categories%3A32x") != std::string::npos);
+        REQUIRE(rp_url.find("categories%3Afabric") == std::string::npos);
     }
 
     SECTION("Security guards reject unsafe URLs and zip-slip mrpack paths") {

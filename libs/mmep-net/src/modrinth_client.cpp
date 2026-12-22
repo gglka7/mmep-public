@@ -279,6 +279,10 @@ std::string build_modrinth_search_url(
     if (!loader.empty() && loader != "any" && query.project_type != ModrinthProjectType::ResourcePack) {
         facets.push_back(nlohmann::json::array({"categories:" + loader}));
     }
+    const std::string cat = to_lower_ascii(trim_ascii(query.category));
+    if (!cat.empty() && cat != "any") {
+        facets.push_back(nlohmann::json::array({"categories:" + cat}));
+    }
     if (!facets.empty()) {
         add_param("facets", facets.dump());
     }
