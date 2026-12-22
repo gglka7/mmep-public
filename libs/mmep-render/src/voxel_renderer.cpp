@@ -62,6 +62,20 @@ SDL_GPUShader* create_shader_from_embedded(
 
 } // namespace
 
+SDL_GPUShaderFormat VoxelRenderer::embedded_shader_formats() noexcept {
+    SDL_GPUShaderFormat formats = SDL_GPU_SHADERFORMAT_INVALID;
+    if (!shaders::kVoxelVertSpv.empty() && !shaders::kVoxelFragSpv.empty() &&
+        !shaders::kLinesVertSpv.empty() && !shaders::kLinesFragSpv.empty()) {
+        formats |= SDL_GPU_SHADERFORMAT_SPIRV;
+    }
+    if (!shaders::kVoxelVertDxil.empty() && !shaders::kVoxelFragDxil.empty() &&
+        !shaders::kLinesVertDxil.empty() && !shaders::kLinesFragDxil.empty()) {
+        // Include DXBC alongside DXIL because Dear ImGui's SDL_GPU3 backend submits DXBC shaders on Direct3D 12.
+        formats |= SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_DXBC;
+    }
+    return formats;
+}
+
 VoxelRenderer::~VoxelRenderer() {
     shutdown();
 }

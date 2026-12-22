@@ -85,10 +85,23 @@ jobs:
           }
           Write-Host "DXC (Direct3D 12 DXIL): $($dxc.Source)"
           $glslang = Get-Command glslangValidator.exe -ErrorAction SilentlyContinue
+          if (-not $glslang) {
+            $glslangDir = Join-Path $env:RUNNER_TEMP "glslang"
+            $glslangZip = Join-Path $env:RUNNER_TEMP "glslang.zip"
+            Write-Host "Downloading official Khronos glslang 16.7.0 so Windows builds ship BOTH Direct3D 12 (DXIL) and Vulkan (SPIR-V) shaders..."
+            Invoke-WebRequest -Uri "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip" -OutFile $glslangZip
+            Expand-Archive -Path $glslangZip -DestinationPath $glslangDir -Force
+            $binDir = Join-Path $glslangDir "bin"
+            if (Test-Path (Join-Path $binDir "glslangValidator.exe")) {
+              Add-Content -Path $env:GITHUB_PATH -Value $binDir
+              $env:PATH = "$binDir;$env:PATH"
+              $glslang = Get-Command glslangValidator.exe -ErrorAction SilentlyContinue
+            }
+          }
           if ($glslang) {
             Write-Host "glslangValidator (Vulkan SPIR-V): $($glslang.Source)"
           } else {
-            Write-Host "glslangValidator not installed; shipping Direct3D 12 DXIL shaders."
+            Write-Host "glslangValidator unavailable; shipping Direct3D 12 DXIL shaders only."
           }
 
       - name: Configure

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -19,6 +20,31 @@ namespace mmep::io {
         reinterpret_cast<const char8_t*>(utf8.data()),
         reinterpret_cast<const char8_t*>(utf8.data() + utf8.size()));
     return std::filesystem::path(std::move(u8));
+}
+
+// Reads an environment variable losslessly as UTF-8 on all platforms
+// (uses _wdupenv_s on Windows to preserve Cyrillic/Unicode usernames & paths).
+[[nodiscard]] inline std::string get_env_utf8(const char* name) {
+    if (name == nullptr || name[0] == '\0') {
+        return {};
+    }
+#ifdef _WIN32
+    std::wstring wname;
+    for (const char* p = name; *p != '\0'; ++p) {
+        wname.push_back(static_cast<wchar_t>(static_cast<unsigned char>(*p)));
+    }
+    wchar_t* wbuf = nullptr;
+    std::size_t wlen = 0;
+    if (_wdupenv_s(&wbuf, &wlen, wname.c_str()) == 0 && wbuf != nullptr) {
+        std::filesystem::path p(wbuf);
+        std::free(wbuf);
+        return path_to_utf8(p);
+    }
+    return {};
+#else
+    const char* v = std::getenv(name);
+    return (v != nullptr) ? std::string(v) : std::string{};
+#endif
 }
 
 } // namespace mmep::io

@@ -115,6 +115,8 @@ public:
     VoxelRenderer(const VoxelRenderer&) = delete;
     VoxelRenderer& operator=(const VoxelRenderer&) = delete;
 
+    [[nodiscard]] static SDL_GPUShaderFormat embedded_shader_formats() noexcept;
+
     [[nodiscard]] io::Result<bool> init(SDL_GPUDevice* device);
     void shutdown();
 
