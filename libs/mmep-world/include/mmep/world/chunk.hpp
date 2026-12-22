@@ -66,6 +66,11 @@ struct WorldEntity {
     bool show_arms = false;    // ArmorStand ShowArms
     bool no_base_plate = false;// ArmorStand NoBasePlate
     bool is_small = false;     // ArmorStand Small
+    bool show_bottom = true;   // EndCrystal ShowBottom (true by default in vanilla)
+    std::int8_t color = -1;    // Shulker Color dye id 0..15 (-1 = default uncolored purple)
+    int attach_face = 0;       // Shulker AttachFace (0=Down..5=East)
+    std::string custom_name;   // Optional entity CustomName
+    bool is_living_mob = false;// True for other LivingEntity mobs (renders compact 3D mob marker)
 };
 
 struct ChunkData {

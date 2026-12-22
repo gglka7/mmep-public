@@ -1088,6 +1088,18 @@ std::vector<WorldEntity> parse_entities_nbt_list(
         if (raw == "ItemFrame")        return "minecraft:item_frame";
         if (raw == "Boat")             return "minecraft:boat";
         if (raw == "ArmorStand")       return "minecraft:armor_stand";
+        if (raw == "EnderCrystal")     return "minecraft:end_crystal";
+        if (raw == "Shulker")          return "minecraft:shulker";
+        if (raw == "EnderDragon")      return "minecraft:ender_dragon";
+        if (raw == "WitherBoss")       return "minecraft:wither";
+        if (raw == "Villager")         return "minecraft:villager";
+        if (raw == "VillagerGolem")    return "minecraft:iron_golem";
+        if (raw == "SnowMan")          return "minecraft:snow_golem";
+        if (raw == "PigZombie")        return "minecraft:zombified_piglin";
+        if (raw == "LavaSlime")        return "minecraft:magma_cube";
+        if (raw == "MushroomCow")      return "minecraft:mooshroom";
+        if (raw == "EntityHorse")      return "minecraft:horse";
+        if (raw == "Ozelot")           return "minecraft:ocelot";
         if (raw == "MinecartRideable") return "minecraft:minecart";
         if (raw == "MinecartChest")    return "minecraft:chest_minecart";
         if (raw == "MinecartTNT")      return "minecraft:tnt_minecart";
@@ -1203,6 +1215,26 @@ std::vector<WorldEntity> parse_entities_nbt_list(
         }
         if (auto sm = c->get_byte("Small")) {
             e.is_small = (*sm != 0);
+        }
+        if (auto sb = c->get_byte("ShowBottom")) {
+            e.show_bottom = (*sb != 0);
+        }
+        if (auto col = c->get_byte("Color")) {
+            const int cv = static_cast<int>(static_cast<std::uint8_t>(*col));
+            e.color = (cv >= 0 && cv <= 15) ? static_cast<std::int8_t>(cv) : static_cast<std::int8_t>(-1);
+        }
+        if (auto af = c->get_byte("AttachFace")) {
+            e.attach_face = std::clamp(static_cast<int>(*af), 0, 5);
+        }
+        if (const auto* cn = c->get_string("CustomName"); cn != nullptr && !cn->empty()) {
+            e.custom_name = *cn;
+        }
+        if (c->get("Health") != nullptr &&
+            e.id != "minecraft:armor_stand" &&
+            e.id != "minecraft:shulker" &&
+            e.id != "minecraft:end_crystal" &&
+            e.id != "minecraft:player") {
+            e.is_living_mob = true;
         }
 
         out.push_back(std::move(e));

@@ -3,6 +3,7 @@
 
 #include "mmep/mesher/world_mesher.hpp"
 #include "mmep/assets/block_visuals.hpp"
+#include "mmep/nbt/nbt_io.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,6 +25,161 @@ constexpr float kOverlayEpsilon = 0.001f;
 
 using Vec3 = std::array<float, 3>;
 using Vec2 = std::array<float, 2>;
+
+struct BannerPatternLayer {
+    std::string pattern_name;
+    std::string color_name;
+};
+
+std::string_view dye_id_to_color_name(int dye_id) noexcept {
+    static constexpr std::array<std::string_view, 16> kDyes = {
+        "white", "orange", "magenta", "light_blue",
+        "yellow", "lime", "pink", "gray",
+        "light_gray", "cyan", "purple", "blue",
+        "brown", "green", "red", "black",
+    };
+    if (dye_id >= 0 && dye_id < 16) {
+        return kDyes[static_cast<std::size_t>(dye_id)];
+    }
+    return "white";
+}
+
+std::array<std::uint8_t, 4> dye_color_rgba(std::string_view c) noexcept {
+    if (c == "white")      return {249, 255, 254, 255};
+    if (c == "orange")     return {249, 128, 29, 255};
+    if (c == "magenta")    return {199, 78, 189, 255};
+    if (c == "light_blue") return {58, 179, 218, 255};
+    if (c == "yellow")     return {254, 216, 61, 255};
+    if (c == "lime")       return {128, 199, 31, 255};
+    if (c == "pink")       return {243, 139, 170, 255};
+    if (c == "gray")       return {71, 79, 82, 255};
+    if (c == "light_gray") return {157, 157, 151, 255};
+    if (c == "cyan")       return {22, 156, 156, 255};
+    if (c == "purple")     return {137, 50, 184, 255};
+    if (c == "blue")       return {60, 68, 170, 255};
+    if (c == "brown")      return {131, 84, 50, 255};
+    if (c == "green")      return {94, 124, 22, 255};
+    if (c == "red")        return {176, 46, 38, 255};
+    if (c == "black")      return {29, 29, 33, 255};
+    return {240, 240, 240, 255};
+}
+
+std::string normalize_banner_pattern_name(std::string_view raw) {
+    if (raw.starts_with("minecraft:")) {
+        raw.remove_prefix(10);
+    }
+    struct CodeMap { std::string_view code; std::string_view name; };
+    static constexpr CodeMap kCodes[] = {
+        {"b",   "base"},
+        {"bs",  "stripe_bottom"},
+        {"ts",  "stripe_top"},
+        {"ls",  "stripe_left"},
+        {"rs",  "stripe_right"},
+        {"cs",  "stripe_center"},
+        {"ms",  "stripe_middle"},
+        {"drs", "stripe_downright"},
+        {"dls", "stripe_downleft"},
+        {"ss",  "small_stripes"},
+        {"cr",  "cross"},
+        {"sc",  "straight_cross"},
+        {"ld",  "diagonal_left"},
+        {"rud", "diagonal_right"},
+        {"lud", "diagonal_up_left"},
+        {"rd",  "diagonal_up_right"},
+        {"vh",  "half_vertical"},
+        {"vhr", "half_vertical_right"},
+        {"hh",  "half_horizontal"},
+        {"hhb", "half_horizontal_bottom"},
+        {"bl",  "square_bottom_left"},
+        {"br",  "square_bottom_right"},
+        {"tl",  "square_top_left"},
+        {"tr",  "square_top_right"},
+        {"bt",  "triangle_bottom"},
+        {"tt",  "triangle_top"},
+        {"bts", "triangles_bottom"},
+        {"tts", "triangles_top"},
+        {"mc",  "circle"},
+        {"mr",  "rhombus"},
+        {"bo",  "border"},
+        {"cbo", "curly_border"},
+        {"bri", "bricks"},
+        {"gra", "gradient"},
+        {"gru", "gradient_up"},
+        {"cre", "creeper"},
+        {"sku", "skull"},
+        {"flo", "flower"},
+        {"moj", "mojang"},
+        {"glb", "globe"},
+        {"pig", "piglin"},
+        {"flw", "flow"},
+        {"gus", "guster"},
+    };
+    for (const auto& m : kCodes) {
+        if (raw == m.code) {
+            return std::string(m.name);
+        }
+    }
+    return std::string(raw);
+}
+
+std::vector<BannerPatternLayer> decode_banner_patterns_from_nbt(const world::RawBlockEntity& be) {
+    std::vector<BannerPatternLayer> layers;
+    if (be.raw_nbt.empty()) {
+        return layers;
+    }
+    auto parsed = nbt::parse_nbt_raw(be.raw_nbt);
+    if (!parsed) {
+        return layers;
+    }
+    const auto* comp = parsed.value().tag.as_compound();
+    if (comp == nullptr) {
+        return layers;
+    }
+
+    constexpr std::size_t kMaxLayers = 24;
+    // MC 1.20.5+ / 1.21.x / 26.x: "patterns" list of { pattern: string|{asset_id}, color: string }
+    if (const auto* modern = comp->get_list("patterns")) {
+        for (const auto& item : modern->items) {
+            if (layers.size() >= kMaxLayers) break;
+            const auto* entry = item.as_compound();
+            if (entry == nullptr) continue;
+            std::string pat;
+            if (const auto* ps = entry->get_string("pattern")) {
+                pat = *ps;
+            } else if (const auto* pc = entry->get_compound("pattern")) {
+                if (const auto* aid = pc->get_string("asset_id")) {
+                    pat = *aid;
+                }
+            }
+            if (pat.empty()) continue;
+            std::string col = "white";
+            if (const auto* cs = entry->get_string("color"); cs != nullptr && !cs->empty()) {
+                col = *cs;
+            } else if (auto ci = entry->get_int("color")) {
+                col = std::string(dye_id_to_color_name(*ci));
+            }
+            layers.push_back(BannerPatternLayer{normalize_banner_pattern_name(pat), std::move(col)});
+        }
+    }
+    // MC <= 1.20.4: "Patterns" list of { Pattern: code, Color: int 0..15 }
+    if (layers.empty()) {
+        if (const auto* legacy = comp->get_list("Patterns")) {
+            for (const auto& item : legacy->items) {
+                if (layers.size() >= kMaxLayers) break;
+                const auto* entry = item.as_compound();
+                if (entry == nullptr) continue;
+                const auto* ps = entry->get_string("Pattern");
+                if (ps == nullptr || ps->empty()) continue;
+                const int ci = entry->get_int("Color").value_or(0);
+                layers.push_back(BannerPatternLayer{
+                    normalize_banner_pattern_name(*ps),
+                    std::string(dye_id_to_color_name(ci)),
+                });
+            }
+        }
+    }
+    return layers;
+}
 
 struct DirOffset {
     int dx;
@@ -727,6 +883,20 @@ io::Result<MeshResult> mesh_snapshot_box(
         };
     };
 
+    // Build lightweight BlockPos -> RawBlockEntity* lookup for banners in this box (zero cost if none present)
+    std::map<world::BlockPos, const world::RawBlockEntity*> banner_be_map;
+    for (const auto& [cpos, ch_ptr] : chunk_cache) {
+        (void)cpos;
+        if (ch_ptr == nullptr || ch_ptr->block_entities.empty()) {
+            continue;
+        }
+        for (const auto& be : ch_ptr->block_entities) {
+            if (be.id.find("banner") != std::string::npos || be.id.find("Banner") != std::string::npos) {
+                banner_be_map.emplace(be.pos, &be);
+            }
+        }
+    }
+
     // Fast Surface-Only mode for giant multi-hundred/multi-thousand chunk areas
     const std::size_t box_w = static_cast<std::size_t>(x1 - x0 + 1);
     const std::size_t box_h = static_cast<std::size_t>(y1 - y0 + 1);
@@ -1247,6 +1417,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                     (st.id != "minecraft:piston_head") &&
                     (st.id.ends_with("chest") ||
                      st.id.ends_with("_bed") ||
+                     st.id.ends_with("_banner") ||
                      st.id.find("copper_golem_statue") != std::string_view::npos ||
                      st.id.ends_with("_skull") ||
                      st.id.ends_with("_head"));
@@ -1632,7 +1803,9 @@ io::Result<MeshResult> mesh_snapshot_box(
                                                   bool flip_v_sides = false,
                                                   unsigned skip_face_mask = 0U,
                                                   Vec3 part_pivot16 = {8.0f, 8.0f, 8.0f},
-                                                  Vec3 part_rot_deg = {0.0f, 0.0f, 0.0f}) {
+                                                  Vec3 part_rot_deg = {0.0f, 0.0f, 0.0f},
+                                                  std::array<std::uint8_t, 4> tint = {255, 255, 255, 255},
+                                                  std::optional<assets::AlphaClass> alpha_ov = assets::AlphaClass::Opaque) {
                         const Vec3 blo{from16[0] * kInv16, from16[1] * kInv16, from16[2] * kInv16};
                         const Vec3 bhi{to16[0] * kInv16, to16[1] * kInv16, to16[2] * kInv16};
                         const float inv_tw = 1.0f / std::max(1.0f, tex_w);
@@ -1705,7 +1878,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 {u1 * inv_tw, v1 * inv_th},
                                 {u1 * inv_tw, v0 * inv_th},
                             }};
-                            collector.emit_quad(tex, assets::AlphaClass::Opaque, corners, n, uvs, {255, 255, 255, 255});
+                            collector.emit_quad(tex, alpha_ov, corners, n, uvs, tint);
                         }
                     };
 
@@ -2051,8 +2224,8 @@ io::Result<MeshResult> mesh_snapshot_box(
                         emit_builtin_box({7.0f, 0.0f, 7.0f}, {9.0f, 9.0f, 9.0f}, builtin_particle_tex);
                         emit_builtin_box({0.0f, 9.0f, 7.0f}, {16.0f, 17.0f, 9.0f}, builtin_particle_tex);
                     } else if (bid.find("banner") != std::string_view::npos) {
-                        // Authentic 2-block-tall vanilla BannerModel (64x64 banner_base.png:
-                        // wooden pole + crossbar + dyed banner cloth scaled 2/3 to Minecraft world units).
+                        // Authentic 2-block-tall vanilla BannerModel (64x64 banner_base.png + entity/banner/base.png
+                        // + real layered NBT banner patterns from BlockEntity `patterns` / `Patterns`!).
                         const bool is_wall_banner = (bid.find("wall_banner") != std::string_view::npos);
                         const float banner_yaw = is_wall_banner
                             ? facing_deg
@@ -2062,41 +2235,34 @@ io::Result<MeshResult> mesh_snapshot_box(
                         if (color_sv.ends_with("_wall_banner")) color_sv.remove_suffix(12);
                         else if (color_sv.ends_with("_banner")) color_sv.remove_suffix(7);
 
-                        auto banner_dye_rgb = [](std::string_view c) noexcept -> std::array<std::uint8_t, 4> {
-                            if (c == "white")      return {249, 255, 254, 255};
-                            if (c == "orange")     return {249, 128, 29, 255};
-                            if (c == "magenta")    return {199, 78, 189, 255};
-                            if (c == "light_blue") return {58, 179, 218, 255};
-                            if (c == "yellow")     return {254, 216, 61, 255};
-                            if (c == "lime")       return {128, 199, 31, 255};
-                            if (c == "pink")       return {243, 139, 170, 255};
-                            if (c == "gray")       return {71, 79, 82, 255};
-                            if (c == "light_gray") return {157, 157, 151, 255};
-                            if (c == "cyan")       return {22, 156, 156, 255};
-                            if (c == "purple")     return {137, 50, 184, 255};
-                            if (c == "blue")       return {60, 68, 170, 255};
-                            if (c == "brown")      return {131, 84, 50, 255};
-                            if (c == "green")      return {94, 124, 22, 255};
-                            if (c == "red")        return {176, 46, 38, 255};
-                            if (c == "black")      return {29, 29, 33, 255};
-                            return {240, 240, 240, 255};
-                        };
+                        const auto base_col = dye_color_rgba(color_sv);
 
                         std::string banner_tex;
-                        if (textures.load_texture("minecraft:entity/banner/banner_base").ok()) {
-                            banner_tex = "minecraft:entity/banner/banner_base";
-                        } else if (textures.load_texture("minecraft:entity/banner_base").ok()) {
+                        if (textures.load_texture("minecraft:entity/banner_base").ok()) {
                             banner_tex = "minecraft:entity/banner_base";
+                        } else if (textures.load_texture("minecraft:entity/banner/banner_base").ok()) {
+                            banner_tex = "minecraft:entity/banner/banner_base";
                         }
+
+                        std::string cloth_base_tex;
+                        if (textures.load_texture("minecraft:entity/banner/base").ok()) {
+                            cloth_base_tex = "minecraft:entity/banner/base";
+                        } else if (!banner_tex.empty()) {
+                            cloth_base_tex = banner_tex;
+                        }
+
                         const std::string wool_tex = "minecraft:block/" + std::string(color_sv) + "_wool";
-                        const std::string cloth_tex = textures.load_texture(wool_tex).ok() ? wool_tex : builtin_particle_tex;
+                        const std::string fallback_cloth_tex = textures.load_texture(wool_tex).ok() ? wool_tex : builtin_particle_tex;
+
+                        const float z_off = is_wall_banner ? 6.5f : 0.0f;
+                        const float y_off = is_wall_banner ? -12.0f : 0.0f;
+                        const float cloth_z0 = is_wall_banner ? (6.45f + z_off) : 8.72f;
+                        const float cloth_z1 = cloth_z0 + 0.80f;
 
                         if (!banner_tex.empty()) {
                             // Vanilla standing banner: pole 2x42x2 @ 2/3 => 1.33x28x1.33 px;
                             // crossbar 20x2x2 @ 2/3 => 13.33x1.33x1.33 px at y=28..29.33;
-                            // cloth 20x40x1 @ 2/3 => 13.33x26.67x0.67 px hanging from y=28.5 down to y=1.8!
-                            const float z_off = is_wall_banner ? 6.5f : 0.0f;
-                            const float y_off = is_wall_banner ? -12.0f : 0.0f;
+                            // cloth 20x40x1 @ 2/3 => 13.33x26.67x0.80 px hanging from y=28.67 down to y=2.0!
                             if (!is_wall_banner) {
                                 emit_entity_uv_box({7.33f, 0.0f, 7.33f}, {8.67f, 28.0f, 8.67f}, banner_tex,
                                                    44.0f, 0.0f, 2.0f, 42.0f, 2.0f, 64.0f, 64.0f, banner_yaw);
@@ -2104,17 +2270,56 @@ io::Result<MeshResult> mesh_snapshot_box(
                             emit_entity_uv_box({1.33f, 28.0f + y_off, 7.33f + z_off},
                                                {14.67f, 29.33f + y_off, 8.67f + z_off}, banner_tex,
                                                0.0f, 42.0f, 20.0f, 2.0f, 2.0f, 64.0f, 64.0f, banner_yaw);
-                            const float cloth_z0 = is_wall_banner ? (6.45f + z_off) : 8.72f;
-                            const float cloth_z1 = cloth_z0 + 0.80f;
-                            emit_builtin_box({1.33f, 2.0f + y_off, cloth_z0},
-                                             {14.67f, 28.67f + y_off, cloth_z1},
-                                             cloth_tex, {255, 255, 255, 255}, banner_yaw);
-                            (void)banner_dye_rgb;
+                            if (!cloth_base_tex.empty()) {
+                                emit_entity_uv_box({1.33f, 2.0f + y_off, cloth_z0},
+                                                   {14.67f, 28.67f + y_off, cloth_z1}, cloth_base_tex,
+                                                   0.0f, 0.0f, 20.0f, 40.0f, 1.0f, 64.0f, 64.0f, banner_yaw,
+                                                   false, 0U, {8.0f, 8.0f, 8.0f}, {0.0f, 0.0f, 0.0f},
+                                                   base_col, assets::AlphaClass::Opaque);
+                            } else {
+                                emit_builtin_box({1.33f, 2.0f + y_off, cloth_z0},
+                                                 {14.67f, 28.67f + y_off, cloth_z1},
+                                                 fallback_cloth_tex, {255, 255, 255, 255}, banner_yaw);
+                            }
                         } else {
-                            const auto col = banner_dye_rgb(color_sv);
-                            emit_builtin_box({7.33f, 0.0f, 7.33f}, {8.67f, 28.0f, 8.67f}, builtin_particle_tex, {255, 255, 255, 255}, banner_yaw);
-                            emit_builtin_box({1.33f, 28.0f, 7.33f}, {14.67f, 29.33f, 8.67f}, builtin_particle_tex, {255, 255, 255, 255}, banner_yaw);
-                            emit_builtin_box({1.33f, 2.0f, 6.5f}, {14.67f, 28.5f, 7.3f}, cloth_tex, col, banner_yaw);
+                            if (!is_wall_banner) {
+                                emit_builtin_box({7.33f, 0.0f, 7.33f}, {8.67f, 28.0f, 8.67f}, builtin_particle_tex, {255, 255, 255, 255}, banner_yaw);
+                            }
+                            emit_builtin_box({1.33f, 28.0f + y_off, 7.33f + z_off}, {14.67f, 29.33f + y_off, 8.67f + z_off}, builtin_particle_tex, {255, 255, 255, 255}, banner_yaw);
+                            emit_builtin_box({1.33f, 2.0f + y_off, cloth_z0}, {14.67f, 28.67f + y_off, cloth_z1}, fallback_cloth_tex, base_col, banner_yaw);
+                        }
+
+                        // Overlay authentic NBT banner patterns on front (North) & back (South) faces in exact painter's order
+                        if (auto bbit = banner_be_map.find(world::BlockPos{wx, wy, wz}); bbit != banner_be_map.end() && bbit->second != nullptr) {
+                            const auto layers = decode_banner_patterns_from_nbt(*bbit->second);
+                            constexpr unsigned kOnlyNorthSouthMask =
+                                (1U << static_cast<unsigned>(assets::Direction::Down)) |
+                                (1U << static_cast<unsigned>(assets::Direction::Up)) |
+                                (1U << static_cast<unsigned>(assets::Direction::West)) |
+                                (1U << static_cast<unsigned>(assets::Direction::East));
+                            std::size_t emitted_layer = 0;
+                            for (const auto& layer : layers) {
+                                std::string pat_tex = "minecraft:entity/banner/" + layer.pattern_name;
+                                if (!textures.load_texture(pat_tex).ok()) {
+                                    // Handle 1.20.5/1.21 alias differences gracefully
+                                    if (layer.pattern_name == "diagonal_up_left" &&
+                                        textures.load_texture("minecraft:entity/banner/diagonal_left_mirror").ok()) {
+                                        pat_tex = "minecraft:entity/banner/diagonal_left_mirror";
+                                    } else if (layer.pattern_name == "diagonal_up_right" &&
+                                               textures.load_texture("minecraft:entity/banner/diagonal_right_mirror").ok()) {
+                                        pat_tex = "minecraft:entity/banner/diagonal_right_mirror";
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                                const float eps = 0.045f * static_cast<float>(++emitted_layer);
+                                const auto pcol = dye_color_rgba(layer.color_name);
+                                emit_entity_uv_box({1.33f, 2.0f + y_off, cloth_z0 - eps},
+                                                   {14.67f, 28.67f + y_off, cloth_z1 + eps}, pat_tex,
+                                                   0.0f, 0.0f, 20.0f, 40.0f, 1.0f, 64.0f, 64.0f, banner_yaw,
+                                                   false, kOnlyNorthSouthMask, {8.0f, 8.0f, 8.0f}, {0.0f, 0.0f, 0.0f},
+                                                   pcol, assets::AlphaClass::Translucent);
+                            }
                         }
                     } else if (bid.find("skull") != std::string_view::npos ||
                                bid.find("head") != std::string_view::npos) {
@@ -2246,7 +2451,8 @@ io::Result<MeshResult> mesh_snapshot_box(
                                  bool flip_v_sides = false,
                                  unsigned skip_mask = 0U,
                                  float side_trim_top_px = 0.0f,
-                                 std::array<std::uint8_t, 4> col = {255, 255, 255, 255}) {
+                                 std::array<std::uint8_t, 4> col = {255, 255, 255, 255},
+                                 std::optional<assets::AlphaClass> alpha_ov = assets::AlphaClass::Opaque) {
             const float inv_tw = 1.0f / std::max(1.0f, tex_w);
             const float inv_th = 1.0f / std::max(1.0f, tex_h);
             const float yaw_rad = ent_yaw_deg * (kPi / 180.0f);
@@ -2330,7 +2536,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                     {u1 * inv_tw, v1 * inv_th},
                     {u1 * inv_tw, v0 * inv_th},
                 }};
-                collector.emit_quad(tex, assets::AlphaClass::Opaque, corners, n, uvs, col);
+                collector.emit_quad(tex, alpha_ov, corners, n, uvs, col);
             }
         };
 
@@ -2928,6 +3134,173 @@ io::Result<MeshResult> mesh_snapshot_box(
                         } else if (eid == "minecraft:spawner_minecart") {
                             emit_embedded_block_model("minecraft:spawner", {}, cart_block_pt);
                         }
+                        ++result.stats.entities_emitted;
+                    } else if (eid == "minecraft:end_crystal") {
+                        // Authentic vanilla Mojang EndCrystalModel (64x32 UV space mapped onto 128x64 end_crystal.png):
+                        // optional 12x4x12 bedrock base (@2x -> 24x8x24px) + glowing 8x8x8 magenta core
+                        // + two nested tilted 8x8x8 translucent glass frames!
+                        const std::string ec_tex = pick_tex({
+                            "minecraft:entity/end_crystal/end_crystal",
+                        });
+                        const bool has_ec = (ec_tex != "mmep:solid_fallback");
+                        const float crystal_y_px = ent.show_bottom ? 12.5f : 8.5f; // pre-2x model px
+                        if (has_ec) {
+                            if (ent.show_bottom) {
+                                emit_ent_part(c_rel, 0.0f, 2.0f,
+                                              {-6.0f, 0.0f, -6.0f}, {6.0f, 4.0f, 6.0f},
+                                              {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                              ec_tex, 64.0f, 32.0f, 0.0f, 16.0f, 12.0f, 4.0f, 12.0f,
+                                              false, false, 0U, 0.0f, {255, 255, 255, 255}, assets::AlphaClass::Opaque);
+                            }
+                            // 1. Glowing inner magenta core cube (Opaque first so glass frames blend cleanly on top)
+                            const float core_s = 2.0f * 0.765625f;
+                            emit_ent_part(c_rel, 0.0f, core_s,
+                                          {-4.0f, -4.0f, -4.0f}, {4.0f, 4.0f, 4.0f},
+                                          {0.0f, 0.0f, 0.0f}, {35.0f, 45.0f, 25.0f}, {0.0f, crystal_y_px * (2.0f / core_s), 0.0f},
+                                          ec_tex, 64.0f, 32.0f, 32.0f, 0.0f, 8.0f, 8.0f, 8.0f,
+                                          false, false, 0U, 0.0f, {255, 255, 255, 255}, assets::AlphaClass::Opaque);
+                            // 2. Inner translucent glass frame cube
+                            const float inner_s = 2.0f * 0.875f;
+                            emit_ent_part(c_rel, 0.0f, inner_s,
+                                          {-4.0f, -4.0f, -4.0f}, {4.0f, 4.0f, 4.0f},
+                                          {0.0f, 0.0f, 0.0f}, {-28.0f, 22.0f, 42.0f}, {0.0f, crystal_y_px * (2.0f / inner_s), 0.0f},
+                                          ec_tex, 64.0f, 32.0f, 0.0f, 0.0f, 8.0f, 8.0f, 8.0f,
+                                          false, false, 0U, 0.0f, {255, 255, 255, 255}, assets::AlphaClass::Translucent);
+                            // 3. Outer translucent glass frame cube
+                            emit_ent_part(c_rel, 0.0f, 2.0f,
+                                          {-4.0f, -4.0f, -4.0f}, {4.0f, 4.0f, 4.0f},
+                                          {0.0f, 0.0f, 0.0f}, {45.0f, 45.0f, 35.0f}, {0.0f, crystal_y_px, 0.0f},
+                                          ec_tex, 64.0f, 32.0f, 0.0f, 0.0f, 8.0f, 8.0f, 8.0f,
+                                          false, false, 0U, 0.0f, {255, 255, 255, 255}, assets::AlphaClass::Translucent);
+                        } else {
+                            if (ent.show_bottom) {
+                                emit_ent_part(c_rel, 0.0f, 1.0f,
+                                              {-12.0f, 0.0f, -12.0f}, {12.0f, 8.0f, 12.0f},
+                                              {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                              "mmep:solid_fallback", 16.0f, 16.0f, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f,
+                                              false, false, 0U, 0.0f, {74, 72, 82, 255}, assets::AlphaClass::Opaque);
+                            }
+                            emit_ent_part(c_rel, 0.0f, 1.0f,
+                                          {-6.0f, -6.0f, -6.0f}, {6.0f, 6.0f, 6.0f},
+                                          {0.0f, 0.0f, 0.0f}, {35.0f, 45.0f, 25.0f}, {0.0f, crystal_y_px * 2.0f, 0.0f},
+                                          "mmep:solid_fallback", 16.0f, 16.0f, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f,
+                                          false, false, 0U, 0.0f, {226, 74, 218, 255}, assets::AlphaClass::Opaque);
+                        }
+                        ++result.stats.entities_emitted;
+                    } else if (eid == "minecraft:shulker") {
+                        // Authentic vanilla Mojang ShulkerModel (64x64 entity/shulker/shulker[_<color>].png):
+                        // base (16x8x16 @ 0,28), lid (16x12x16 @ 0,0), inner head (6x6x6 @ 0,52),
+                        // oriented to AttachFace (0=Down..5=East) around center of the 1x1x1 block.
+                        std::string sh_tex;
+                        if (ent.color >= 0 && ent.color <= 15) {
+                            sh_tex = pick_tex({
+                                "minecraft:entity/shulker/shulker_" + std::string(dye_id_to_color_name(ent.color)),
+                                "minecraft:entity/shulker/shulker",
+                            });
+                        } else {
+                            sh_tex = pick_tex({"minecraft:entity/shulker/shulker"});
+                        }
+                        Vec3 attach_rot{0.0f, 0.0f, 0.0f};
+                        switch (ent.attach_face) {
+                            case 1: attach_rot = {180.0f, 0.0f, 0.0f}; break; // Ceiling (Up)
+                            case 2: attach_rot = {90.0f, 0.0f, 0.0f};  break; // North wall (-Z) -> opens +Z
+                            case 3: attach_rot = {-90.0f, 0.0f, 0.0f}; break; // South wall (+Z) -> opens -Z
+                            case 4: attach_rot = {0.0f, 0.0f, -90.0f}; break; // West wall (-X) -> opens +X
+                            case 5: attach_rot = {0.0f, 0.0f, 90.0f};  break; // East wall (+X) -> opens -X
+                            default: break;
+                        }
+                        if (sh_tex != "mmep:solid_fallback") {
+                            const Vec3 pivot{0.0f, 8.0f, 0.0f};
+                            // Base lower shell (16x8x16 at UV 0,28; Cutout for clean interlocking top teeth)
+                            emit_ent_part(c_rel, 0.0f, 1.0f,
+                                          {-8.0f, 0.0f, -8.0f}, {8.0f, 8.0f, 8.0f},
+                                          pivot, attach_rot, {0.0f, 0.0f, 0.0f},
+                                          sh_tex, 64.0f, 64.0f, 0.0f, 28.0f, 16.0f, 8.0f, 16.0f,
+                                          false, false, 0U, 0.0f, {255, 255, 255, 255}, assets::AlphaClass::Cutout);
+                            // Inner peeking head (6x6x6 at UV 0,52)
+                            emit_ent_part(c_rel, 0.0f, 1.0f,
+                                          {-3.0f, 5.0f, -3.0f}, {3.0f, 11.0f, 3.0f},
+                                          pivot, attach_rot, {0.0f, 0.0f, 0.0f},
+                                          sh_tex, 64.0f, 64.0f, 0.0f, 52.0f, 6.0f, 6.0f, 6.0f,
+                                          false, false, 0U, 0.0f, {255, 255, 255, 255}, assets::AlphaClass::Opaque);
+                            // Upper lid shell (16x12x16 at UV 0,0; tiny 0.04px flare prevents Z-fighting on tooth band)
+                            emit_ent_part(c_rel, 0.0f, 1.0f,
+                                          {-8.04f, 4.02f, -8.04f}, {8.04f, 16.02f, 8.04f},
+                                          pivot, attach_rot, {0.0f, 0.0f, 0.0f},
+                                          sh_tex, 64.0f, 64.0f, 0.0f, 0.0f, 16.0f, 12.0f, 16.0f,
+                                          false, false, 0U, 0.0f, {255, 255, 255, 255}, assets::AlphaClass::Cutout);
+                        } else {
+                            const auto scol = (ent.color >= 0 && ent.color <= 15)
+                                ? dye_color_rgba(dye_id_to_color_name(ent.color))
+                                : std::array<std::uint8_t, 4>{152, 108, 152, 255};
+                            emit_ent_part(c_rel, 0.0f, 1.0f,
+                                          {-8.0f, 0.0f, -8.0f}, {8.0f, 16.0f, 8.0f},
+                                          {0.0f, 8.0f, 0.0f}, attach_rot, {0.0f, 0.0f, 0.0f},
+                                          "mmep:solid_fallback", 16.0f, 16.0f, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f,
+                                          false, false, 0U, 0.0f, scol, assets::AlphaClass::Opaque);
+                        }
+                        ++result.stats.entities_emitted;
+                    } else if (ent.is_living_mob) {
+                        // Compact, clean 3D stylized mob totem marker (zero triangle bloat, color-coded by mob role)
+                        auto classify_mob_marker = [](std::string_view id) noexcept -> std::pair<std::array<std::uint8_t, 4>, float> {
+                            if (id.starts_with("minecraft:")) id.remove_prefix(10);
+                            if (id == "ender_dragon" || id == "wither" || id == "warden" || id == "elder_guardian") {
+                                return {{214, 78, 224, 255}, 1.35f}; // Boss
+                            }
+                            if (id == "villager" || id == "wandering_trader" || id == "iron_golem" ||
+                                id == "snow_golem" || id == "allay") {
+                                return {{64, 198, 134, 255}, 0.95f}; // Friendly NPC / Golem
+                            }
+                            if (id == "cow" || id == "pig" || id == "sheep" || id == "chicken" ||
+                                id == "horse" || id == "donkey" || id == "mule" || id == "camel" ||
+                                id == "llama" || id == "trader_llama" || id == "wolf" || id == "cat" ||
+                                id == "fox" || id == "rabbit" || id == "bee" || id == "axolotl" ||
+                                id == "turtle" || id == "panda" || id == "frog" || id == "sniffer" ||
+                                id == "armadillo" || id == "goat" || id == "mooshroom" || id == "parrot" ||
+                                id == "squid" || id == "glow_squid" || id == "dolphin" || id == "cod" ||
+                                id == "salmon" || id == "tropical_fish" || id == "pufferfish" ||
+                                id == "strider" || id == "bat" || id == "ocelot" || id == "polar_bear" ||
+                                id == "tadpole") {
+                                return {{116, 206, 118, 255}, 0.72f}; // Passive animal
+                            }
+                            if (id == "zombie" || id == "skeleton" || id == "creeper" || id == "spider" ||
+                                id == "cave_spider" || id == "enderman" || id == "blaze" || id == "ghast" ||
+                                id == "wither_skeleton" || id == "piglin" || id == "piglin_brute" ||
+                                id == "zombified_piglin" || id == "hoglin" || id == "zoglin" ||
+                                id == "pillager" || id == "vindicator" || id == "evoker" || id == "ravager" ||
+                                id == "vex" || id == "witch" || id == "slime" || id == "magma_cube" ||
+                                id == "phantom" || id == "drowned" || id == "husk" || id == "stray" ||
+                                id == "bogged" || id == "breeze" || id == "guardian" || id == "silverfish" ||
+                                id == "endermite" || id == "creaking" || id == "zombie_villager" ||
+                                id == "illusioner") {
+                                return {{224, 88, 96, 255}, 0.90f}; // Hostile mob
+                            }
+                            return {{228, 178, 76, 255}, 0.85f}; // Neutral / Modded mob
+                        };
+                        const auto [mcol, mscale] = classify_mob_marker(eid);
+                        const std::array<std::uint8_t, 4> body_col{
+                            static_cast<std::uint8_t>(mcol[0] * 3 / 4),
+                            static_cast<std::uint8_t>(mcol[1] * 3 / 4),
+                            static_cast<std::uint8_t>(mcol[2] * 3 / 4),
+                            255,
+                        };
+                        const float myaw = ent.yaw_deg + 180.0f;
+                        // Compact body column + head + facing visor accent (36 tris total)
+                        emit_ent_part(c_rel, myaw, mscale,
+                                      {-3.2f, 0.0f, -2.2f}, {3.2f, 11.0f, 2.2f},
+                                      {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                      "mmep:solid_fallback", 16.0f, 16.0f, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f,
+                                      false, false, 0U, 0.0f, body_col, assets::AlphaClass::Opaque);
+                        emit_ent_part(c_rel, myaw, mscale,
+                                      {-3.2f, 11.5f, -3.2f}, {3.2f, 17.9f, 3.2f},
+                                      {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                      "mmep:solid_fallback", 16.0f, 16.0f, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f,
+                                      false, false, 0U, 0.0f, mcol, assets::AlphaClass::Opaque);
+                        emit_ent_part(c_rel, myaw, mscale,
+                                      {-2.4f, 14.0f, -3.55f}, {2.4f, 15.6f, -3.15f},
+                                      {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+                                      "mmep:solid_fallback", 16.0f, 16.0f, 0.0f, 0.0f, 16.0f, 16.0f, 16.0f,
+                                      false, false, 0U, 0.0f, {245, 248, 252, 255}, assets::AlphaClass::Opaque);
                         ++result.stats.entities_emitted;
                     }
                 }

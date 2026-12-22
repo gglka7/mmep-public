@@ -49,6 +49,22 @@ std::string read_env_meta(const char* name) {
     return io::get_env_utf8(name);
 }
 
+std::string format_uuid_from_most_least(std::int64_t most, std::int64_t least) {
+    const auto m = static_cast<std::uint64_t>(most);
+    const auto l = static_cast<std::uint64_t>(least);
+    char buf[40];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "%08x-%04x-%04x-%04x-%012llx",
+        static_cast<unsigned>((m >> 32U) & 0xFFFFFFFFU),
+        static_cast<unsigned>((m >> 16U) & 0xFFFFU),
+        static_cast<unsigned>(m & 0xFFFFU),
+        static_cast<unsigned>((l >> 48U) & 0xFFFFU),
+        static_cast<unsigned long long>(l & 0xFFFFFFFFFFFFULL));
+    return buf;
+}
+
 std::string format_uuid_from_int_array(const std::vector<std::int32_t>& arr) {
     if (arr.size() < 4) {
         return {};
@@ -127,6 +143,13 @@ bool parse_player_compound(
             } else if (const auto* str = uuid_tag->as_string()) {
                 out.uuid = *str;
             }
+        }
+    }
+    if (out.uuid.empty()) {
+        const auto um = comp.get_long("UUIDMost");
+        const auto ul = comp.get_long("UUIDLeast");
+        if (um && ul && (*um != 0 || *ul != 0)) {
+            out.uuid = format_uuid_from_most_least(*um, *ul);
         }
     }
 
@@ -222,7 +245,13 @@ void load_prism_accounts_file(
             }
             const auto& prof = acc["profile"];
             const std::string id = prof.value("id", std::string{});
-            const std::string name = prof.value("name", std::string{});
+            std::string name = prof.value("name", std::string{});
+            if (name.empty() && acc.contains("ygg") && acc["ygg"].is_object()) {
+                const auto& ygg = acc["ygg"];
+                if (ygg.contains("extra") && ygg["extra"].is_object()) {
+                    name = ygg["extra"].value("userName", std::string{});
+                }
+            }
             if (!id.empty() && !name.empty()) {
                 out_map[normalize_uuid_key(id)] = name;
             }
@@ -269,6 +298,7 @@ void load_local_launcher_usernames(
         load_prism_accounts_file(ad / "PrismLauncher" / "accounts.json", out_map);
         load_prism_accounts_file(ad / "PolyMC" / "accounts.json", out_map);
         load_official_launcher_accounts_file(ad / ".minecraft" / "launcher_accounts.json", out_map);
+        load_usercache_file(ad / ".minecraft" / "usercache.json", out_map);
     }
 #else
     if (const std::string home = read_env_meta("HOME"); !home.empty()) {
@@ -283,6 +313,7 @@ void load_local_launcher_usernames(
         load_prism_accounts_file(h / ".local" / "share" / "PolyMC" / "accounts.json", out_map);
         load_prism_accounts_file(h / ".local" / "share" / "multimc" / "accounts.json", out_map);
         load_official_launcher_accounts_file(h / ".minecraft" / "launcher_accounts.json", out_map);
+        load_usercache_file(h / ".minecraft" / "usercache.json", out_map);
     }
 #endif
 }
