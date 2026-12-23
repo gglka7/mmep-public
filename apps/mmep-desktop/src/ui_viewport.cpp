@@ -208,6 +208,21 @@ void step_camera_walk_physics(
     glm::dvec3 feet = state.camera.position() -
                       glm::dvec3(0.0, kWalkEyeHeight + state.camera_smooth_step_y, 0.0);
 
+    // Замораживаем гравитацию, если чанк под игроком ещё не загружен — чтобы игрок никогда не падал в пустоту!
+    const mmep::world::ChunkPos foot_chunk{
+        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(feet.x))),
+        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(feet.z))),
+    };
+    const bool chunk_ready =
+        (session.find_loaded_chunk_shared(foot_chunk) != nullptr) &&
+        (state.loaded_3d_chunks.empty() || state.loaded_3d_chunks.contains(foot_chunk));
+    if (!chunk_ready) {
+        state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+        state.walk_physics_frozen_loading = true;
+        return;
+    }
+    state.walk_physics_frozen_loading = false;
+
     // Если игрок включил физику внутри твёрдого блока — мягко поднимаем его до 4 блоков вверх
     if (aabb_collides_world(session, feet)) {
         for (int lift = 1; lift <= 4; ++lift) {
@@ -468,6 +483,11 @@ void handle_viewport_camera_input(
             }
             return;
         }
+        if (ImGui::IsKeyPressed(ImGuiKey_F3, false)) {
+            state.viewport_show_hud = !state.viewport_show_hud;
+            state.settings.show_viewport_hud = state.viewport_show_hud;
+            state.save_settings();
+        }
         if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.toggle_hd_frame), false)) {
             state.hd_screenshot.show_frame_overlay = !state.hd_screenshot.show_frame_overlay;
             state.camera_interaction_active = true;
@@ -563,7 +583,12 @@ void handle_viewport_camera_input(
         }
     }
 
-    if (!is_ortho && state.camera_walk_physics && state.session != nullptr && !state.is_job_running()) {
+    if (!is_ortho && state.camera_walk_physics && state.session != nullptr) {
+        if (state.is_job_running() || state.has_pending_stream_batches()) {
+            state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+            state.walk_physics_frozen_loading = true;
+            return;
+        }
         step_camera_walk_physics(
             state,
             move_fwd,
@@ -575,6 +600,7 @@ void handle_viewport_camera_input(
             dt_seconds);
         return;
     }
+    state.walk_physics_frozen_loading = false;
 
     if (move_fwd != 0.0 || move_right != 0.0 || move_up != 0.0) {
         state.camera_interaction_active = true;
@@ -1176,7 +1202,7 @@ void draw_center_viewport(
                 static constexpr int kRadiusOptions[] = {8, 12, 16, 24, 32, 48, 64, 96, 128};
                 char rad_label[24];
                 std::snprintf(rad_label, sizeof(rad_label), "R:%d", state.stream_radius_chunks);
-                ImGui::SetNextItemWidth(66.0f);
+                ImGui::SetNextItemWidth(78.0f);
                 if (ImGui::BeginCombo("##StreamRadiusCombo", rad_label)) {
                     for (int r : kRadiusOptions) {
                         char item[48];
@@ -1386,6 +1412,10 @@ void draw_center_viewport(
                                         state.resolved_worker_thread_count());
                     ImGui::Separator();
                     ImGui::Checkbox("Сетка осей", &state.viewport_show_grid);
+                    if (ImGui::Checkbox("HUD телеметрии (F3)", &state.viewport_show_hud)) {
+                        state.settings.show_viewport_hud = state.viewport_show_hud;
+                        state.save_settings();
+                    }
                     ImGui::Checkbox("Рамка выделения (редактирование)", &state.viewport_show_selection_box);
                     if (ImGui::Checkbox("Граница мира (World Border)", &state.show_world_border_overlay)) {
                         state.map_2d_view.show_world_border = state.show_world_border_overlay;
@@ -1582,8 +1612,11 @@ void draw_center_viewport(
         }
 
         // 1c-bis. Умное предупреждение для реально больших миров (> 2048 чанков или > 32 регионов):
-        // предлагает быстрый 2D-режим «вокруг камеры» вместо тяжёлого полного сканирования
-        if (state.session != nullptr && state.is_huge_world() && !state.huge_world_banner_dismissed) {
+        // показывается ТОЛЬКО в 2D-карте (не мешает в 3D и 2.5D!).
+        if (state.session != nullptr &&
+            state.viewport_mode == ViewportMode::Map2D &&
+            state.is_huge_world() &&
+            !state.huge_world_banner_dismissed) {
             const float banner_h = ImGui::GetFrameHeight() + 6.0f;
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.22f, 0.28f, 0.96f));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 3.0f));
@@ -1895,7 +1928,8 @@ void draw_center_viewport(
 
                 // В рабочей зоне «Обзор» показываем компактный индикатор режима просмотра + 1-клик в «Редактирование»
                 bool over_overview_badge = false;
-                if (!is_editing_ws && canvas_size.x > 260.0f && canvas_size.y > 160.0f) {
+                const bool show_overview_pill = (!is_editing_ws && canvas_size.x > 260.0f && canvas_size.y > 160.0f);
+                if (show_overview_pill) {
                     const ImVec2 ob_min(canvas_pos.x + 10.0f, canvas_pos.y + 10.0f);
                     ImGui::SetCursorScreenPos(ob_min);
                     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.11f, 0.13f, 0.17f, 0.88f));
@@ -2013,12 +2047,14 @@ void draw_center_viewport(
                         state.camera);
                 }
 
-                // 3. Компактный клик-сквозной HUD телеметрии (справа от T-панели)
+                // 3. Компактный клик-сквозной HUD телеметрии (справа от T-панели / под плашкой «Обзор», скрывается по F3)
+                if (state.viewport_show_hud) {
                 const auto scene_stats = renderer.scene_stats();
                 const bool is_ortho = state.camera.is_ortho();
                 const glm::dvec3 ref_pt = is_ortho ? state.camera.iso_target() : state.camera.position();
 
-                ImGui::SetCursorScreenPos(ImVec2(canvas_pos.x + (show_tpanel ? 62.0f : 10.0f), canvas_pos.y + 10.0f));
+                const float hud_y = canvas_pos.y + (show_overview_pill ? 48.0f : 10.0f);
+                ImGui::SetCursorScreenPos(ImVec2(canvas_pos.x + (show_tpanel ? 62.0f : 10.0f), hud_y));
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.09f, 0.10f, 0.12f, 0.80f));
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
                 if (ImGui::BeginChild(
@@ -2033,12 +2069,13 @@ void draw_center_viewport(
                     }
                     if (!is_ortho && state.camera_walk_physics) {
                         ImGui::Text(
-                            "X:%.0f  Y:%.0f  Z:%.0f  |  Чанк (%d, %d)  |  [ХОДЬБА]",
+                            "X:%.0f  Y:%.0f  Z:%.0f  |  Чанк (%d, %d)  |  %s",
                             ref_pt.x,
                             ref_pt.y,
                             ref_pt.z,
                             mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.x))),
-                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))));
+                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))),
+                            state.walk_physics_frozen_loading ? "[ХОДЬБА • ЗАГРУЗКА]" : "[ХОДЬБА]");
                     } else {
                         ImGui::Text(
                             "X:%.0f  Y:%.0f  Z:%.0f  |  Чанк (%d, %d)  |  %.0f бл/с",
@@ -2124,6 +2161,7 @@ void draw_center_viewport(
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
                 ImGui::PopStyleColor();
+                } // if (state.viewport_show_hud)
             }
 
             // 3b. Опциональная шпаргалка управления (с переносом строк — ничего не обрезается!)

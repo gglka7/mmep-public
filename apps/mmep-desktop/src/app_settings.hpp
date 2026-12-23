@@ -27,7 +27,7 @@ struct KeyBindings {
     int fly_up = static_cast<int>(ImGuiKey_E);
     int fly_down = static_cast<int>(ImGuiKey_Q);
     int toggle_walk_physics = static_cast<int>(ImGuiKey_G);
-    int focus_selection = static_cast<int>(ImGuiKey_F);
+    int focus_selection = static_cast<int>(ImGuiKey_Z);
     int cycle_viewport_mode = static_cast<int>(ImGuiKey_V);
     int tool_select = static_cast<int>(ImGuiKey_B);
     int tool_eyedropper = static_cast<int>(ImGuiKey_I);
@@ -55,6 +55,7 @@ struct UserSettings {
     ThemePreset theme = ThemePreset::BlenderDark;
     AccentPreset accent = AccentPreset::BlenderBlue;
     float ui_rounding = 4.0f;
+    bool show_viewport_hud = true;            // Показывать HUD телеметрии во вьюпорте (переключается F3)
 
     // 2. Навигация и Камера (настраиваемые лимиты скорости и ускорения)
     float default_camera_speed = 24.0f;
@@ -75,6 +76,8 @@ struct UserSettings {
     int default_stream_radius = 16;           // 4..128 чанков
     bool auto_gpu_vram = true;                // Авто-адаптация (~70% от реальной VRAM GPU)
     int max_gpu_vram_mb = 2048;               // Ручной предел VRAM в МиБ (свободный ввод, предупреждение > физ. VRAM)
+    bool enable_ram_mesh_cache = false;       // Опциональное кэширование 3D-мешей в ОЗУ (RAM); по умолчанию выкл (только VRAM)
+    int ram_mesh_cache_mb = 2048;             // Бюджет ОЗУ под кэш готовых 3D-мешей чанков (256..32768 МиБ)
     bool auto_ram_budget = true;              // Авто-адаптация (~65% от системного ОЗУ)
     int ram_budget_mb = 0;                    // Ручной мягкий предел ОЗУ в МиБ (0 = авто; без искусственного потолка)
     int world_cache_mb = 1024;                // Ручной лимит кэша чанков в МиБ
@@ -119,7 +122,9 @@ struct UserSettings {
 };
 
 [[nodiscard]] std::filesystem::path resolve_settings_file_path();
+[[nodiscard]] UserSettings load_user_settings_from_path(const std::filesystem::path& path, bool* loaded_ok = nullptr);
 [[nodiscard]] UserSettings load_user_settings();
+bool save_user_settings_to_path(const UserSettings& settings, const std::filesystem::path& path);
 bool save_user_settings(const UserSettings& settings);
 
 void record_recent_world(UserSettings& settings, const std::filesystem::path& world_dir);

@@ -46,9 +46,14 @@ ImFont* try_load_first_font(
 
 std::string_view theme_preset_name(ThemePreset theme) noexcept {
     switch (theme) {
-        case ThemePreset::BlenderDark:  return "Графит (нейтральная)";
-        case ThemePreset::DarkSlate:    return "Тёмный сланец";
-        case ThemePreset::WarmCharcoal: return "Тёплый антрацит";
+        case ThemePreset::BlenderDark:    return "Графит (нейтральная)";
+        case ThemePreset::DarkSlate:      return "Тёмный сланец";
+        case ThemePreset::WarmCharcoal:   return "Тёплый антрацит";
+        case ThemePreset::Obsidian:       return "Обсидиан (OLED)";
+        case ThemePreset::NordFrost:      return "Арктический сланец (Nord)";
+        case ThemePreset::DeepForest:     return "Хвойная ночь";
+        case ThemePreset::LightStudio:    return "Светлая студия";
+        case ThemePreset::MinecraftPixel: return "Пиксельная (блочная)";
     }
     return "Графит (нейтральная)";
 }
@@ -59,6 +64,8 @@ std::string_view accent_preset_name(AccentPreset preset) noexcept {
         case AccentPreset::AmberCopper: return "Янтарь (#D48535)";
         case AccentPreset::EmeraldTeal: return "Изумруд (#2FA68E)";
         case AccentPreset::Amethyst:    return "Аметист (#8E6CD8)";
+        case AccentPreset::CrimsonRed:  return "Рубин (#C94A54)";
+        case AccentPreset::GoldBlock:   return "Золото (#D8A932)";
     }
     return "Кобальт (#4772B3)";
 }
@@ -112,11 +119,93 @@ UiColors make_ui_colors(ThemePreset theme, AccentPreset preset) noexcept {
             c.text_primary     = rgba_hex(0xEAE6E1);
             c.text_muted       = rgba_hex(0xA49E96);
             break;
+
+        case ThemePreset::Obsidian:
+            c.bg_chrome        = rgba_hex(0x0B0C0F);
+            c.bg_canvas        = rgba_hex(0x0F1115);
+            c.bg_panel         = rgba_hex(0x16181E);
+            c.bg_panel_alt     = rgba_hex(0x121419);
+            c.bg_subpanel      = rgba_hex(0x1E2129);
+            c.bg_control       = rgba_hex(0x272B35);
+            c.bg_control_hover = rgba_hex(0x333946);
+            c.bg_header        = rgba_hex(0x14161C);
+            c.border           = rgba_hex(0x222630);
+            c.border_strong    = rgba_hex(0x393F4E);
+            c.text_primary     = rgba_hex(0xECEFF6);
+            c.text_muted       = rgba_hex(0x8D95A5);
+            break;
+
+        case ThemePreset::NordFrost:
+            c.bg_chrome        = rgba_hex(0x212630);
+            c.bg_canvas        = rgba_hex(0x262C37);
+            c.bg_panel         = rgba_hex(0x2E3440);
+            c.bg_panel_alt     = rgba_hex(0x272D38);
+            c.bg_subpanel      = rgba_hex(0x363E4D);
+            c.bg_control       = rgba_hex(0x434C5E);
+            c.bg_control_hover = rgba_hex(0x4E586D);
+            c.bg_header        = rgba_hex(0x2A303C);
+            c.border           = rgba_hex(0x1F242E);
+            c.border_strong    = rgba_hex(0x4C566A);
+            c.text_primary     = rgba_hex(0xECEFF4);
+            c.text_muted       = rgba_hex(0xA2AEC2);
+            break;
+
+        case ThemePreset::DeepForest:
+            c.bg_chrome        = rgba_hex(0x141B17);
+            c.bg_canvas        = rgba_hex(0x18211C);
+            c.bg_panel         = rgba_hex(0x212C26);
+            c.bg_panel_alt     = rgba_hex(0x1B2520);
+            c.bg_subpanel      = rgba_hex(0x293730);
+            c.bg_control       = rgba_hex(0x34463D);
+            c.bg_control_hover = rgba_hex(0x40564B);
+            c.bg_header        = rgba_hex(0x1D2822);
+            c.border           = rgba_hex(0x131A16);
+            c.border_strong    = rgba_hex(0x3E5247);
+            c.text_primary     = rgba_hex(0xE4EFE8);
+            c.text_muted       = rgba_hex(0x95AA9E);
+            break;
+
+        case ThemePreset::LightStudio:
+            c.bg_chrome        = rgba_hex(0xDCDFE4);
+            c.bg_canvas        = rgba_hex(0xE6E9EE);
+            c.bg_panel         = rgba_hex(0xF1F3F6);
+            c.bg_panel_alt     = rgba_hex(0xE7EAEF);
+            c.bg_subpanel      = rgba_hex(0xDDE1E8);
+            c.bg_control       = rgba_hex(0xCFD5DF);
+            c.bg_control_hover = rgba_hex(0xC0C8D4);
+            c.bg_header        = rgba_hex(0xE3E6EC);
+            c.border           = rgba_hex(0xC4CAD4);
+            c.border_strong    = rgba_hex(0x9BA4B2);
+            c.text_primary     = rgba_hex(0x1B1F26);
+            c.text_muted       = rgba_hex(0x5B6472);
+            break;
+
+        case ThemePreset::MinecraftPixel:
+            // Строгий пиксельный стиль: тёмный глубинный сланец (deepslate) + контрастные блочные рамки
+            c.bg_chrome        = rgba_hex(0x1A1B1E);
+            c.bg_canvas        = rgba_hex(0x212327);
+            c.bg_panel         = rgba_hex(0x2D3036);
+            c.bg_panel_alt     = rgba_hex(0x25282D);
+            c.bg_subpanel      = rgba_hex(0x383C44);
+            c.bg_control       = rgba_hex(0x494E58);
+            c.bg_control_hover = rgba_hex(0x5A606C);
+            c.bg_header        = rgba_hex(0x26292F);
+            c.border           = rgba_hex(0x121316);
+            c.border_strong    = rgba_hex(0x6D7482);
+            c.text_primary     = rgba_hex(0xF2F4F8);
+            c.text_muted       = rgba_hex(0xA6AEBC);
+            break;
     }
 
-    c.status_ok   = rgba_hex(0x55B274);
-    c.status_warn = rgba_hex(0xDFA23A);
-    c.status_err  = rgba_hex(0xD95C5C);
+    if (theme == ThemePreset::LightStudio) {
+        c.status_ok   = rgba_hex(0x248247);
+        c.status_warn = rgba_hex(0xB36B08);
+        c.status_err  = rgba_hex(0xC23232);
+    } else {
+        c.status_ok   = rgba_hex(0x55B274);
+        c.status_warn = rgba_hex(0xDFA23A);
+        c.status_err  = rgba_hex(0xD95C5C);
+    }
 
     switch (preset) {
         case AccentPreset::BlenderBlue:
@@ -142,6 +231,18 @@ UiColors make_ui_colors(ThemePreset theme, AccentPreset preset) noexcept {
             c.accent_hover  = rgba_hex(0xA283E5);
             c.accent_active = rgba_hex(0x7555BD);
             c.accent_subtle = rgba_hex(0x8E6CD8, 0.28f);
+            break;
+        case AccentPreset::CrimsonRed:
+            c.accent        = rgba_hex(0xC94A54);
+            c.accent_hover  = rgba_hex(0xDC5D67);
+            c.accent_active = rgba_hex(0xA73841);
+            c.accent_subtle = rgba_hex(0xC94A54, 0.28f);
+            break;
+        case AccentPreset::GoldBlock:
+            c.accent        = rgba_hex(0xD8A932);
+            c.accent_hover  = rgba_hex(0xE8BA46);
+            c.accent_active = rgba_hex(0xB88C22);
+            c.accent_subtle = rgba_hex(0xD8A932, 0.26f);
             break;
     }
 
@@ -190,15 +291,20 @@ void apply_desktop_theme(
     ThemePreset theme,
     AccentPreset preset,
     float rounding) {
-    const float r = std::clamp(rounding, 0.0f, 8.0f);
+    const bool is_pixel = (theme == ThemePreset::MinecraftPixel);
+    const bool is_light = (theme == ThemePreset::LightStudio);
+    const float r = is_pixel ? 0.0f : std::clamp(rounding, 0.0f, 8.0f);
     ImGuiStyle& style = ImGui::GetStyle();
     style.WindowRounding    = 0.0f;
     style.ChildRounding     = r;
     style.FrameRounding     = r;
-    style.PopupRounding     = std::min(8.0f, r + 1.0f);
-    style.ScrollbarRounding = std::max(4.0f, r + 2.0f);
+    style.PopupRounding     = is_pixel ? 0.0f : std::min(8.0f, r + 1.0f);
+    style.ScrollbarRounding = is_pixel ? 0.0f : std::max(4.0f, r + 2.0f);
     style.GrabRounding      = r;
     style.TabRounding       = r;
+    style.FrameBorderSize   = 1.0f;
+    style.ChildBorderSize   = 1.0f;
+    style.WindowBorderSize  = 1.0f;
 
     const UiColors c = make_ui_colors(theme, preset);
     ImVec4* col = style.Colors;
@@ -211,12 +317,13 @@ void apply_desktop_theme(
     col[ImGuiCol_Border]                = c.border_strong;
     col[ImGuiCol_BorderShadow]          = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
 
-    // Более тёмный углублённый фон контролов, чтобы чекбоксы, инпуты и слайдеры были видны сразу без наведения
-    col[ImGuiCol_FrameBg]               = ImVec4(
-        std::max(0.0f, c.bg_canvas.x * 0.85f),
-        std::max(0.0f, c.bg_canvas.y * 0.85f),
-        std::max(0.0f, c.bg_canvas.z * 0.85f),
-        1.0f);
+    col[ImGuiCol_FrameBg]               = is_light
+        ? rgba_hex(0xFFFFFF)
+        : ImVec4(
+              std::max(0.0f, c.bg_canvas.x * 0.85f),
+              std::max(0.0f, c.bg_canvas.y * 0.85f),
+              std::max(0.0f, c.bg_canvas.z * 0.85f),
+              1.0f);
     col[ImGuiCol_FrameBgHovered]        = c.bg_subpanel;
     col[ImGuiCol_FrameBgActive]         = c.bg_control;
 
@@ -270,7 +377,7 @@ void apply_desktop_theme(
     col[ImGuiCol_TableBorderStrong]     = c.border_strong;
     col[ImGuiCol_TableBorderLight]      = c.border;
     col[ImGuiCol_TableRowBg]            = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-    col[ImGuiCol_TableRowBgAlt]         = rgba_hex(0xFFFFFF, 0.025f);
+    col[ImGuiCol_TableRowBgAlt]         = is_light ? rgba_hex(0x000000, 0.035f) : rgba_hex(0xFFFFFF, 0.025f);
 
     col[ImGuiCol_TextSelectedBg]        = c.accent_subtle;
     col[ImGuiCol_DragDropTarget]        = c.accent;

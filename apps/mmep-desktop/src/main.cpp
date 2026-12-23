@@ -683,68 +683,9 @@ int main(int argc, char** argv) {
         }
 
         if (state.camera_interaction_active ||
-            state.gpu_bench.active ||
             voxel_renderer.target_width() != state.viewport_px_w ||
             voxel_renderer.target_height() != state.viewport_px_h) {
             active_frames_remaining = std::max(active_frames_remaining, 2);
-        }
-
-        // Живой GPU-бенчмарк реальной 3D-сцены: плавный облет на 360° с замером FPS / 1% Low / VRAM и восстановлением камеры
-        if (state.gpu_bench.active) {
-            auto& gb = state.gpu_bench;
-            const bool valid_scene = (state.active_doc_idx >= 0 && state.has_loaded_3d_scene);
-            if (!valid_scene || gb.cancelled) {
-                state.camera = gb.saved_camera;
-                state.viewport_mode = gb.saved_viewport_mode;
-                gb.active = false;
-                gb.completed = true;
-            } else {
-                const double dt_ms = static_cast<double>(dt_seconds) * 1000.0;
-                if (gb.elapsed_sec > 0.0 && dt_ms > 0.05 && dt_ms < 2000.0) {
-                    gb.frame_times_ms.push_back(dt_ms);
-                }
-                gb.elapsed_sec += static_cast<double>(dt_seconds);
-                const double frac = std::clamp(gb.elapsed_sec / std::max(0.5, gb.duration_sec), 0.0, 1.0);
-                if (state.camera.mode() == mmep::render::CameraMode::TopDownOrtho) {
-                    state.camera.set_top_down_yaw_deg(gb.orbit_base_yaw + 360.0 * frac);
-                } else {
-                    state.camera.set_yaw_pitch_deg(gb.orbit_base_yaw + 360.0 * frac, gb.orbit_base_pitch);
-                }
-
-                if (gb.elapsed_sec >= gb.duration_sec) {
-                    const auto gstats = voxel_renderer.scene_stats();
-                    gb.triangles = static_cast<std::uint64_t>(
-                        gstats.opaque_triangles + gstats.cutout_triangles +
-                        gstats.translucent_triangles + gstats.lod_triangles);
-                    const std::uint64_t atlas_bytes =
-                        static_cast<std::uint64_t>(std::max(0, gstats.atlas_width)) *
-                        static_cast<std::uint64_t>(std::max(0, gstats.atlas_height)) * 4ULL;
-                    gb.vram_bytes = static_cast<std::uint64_t>(gstats.gpu_geometry_bytes) + atlas_bytes;
-                    gb.rss_bytes = mmep::desktop::get_process_rss_bytes();
-                    gb.viewport_w = voxel_renderer.target_width();
-                    gb.viewport_h = voxel_renderer.target_height();
-                    gb.driver_name = state.active_gpu_driver;
-                    gb.present_mode = state.active_present_mode_label;
-                    gb.frame_count = gb.frame_times_ms.size();
-                    if (!gb.frame_times_ms.empty()) {
-                        double sum_ms = 0.0;
-                        for (double t : gb.frame_times_ms) sum_ms += t;
-                        gb.avg_frame_ms = sum_ms / static_cast<double>(gb.frame_times_ms.size());
-                        gb.avg_fps = (gb.avg_frame_ms > 1e-4) ? (1000.0 / gb.avg_frame_ms) : 0.0;
-                        std::vector<double> sorted = gb.frame_times_ms;
-                        std::sort(sorted.begin(), sorted.end());
-                        const std::size_t p99_idx = std::min<std::size_t>(
-                            sorted.size() - 1,
-                            (sorted.size() * 99U) / 100U);
-                        const double p99_ms = sorted[p99_idx];
-                        gb.p1_low_fps = (p99_ms > 1e-4) ? (1000.0 / p99_ms) : 0.0;
-                    }
-                    state.camera = gb.saved_camera;
-                    state.viewport_mode = gb.saved_viewport_mode;
-                    gb.active = false;
-                    gb.completed = true;
-                }
-            }
         }
 
         ImGui::Render();

@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -158,8 +159,8 @@ enum class DialogAction {
     AddLocalResourcePackFile,
     AddLocalResourcePackFolder,
     SelectSessionVanillaJar,
-    SelectBenchmarkWorldFolder,
-    SelectBenchmarkModsFolder,
+    ExportSettingsJson,
+    ImportSettingsJson,
 };
 
 enum class HdScreenshotCameraMode {
@@ -437,33 +438,6 @@ struct WorldDocument {
     bool huge_world_banner_dismissed = false;
 };
 
-struct GpuBenchmarkState {
-    bool active = false;
-    bool completed = false;
-    bool cancelled = false;
-    double duration_sec = 2.5;
-    double elapsed_sec = 0.0;
-    std::vector<double> frame_times_ms;
-
-    ViewportMode saved_viewport_mode = ViewportMode::Perspective3D;
-    mmep::render::Camera saved_camera{};
-    double orbit_base_yaw = 0.0;
-    double orbit_base_pitch = -35.0;
-
-    // Измеренные метрики GPU
-    double avg_fps = 0.0;
-    double p1_low_fps = 0.0;
-    double avg_frame_ms = 0.0;
-    std::size_t frame_count = 0;
-    std::uint64_t triangles = 0;
-    std::uint64_t vram_bytes = 0;
-    std::uint64_t rss_bytes = 0;
-    std::uint32_t viewport_w = 0;
-    std::uint32_t viewport_h = 0;
-    std::string driver_name;
-    std::string present_mode;
-};
-
 struct ActiveMap2DMetadata {
     bool valid = false;
     std::int32_t min_chunk_x = 0;
@@ -518,7 +492,6 @@ public:
     StudioWorkspace active_workspace = StudioWorkspace::Editing;
     UiThumbnailCache thumbnails;
     bool show_about_modal = false;
-    bool show_benchmark_modal = false;
     bool show_save_confirm_modal = false;
     bool show_recovery_browser_modal = false;
     bool show_unsaved_close_tab_modal = false;
@@ -547,8 +520,6 @@ public:
     std::string left_res_search;
     int left_res_status_filter = 0; // 0=Все, 1=Вкл, 2=Выкл, 3=Только карта, 4=С ассетами
     int left_res_loader_filter = 0; // 0=Все, 1=Fabric, 2=Forge, 3=NeoForge, 4=Quilt
-    std::filesystem::path benchmark_custom_world_dir;
-    std::filesystem::path benchmark_custom_mods_dir;
     bool show_log_panel = false;
     bool show_left_panel = true;
     bool show_right_panel = true;
@@ -703,6 +674,8 @@ public:
     mmep::world::BlockPos selection_max{16, 96, 16};
     float camera_speed = 24.0f;
     bool camera_walk_physics = false;
+    bool walk_physics_frozen_loading = false;
+    bool viewport_show_hud = true;
     glm::dvec3 camera_velocity{0.0, 0.0, 0.0};
     bool camera_on_ground = false;
     double camera_smooth_step_y = 0.0;
@@ -761,12 +734,11 @@ public:
     std::deque<StatusEntry> status_log;
     static constexpr std::size_t kMaxLogEntries = 128;
 
-    // Фоновый экспорт / мешинг, 2D-карта, Modrinth API v2, Mojang client.jar и GPU-бенчмарк
+    // Фоновый экспорт / мешинг, 2D-карта, Modrinth API v2 и Mojang client.jar
     BackgroundJobState job;
     Map2DJobState map_job;
     ModrinthBrowserState modrinth;
     MojangDownloaderState mojang;
-    GpuBenchmarkState gpu_bench;
 
     // Управление логом
     void log_status(StatusSeverity severity, std::string message);
@@ -982,6 +954,13 @@ public:
     void start_mojang_install_version(const mmep::net::MojangVersionEntry& entry);
     void poll_background_job();
 
+    // Экспорт/импорт настроек (.json) и опциональный LRU RAM-кэш 3D-мешей чанков
+    void export_settings_file(const std::filesystem::path& path);
+    void import_settings_file(const std::filesystem::path& path);
+    void clear_ram_mesh_cache();
+    void invalidate_ram_mesh_cache_chunks(const std::vector<mmep::world::ChunkPos>& chunks);
+    [[nodiscard]] std::pair<std::size_t, std::size_t> ram_mesh_cache_stats() const;
+
 private:
     void stash_active_doc();
     void restore_doc_to_active(int doc_index);
@@ -1018,6 +997,18 @@ private:
     std::unique_ptr<mmep::assets::BiomeColorRegistry> editor_biomes_;
     std::unique_ptr<mmep::render::DynamicTextureAtlas> streaming_atlas_;
     std::set<mmep::world::ChunkPos> queued_incremental_remesh_;
+
+    // Опциональный потокобезопасный LRU RAM-кэш упакованных 3D-мешей чанков (по умолчанию выкл — только VRAM)
+    struct RamMeshCacheEntry {
+        mmep::render::PackedChunkMesh mesh;
+        std::size_t bytes = 0;
+        std::list<mmep::world::ChunkPos>::iterator lru_it;
+    };
+    mutable std::mutex ram_mesh_cache_mutex_;
+    std::list<mmep::world::ChunkPos> ram_mesh_lru_;
+    std::map<mmep::world::ChunkPos, RamMeshCacheEntry> ram_mesh_map_;
+    std::size_t ram_mesh_bytes_ = 0;
+    std::string ram_mesh_sig_;
 
     std::thread worker_thread_;
     std::thread map_worker_thread_;

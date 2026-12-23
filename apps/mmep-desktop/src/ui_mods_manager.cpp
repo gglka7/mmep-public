@@ -656,7 +656,7 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
         state.toggle_programmer_art(false);
     }
     ImGui::SameLine(0.0f, 4.0f);
-    if (draw_icon_button(UiIcon::ResourcePack, "Programmer Art##JarPA", colors, state.use_programmer_art, ImVec2(150.0f, 28.0f))) {
+    if (draw_icon_button(UiIcon::ProgrammerArt, "Programmer Art##JarPA", colors, state.use_programmer_art, ImVec2(150.0f, 28.0f))) {
         state.toggle_programmer_art(true);
     }
     ImGui::EndDisabled();
@@ -1296,7 +1296,7 @@ void draw_local_world_assets_tab(SDL_Window* window, AppState& state, const UiCo
             state.set_session_programmer_art(false);
         }
         ImGui::SameLine(0.0f, 3.0f);
-        if (draw_icon_small_button(UiIcon::ResourcePack, "Programmer Art##SessPA", colors, eff_pa)) {
+        if (draw_icon_small_button(UiIcon::ProgrammerArt, "Programmer Art##SessPA", colors, eff_pa)) {
             state.set_session_programmer_art(true);
         }
         ImGui::EndDisabled();
@@ -1314,7 +1314,11 @@ void draw_local_world_assets_tab(SDL_Window* window, AppState& state, const UiCo
         ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.36f, 0.27f, 0.14f, 0.55f));
         if (ImGui::CollapsingHeader(mhdr, ImGuiTreeNodeFlags_DefaultOpen)) {
             std::string search_ns;
-            const float mh = std::min(120.0f, static_cast<float>(missing_mods.size()) * 26.0f + 26.0f);
+            const bool local_lists_empty = state.local_mods.empty() && state.local_resource_packs.empty();
+            const float max_mh = local_lists_empty
+                ? std::max(180.0f, ImGui::GetContentRegionAvail().y - 135.0f)
+                : 170.0f;
+            const float mh = std::min(max_mh, static_cast<float>(missing_mods.size()) * 27.0f + 28.0f);
             if (ImGui::BeginTable(
                     "##SessMissingModsTbl",
                     4,
@@ -1323,7 +1327,7 @@ void draw_local_world_assets_tab(SDL_Window* window, AppState& state, const UiCo
                 ImGui::TableSetupColumn("Namespace / Mod ID", ImGuiTableColumnFlags_WidthStretch, 1.4f);
                 ImGui::TableSetupColumn("Источник", ImGuiTableColumnFlags_WidthFixed, 130.0f);
                 ImGui::TableSetupColumn("Блоки / ID", ImGuiTableColumnFlags_WidthFixed, 120.0f);
-                ImGui::TableSetupColumn("Поиск", ImGuiTableColumnFlags_WidthFixed, 136.0f);
+                ImGui::TableSetupColumn("Поиск", ImGuiTableColumnFlags_WidthFixed, 176.0f);
                 ImGui::TableHeadersRow();
                 for (std::size_t i = 0; i < missing_mods.size(); ++i) {
                     const auto& rep = missing_mods[i];

@@ -285,8 +285,14 @@ std::filesystem::path resolve_settings_file_path() {
 }
 
 UserSettings load_user_settings() {
+    return load_user_settings_from_path(resolve_settings_file_path(), nullptr);
+}
+
+UserSettings load_user_settings_from_path(const std::filesystem::path& path, bool* loaded_ok) {
     UserSettings s{};
-    const auto path = resolve_settings_file_path();
+    if (loaded_ok != nullptr) {
+        *loaded_ok = false;
+    }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) {
         return s;
@@ -303,13 +309,16 @@ UserSettings load_user_settings() {
         }
 
         if (j.contains("theme") && j["theme"].is_number_integer()) {
-            s.theme = static_cast<ThemePreset>(std::clamp(j["theme"].get<int>(), 0, 2));
+            s.theme = static_cast<ThemePreset>(std::clamp(j["theme"].get<int>(), 0, 7));
         }
         if (j.contains("accent") && j["accent"].is_number_integer()) {
-            s.accent = static_cast<AccentPreset>(std::clamp(j["accent"].get<int>(), 0, 3));
+            s.accent = static_cast<AccentPreset>(std::clamp(j["accent"].get<int>(), 0, 5));
         }
         if (j.contains("ui_rounding") && j["ui_rounding"].is_number()) {
             s.ui_rounding = std::clamp(j["ui_rounding"].get<float>(), 0.0f, 8.0f);
+        }
+        if (j.contains("show_viewport_hud") && j["show_viewport_hud"].is_boolean()) {
+            s.show_viewport_hud = j["show_viewport_hud"].get<bool>();
         }
 
         if (j.contains("default_camera_speed") && j["default_camera_speed"].is_number()) {
@@ -348,6 +357,12 @@ UserSettings load_user_settings() {
         }
         if (j.contains("max_gpu_vram_mb") && j["max_gpu_vram_mb"].is_number_integer()) {
             s.max_gpu_vram_mb = std::clamp(j["max_gpu_vram_mb"].get<int>(), 128, 131072);
+        }
+        if (j.contains("enable_ram_mesh_cache") && j["enable_ram_mesh_cache"].is_boolean()) {
+            s.enable_ram_mesh_cache = j["enable_ram_mesh_cache"].get<bool>();
+        }
+        if (j.contains("ram_mesh_cache_mb") && j["ram_mesh_cache_mb"].is_number_integer()) {
+            s.ram_mesh_cache_mb = std::clamp(j["ram_mesh_cache_mb"].get<int>(), 256, 32768);
         }
         if (j.contains("auto_ram_budget") && j["auto_ram_budget"].is_boolean()) {
             s.auto_ram_budget = j["auto_ram_budget"].get<bool>();
@@ -514,6 +529,9 @@ UserSettings load_user_settings() {
         };
         load_sources("saved_mods", s.saved_mods, 512);
         load_sources("saved_resource_packs", s.saved_resource_packs, 128);
+        if (loaded_ok != nullptr) {
+            *loaded_ok = true;
+        }
     } catch (...) {
         spdlog::warn("Failed reading settings file {}, using defaults", mmep::io::path_to_utf8(path));
     }
@@ -522,7 +540,10 @@ UserSettings load_user_settings() {
 }
 
 bool save_user_settings(const UserSettings& s) {
-    const auto path = resolve_settings_file_path();
+    return save_user_settings_to_path(s, resolve_settings_file_path());
+}
+
+bool save_user_settings_to_path(const UserSettings& s, const std::filesystem::path& path) {
     std::error_code ec;
     if (path.has_parent_path()) {
         std::filesystem::create_directories(path.parent_path(), ec);
@@ -533,6 +554,7 @@ bool save_user_settings(const UserSettings& s) {
     j["theme"] = static_cast<int>(s.theme);
     j["accent"] = static_cast<int>(s.accent);
     j["ui_rounding"] = s.ui_rounding;
+    j["show_viewport_hud"] = s.show_viewport_hud;
 
     j["default_camera_speed"] = s.default_camera_speed;
     j["camera_speed_min"] = s.camera_speed_min;
@@ -551,6 +573,8 @@ bool save_user_settings(const UserSettings& s) {
     j["default_stream_radius"] = s.default_stream_radius;
     j["auto_gpu_vram"] = s.auto_gpu_vram;
     j["max_gpu_vram_mb"] = s.max_gpu_vram_mb;
+    j["enable_ram_mesh_cache"] = s.enable_ram_mesh_cache;
+    j["ram_mesh_cache_mb"] = s.ram_mesh_cache_mb;
     j["auto_ram_budget"] = s.auto_ram_budget;
     j["ram_budget_mb"] = s.ram_budget_mb;
     j["world_cache_mb"] = s.world_cache_mb;

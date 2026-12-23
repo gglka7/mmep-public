@@ -1787,10 +1787,12 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
 
                 ImGui::Spacing();
 
-                // 2. Единый компактный Outliner-список слоёв (26px на строку, без громоздких карточек)
+                // 2. Единый компактный Outliner-список слоёв (динамическая высота без пустой дыры)
                 std::uint64_t toggle_vis_id = 0;
-                const float footer_h = has_active_layer ? 116.0f : 48.0f;
-                const float list_h = std::max(140.0f, ImGui::GetContentRegionAvail().y - footer_h - 8.0f);
+                const float footer_h = has_active_layer ? 116.0f : 56.0f;
+                const float max_list_h = std::max(84.0f, ImGui::GetContentRegionAvail().y - footer_h - 10.0f);
+                const float desired_list_h = static_cast<float>(layers_vec.size() + 1) * 30.0f + 16.0f;
+                const float list_h = std::clamp(desired_list_h, 68.0f, max_list_h);
 
                 auto format_delta_badge = [](std::size_t n) -> std::string {
                     char buf[24];
@@ -1940,11 +1942,12 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                     state.toggle_edit_layer_visible(toggle_vis_id);
                 }
 
-                // 3. Компактный инспектор свойств выбранного слоя
+                // 3. Компактный инспектор свойств выбранного слоя (сразу под списком, без пустой области)
                 ImGui::Spacing();
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
-                if (ImGui::BeginChild("##ActiveLayerInspector", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
+                if (ImGui::BeginChild("##ActiveLayerInspector", ImVec2(0.0f, 0.0f),
+                                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
                     if (auto* al = state.edit_layers.active_layer()) {
                         ImGui::TextDisabled("Слой: %s (%zu бл., %zu ч.)",
                                             al->name.c_str(),
@@ -2013,7 +2016,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
                     const float inner_w = ImGui::GetContentRegionAvail().x;
 
-                    // Строка 1: имя карты + компактный тумблер [Общие | Карта] + кнопка сброса
+                    // Строка 1: имя карты (+ сброс) и отдельной строкой чёткий тумблер [Общие | Только карта] (без обрезки!)
                     if (state.session != nullptr) {
                         const std::string wname = mmep::io::path_to_utf8(state.current_world_dir.filename());
                         const bool has_session_custom =
@@ -2021,21 +2024,32 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             state.session_isolate_global_assets || !state.session_client_jar.empty() ||
                             state.session_use_programmer_art.has_value();
 
-                        const float toggle_w = has_session_custom ? 124.0f : 102.0f;
-                        const float title_max_x = std::max(40.0f, inner_w - toggle_w);
+                        const float reset_w = has_session_custom ? 24.0f : 0.0f;
+                        const float title_w = std::max(40.0f, inner_w - reset_w - 4.0f);
+                        const ImVec2 tp0 = ImGui::GetCursorScreenPos();
                         ImGui::PushClipRect(
-                            ImGui::GetCursorScreenPos(),
-                            ImVec2(ImGui::GetCursorScreenPos().x + title_max_x, ImGui::GetCursorScreenPos().y + ImGui::GetFrameHeight()),
+                            ImVec2(tp0.x - 1.0f, tp0.y),
+                            ImVec2(tp0.x + title_w, tp0.y + ImGui::GetFrameHeight()),
                             true);
                         ImGui::AlignTextToFramePadding();
                         ImGui::TextColored(colors.accent_hover, "%s", wname.c_str());
                         ImGui::PopClipRect();
-                        if (ImGui::IsItemHovered()) {
-                            ImGui::SetTooltip("Активная сессия мира: %s", wname.c_str());
+                        if (has_session_custom) {
+                            ImGui::SameLine();
+                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 20.0f));
+                            if (draw_icon_tool_button(
+                                    UiIcon::Trash,
+                                    "ClearSessResCompact",
+                                    "Сбросить локальные ресурсы карты",
+                                    20.0f,
+                                    false,
+                                    colors)) {
+                                state.clear_session_assets();
+                            }
                         }
 
-                        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, inner_w - toggle_w + ImGui::GetStyle().WindowPadding.x));
                         const bool iso = state.session_isolate_global_assets;
+                        const float half_scope_w = std::max(54.0f, (ImGui::GetContentRegionAvail().x - 3.0f) * 0.5f);
                         auto draw_scope_pill = [&](const char* lbl, bool active, float w) -> bool {
                             if (active) {
                                 ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
@@ -2043,36 +2057,24 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
                                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
                             }
-                            const bool clicked = ImGui::Button(lbl, ImVec2(w, 20.0f));
+                            const bool clicked = ImGui::Button(lbl, ImVec2(w, 21.0f));
                             if (active) {
                                 ImGui::PopStyleColor(4);
                             }
                             return clicked;
                         };
-                        if (draw_scope_pill("Общие##ResScopeAll", !iso, 50.0f)) {
+                        if (draw_scope_pill("Общие##ResScopeAll", !iso, half_scope_w)) {
                             state.set_session_isolate_global_assets(false);
                         }
                         if (ImGui::IsItemHovered()) {
-                            ImGui::SetTooltip("Использовать общий стек модов/паков + локальные ресурсы карты");
+                            ImGui::SetTooltip("Общий стек + локальные ресурсы карты");
                         }
-                        ImGui::SameLine(0.0f, 2.0f);
-                        if (draw_scope_pill("Карта##ResScopeMap", iso, 48.0f)) {
+                        ImGui::SameLine(0.0f, 3.0f);
+                        if (draw_scope_pill("Только карта##ResScopeMap", iso, -1.0f)) {
                             state.set_session_isolate_global_assets(true);
                         }
                         if (ImGui::IsItemHovered()) {
-                            ImGui::SetTooltip("Изолировать карту: использовать ТОЛЬКО локальные моды, паки и JAR этой карты");
-                        }
-                        if (has_session_custom) {
-                            ImGui::SameLine(0.0f, 2.0f);
-                            if (draw_icon_tool_button(
-                                    UiIcon::Trash,
-                                    "ClearSessResCompact",
-                                    "Сбросить локальные ресурсы этой карты и вернуться к общему стеку",
-                                    20.0f,
-                                    false,
-                                    colors)) {
-                                state.clear_session_assets();
-                            }
+                            ImGui::SetTooltip("Только моды, паки и client.jar этой карты");
                         }
                     }
 
@@ -2106,18 +2108,21 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         }
                     }
 
-                    // Строка 3: client.jar в ОДНУ строку + [JAR] [↓] [PA]
+                    // Строка 3: client.jar в ОДНУ строку + векторные кнопки [JAR] [↓] [ProgrammerArt] (без обрезки!)
                     {
                         const auto& eff_jar = state.effective_vanilla_jar();
                         const bool is_sess_jar = (state.session != nullptr && !state.session_client_jar.empty());
                         const bool eff_pa = state.effective_use_programmer_art();
-                        const float btns_w = is_sess_jar ? 104.0f : 82.0f;
-                        const float jar_text_w = std::max(40.0f, inner_w - btns_w);
+                        constexpr float kBtnSz = 21.0f;
+                        const int btn_cnt = is_sess_jar ? 4 : 3;
+                        const float btns_w = static_cast<float>(btn_cnt) * kBtnSz + static_cast<float>(btn_cnt - 1) * 2.0f;
+                        const float row_right = ImGui::GetWindowContentRegionMax().x;
+                        const float jar_text_w = std::max(44.0f, ImGui::GetContentRegionAvail().x - btns_w - 6.0f);
 
                         const ImVec2 jar_pos = ImGui::GetCursorScreenPos();
                         ImGui::PushClipRect(
-                            jar_pos,
-                            ImVec2(jar_pos.x + jar_text_w, jar_pos.y + 20.0f),
+                            ImVec2(jar_pos.x - 1.0f, jar_pos.y),
+                            ImVec2(jar_pos.x + jar_text_w, jar_pos.y + kBtnSz + 2.0f),
                             true);
                         ImGui::AlignTextToFramePadding();
                         if (eff_jar.empty()) {
@@ -2130,23 +2135,19 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                 mmep::io::path_to_utf8(eff_jar.filename()).c_str());
                         }
                         ImGui::PopClipRect();
-                        if (ImGui::IsItemHovered()) {
-                            if (eff_jar.empty()) {
-                                ImGui::SetTooltip("client.jar не подключён (цветной режим). Нажмите кнопку загрузки справа.");
-                            } else {
-                                ImGui::SetTooltip(
-                                    "%s\nАктивно VFS: %zu файлов\nКликните [JAR] для замены или [↓] для скачивания с Mojang.",
-                                    mmep::io::path_to_utf8(eff_jar).c_str(),
-                                    state.vfs_indexed_files);
-                            }
+                        if (ImGui::IsItemHovered() && !eff_jar.empty()) {
+                            ImGui::SetTooltip("%s\nVFS: %zu файлов",
+                                              mmep::io::path_to_utf8(eff_jar).c_str(),
+                                              state.vfs_indexed_files);
                         }
 
-                        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, inner_w - btns_w + ImGui::GetStyle().WindowPadding.x));
+                        ImGui::SameLine();
+                        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, row_right - btns_w));
                         if (draw_icon_tool_button(
                                 UiIcon::JavaJar,
                                 "LeftPickJar",
-                                (state.session != nullptr) ? "Выбрать client.jar для этой карты..." : "Выбрать общий client.jar...",
-                                20.0f,
+                                (state.session != nullptr) ? "Выбрать client.jar карты" : "Выбрать client.jar",
+                                kBtnSz,
                                 is_sess_jar,
                                 colors)) {
                             open_native_dialog(
@@ -2160,7 +2161,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                     UiIcon::Undo,
                                     "LeftResetSessJar",
                                     "Вернуть общий client.jar",
-                                    20.0f,
+                                    kBtnSz,
                                     false,
                                     colors)) {
                                 state.set_session_vanilla_jar({});
@@ -2170,33 +2171,23 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         if (draw_icon_tool_button(
                                 UiIcon::DownloadCloud,
                                 "LeftDlMojang",
-                                "Скачать client.jar с Mojang (с поддержкой зеркал и кэша)",
-                                20.0f,
+                                "Скачать client.jar (Mojang)",
+                                kBtnSz,
                                 !state.has_vanilla_client_loaded(),
                                 colors)) {
                             state.open_mojang_downloader();
                         }
                         ImGui::SameLine(0.0f, 2.0f);
-                        {
-                            if (eff_pa) {
-                                ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
-                                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
-                                ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
-                                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
-                            }
-                            if (ImGui::Button("PA##LeftTogglePA", ImVec2(26.0f, 20.0f))) {
-                                if (state.session != nullptr) state.set_session_programmer_art(!eff_pa);
-                                else state.toggle_programmer_art(!eff_pa);
-                            }
-                            if (eff_pa) {
-                                ImGui::PopStyleColor(4);
-                            }
-                            if (ImGui::IsItemHovered()) {
-                                ImGui::SetTooltip(
-                                    eff_pa
-                                        ? "Текстуры: Programmer Art (классика). Нажмите, чтобы вернуть современную Ваниллу."
-                                        : "Текстуры: Современная Ванилла. Нажмите, чтобы включить Programmer Art.");
-                            }
+                        if (draw_icon_tool_button(
+                                UiIcon::ProgrammerArt,
+                                "LeftTogglePA",
+                                eff_pa ? "Programmer Art (вкл) — вернуть современную Ваниллу"
+                                       : "Включить Programmer Art (классические текстуры)",
+                                kBtnSz,
+                                eff_pa,
+                                colors)) {
+                            if (state.session != nullptr) state.set_session_programmer_art(!eff_pa);
+                            else state.toggle_programmer_art(!eff_pa);
                         }
                     }
 
@@ -2630,8 +2621,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         if (state.modrinth.game_version.empty() && state.session != nullptr) {
                             state.modrinth.game_version = state.infer_world_mc_version_id();
                         }
-                        state.mods_manager_tab = 4;
-                        state.set_studio_workspace(StudioWorkspace::Resources);
+                        state.set_studio_workspace(StudioWorkspace::Resources, 4);
                         if (state.modrinth.hits.empty()) {
                             state.start_modrinth_search();
                         }

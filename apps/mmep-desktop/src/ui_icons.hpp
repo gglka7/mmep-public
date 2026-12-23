@@ -28,6 +28,7 @@ enum class UiIcon {
     ReplaceSwap,
     ModPuzzle,
     ResourcePack,
+    ProgrammerArt,
     JavaJar,
     DownloadCloud,
     InstanceBox,

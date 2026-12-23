@@ -11,9 +11,14 @@
 namespace mmep::desktop {
 
 enum class ThemePreset {
-    BlenderDark  = 0, // Графит (нейтральная тёмная)
-    DarkSlate    = 1, // Тёмный сланец
-    WarmCharcoal = 2, // Тёплый антрацит
+    BlenderDark    = 0, // Графит (нейтральная тёмная)
+    DarkSlate      = 1, // Тёмный сланец
+    WarmCharcoal   = 2, // Тёплый антрацит
+    Obsidian       = 3, // Обсидиан (глубокая OLED-тёмная)
+    NordFrost      = 4, // Арктический сланец (Nord)
+    DeepForest     = 5, // Хвойная ночь (Deep Forest)
+    LightStudio    = 6, // Светлая студия (Дневная)
+    MinecraftPixel = 7, // Пиксельная (0px углы, чёткие 1px рамки)
 };
 
 enum class AccentPreset {
@@ -21,6 +26,8 @@ enum class AccentPreset {
     AmberCopper = 1, // #D48535 — янтарь
     EmeraldTeal = 2, // #2FA68E — изумруд
     Amethyst    = 3, // #8E6CD8 — аметист
+    CrimsonRed  = 4, // #C94A54 — рубин
+    GoldBlock   = 5, // #D8A932 — золото
 };
 
 [[nodiscard]] std::string_view theme_preset_name(ThemePreset theme) noexcept;

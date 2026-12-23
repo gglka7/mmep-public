@@ -880,6 +880,10 @@ void AppState::apply_settings_to_runtime() {
     theme = settings.theme;
     accent = settings.accent;
     ui_rounding = std::clamp(settings.ui_rounding, 0.0f, 8.0f);
+    viewport_show_hud = settings.show_viewport_hud;
+    if (!settings.enable_ram_mesh_cache) {
+        clear_ram_mesh_cache();
+    }
     request_swapchain_sync = true;
     const float min_spd = std::clamp(settings.camera_speed_min, 0.5f, 50.0f);
     const float max_spd = std::clamp(settings.camera_speed_max, std::max(min_spd + 1.0f, 50.0f), 50000.0f);
@@ -952,6 +956,7 @@ void AppState::save_settings() {
     settings.theme = theme;
     settings.accent = accent;
     settings.ui_rounding = ui_rounding;
+    settings.show_viewport_hud = viewport_show_hud;
     settings.default_stream_radius = stream_radius_chunks;
     settings.max_gpu_vram_mb = static_cast<int>(stream_max_gpu_mb);
     settings.auto_cull_caves = stream_cull_caves_auto;
@@ -977,6 +982,38 @@ void AppState::save_settings() {
         }
     }
     (void)save_user_settings(settings);
+}
+
+void AppState::export_settings_file(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return;
+    }
+    save_settings();
+    if (save_user_settings_to_path(settings, path)) {
+        log_status(StatusSeverity::Success, "Настройки экспортированы: " + mmep::io::path_to_utf8(path.filename()));
+    } else {
+        log_status(StatusSeverity::Error, "Не удалось экспортировать настройки в " + mmep::io::path_to_utf8(path));
+    }
+}
+
+void AppState::import_settings_file(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return;
+    }
+    bool ok = false;
+    UserSettings imported = load_user_settings_from_path(path, &ok);
+    if (!ok) {
+        log_status(StatusSeverity::Error, "Не удалось прочитать JSON-настройки из " + mmep::io::path_to_utf8(path.filename()));
+        return;
+    }
+    if (imported.recent_worlds.empty()) {
+        imported.recent_worlds = settings.recent_worlds;
+    }
+    settings = std::move(imported);
+    apply_settings_to_runtime();
+    apply_desktop_theme(theme, accent, ui_rounding);
+    save_settings();
+    log_status(StatusSeverity::Success, "Настройки импортированы: " + mmep::io::path_to_utf8(path.filename()));
 }
 
 void AppState::persist_asset_stack_if_enabled() {
@@ -1083,6 +1120,7 @@ void AppState::clear_active_world_fields() {
     active_atlas_uvs.clear();
     pending_chunk_updates.clear();
     streaming_atlas_.reset();
+    clear_ram_mesh_cache();
     hover_hit_3d.reset();
     hover_block_label.clear();
     hover_biome_label.clear();
@@ -1629,6 +1667,7 @@ bool AppState::open_world(
     active_atlas_uvs.clear();
     pending_chunk_updates.clear();
     streaming_atlas_.reset();
+    clear_ram_mesh_cache();
     hover_hit_3d.reset();
     hover_block_label.clear();
     hover_biome_label.clear();

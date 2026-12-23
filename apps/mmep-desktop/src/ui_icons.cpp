@@ -480,6 +480,18 @@ void draw_ui_icon(ImDrawList* dl, ImVec2 p, float s, UiIcon icon, ImU32 col) {
             dl->AddLine(pt(p, s, 0.20f, 0.22f), pt(p, s, 0.80f, 0.78f), col, t * 1.1f);
             break;
         }
+        case UiIcon::ProgrammerArt: {
+            // Классический пиксельный блок дёрна (ретро Programmer Art: квадрат + ступенчатый пиксельный край травы)
+            dl->AddRect(pt(p, s, 0.14f, 0.14f), pt(p, s, 0.86f, 0.86f), col, 0.0f, 0, t);
+            // Верхняя полоса пиксельной травы со ступеньками
+            dl->AddRectFilled(pt(p, s, 0.18f, 0.18f), pt(p, s, 0.82f, 0.40f), col, 0.0f);
+            dl->AddRectFilled(pt(p, s, 0.22f, 0.40f), pt(p, s, 0.36f, 0.52f), col, 0.0f);
+            dl->AddRectFilled(pt(p, s, 0.52f, 0.40f), pt(p, s, 0.68f, 0.54f), col, 0.0f);
+            // Пиксельные крапинки в нижней земле
+            dl->AddRectFilled(pt(p, s, 0.26f, 0.64f), pt(p, s, 0.38f, 0.74f), col, 0.0f);
+            dl->AddRectFilled(pt(p, s, 0.60f, 0.68f), pt(p, s, 0.74f, 0.78f), col, 0.0f);
+            break;
+        }
         case UiIcon::Lock: {
             dl->AddRect(pt(p, s, 0.22f, 0.46f), pt(p, s, 0.78f, 0.86f), col, 2.0f, 0, t);
             dl->PathArcTo(pt(p, s, 0.50f, 0.46f), s * 0.17f, 3.14159f, 6.28318f, 10);

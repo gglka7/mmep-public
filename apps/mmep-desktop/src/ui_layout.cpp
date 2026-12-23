@@ -4,7 +4,6 @@
 #include "ui_layout.hpp"
 #include "ui_layout_internal.hpp"
 
-#include "ui_benchmark.hpp"
 #include "ui_export_studio.hpp"
 #include "ui_icons.hpp"
 #include "ui_mods_manager.hpp"
@@ -822,8 +821,6 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
         case DialogAction::SaveWorldCopyFolder:
         case DialogAction::AddLocalModsFolder:
         case DialogAction::AddLocalResourcePackFolder:
-        case DialogAction::SelectBenchmarkWorldFolder:
-        case DialogAction::SelectBenchmarkModsFolder:
             SDL_ShowOpenFolderDialog(on_sdl_dialog_completed, ctx, window, nullptr, false);
             break;
 
@@ -845,6 +842,14 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
 
         case DialogAction::SaveProfileJson:
             SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, "mmep_profile.json");
+            break;
+
+        case DialogAction::ExportSettingsJson:
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, "mmep_settings.json");
+            break;
+
+        case DialogAction::ImportSettingsJson:
+            SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, nullptr, false);
             break;
 
         case DialogAction::SaveMmepProjectFile:
@@ -964,11 +969,11 @@ void process_pending_dialogs(AppState& state) {
                     state.add_local_resource_pack_source(ev.path);
                 }
                 break;
-            case DialogAction::SelectBenchmarkWorldFolder:
-                state.benchmark_custom_world_dir = ev.path;
+            case DialogAction::ExportSettingsJson:
+                state.export_settings_file(ev.path);
                 break;
-            case DialogAction::SelectBenchmarkModsFolder:
-                state.benchmark_custom_mods_dir = ev.path;
+            case DialogAction::ImportSettingsJson:
+                state.import_settings_file(ev.path);
                 break;
             case DialogAction::None:
                 break;
@@ -1009,9 +1014,6 @@ bool draw_desktop_ui(
             }
             if (ImGui::MenuItem("Скачать client.jar (Mojang)...", nullptr, false, !non_stream_busy)) {
                 state.open_mojang_downloader();
-            }
-            if (ImGui::MenuItem("Бенчмарк реальной карты (CPU + GPU)...", nullptr, false, !non_stream_busy)) {
-                state.show_benchmark_modal = true;
             }
             ImGui::Separator();
 
@@ -1130,6 +1132,10 @@ bool draw_desktop_ui(
         if (ImGui::BeginMenu("Вид")) {
             ImGui::MenuItem("Панель «Проект и Ресурсы»", nullptr, &state.show_left_panel);
             ImGui::MenuItem("Панель «Свойства»", nullptr, &state.show_right_panel);
+            if (ImGui::MenuItem("HUD телеметрии во вьюпорте", "F3", &state.viewport_show_hud)) {
+                state.settings.show_viewport_hud = state.viewport_show_hud;
+                state.save_settings();
+            }
             ImGui::MenuItem("Журнал событий", nullptr, &state.show_log_panel);
             ImGui::MenuItem("Шпаргалка управления", nullptr, &state.show_controls_help);
             ImGui::Separator();
@@ -1177,9 +1183,6 @@ bool draw_desktop_ui(
         }
 
         if (ImGui::BeginMenu("Справка")) {
-            if (ImGui::MenuItem("Бенчмарк производительности ПК...")) {
-                state.show_benchmark_modal = true;
-            }
             if (ImGui::MenuItem("Открыть папку логов", nullptr, false, !state.active_log_path.empty())) {
                 open_log_folder_in_os(state);
             }
@@ -1280,11 +1283,10 @@ bool draw_desktop_ui(
         viewport->WorkSize.x,
         status_h);
 
-    // 5. Модальные окна (Менеджер модов Prism, Настройки, Восстановление Blender, Бенчмарк, Подтверждение сохранения, О программе)
+    // 5. Модальные окна (Менеджер модов, Настройки, Восстановление, Подтверждение сохранения, О программе)
     draw_mods_manager_modal(window, state, colors);
     draw_preferences_modal(window, state, colors);
     draw_recovery_browser_modal(state, colors);
-    draw_benchmark_modal(window, state, renderer, colors);
 
     if (state.show_save_confirm_modal) {
         ImGui::OpenPopup("Сохранение изменений мира");

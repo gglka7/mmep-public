@@ -582,6 +582,7 @@ void AppState::reset_editor_asset_caches() {
     editor_textures_.reset();
     editor_biomes_.reset();
     streaming_atlas_.reset();
+    clear_ram_mesh_cache();
     streaming_scene_initialized = false;
 }
 

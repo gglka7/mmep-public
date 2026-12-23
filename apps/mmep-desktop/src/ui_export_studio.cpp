@@ -382,11 +382,14 @@ void draw_export_studio_workspace(
         const float left_w = std::max(380.0f, avail_w - right_w - 12.0f);
 
         // =====================================================================
-        // ЛЕВАЯ ЧАСТЬ: 2-колоночные карточки параметров экспорта
+        // ЛЕВАЯ ЧАСТЬ: 2 независимые вертикальные колонки карточек (ноль пустых разрывов!)
         // =====================================================================
         ImGui::BeginDisabled(non_stream_busy);
         if (ImGui::BeginChild("##ExpStudioLeftScroll", ImVec2(left_w, 0.0f), ImGuiChildFlags_None)) {
             const float col_w = std::max(240.0f, (ImGui::GetContentRegionAvail().x - 10.0f) * 0.5f);
+
+            // --- ЛЕВАЯ КОЛОНКА: Формат/Область + Материалы/Ресурспаки ---
+            ImGui::BeginGroup();
 
             // Карточка 1: Формат, Пресет и Область
             ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
@@ -508,12 +511,115 @@ void draw_export_studio_workspace(
             ImGui::PopStyleVar();
             ImGui::PopStyleColor();
 
+            // Карточка 3 (в левой колонке сразу под Областью — ноль пустоты!)
+            if (state.export_format != ExportFormat::SchemV2) {
+                ImGui::Spacing();
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
+                if (ImGui::BeginChild("##ExpCardTextures", ImVec2(col_w, 0.0f),
+                                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                    if (state.export_format == ExportFormat::Glb) {
+                        ImGui::SeparatorText("Материалы и Атлас glTF 2.0 (.glb)");
+                        ImGui::Checkbox("Встроить текстурный атлас в .glb", &state.glb_options.embed_textures);
+                        ImGui::Checkbox("Двусторонние прозрачные (листва/вода)", &state.glb_options.double_sided_transparent);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        ImGui::SliderInt("##StudioGlbGutter", &state.glb_options.atlas_gutter_px, 0, 8, "Отступ тайлов атласа: %d px");
+                    } else {
+                        ImGui::SeparatorText("Материалы и Текстуры Wavefront OBJ");
+                        ImGui::Checkbox("Экспортировать PNG текстуры (textures/)", &state.obj_options.export_textures);
+                        ImGui::Checkbox("Перевернуть V (UV Blender)", &state.obj_options.flip_v);
+                        ImGui::Checkbox("Разделять группы по материалам (g <mat>)", &state.obj_options.split_groups_by_material);
+                    }
+
+                    ImGui::Spacing();
+                    ImGui::SeparatorText("Активные ресурспаки (приоритет сверху вниз)");
+                    if (draw_icon_small_button(UiIcon::Plus, "+ Пак...", colors, true)) {
+                        open_native_dialog(window, state, DialogAction::AddResourcePackFile);
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (draw_icon_small_button(UiIcon::DownloadCloud, "Modrinth паки", colors)) {
+                        state.open_modrinth_for_resource_packs(state.session != nullptr);
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (draw_icon_small_button(UiIcon::ResourcePack, "Менеджер", colors)) {
+                        state.set_studio_workspace(StudioWorkspace::Resources, 2);
+                    }
+
+                    ImGui::Spacing();
+                    int mv_lrp = -1, mv_lrp_d = 0;
+                    int mv_grp = -1, mv_grp_d = 0;
+                    if (ImGui::BeginChild("##ExpStudioRpList", ImVec2(-1.0f, 118.0f), ImGuiChildFlags_Borders)) {
+                        auto draw_rp_row = [&](std::size_t idx, const auto& rp, bool is_local, std::size_t total) {
+                            ImGui::PushID(static_cast<int>(idx + (is_local ? 6000 : 7000)));
+                            bool en = rp.enabled;
+                            if (ImGui::Checkbox("##en", &en)) {
+                                if (is_local) state.set_local_resource_pack_enabled(idx, en);
+                                else state.set_resource_pack_enabled(idx, en);
+                            }
+                            ImGui::SameLine(0.0f, 4.0f);
+                            const ImTextureID icon_tex = state.thumbnails.get_pack_icon(rp.path);
+                            if (icon_tex != 0) {
+                                ImGui::Image(icon_tex, ImVec2(20.0f, 20.0f));
+                            } else {
+                                const ImVec2 ip = ImGui::GetCursorScreenPos();
+                                draw_ui_icon(ImGui::GetWindowDrawList(), ImVec2(ip.x + 2.0f, ip.y + 2.0f), 16.0f,
+                                             UiIcon::ResourcePack, ImGui::ColorConvertFloat4ToU32(en ? colors.accent : colors.text_muted));
+                                ImGui::Dummy(ImVec2(20.0f, 20.0f));
+                            }
+                            ImGui::SameLine(0.0f, 6.0f);
+                            ImGui::BeginDisabled(idx == 0);
+                            if (ImGui::SmallButton("^")) {
+                                if (is_local) { mv_lrp = static_cast<int>(idx); mv_lrp_d = -1; }
+                                else { mv_grp = static_cast<int>(idx); mv_grp_d = -1; }
+                            }
+                            ImGui::EndDisabled();
+                            ImGui::SameLine(0.0f, 2.0f);
+                            ImGui::BeginDisabled(idx + 1 >= total);
+                            if (ImGui::SmallButton("v")) {
+                                if (is_local) { mv_lrp = static_cast<int>(idx); mv_lrp_d = +1; }
+                                else { mv_grp = static_cast<int>(idx); mv_grp_d = +1; }
+                            }
+                            ImGui::EndDisabled();
+                            ImGui::SameLine(0.0f, 6.0f);
+                            if (is_local) {
+                                ImGui::TextColored(en ? colors.accent_hover : colors.text_muted, "[Карта] %s", rp.display_name.c_str());
+                            } else if (!en) {
+                                ImGui::TextDisabled("%s", rp.display_name.c_str());
+                            } else {
+                                ImGui::TextUnformatted(rp.display_name.c_str());
+                            }
+                            ImGui::PopID();
+                        };
+
+                        for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
+                            draw_rp_row(i, state.local_resource_packs[i], true, state.local_resource_packs.size());
+                        }
+                        for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
+                            draw_rp_row(i, state.asset_profile.resource_packs[i], false, state.asset_profile.resource_packs.size());
+                        }
+                        if (state.local_resource_packs.empty() && state.asset_profile.resource_packs.empty()) {
+                            ImGui::TextWrapped("Ресурспаки не подключены — используются текстуры из client.jar.");
+                        }
+                    }
+                    ImGui::EndChild();
+                    if (mv_lrp >= 0) state.move_local_resource_pack(static_cast<std::size_t>(mv_lrp), mv_lrp_d);
+                    if (mv_grp >= 0) state.move_resource_pack(static_cast<std::size_t>(mv_grp), mv_grp_d);
+                }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+            }
+            ImGui::EndGroup();
+
             ImGui::SameLine(0.0f, 10.0f);
+
+            // --- ПРАВАЯ КОЛОНКА: Масштаб/Геометрия + HD-скриншот ---
+            ImGui::BeginGroup();
 
             // Карточка 2: Масштаб, Оси и Оптимизация геометрии
             ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
-            if (ImGui::BeginChild("##ExpCardGeom", ImVec2(-1.0f, 0.0f),
+            if (ImGui::BeginChild("##ExpCardGeom", ImVec2(col_w, 0.0f),
                                   ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
                 if (state.export_format != ExportFormat::SchemV2) {
                     ImGui::SeparatorText("Масштаб и Ориентация");
@@ -584,116 +690,11 @@ void draw_export_studio_workspace(
             ImGui::PopStyleVar();
             ImGui::PopStyleColor();
 
-            ImGui::Spacing();
-
-            // Карточка 3: Материалы, Форматные опции и Стек ресурспаков (с pack.png!)
-            if (state.export_format != ExportFormat::SchemV2) {
-                ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
-                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
-                if (ImGui::BeginChild("##ExpCardTextures", ImVec2(-1.0f, 0.0f),
-                                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
-                    if (state.export_format == ExportFormat::Glb) {
-                        ImGui::SeparatorText("Материалы и Атлас glTF 2.0 (.glb)");
-                        ImGui::Checkbox("Встроить текстурный атлас в .glb", &state.glb_options.embed_textures);
-                        ImGui::SameLine(0.0f, 14.0f);
-                        ImGui::Checkbox("Двусторонние прозрачные (листва/вода)", &state.glb_options.double_sided_transparent);
-                        ImGui::SetNextItemWidth(240.0f);
-                        ImGui::SliderInt("##StudioGlbGutter", &state.glb_options.atlas_gutter_px, 0, 8, "Отступ тайлов атласа: %d px");
-                    } else {
-                        ImGui::SeparatorText("Материалы и Текстуры Wavefront OBJ");
-                        ImGui::Checkbox("Экспортировать PNG текстуры (textures/)", &state.obj_options.export_textures);
-                        ImGui::SameLine(0.0f, 14.0f);
-                        ImGui::Checkbox("Перевернуть V (UV Blender)", &state.obj_options.flip_v);
-                        ImGui::Checkbox("Разделять группы по материалам (g <mat>)", &state.obj_options.split_groups_by_material);
-                    }
-
-                    ImGui::Spacing();
-                    ImGui::SeparatorText("Активные ресурспаки (приоритет сверху вниз, как в Minecraft)");
-                    if (draw_icon_small_button(UiIcon::Plus, "+ Добавить пак...", colors, true)) {
-                        open_native_dialog(window, state, DialogAction::AddResourcePackFile);
-                    }
-                    ImGui::SameLine(0.0f, 4.0f);
-                    if (draw_icon_small_button(UiIcon::DownloadCloud, "Modrinth ресурспаки...", colors)) {
-                        state.modrinth.project_type = mmep::net::ModrinthProjectType::ResourcePack;
-                        state.mods_manager_tab = 4;
-                        state.set_studio_workspace(StudioWorkspace::Resources);
-                    }
-                    ImGui::SameLine(0.0f, 4.0f);
-                    if (draw_icon_small_button(UiIcon::ResourcePack, "Менеджер ресурсов...", colors)) {
-                        state.mods_manager_tab = 2;
-                        state.set_studio_workspace(StudioWorkspace::Resources);
-                    }
-
-                    ImGui::Spacing();
-                    int mv_lrp = -1, mv_lrp_d = 0;
-                    int mv_grp = -1, mv_grp_d = 0;
-                    if (ImGui::BeginChild("##ExpStudioRpList", ImVec2(-1.0f, 128.0f), ImGuiChildFlags_Borders)) {
-                        auto draw_rp_row = [&](std::size_t idx, const auto& rp, bool is_local, std::size_t total) {
-                            ImGui::PushID(static_cast<int>(idx + (is_local ? 6000 : 7000)));
-                            bool en = rp.enabled;
-                            if (ImGui::Checkbox("##en", &en)) {
-                                if (is_local) state.set_local_resource_pack_enabled(idx, en);
-                                else state.set_resource_pack_enabled(idx, en);
-                            }
-                            ImGui::SameLine(0.0f, 4.0f);
-                            const ImTextureID icon_tex = state.thumbnails.get_pack_icon(rp.path);
-                            if (icon_tex != 0) {
-                                ImGui::Image(icon_tex, ImVec2(20.0f, 20.0f));
-                            } else {
-                                const ImVec2 ip = ImGui::GetCursorScreenPos();
-                                draw_ui_icon(ImGui::GetWindowDrawList(), ImVec2(ip.x + 2.0f, ip.y + 2.0f), 16.0f,
-                                             UiIcon::ResourcePack, ImGui::ColorConvertFloat4ToU32(en ? colors.accent : colors.text_muted));
-                                ImGui::Dummy(ImVec2(20.0f, 20.0f));
-                            }
-                            ImGui::SameLine(0.0f, 6.0f);
-                            ImGui::BeginDisabled(idx == 0);
-                            if (ImGui::SmallButton("^")) {
-                                if (is_local) { mv_lrp = static_cast<int>(idx); mv_lrp_d = -1; }
-                                else { mv_grp = static_cast<int>(idx); mv_grp_d = -1; }
-                            }
-                            ImGui::EndDisabled();
-                            ImGui::SameLine(0.0f, 2.0f);
-                            ImGui::BeginDisabled(idx + 1 >= total);
-                            if (ImGui::SmallButton("v")) {
-                                if (is_local) { mv_lrp = static_cast<int>(idx); mv_lrp_d = +1; }
-                                else { mv_grp = static_cast<int>(idx); mv_grp_d = +1; }
-                            }
-                            ImGui::EndDisabled();
-                            ImGui::SameLine(0.0f, 6.0f);
-                            if (is_local) {
-                                ImGui::TextColored(en ? colors.accent_hover : colors.text_muted, "[Карта] %s", rp.display_name.c_str());
-                            } else if (!en) {
-                                ImGui::TextDisabled("%s", rp.display_name.c_str());
-                            } else {
-                                ImGui::TextUnformatted(rp.display_name.c_str());
-                            }
-                            ImGui::PopID();
-                        };
-
-                        for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
-                            draw_rp_row(i, state.local_resource_packs[i], true, state.local_resource_packs.size());
-                        }
-                        for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
-                            draw_rp_row(i, state.asset_profile.resource_packs[i], false, state.asset_profile.resource_packs.size());
-                        }
-                        if (state.local_resource_packs.empty() && state.asset_profile.resource_packs.empty()) {
-                            ImGui::TextDisabled("Ресурспаки не подключены — используются текстуры из client.jar (настройка Ванилла/Programmer Art в разделе «Ресурсы»).");
-                        }
-                    }
-                    ImGui::EndChild();
-                    if (mv_lrp >= 0) state.move_local_resource_pack(static_cast<std::size_t>(mv_lrp), mv_lrp_d);
-                    if (mv_grp >= 0) state.move_resource_pack(static_cast<std::size_t>(mv_grp), mv_grp_d);
-                }
-                ImGui::EndChild();
-                ImGui::PopStyleVar();
-                ImGui::PopStyleColor();
-            }
-
-            // Карточка 4: Подробные параметры HD-скриншота (.png)
+            // Карточка 4: Подробные параметры HD-скриншота (.png) — в правой колонке сразу под Геометрией
             ImGui::Spacing();
             ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel);
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 10.0f));
-            if (ImGui::BeginChild("##ExpCardHdPng", ImVec2(-1.0f, 0.0f),
+            if (ImGui::BeginChild("##ExpCardHdPng", ImVec2(col_w, 0.0f),
                                   ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
                 ImGui::SeparatorText("HD-скриншот сцены (4K / 8K PNG)");
                 static constexpr std::uint32_t kResW[] = {1920, 2560, 3840, 4096, 7680};
@@ -709,13 +710,12 @@ void draw_export_studio_workspace(
                     }
                     if (act) ImGui::PopStyleColor();
                 }
-                ImGui::SameLine(0.0f, 10.0f);
                 int custom_wh[2] = {
                     static_cast<int>(state.hd_screenshot.width),
                     static_cast<int>(state.hd_screenshot.height),
                 };
-                ImGui::SetNextItemWidth(160.0f);
-                if (ImGui::DragInt2("##HdCustomWH", custom_wh, 16.0f, 64, 8192)) {
+                ImGui::SetNextItemWidth(-1.0f);
+                if (ImGui::DragInt2("##HdCustomWH", custom_wh, 16.0f, 64, 8192, "%d px")) {
                     state.hd_screenshot.width = static_cast<std::uint32_t>(std::clamp(custom_wh[0], 64, 8192));
                     state.hd_screenshot.height = static_cast<std::uint32_t>(std::clamp(custom_wh[1], 64, 8192));
                 }
@@ -723,15 +723,15 @@ void draw_export_studio_workspace(
                 ImGui::Spacing();
                 ImGui::TextDisabled("Камера:");
                 ImGui::SameLine(0.0f, 6.0f);
-                if (ImGui::RadioButton("2.5D Авто-кадр##HdCam0", state.hd_screenshot.camera_mode == HdScreenshotCameraMode::IndevAutoFit)) {
+                if (ImGui::RadioButton("2.5D Авто##HdCam0", state.hd_screenshot.camera_mode == HdScreenshotCameraMode::IndevAutoFit)) {
                     state.hd_screenshot.camera_mode = HdScreenshotCameraMode::IndevAutoFit;
                 }
-                ImGui::SameLine(0.0f, 8.0f);
+                ImGui::SameLine(0.0f, 6.0f);
                 if (ImGui::RadioButton("Текущий 3D##HdCam1", state.hd_screenshot.camera_mode == HdScreenshotCameraMode::CurrentView)) {
                     state.hd_screenshot.camera_mode = HdScreenshotCameraMode::CurrentView;
                 }
-                ImGui::SameLine(0.0f, 8.0f);
-                if (ImGui::RadioButton("Орто Сверху##HdCam2", state.hd_screenshot.camera_mode == HdScreenshotCameraMode::TopDownOrtho)) {
+                ImGui::SameLine(0.0f, 6.0f);
+                if (ImGui::RadioButton("Сверху##HdCam2", state.hd_screenshot.camera_mode == HdScreenshotCameraMode::TopDownOrtho)) {
                     state.hd_screenshot.camera_mode = HdScreenshotCameraMode::TopDownOrtho;
                 }
 
@@ -745,7 +745,6 @@ void draw_export_studio_workspace(
                     if (ImGui::SmallButton(rlbl)) state.hd_screenshot.ind_quarter_turn = r;
                     if (act) ImGui::PopStyleColor();
                 }
-                ImGui::SameLine(0.0f, 12.0f);
                 ImGui::Checkbox("Прозрачный фон (Alpha=0)", &state.hd_screenshot.transparent_bg);
                 bool frame_all = (state.hd_screenshot.target_bounds == HdScreenshotTargetBounds::LoadedScene);
                 if (ImGui::Checkbox("Кадрировать всю загруженную 3D-сцену##HdAllScene", &frame_all)) {
@@ -753,13 +752,12 @@ void draw_export_studio_workspace(
                         ? HdScreenshotTargetBounds::LoadedScene
                         : HdScreenshotTargetBounds::SelectionBox;
                 }
-                ImGui::SameLine(0.0f, 12.0f);
                 ImGui::Checkbox("Включать сетку##HdGrid", &state.hd_screenshot.include_grid);
-                ImGui::SameLine(0.0f, 12.0f);
+                ImGui::SameLine(0.0f, 10.0f);
                 ImGui::Checkbox("Рамка кадра##HdPassp", &state.hd_screenshot.show_frame_overlay);
 
                 ImGui::Spacing();
-                if (draw_icon_small_button(UiIcon::FrameCrop, "Показать ракурс в превью", colors)) {
+                if (draw_icon_small_button(UiIcon::FrameCrop, "Показать в превью", colors)) {
                     state.export_preview_mode =
                         (state.hd_screenshot.camera_mode == HdScreenshotCameraMode::CurrentView) ? 1 : 2;
                     state.preview_hd_screenshot_camera(renderer);
@@ -772,6 +770,7 @@ void draw_export_studio_workspace(
             ImGui::EndChild();
             ImGui::PopStyleVar();
             ImGui::PopStyleColor();
+            ImGui::EndGroup();
         }
         ImGui::EndChild();
         ImGui::EndDisabled();

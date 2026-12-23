@@ -271,19 +271,11 @@ void draw_start_home_workspace(
                 state.open_mojang_downloader();
             }
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Загрузить официальный client.jar напрямую с серверов Mojang (1.8–26.4+, SHA-1)");
+                ImGui::SetTooltip("Скачать официальный client.jar (1.12.2–26.4+)");
             }
             ImGui::SameLine(0.0f, 6.0f);
             if (draw_icon_button(UiIcon::SettingsGear, "Настройки", colors, false, ImVec2(120.0f, 32.0f))) {
                 state.show_preferences_modal = true;
-            }
-            ImGui::SameLine(0.0f, 6.0f);
-            if (draw_icon_button(UiIcon::Refresh, "Бенчмарк ПК", colors, false, ImVec2(142.0f, 32.0f),
-                                 ImGui::ColorConvertFloat4ToU32(colors.status_ok))) {
-                state.show_benchmark_modal = true;
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Запустить настоящий тест производительности движка MMEP (Anvil, 3D-мешер MT, 2D-карта, GLB, Bulk-редактор)");
             }
 
             ImGui::SameLine(0.0f, 14.0f);
@@ -644,18 +636,6 @@ void draw_start_home_workspace(
             if (draw_icon_button(UiIcon::InstanceBox, "Установить модпак (.mrpack)...", colors, false, ImVec2(-1.0f, 26.0f))) {
                 open_native_dialog(window, state, DialogAction::ImportMrpackFile);
             }
-
-            ImGui::Spacing();
-            ImGui::SeparatorText("Бенчмарк реальной карты");
-            if (draw_icon_button(
-                    UiIcon::Refresh,
-                    "Бенчмарк карты (CPU + GPU)...",
-                    colors,
-                    true,
-                    ImVec2(-1.0f, 28.0f))) {
-                state.show_benchmark_modal = true;
-            }
-            ImGui::TextDisabled("Read-Only замер на реальном мире: .mca, декодер, 1T/MT мешер, 2D, GLB, GPU FPS.");
 
             ImGui::Spacing();
             ImGui::SeparatorText("Открытые вкладки карт");

@@ -63,8 +63,6 @@ add_executable(mmep-desktop
     src/ui_layout_internal.hpp
     src/ui_layout.cpp
     src/ui_start_screen.cpp
-    src/ui_benchmark.hpp
-    src/ui_benchmark.cpp
     src/ui_export_studio.hpp
     src/ui_export_studio.cpp
     src/ui_preferences.cpp
