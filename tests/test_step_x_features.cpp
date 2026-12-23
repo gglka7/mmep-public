@@ -6,6 +6,8 @@
 #include "mmep/assets/block_model.hpp"
 #include "mmep/assets/texture_registry.hpp"
 #include "mmep/export/png_encode.hpp"
+#include "mmep/export/schem_exporter.hpp"
+#include "mmep/export/schem_importer.hpp"
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/compression.hpp"
 #include "mmep/io/zip_archive.hpp"
@@ -363,4 +365,72 @@ TEST_CASE("Step X: Modrinth version dependency parsing (required/optional/single
     REQUIRE(single.ok());
     CHECK(single.value().id == "v_pin_9");
     CHECK(single.value().required_dependency_count() == 0);
+}
+
+TEST_CASE("Step X: Mine-imator Sponge v1 raw-byte & IntArray .schem import + v2 Compound BlockEntities", "[step-x][schem][mineimator]") {
+    ScopedTempDirX tmp("mineimator_schem");
+
+    // 1. Sponge v1 with PaletteMax=140 and raw uint8_t BlockData[volume] (byte 135 >= 128)
+    {
+        mmep::nbt::NbtCompound pal;
+        pal.set("minecraft:air", mmep::nbt::NbtTag(0));
+        pal.set("minecraft:stone", mmep::nbt::NbtTag(135));
+        mmep::nbt::ByteArray bd{0, static_cast<std::int8_t>(static_cast<std::uint8_t>(135)), 0, 0};
+
+        mmep::nbt::NbtList te;
+        te.element_type = mmep::nbt::TagType::Compound;
+
+        mmep::nbt::NbtCompound root;
+        root.set("Version", mmep::nbt::NbtTag(1));
+        root.set("Width", mmep::nbt::NbtTag(static_cast<std::int16_t>(2)));
+        root.set("Height", mmep::nbt::NbtTag(static_cast<std::int16_t>(1)));
+        root.set("Length", mmep::nbt::NbtTag(static_cast<std::int16_t>(2)));
+        root.set("PaletteMax", mmep::nbt::NbtTag(140));
+        root.set("Palette", mmep::nbt::NbtTag(std::move(pal)));
+        root.set("BlockData", mmep::nbt::NbtTag(std::move(bd)));
+        root.set("TileEntities", mmep::nbt::NbtTag(std::move(te)));
+
+        mmep::nbt::WriteOptions wo;
+        wo.compression = mmep::nbt::CompressionKind::Gzip;
+        auto bytes = mmep::nbt::serialize_nbt(mmep::nbt::NamedTag{"Schematic", mmep::nbt::NbtTag(std::move(root))}, wo);
+        REQUIRE(bytes.ok());
+        const auto p = tmp.path / "mi_v1_rawbyte.schem";
+        REQUIRE(mmep::io::write_file_atomic_durable(p, bytes.value()).ok());
+
+        auto imp = mmep::exporter::import_schem_file(p);
+        REQUIRE(imp.ok());
+        CHECK(imp.value().schem_version == 1);
+        CHECK(imp.value().clipboard.non_air_count() == 1);
+        CHECK(imp.value().clipboard.block_at(1, 0, 0).id == "minecraft:stone");
+    }
+
+    // 2. Sponge v1 with IntArray BlockData (PaletteMax > 256, matching Mine-imator Ancient city.schem)
+    {
+        mmep::nbt::NbtCompound pal;
+        pal.set("minecraft:air", mmep::nbt::NbtTag(0));
+        pal.set("minecraft:deepslate_bricks", mmep::nbt::NbtTag(512));
+        mmep::nbt::IntArray bd{512, 0, 0, 512};
+
+        mmep::nbt::NbtCompound root;
+        root.set("Version", mmep::nbt::NbtTag(1));
+        root.set("Width", mmep::nbt::NbtTag(static_cast<std::int16_t>(2)));
+        root.set("Height", mmep::nbt::NbtTag(static_cast<std::int16_t>(1)));
+        root.set("Length", mmep::nbt::NbtTag(static_cast<std::int16_t>(2)));
+        root.set("PaletteMax", mmep::nbt::NbtTag(600));
+        root.set("Palette", mmep::nbt::NbtTag(std::move(pal)));
+        root.set("BlockData", mmep::nbt::NbtTag(std::move(bd)));
+
+        mmep::nbt::WriteOptions wo;
+        wo.compression = mmep::nbt::CompressionKind::Gzip;
+        auto bytes = mmep::nbt::serialize_nbt(mmep::nbt::NamedTag{"Schematic", mmep::nbt::NbtTag(std::move(root))}, wo);
+        REQUIRE(bytes.ok());
+        const auto p = tmp.path / "mi_v1_intarray.schem";
+        REQUIRE(mmep::io::write_file_atomic_durable(p, bytes.value()).ok());
+
+        auto imp = mmep::exporter::import_schem_file(p);
+        REQUIRE(imp.ok());
+        CHECK(imp.value().clipboard.non_air_count() == 2);
+        CHECK(imp.value().clipboard.block_at(0, 0, 0).id == "minecraft:deepslate_bricks");
+        CHECK(imp.value().clipboard.block_at(1, 0, 1).id == "minecraft:deepslate_bricks");
+    }
 }

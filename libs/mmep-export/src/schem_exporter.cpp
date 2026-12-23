@@ -195,9 +195,8 @@ io::Result<SchemExportStats> export_world_box_to_schem_v2(
         }
     }
 
-    if (be_list.items.empty()) {
-        be_list.element_type = nbt::TagType::End;
-    }
+    // Keep TagType::Compound even when empty (matches Mine-imator & Sponge v2 spec strictly)
+    be_list.element_type = nbt::TagType::Compound;
 
     // Assemble Palette compound
     nbt::NbtCompound palette_nbt;
