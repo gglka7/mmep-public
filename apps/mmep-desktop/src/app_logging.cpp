@@ -27,9 +27,17 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <malloc.h>
 #include <psapi.h>
 #else
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
+#endif
+
+#ifndef MMEP_GIT_COMMIT_HASH
+#define MMEP_GIT_COMMIT_HASH "unknown"
 #endif
 
 namespace mmep::desktop {
@@ -39,18 +47,36 @@ std::string read_env_utf8(const char* name) {
     return mmep::io::get_env_utf8(name);
 }
 
+bool is_directory_writable_for_logs(const std::filesystem::path& dir) noexcept {
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec || !std::filesystem::is_directory(dir, ec) || ec) {
+        return false;
+    }
+    const std::filesystem::path probe = dir / ".mmep_write_probe";
+    {
+        std::ofstream ofs(probe, std::ios::out | std::ios::trunc | std::ios::binary);
+        if (!ofs.is_open()) {
+            return false;
+        }
+    }
+    std::filesystem::remove(probe, ec);
+    return true;
+}
+
 std::filesystem::path resolve_default_log_path() {
     if (const std::string env_path = read_env_utf8("MMEP_LOG_FILE"); !env_path.empty()) {
         return mmep::io::path_from_utf8(env_path);
     }
 
-    // Если рядом с бинарником создана папка logs/ или маркер portable.mode — пишем логи локально
+    // По умолчанию пытаемся хранить логи рядом с приложением (<exe_dir>/logs/mmep-desktop.log),
+    // чтобы тестерам было легко сразу найти и переслать лог. Если папка read-only
+    // (Program Files, AppImage, Defender CFA) — тихо переходим в пользовательскую папку.
     if (const char* base = SDL_GetBasePath(); base != nullptr && base[0] != '\0') {
-        std::error_code ec;
         const std::filesystem::path exe_dir = mmep::io::path_from_utf8(base);
-        if (std::filesystem::is_directory(exe_dir / "logs", ec) ||
-            std::filesystem::exists(exe_dir / "portable.mode", ec)) {
-            return exe_dir / "logs" / "mmep-desktop.log";
+        const std::filesystem::path portable_logs = exe_dir / "logs";
+        if (is_directory_writable_for_logs(portable_logs)) {
+            return portable_logs / "mmep-desktop.log";
         }
     }
 
@@ -83,6 +109,14 @@ std::filesystem::path init_desktop_logging(const std::filesystem::path& explicit
         std::error_code ec;
         if (log_path.has_parent_path()) {
             std::filesystem::create_directories(log_path.parent_path(), ec);
+        }
+        // Сохраняем копию лога прошлой сессии (mmep-desktop.prev.log) перед запуском ротируемого синка
+        if (std::filesystem::is_regular_file(log_path, ec) && !ec &&
+            std::filesystem::file_size(log_path, ec) > 0 && !ec) {
+            const std::filesystem::path prev_path = log_path.parent_path() / "mmep-desktop.prev.log";
+            std::filesystem::copy_file(
+                log_path, prev_path, std::filesystem::copy_options::overwrite_existing, ec);
+            ec.clear();
         }
         // 3 ротируемых файла по 5 МиБ
         constexpr std::size_t kMaxFileSize = 5ULL * 1024ULL * 1024ULL;
@@ -121,7 +155,8 @@ std::filesystem::path init_desktop_logging(const std::filesystem::path& explicit
         const std::uint64_t total_ram_mb = get_system_total_ram_bytes() / (1024ULL * 1024ULL);
         const std::uint64_t safe_budget_mb = compute_safe_rss_budget_bytes() / (1024ULL * 1024ULL);
         spdlog::info(
-            "=== MMEP Desktop v0.0.1 started | Log: {} | System RAM: {} MiB | Soft RSS budget: {} MiB ===",
+            "=== MMEP Desktop v0.0.1 ({}) started | Log: {} | System RAM: {} MiB | Soft RSS budget: {} MiB ===",
+            MMEP_GIT_COMMIT_HASH,
             mmep::io::path_to_utf8(active_path),
             total_ram_mb,
             safe_budget_mb);
@@ -191,6 +226,24 @@ std::uint64_t compute_safe_rss_budget_bytes() noexcept {
     // чтобы система и браузер пользователя никогда не попадали под OOM-killer.
     const std::uint64_t target = (total * 30ULL) / 100ULL;
     return std::clamp(target, kMinBudget, kMaxBudget);
+}
+
+void configure_allocator_for_streaming() noexcept {
+#if defined(__GLIBC__)
+    // Предотвращаем динамический рост mmap_threshold до 32 МиБ на 16 воркерах,
+    // из-за которого glibc удерживает гигабайты освобождённых буферов мешинга в RSS.
+    ::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    ::mallopt(M_TRIM_THRESHOLD, 256 * 1024);
+    ::mallopt(M_ARENA_MAX, 4);
+#endif
+}
+
+void release_unused_heap_memory() noexcept {
+#if defined(__GLIBC__)
+    (void)::malloc_trim(0);
+#elif defined(_WIN32)
+    (void)::_heapmin();
+#endif
 }
 
 } // namespace mmep::desktop

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 MMEP Contributors
 
+#include "app_bug_report.hpp"
 #include "app_logging.hpp"
 #include "app_state_internal.hpp"
 
@@ -793,7 +794,7 @@ AppState::AppState()
     apply_export_preset(ExportPreset::BlenderGlb);
     apply_settings_to_runtime();
     vfs_block_ids = default_fallback_block_ids();
-    discovered_client_jars = discover_local_client_jars();
+    discovered_client_jars = discover_local_client_jars(settings.custom_launcher_dirs);
     discovered_programmer_art_packs = discover_local_programmer_art_packs();
     refresh_local_instances();
 
@@ -1051,6 +1052,24 @@ AppState::~AppState() {
 }
 
 void AppState::log_status(StatusSeverity severity, std::string message) {
+    const auto now = std::chrono::steady_clock::now();
+    // Подавляем спам одинаковых предупреждений/инфо-сообщений чаще чем раз в 2 секунды
+    if ((severity == StatusSeverity::Warning || severity == StatusSeverity::Info) &&
+        !last_status_dedup_msg_.empty() &&
+        severity == last_status_dedup_sev_ &&
+        message == last_status_dedup_msg_ &&
+        (now - last_status_dedup_time_) < std::chrono::seconds(2)) {
+        ++last_status_dedup_count_;
+        return;
+    }
+    if (last_status_dedup_count_ > 0) {
+        spdlog::info("(повторено ещё {} раз)", last_status_dedup_count_);
+        last_status_dedup_count_ = 0;
+    }
+    last_status_dedup_msg_ = message;
+    last_status_dedup_sev_ = severity;
+    last_status_dedup_time_ = now;
+
     switch (severity) {
         case StatusSeverity::Info:
             spdlog::info("{}", message);
@@ -1070,6 +1089,78 @@ void AppState::log_status(StatusSeverity severity, std::string message) {
     while (status_log.size() > kMaxLogEntries) {
         status_log.pop_front();
     }
+}
+
+void AppState::generate_bug_report_zip() {
+    BugReportInput inp{};
+    inp.active_log_path = active_log_path;
+    inp.log_dir = active_log_path.empty() ? std::filesystem::path{} : active_log_path.parent_path();
+    inp.gpu_driver = active_gpu_driver;
+    inp.gpu_driver_info = active_gpu_driver_info;
+    const auto& gpu_hw = query_gpu_hardware_info();
+    inp.gpu_device_name = gpu_hw.device_name;
+    inp.gpu_vram_bytes = gpu_hw.dedicated_vram_bytes;
+    inp.video_driver = active_video_driver;
+    inp.display_scale = active_display_scale;
+    inp.rss_bytes = get_process_rss_bytes();
+    inp.total_ram_bytes = get_system_total_ram_bytes();
+    inp.max_gpu_vram_mb = settings.max_gpu_vram_mb;
+    inp.worker_threads = static_cast<int>(resolved_worker_thread_count());
+    inp.safe_mode = safe_mode_active;
+    inp.use_mipmaps = settings.use_atlas_mipmaps;
+    if (session != nullptr) {
+        inp.world_data_version = session->world_data_version();
+        inp.world_dimension_id = session->dimension().id;
+    }
+    const auto eff_jar = effective_vanilla_jar();
+    if (!eff_jar.empty()) {
+        const auto parent = eff_jar.parent_path().filename();
+        const auto fname = eff_jar.filename();
+        if (fname == "client.jar" && !parent.empty()) {
+            inp.client_jar_label = mmep::io::path_to_utf8(parent) + " (client.jar)";
+        } else {
+            inp.client_jar_label = mmep::io::path_to_utf8(fname);
+        }
+    }
+    auto append_src_list = [](const std::vector<mmep::assets::SourceDescriptor>& src,
+                              std::vector<std::pair<std::string, std::uint64_t>>& dst) {
+        std::error_code ec;
+        for (const auto& d : src) {
+            if (!d.enabled) continue;
+            std::uint64_t sz = 0;
+            if (std::filesystem::is_regular_file(d.path, ec) && !ec) {
+                sz = std::filesystem::file_size(d.path, ec);
+            }
+            ec.clear();
+            dst.emplace_back(mmep::io::path_to_utf8(d.path.filename()), sz);
+        }
+    };
+    if (!session_isolate_global_assets || session == nullptr) {
+        append_src_list(asset_profile.mods, inp.enabled_mods);
+        append_src_list(asset_profile.resource_packs, inp.enabled_resource_packs);
+    }
+    append_src_list(local_mods, inp.enabled_mods);
+    append_src_list(local_resource_packs, inp.enabled_resource_packs);
+    {
+        std::lock_guard lock(job.mutex);
+        if (job.has_mesh_stats) {
+            for (const auto& [bid, cnt] : job.last_mesh_stats.missing_block_counts) {
+                inp.missing_blocks.emplace_back(bid, cnt);
+            }
+        }
+    }
+    std::sort(inp.missing_blocks.begin(), inp.missing_blocks.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+
+    auto res = create_bug_report_zip(inp);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Не удалось собрать баг-репорт ZIP: " + res.error().message);
+        return;
+    }
+    log_status(StatusSeverity::Success,
+               "Баг-репорт сохранён (без паролей и личных путей): " + mmep::io::path_to_utf8(res.value()));
+    const std::string url = "file://" + mmep::io::path_to_utf8(res.value().parent_path());
+    (void)SDL_OpenURL(url.c_str());
 }
 
 const StatusEntry* AppState::latest_status() const noexcept {
@@ -1110,17 +1201,18 @@ void AppState::clear_active_world_fields() {
     streaming_scene_initialized = false;
     has_stream_center = false;
     has_lod_upgrade_check = false;
-    loaded_3d_chunks.clear();
-    loaded_3d_detailed_chunks.clear();
-    loaded_3d_lod_chunks.clear();
-    detailed_super_members_.clear();
-    lod_super_members_.clear();
-    queued_incremental_remesh_.clear();
+    std::set<mmep::world::ChunkPos>{}.swap(loaded_3d_chunks);
+    std::set<mmep::world::ChunkPos>{}.swap(loaded_3d_detailed_chunks);
+    std::set<mmep::world::ChunkPos>{}.swap(loaded_3d_lod_chunks);
+    std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>>{}.swap(detailed_super_members_);
+    std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>>{}.swap(lod_super_members_);
+    std::set<mmep::world::ChunkPos>{}.swap(queued_incremental_remesh_);
     map_2d_dirty_needs_refresh = false;
-    active_atlas_uvs.clear();
-    pending_chunk_updates.clear();
+    std::unordered_map<std::string, mmep::render::AtlasUvRect>{}.swap(active_atlas_uvs);
+    std::vector<mmep::render::PackedChunkMesh>{}.swap(pending_chunk_updates);
     streaming_atlas_.reset();
     clear_ram_mesh_cache();
+    release_unused_heap_memory();
     hover_hit_3d.reset();
     hover_block_label.clear();
     hover_biome_label.clear();
@@ -1163,6 +1255,10 @@ void AppState::stash_active_doc() {
     auto& doc = *open_docs[static_cast<std::size_t>(active_doc_idx)];
     doc.world_dir = current_world_dir;
     doc.read_only = (session != nullptr) ? session->is_read_only() : open_read_only;
+    if (session != nullptr) {
+        // Не держим до 128 МиБ чистых чанков в неактивной вкладке
+        session->clear_clean_cache();
+    }
     doc.session = std::move(session);
     doc.dimensions = dimensions;
     doc.selected_dimension_idx = selected_dimension_idx;
@@ -1496,6 +1592,7 @@ void AppState::close_doc_tab(int doc_index) {
         --active_doc_idx;
     }
 
+    release_unused_heap_memory();
     log_status(StatusSeverity::Info, "Вкладка закрыта: " + closed_title);
 }
 
@@ -1657,17 +1754,18 @@ bool AppState::open_world(
     streaming_scene_initialized = false;
     has_stream_center = false;
     has_lod_upgrade_check = false;
-    loaded_3d_chunks.clear();
-    loaded_3d_detailed_chunks.clear();
-    loaded_3d_lod_chunks.clear();
-    detailed_super_members_.clear();
-    lod_super_members_.clear();
-    queued_incremental_remesh_.clear();
+    std::set<mmep::world::ChunkPos>{}.swap(loaded_3d_chunks);
+    std::set<mmep::world::ChunkPos>{}.swap(loaded_3d_detailed_chunks);
+    std::set<mmep::world::ChunkPos>{}.swap(loaded_3d_lod_chunks);
+    std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>>{}.swap(detailed_super_members_);
+    std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>>{}.swap(lod_super_members_);
+    std::set<mmep::world::ChunkPos>{}.swap(queued_incremental_remesh_);
     map_2d_dirty_needs_refresh = false;
-    active_atlas_uvs.clear();
-    pending_chunk_updates.clear();
+    std::unordered_map<std::string, mmep::render::AtlasUvRect>{}.swap(active_atlas_uvs);
+    std::vector<mmep::render::PackedChunkMesh>{}.swap(pending_chunk_updates);
     streaming_atlas_.reset();
     clear_ram_mesh_cache();
+    release_unused_heap_memory();
     hover_hit_3d.reset();
     hover_block_label.clear();
     hover_biome_label.clear();

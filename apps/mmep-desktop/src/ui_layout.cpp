@@ -24,6 +24,10 @@
 #include <memory>
 #include <string>
 
+#ifndef MMEP_GIT_COMMIT_HASH
+#define MMEP_GIT_COMMIT_HASH "unknown"
+#endif
+
 namespace mmep::desktop {
 
 namespace {
@@ -647,6 +651,10 @@ void draw_log_panel_if_open(AppState& state, const UiColors& colors) {
                 open_log_folder_in_os(state);
             }
             ImGui::SameLine();
+            if (draw_icon_small_button(UiIcon::ExportOut, "Собрать баг-репорт (.zip)##LogBugZip", colors)) {
+                state.generate_bug_report_zip();
+            }
+            ImGui::SameLine();
             if (state.fonts.mono != nullptr) {
                 ImGui::PushFont(state.fonts.mono);
             }
@@ -1183,6 +1191,9 @@ bool draw_desktop_ui(
         }
 
         if (ImGui::BeginMenu("Справка")) {
+            if (ImGui::MenuItem("Собрать баг-репорт (.zip)", nullptr, false, !state.active_log_path.empty())) {
+                state.generate_bug_report_zip();
+            }
             if (ImGui::MenuItem("Открыть папку логов", nullptr, false, !state.active_log_path.empty())) {
                 open_log_folder_in_os(state);
             }
@@ -1459,9 +1470,12 @@ bool draw_desktop_ui(
     }
     if (ImGui::BeginPopupModal("О программе MMEP", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         const auto& gpu_hw = query_gpu_hardware_info();
-        ImGui::Text("MMEP - 3D World Editor & Exporter (v0.0.1)");
+        ImGui::Text("MMEP - 3D World Editor & Exporter (v0.0.1, commit %s)", MMEP_GIT_COMMIT_HASH);
         ImGui::TextDisabled("Лицензия ядра: MPL-2.0 (независимая реализация на C++20) | Blender-аддон: GPL-3.0-or-later");
-        ImGui::TextDisabled("Графический бэкенд: SDL3 + SDL_GPU (%s)", state.active_gpu_driver.c_str());
+        ImGui::TextDisabled("Графический бэкенд: SDL3 + SDL_GPU (%s)%s%s",
+                            state.active_gpu_driver.c_str(),
+                            state.active_gpu_driver_info.empty() ? "" : " | ",
+                            state.active_gpu_driver_info.c_str());
         if (gpu_hw.detected) {
             ImGui::TextDisabled("Видеокарта: %s (%llu МиБ VRAM)",
                                 gpu_hw.device_name.c_str(),

@@ -23,4 +23,10 @@ namespace mmep::desktop {
 // Возвращает безопасный мягкий предел RSS процесса для предотвращения OOM-kill ядром.
 [[nodiscard]] std::uint64_t compute_safe_rss_budget_bytes() noexcept;
 
+// Настраивает системный аллокатор для многопоточного стриминга (устраняет раздувание glibc-арен).
+void configure_allocator_for_streaming() noexcept;
+
+// Возвращает освободившиеся страницы кучи операционной системе (malloc_trim / _heapmin).
+void release_unused_heap_memory() noexcept;
+
 } // namespace mmep::desktop

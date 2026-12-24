@@ -32,7 +32,14 @@ namespace mmep::desktop {
 using namespace mmep::desktop::detail;
 
 void AppState::refresh_local_instances() {
-    local_instances = mmep::assets::discover_local_instances();
+    std::vector<std::filesystem::path> extra_dirs;
+    extra_dirs.reserve(settings.custom_launcher_dirs.size());
+    for (const auto& d : settings.custom_launcher_dirs) {
+        if (!d.empty()) {
+            extra_dirs.push_back(mmep::io::path_from_utf8(d));
+        }
+    }
+    local_instances = mmep::assets::discover_local_instances(extra_dirs);
     if (selected_instance_idx >= static_cast<int>(local_instances.size())) {
         selected_instance_idx = local_instances.empty() ? -1 : 0;
     }
@@ -584,6 +591,7 @@ void AppState::reset_editor_asset_caches() {
     streaming_atlas_.reset();
     clear_ram_mesh_cache();
     streaming_scene_initialized = false;
+    release_unused_heap_memory();
 }
 
 void AppState::ensure_editor_asset_caches() {

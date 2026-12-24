@@ -962,11 +962,14 @@ void AppState::start_viewport_mesh_job_for_bounds(
 }
 
 void AppState::clear_ram_mesh_cache() {
-    std::lock_guard lock(ram_mesh_cache_mutex_);
-    ram_mesh_map_.clear();
-    ram_mesh_lru_.clear();
-    ram_mesh_bytes_ = 0;
-    ram_mesh_sig_.clear();
+    {
+        std::lock_guard lock(ram_mesh_cache_mutex_);
+        std::map<mmep::world::ChunkPos, RamMeshCacheEntry>{}.swap(ram_mesh_map_);
+        std::list<mmep::world::ChunkPos>{}.swap(ram_mesh_lru_);
+        ram_mesh_bytes_ = 0;
+        std::string{}.swap(ram_mesh_sig_);
+    }
+    release_unused_heap_memory();
 }
 
 void AppState::invalidate_ram_mesh_cache_chunks(const std::vector<mmep::world::ChunkPos>& chunks) {
@@ -1931,6 +1934,13 @@ void AppState::start_streaming_3d_chunks(
         if (error_msg.empty()) {
             flush_batch(true, true);
         }
+
+        // Освобождаем рабочие кэши моделей/биомов и возвращаем арены кучи ОС до завершения потока
+        worker_models.clear();
+        worker_models.shrink_to_fit();
+        worker_biomes.clear();
+        worker_biomes.shrink_to_fit();
+        release_unused_heap_memory();
 
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::steady_clock::now() - t0)

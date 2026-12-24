@@ -483,6 +483,11 @@ public:
 
     // GPU-драйвер (SDL_GPU) и синхронизация Swapchain (VSync)
     std::string active_gpu_driver = "unknown";
+    std::string active_gpu_driver_info;
+    std::string active_video_driver;
+    float active_display_scale = 1.0f;
+    bool safe_mode_active = false;
+    bool previous_crash_detected = false;
     std::string active_present_mode_label = "VSync";
     GpuBackendPreference gpu_pref = GpuBackendPreference::Auto;
     bool gpu_restart_hint = false;
@@ -536,6 +541,10 @@ public:
     std::filesystem::path active_log_path;
     std::uint64_t cached_rss_bytes = 0;
     std::uint64_t safe_rss_budget_bytes = 0;
+    std::string last_status_dedup_msg_;
+    StatusSeverity last_status_dedup_sev_ = StatusSeverity::Info;
+    std::chrono::steady_clock::time_point last_status_dedup_time_{};
+    std::size_t last_status_dedup_count_ = 0;
 
     // Вкладки открытых карт (как в AutoCAD) + стартовый экран (-1 = Старт)
     std::vector<std::unique_ptr<WorldDocument>> open_docs;
@@ -740,9 +749,10 @@ public:
     ModrinthBrowserState modrinth;
     MojangDownloaderState mojang;
 
-    // Управление логом
+    // Управление логом и баг-репортом
     void log_status(StatusSeverity severity, std::string message);
     [[nodiscard]] const StatusEntry* latest_status() const noexcept;
+    void generate_bug_report_zip();
 
     // Инстансы и миры
     void refresh_local_instances();
