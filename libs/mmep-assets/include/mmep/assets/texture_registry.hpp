@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -63,6 +64,19 @@ public:
 
     [[nodiscard]] io::Result<std::shared_ptr<const DecodedTexture>> load_texture(
         std::string_view texture_id);
+
+    // Returns an already cached texture (disk-decoded or procedural) without touching VFS.
+    [[nodiscard]] std::shared_ptr<const DecodedTexture> find_cached_texture(
+        std::string_view texture_id) const;
+
+    // Thread-safely registers (or returns existing) CPU-generated procedural texture
+    // (e.g. composited banner layers). Key should use a unique namespace like "mmep:banner/...".
+    [[nodiscard]] std::shared_ptr<const DecodedTexture> register_procedural_texture(
+        std::string_view texture_id,
+        int width,
+        int height,
+        std::vector<std::uint8_t> rgba,
+        std::optional<AlphaClass> forced_alpha = std::nullopt);
 
     [[nodiscard]] std::size_t cached_count() const;
 

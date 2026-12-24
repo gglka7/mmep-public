@@ -28,7 +28,8 @@ struct MeshOptions {
     bool center_xz_origin = false;       // If true, places local (0, 0, 0) at bottom-center of selection
     int biome_blend_radius = 2;          // 0 = sharp biome borders, 2 = 5x5 smooth biome blend
     bool include_fluids = true;          // Emit geometry for water, lava, waterlogged=true, seagrass/kelp
-    bool include_entities = true;        // Emit geometry for world entities (paintings, item frames, boats, armor stands, minecarts)
+    bool include_entities = true;        // Emit geometry for authentic 3D entities (paintings, item frames, boats, armor stands, minecarts, end crystals, shulkers)
+    bool include_generic_mob_markers = false; // Stylized placeholder markers for generic living mobs (hidden by default)
     bool solid_leaves = false;           // Render leaves as solid opaque cubes with internal face culling (huge triangle reduction)
     bool show_barrier_blocks = true;     // Render minecraft:barrier using crisp 3D prohibition cube (Cutout)
     bool emit_missing_cubes = true;      // Emit fallback proxy cube for missing/unloaded block models

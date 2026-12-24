@@ -1072,6 +1072,7 @@ void AppState::start_streaming_3d_chunks(
             << (m_opts.cull_caves ? 1 : 0) << '|'
             << (m_opts.include_fluids ? 1 : 0) << '|'
             << (m_opts.include_entities ? 1 : 0) << '|'
+            << (m_opts.include_generic_mob_markers ? 1 : 0) << '|'
             << (m_opts.solid_leaves ? 1 : 0) << '|'
             << (m_opts.show_barrier_blocks ? 1 : 0) << '|'
             << (m_opts.hide_plants ? 1 : 0) << '|'

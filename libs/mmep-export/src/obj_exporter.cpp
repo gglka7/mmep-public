@@ -200,7 +200,52 @@ io::Result<ObjExportStats> export_mesh_to_obj(
                 }
                 mtl_out << "map_Kd textures/" << tex_file << "\n";
                 if (batch.bucket != assets::AlphaClass::Opaque) {
-                    mtl_out << "map_d textures/" << tex_file << "\n";
+                    // Wavefront .mtl `map_d` evaluates RGB luminance, NOT the PNG alpha channel!
+                    // Pointing map_d at the colored diffuse texture makes dark leaves semi-transparent
+                    // in Blender 5.x Material Preview/EEVEE. Emit a dedicated grayscale alpha mask PNG.
+                    std::string alpha_stem = tex_file;
+                    if (alpha_stem.ends_with(".png")) {
+                        alpha_stem.resize(alpha_stem.size() - 4);
+                    }
+                    const std::string alpha_file = alpha_stem + "_alpha.png";
+                    if (!written_textures.contains(alpha_file)) {
+                        written_textures.insert(alpha_file);
+                        const auto dst_alpha = textures_dir / io::path_from_utf8(alpha_file);
+                        std::vector<std::uint8_t> mask_rgba;
+                        int mw = 0;
+                        int mh = 0;
+                        if (!tex_id.empty() && tex_id != "mmep:missing" && tex_id != "mmep:solid_fallback") {
+                            if (auto loaded = textures.load_texture(tex_id)) {
+                                const auto& t = *loaded.value();
+                                mw = t.frame_width;
+                                mh = t.frame_height;
+                                mask_rgba.resize(t.rgba_first_frame.size());
+                                for (std::size_t pi = 0; pi + 3 < t.rgba_first_frame.size(); pi += 4) {
+                                    const std::uint8_t a = t.rgba_first_frame[pi + 3];
+                                    const std::uint8_t m = (batch.bucket == assets::AlphaClass::Cutout)
+                                        ? ((a >= 128U) ? 255U : 0U)
+                                        : a;
+                                    mask_rgba[pi + 0] = m;
+                                    mask_rgba[pi + 1] = m;
+                                    mask_rgba[pi + 2] = m;
+                                    mask_rgba[pi + 3] = m; // R=G=B=A=m works for BOTH luminance & Alpha readers (Blender 5.3.1!)
+                                }
+                            }
+                        } else if (tex_id == "mmep:solid_fallback") {
+                            mw = 16;
+                            mh = 16;
+                            const std::uint8_t m = (batch.bucket == assets::AlphaClass::Translucent) ? 175U : 255U;
+                            mask_rgba.assign(16ULL * 16ULL * 4ULL, m);
+                        }
+                        if (mw > 0 && mh > 0 && !mask_rgba.empty()) {
+                            if (write_rgba_png_file(dst_alpha, mw, mh, mask_rgba).ok()) {
+                                ++stats.textures_exported;
+                                mtl_out << "map_d textures/" << alpha_file << "\n";
+                            }
+                        }
+                    } else {
+                        mtl_out << "map_d textures/" << alpha_file << "\n";
+                    }
                 }
             }
             mtl_out << "\n";

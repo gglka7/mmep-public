@@ -213,6 +213,46 @@ io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_texture(
     return ptr;
 }
 
+std::shared_ptr<const DecodedTexture> TextureRegistry::find_cached_texture(
+    std::string_view raw_texture_id) const {
+    const std::string tex_id = normalize_texture_id(raw_texture_id);
+    std::lock_guard lock(mutex_);
+    if (auto it = cache_.find(tex_id); it != cache_.end()) {
+        return it->second;
+    }
+    return nullptr;
+}
+
+std::shared_ptr<const DecodedTexture> TextureRegistry::register_procedural_texture(
+    std::string_view raw_texture_id,
+    int width,
+    int height,
+    std::vector<std::uint8_t> rgba,
+    std::optional<AlphaClass> forced_alpha) {
+    const std::string tex_id = normalize_texture_id(raw_texture_id);
+    {
+        std::lock_guard lock(mutex_);
+        if (auto it = cache_.find(tex_id); it != cache_.end()) {
+            return it->second;
+        }
+    }
+    DecodedTexture tex;
+    tex.id = tex_id;
+    tex.full_width = width;
+    tex.full_height = height;
+    tex.frame_width = width;
+    tex.frame_height = height;
+    tex.rgba_first_frame = std::move(rgba);
+    analyze_pixels(tex);
+    if (forced_alpha.has_value()) {
+        tex.alpha_class = *forced_alpha;
+    }
+    auto ptr = std::make_shared<const DecodedTexture>(std::move(tex));
+    std::lock_guard lock(mutex_);
+    auto [it, inserted] = cache_.emplace(tex_id, ptr);
+    return it->second;
+}
+
 std::size_t TextureRegistry::cached_count() const {
     std::lock_guard lock(mutex_);
     return cache_.size();

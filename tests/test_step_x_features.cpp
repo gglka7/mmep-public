@@ -148,8 +148,16 @@ TEST_CASE("Step X: EndCrystal, Shulker, and LivingMob entity parsing and 3D mesh
     snap.biome_interner = &bm_int;
     snap.chunks[{0, 0}] = chunk;
 
+    // By default generic living mob markers are hidden (only authentic 3D entities are emitted)
+    mmep::mesher::MeshOptions default_opts{};
+    default_opts.include_entities = true;
+    auto default_mesh_res = mmep::mesher::mesh_snapshot_box(snap, models, textures, biomes, {0, 8, 0}, {15, 16, 15}, default_opts);
+    REQUIRE(default_mesh_res.ok());
+    CHECK(default_mesh_res.value().stats.entities_emitted == 3);
+
     mmep::mesher::MeshOptions opts{};
     opts.include_entities = true;
+    opts.include_generic_mob_markers = true;
     auto mesh_res = mmep::mesher::mesh_snapshot_box(snap, models, textures, biomes, {0, 8, 0}, {15, 16, 15}, opts);
     REQUIRE(mesh_res.ok());
     const auto& m = mesh_res.value();
@@ -279,10 +287,27 @@ TEST_CASE("Step X: Real patterned banners decode both modern 1.20.5+ and legacy 
         }
     }
     CHECK(seen_tex.contains("minecraft:entity/banner_base"));
-    CHECK(seen_tex.contains("minecraft:entity/banner/base"));
-    CHECK(seen_tex.contains("minecraft:entity/banner/creeper"));
-    CHECK(seen_tex.contains("minecraft:entity/banner/border"));
-    CHECK(seen_tex.contains("minecraft:entity/banner/stripe_bottom"));
+    // Patterns are CPU-composited into single cached opaque cloth textures (eliminating Z-fighting & order bugs)
+    bool saw_modern_baked = false;
+    bool saw_legacy_baked = false;
+    for (const auto& t : seen_tex) {
+        if (t.starts_with("mmep:banner/") && t.find("creeper:") != std::string::npos) {
+            saw_modern_baked = true;
+        }
+        if (t.starts_with("mmep:banner/") &&
+            t.find("border:") != std::string::npos &&
+            t.find("stripe_bottom:") != std::string::npos) {
+            saw_legacy_baked = true;
+        }
+    }
+    CHECK(saw_modern_baked);
+    CHECK(saw_legacy_baked);
+    // No separate translucent overlay quads remain on banners
+    for (const auto& b : m.batches) {
+        if (!b.indices.empty() && m.texture_ids[b.texture_index].starts_with("mmep:banner/")) {
+            CHECK(b.bucket == mmep::assets::AlphaClass::Opaque);
+        }
+    }
 }
 
 TEST_CASE("Step X: Pre-1.16 UUIDMost/UUIDLeast singleplayer UUID extraction", "[step-x][players]") {

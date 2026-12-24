@@ -171,7 +171,8 @@ TEST_CASE("Exporters generate valid OBJ/MTL, GLB (NEAREST + COLOR_0), and Sponge
     REQUIRE(obj_stats.value().quads_written > 0);
     REQUIRE(obj_stats.value().triangles_written == obj_stats.value().quads_written * 2);
     REQUIRE(obj_stats.value().materials_written == 4);
-    REQUIRE(obj_stats.value().textures_exported == 4);
+    // 4 diffuse PNGs + 2 dedicated grayscale _alpha.png masks for Cutout & Translucent buckets
+    REQUIRE(obj_stats.value().textures_exported == 6);
     REQUIRE(std::filesystem::exists(obj_path));
     REQUIRE(std::filesystem::exists(tmp.dir / "out" / "scene.mtl"));
     REQUIRE(std::filesystem::exists(tmp.dir / "out" / "textures" / "yuushya_block_wall.png"));
