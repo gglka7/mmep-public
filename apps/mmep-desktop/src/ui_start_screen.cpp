@@ -302,6 +302,38 @@ void draw_start_home_workspace(
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
 
+        // 1b. Неблокирующее уведомление о сбое предыдущей сессии (crash.log / crash.dmp)
+        if (state.previous_crash_detected && !state.dismiss_crash_banner) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.32f, 0.14f, 0.14f, 0.94f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 9.0f));
+            if (ImGui::BeginChild(
+                    "##StartCrashBanner",
+                    ImVec2(-1.0f, 0.0f),
+                    ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                ImGui::TextColored(colors.status_err, "Обнаружен отчёт о сбое предыдущего запуска");
+                ImGui::SameLine(0.0f, 12.0f);
+                ImGui::TextDisabled("Можно собрать готовый ZIP-архив для отправки разработчику.");
+                ImGui::Spacing();
+                if (draw_icon_small_button(UiIcon::ExportOut, "Собрать баг-репорт (.zip)", colors, true)) {
+                    state.generate_bug_report_zip();
+                }
+                ImGui::SameLine(0.0f, 6.0f);
+                if (draw_icon_small_button(UiIcon::Folder, "Открыть папку логов", colors)) {
+                    if (!state.active_log_path.empty()) {
+                        open_dir_in_os(state.active_log_path.parent_path(), state);
+                    }
+                }
+                ImGui::SameLine(0.0f, 6.0f);
+                if (ImGui::SmallButton("Скрыть##HideCrashBanner")) {
+                    state.dismiss_crash_banner = true;
+                }
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+        }
+
         // 2. Уведомление, если client.jar ещё не подключён
         if (!state.has_vanilla_client_loaded()) {
             ImGui::Spacing();

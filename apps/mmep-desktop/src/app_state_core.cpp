@@ -790,6 +790,10 @@ std::vector<DialogEvent> DialogQueue::drain() {
 
 AppState::AppState()
     : vfs(std::make_shared<mmep::assets::AssetVfs>()) {
+    auto init_adapters = std::make_shared<mmep::assets::ModAdapterRegistry>();
+    init_adapters->load_builtin_defaults();
+    mod_adapters = std::move(init_adapters);
+    mesh_options.adapters = mod_adapters.get();
     settings = load_user_settings();
     apply_export_preset(ExportPreset::BlenderGlb);
     apply_settings_to_runtime();
@@ -1159,6 +1163,8 @@ void AppState::generate_bug_report_zip() {
     }
     log_status(StatusSeverity::Success,
                "Баг-репорт сохранён (без паролей и личных путей): " + mmep::io::path_to_utf8(res.value()));
+    show_toast("Баг-репорт ZIP сохранён: " + mmep::io::path_to_utf8(res.value().filename()),
+               res.value().parent_path());
     const std::string url = "file://" + mmep::io::path_to_utf8(res.value().parent_path());
     (void)SDL_OpenURL(url.c_str());
 }
@@ -2510,6 +2516,19 @@ void AppState::poll_background_job() {
         }
     }
     if (has_notice) {
+        if (severity == StatusSeverity::Success && !msg.empty() &&
+            (msg.find("Экспорт") != std::string::npos ||
+             msg.find("сохран") != std::string::npos ||
+             msg.find("PNG") != std::string::npos ||
+             msg.find(".glb") != std::string::npos ||
+             msg.find(".obj") != std::string::npos ||
+             msg.find(".schem") != std::string::npos)) {
+            std::filesystem::path open_dir;
+            if (!last_export_path.empty()) {
+                open_dir = last_export_path.parent_path();
+            }
+            show_toast(msg, std::move(open_dir));
+        }
         log_status(severity, std::move(msg));
     }
     if (need_post_remesh && session != nullptr) {

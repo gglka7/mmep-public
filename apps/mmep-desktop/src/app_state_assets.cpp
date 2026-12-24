@@ -787,6 +787,21 @@ void AppState::rebuild_vfs() {
         }
     }
 
+    auto fresh_adapters = std::make_shared<mmep::assets::ModAdapterRegistry>();
+    fresh_adapters->load_builtin_defaults();
+    (void)fresh_adapters->load_from_vfs(*fresh_vfs);
+    {
+        if (const char* base = SDL_GetBasePath(); base != nullptr && base[0] != '\0') {
+            (void)fresh_adapters->load_from_directory(mmep::io::path_from_utf8(base) / "adapters");
+        }
+        const auto cfg_dir = resolve_settings_file_path().parent_path();
+        if (!cfg_dir.empty()) {
+            (void)fresh_adapters->load_from_directory(cfg_dir / "adapters");
+        }
+    }
+    mod_adapters = std::move(fresh_adapters);
+    mesh_options.adapters = mod_adapters.get();
+
     vfs = std::move(fresh_vfs);
     vfs_indexed_files = vfs->indexed_file_count();
     reset_editor_asset_caches();
