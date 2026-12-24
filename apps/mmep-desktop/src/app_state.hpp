@@ -785,8 +785,16 @@ public:
     void save_settings();
 
     // Управление Asset VFS
-    void set_vanilla_jar(const std::filesystem::path& jar_path);
+    void set_vanilla_jar(const std::filesystem::path& jar_path, bool make_global_default = false);
     void toggle_programmer_art(bool enabled);
+    [[nodiscard]] ImTextureID get_block_icon_ui(std::string_view block_id);
+    [[nodiscard]] const WorldAssetBinding* find_world_asset_binding(
+        const std::filesystem::path& world_dir) const;
+    void upsert_world_asset_binding(
+        const std::filesystem::path& world_dir,
+        const WorldAssetBinding& binding);
+    void remove_world_asset_binding(const std::filesystem::path& world_dir);
+    void apply_world_asset_binding_on_open(const std::filesystem::path& world_dir);
     void add_mod_source(const std::filesystem::path& path);
     void add_mod_sources_batch(const std::vector<std::filesystem::path>& paths);
     void add_mods_from_directory(const std::filesystem::path& dir_path);

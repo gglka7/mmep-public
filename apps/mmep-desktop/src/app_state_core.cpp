@@ -1951,8 +1951,9 @@ bool AppState::open_world(
                 : (session->is_safe_copy_mode() ? " [Безопасная копия]" : " [Прямая запись]"));
     log_status(StatusSeverity::Success, oss.str());
 
-    // 3b. Сводка мира, World Border, игроки и метаданные .mmep (история изменений)
+    // 3b. Сводка мира, per-world привязка JAR/модов, World Border, игроки и метаданные .mmep
     refresh_world_summary();
+    apply_world_asset_binding_on_open(world_dir);
     world_border = mmep::world::read_world_border(world_dir);
     world_border_modified = false;
     refresh_world_players();

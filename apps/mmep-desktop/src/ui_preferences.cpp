@@ -674,6 +674,43 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                          "Восстанавливать глобальный стек модов и ресурспаков при следующем запуске.", [&]() {
                     ImGui::Checkbox("Включено##PrefRemMods", &state.settings.remember_mods_on_startup);
                 });
+                pref_row("Авто-подхват инстанса лаунчера",
+                         "Автоматически подключать client.jar и моды сборки лаунчера строго для открытой вкладки мира.", [&]() {
+                    ImGui::Checkbox("Авто-подключать моды и JAR сборки##PrefAutoMountInst", &state.settings.auto_mount_instance_mods);
+                    ImGui::Checkbox("Предпочитать старый JAR для миров < 1.13##PrefLegacyJar", &state.settings.prefer_legacy_jar_for_old_worlds);
+                });
+                pref_row("Свои папки лаунчеров",
+                         "Дополнительные каталоги со сборками, инстансами или versions/ (помимо стандартных).", [&]() {
+                    static std::string s_new_launcher_dir;
+                    const float add_w = 96.0f;
+                    ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - add_w - 6.0f));
+                    input_text_std("##PrefCustomLauncherInput", s_new_launcher_dir);
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ImGui::Button("Добавить##PrefAddLDir", ImVec2(add_w, 0.0f)) && !s_new_launcher_dir.empty()) {
+                        state.settings.custom_launcher_dirs.push_back(s_new_launcher_dir);
+                        s_new_launcher_dir.clear();
+                        state.save_settings();
+                    }
+                    int rm_idx = -1;
+                    for (std::size_t i = 0; i < state.settings.custom_launcher_dirs.size(); ++i) {
+                        ImGui::PushID(static_cast<int>(i + 700));
+                        if (ImGui::SmallButton("×")) {
+                            rm_idx = static_cast<int>(i);
+                        }
+                        ImGui::SameLine(0.0f, 5.0f);
+                        ImGui::TextUnformatted(state.settings.custom_launcher_dirs[i].c_str());
+                        ImGui::PopID();
+                    }
+                    if (rm_idx >= 0) {
+                        state.settings.custom_launcher_dirs.erase(
+                            state.settings.custom_launcher_dirs.begin() + rm_idx);
+                        state.save_settings();
+                    }
+                    if (draw_icon_small_button(UiIcon::Refresh, "Пересканировать лаунчеры##PrefRescanLaunchers", colors)) {
+                        state.refresh_local_instances();
+                        state.discovered_client_jars = discover_local_client_jars(state.settings.custom_launcher_dirs);
+                    }
+                });
                 ImGui::EndTable();
             }
             ImGui::Spacing();

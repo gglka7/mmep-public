@@ -673,23 +673,44 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
         if (state.discovered_client_jars.empty()) {
             ImGui::TextDisabled("Локальные client.jar не найдены в стандартных папках (.minecraft, PrismLauncher, Modrinth, кэш MMEP).");
         } else {
-            const float list_h = std::min(115.0f, static_cast<float>(state.discovered_client_jars.size()) * 27.0f + 10.0f);
+            const float list_h = std::min(220.0f, std::max(84.0f, static_cast<float>(state.discovered_client_jars.size()) * 27.0f + 10.0f));
             if (ImGui::BeginChild("##LocalJarsList", ImVec2(0.0f, list_h), ImGuiChildFlags_Borders)) {
+                const auto& active_jar = state.effective_vanilla_jar();
                 for (std::size_t i = 0; i < state.discovered_client_jars.size(); ++i) {
                     const auto& jar = state.discovered_client_jars[i];
-                    const bool is_cur = (jar == state.asset_profile.vanilla_client_jar);
+                    const bool is_cur = (!active_jar.empty() && jar == active_jar);
+                    const bool is_cached_mmep = is_mmep_cached_client_jar(jar);
                     ImGui::PushID(static_cast<int>(i));
                     ImGui::BeginDisabled(non_stream_busy || mj_busy);
                     if (draw_icon_small_button(UiIcon::Check, is_cur ? "Активен" : "Подключить", colors, is_cur)) {
                         state.set_vanilla_jar(jar);
                     }
                     ImGui::EndDisabled();
-                    ImGui::SameLine(0.0f, 8.0f);
-                    ImGui::TextUnformatted(mmep::io::path_to_utf8(jar).c_str());
+                    ImGui::SameLine(0.0f, 6.0f);
+                    if (is_cached_mmep) {
+                        ImGui::TextColored(colors.accent, "[Кэш MMEP]");
+                    } else {
+                        ImGui::TextColored(colors.status_ok, "[Лаунчер]");
+                    }
+                    ImGui::SameLine(0.0f, 6.0f);
+                    const std::string lbl = format_client_jar_label(jar);
+                    ImGui::TextUnformatted(lbl.c_str());
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s", mmep::io::path_to_utf8(jar).c_str());
+                    }
                     ImGui::PopID();
                 }
             }
             ImGui::EndChild();
+            if (state.session != nullptr && !state.session_client_jar.empty()) {
+                ImGui::Spacing();
+                ImGui::TextDisabled("Активен локальный JAR вкладки: %s",
+                                    format_client_jar_label(state.session_client_jar).c_str());
+                ImGui::SameLine(0.0f, 8.0f);
+                if (ImGui::SmallButton("Сделать по умолчанию для всех")) {
+                    state.set_vanilla_jar(state.session_client_jar, true);
+                }
+            }
         }
     }
 
@@ -751,7 +772,12 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
 
     ImGui::BeginDisabled(mj_busy);
     const std::string world_mc_ver = state.infer_world_mc_version_id();
-    const float auto_btn_w = world_mc_ver.empty() ? 0.0f : 165.0f;
+    std::string abtn_display;
+    float auto_btn_w = 0.0f;
+    if (!world_mc_ver.empty()) {
+        abtn_display = "Под карту (" + world_mc_ver + ")";
+        auto_btn_w = std::min(320.0f, ImGui::CalcTextSize(abtn_display.c_str()).x + 22.0f);
+    }
     const float fetch_btn_w = 175.0f;
     const float snap_w = 104.0f;
     ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - fetch_btn_w - snap_w - auto_btn_w - 22.0f));
@@ -765,13 +791,19 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
     }
     if (!world_mc_ver.empty()) {
         ImGui::SameLine(0.0f, 4.0f);
-        char abtn[72];
-        std::snprintf(abtn, sizeof(abtn), "Под карту (%s)##MojangAutoMapVer", world_mc_ver.c_str());
-        if (ImGui::Button(abtn, ImVec2(auto_btn_w, 0.0f))) {
+        const std::string abtn_id = abtn_display + "##MojangAutoMapVer";
+        if (ImGui::Button(abtn_id.c_str(), ImVec2(auto_btn_w, 0.0f))) {
             state.mojang.search_query = world_mc_ver;
             state.mojang.selected_version_id = world_mc_ver;
-            if (world_mc_ver.find("snapshot") != std::string::npos ||
-                world_mc_ver.find('w') != std::string::npos) {
+            const bool looks_plain_release =
+                !world_mc_ver.empty() &&
+                std::isdigit(static_cast<unsigned char>(world_mc_ver.front())) &&
+                world_mc_ver.find(' ') == std::string::npos &&
+                world_mc_ver.find('w') == std::string::npos &&
+                world_mc_ver.find("snapshot") == std::string::npos &&
+                world_mc_ver.find("pre") == std::string::npos &&
+                world_mc_ver.find("rc") == std::string::npos;
+            if (!looks_plain_release) {
                 state.mojang.show_snapshots = true;
             }
         }
@@ -853,9 +885,27 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
         ImGui::TableSetupColumn("Версия Minecraft", ImGuiTableColumnFlags_WidthStretch, 1.5f);
         ImGui::TableSetupColumn("Тип", ImGuiTableColumnFlags_WidthFixed, 92.0f);
         ImGui::TableSetupColumn("Дата выхода", ImGuiTableColumnFlags_WidthFixed, 108.0f);
-        ImGui::TableSetupColumn("Кэш", ImGuiTableColumnFlags_WidthFixed, 96.0f);
+        ImGui::TableSetupColumn("Статус", ImGuiTableColumnFlags_WidthFixed, 118.0f);
         ImGui::TableHeadersRow();
 
+        auto find_launcher_jar_for_version = [&](std::string_view ver_id) -> std::filesystem::path {
+            const std::string needle_slash = "/" + std::string(ver_id) + "/";
+            const std::string needle_jar = std::string(ver_id) + ".jar";
+            for (const auto& j : state.discovered_client_jars) {
+                if (is_mmep_cached_client_jar(j)) {
+                    continue;
+                }
+                const std::string s = mmep::io::path_to_utf8(j);
+                const std::string fname = mmep::io::path_to_utf8(j.filename());
+                if (fname == needle_jar ||
+                    s.find(needle_slash) != std::string::npos ||
+                    s.find("\\" + std::string(ver_id) + "\\") != std::string::npos) {
+                    return j;
+                }
+            }
+            return {};
+        };
+        const auto& active_eff_jar = state.effective_vanilla_jar();
         const std::size_t max_rows = std::min<std::size_t>(filtered.size(), 150);
         std::error_code ec;
         for (std::size_t i = 0; i < max_rows; ++i) {
@@ -863,6 +913,10 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
             const bool is_sel = (v.id == state.mojang.selected_version_id);
             const std::filesystem::path cached_jar = versions_root / v.id / "client.jar";
             const bool is_cached = std::filesystem::is_regular_file(cached_jar, ec) && !ec;
+            const std::filesystem::path launcher_jar = find_launcher_jar_for_version(v.id);
+            const bool is_active = (!active_eff_jar.empty() &&
+                                    ((is_cached && active_eff_jar == cached_jar) ||
+                                     (!launcher_jar.empty() && active_eff_jar == launcher_jar)));
 
             ImGui::TableNextRow();
             ImGui::PushID(static_cast<int>(i));
@@ -887,7 +941,11 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
             ImGui::TextDisabled("%s", date_short.c_str());
 
             ImGui::TableSetColumnIndex(3);
-            if (is_cached) {
+            if (is_active) {
+                ImGui::TextColored(colors.status_ok, "Активен");
+            } else if (!launcher_jar.empty()) {
+                ImGui::TextColored(colors.accent_hover, "В лаунчере");
+            } else if (is_cached) {
                 ImGui::TextColored(colors.accent, "В кэше");
             } else {
                 ImGui::TextDisabled("Mojang CDN");
@@ -899,11 +957,36 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
     }
 
     ImGui::Spacing();
+    std::filesystem::path sel_launcher_jar;
+    if (selected_entry != nullptr) {
+        const std::string needle_slash = "/" + selected_entry->id + "/";
+        const std::string needle_jar = selected_entry->id + ".jar";
+        for (const auto& j : state.discovered_client_jars) {
+            if (is_mmep_cached_client_jar(j)) continue;
+            const std::string s = mmep::io::path_to_utf8(j);
+            const std::string fname = mmep::io::path_to_utf8(j.filename());
+            if (fname == needle_jar ||
+                s.find(needle_slash) != std::string::npos ||
+                s.find("\\" + selected_entry->id + "\\") != std::string::npos) {
+                sel_launcher_jar = j;
+                break;
+            }
+        }
+    }
     ImGui::BeginDisabled(mj_busy || non_stream_busy || selected_entry == nullptr);
+    if (!sel_launcher_jar.empty()) {
+        const std::string lbtn = "Применить из лаунчера (" + selected_entry->id + ")";
+        const float lw = std::min(380.0f, ImGui::CalcTextSize(lbtn.c_str()).x + 42.0f);
+        if (draw_icon_button(UiIcon::Check, lbtn.c_str(), colors, true, ImVec2(lw, 30.0f))) {
+            state.set_vanilla_jar(sel_launcher_jar);
+        }
+        ImGui::SameLine(0.0f, 6.0f);
+    }
     std::string btn_label = (selected_entry != nullptr)
-        ? ("Скачать и подключить Minecraft " + selected_entry->id)
+        ? ("Скачать и подключить " + selected_entry->id)
         : "Выберите версию выше";
-    if (draw_icon_button(UiIcon::DownloadCloud, btn_label.c_str(), colors, true, ImVec2(320.0f, 30.0f))) {
+    const float dlw = std::min(360.0f, std::max(210.0f, ImGui::CalcTextSize(btn_label.c_str()).x + 42.0f));
+    if (draw_icon_button(UiIcon::DownloadCloud, btn_label.c_str(), colors, sel_launcher_jar.empty(), ImVec2(dlw, 30.0f))) {
         if (selected_entry != nullptr) {
             state.start_mojang_install_version(*selected_entry);
         }

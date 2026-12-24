@@ -3,6 +3,7 @@
 
 #include "ui_thumbnails.hpp"
 
+#include "mmep/assets/block_model.hpp"
 #include "mmep/assets/texture_registry.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/io/zip_archive.hpp"
@@ -18,7 +19,8 @@
 namespace mmep::desktop {
 namespace {
 
-constexpr std::size_t kMaxCachedThumbnails = 160;
+constexpr std::size_t kMaxCachedThumbnails = 512;
+constexpr std::size_t kMaxCachedBlockIcons = 512;
 constexpr std::size_t kMaxIconFileBytes = 2ULL * 1024ULL * 1024ULL;
 constexpr int kMaxThumbDim = 128;
 
@@ -167,14 +169,90 @@ void UiThumbnailCache::shutdown() noexcept {
                 entry.texture = nullptr;
             }
         }
+        for (auto& [k, entry] : block_icons_) {
+            (void)k;
+            if (entry.texture != nullptr) {
+                SDL_ReleaseGPUTexture(device_, entry.texture);
+                entry.texture = nullptr;
+            }
+        }
     }
     textures_.clear();
+    missing_icons_.clear();
+    block_icons_.clear();
     world_meta_.clear();
     device_ = nullptr;
 }
 
 void UiThumbnailCache::clear_metadata() noexcept {
     world_meta_.clear();
+}
+
+SDL_GPUTexture* UiThumbnailCache::upload_rgba_pixels(
+    const std::uint8_t* rgba,
+    int dst_w,
+    int dst_h) {
+    if (device_ == nullptr || rgba == nullptr || dst_w <= 0 || dst_h <= 0) {
+        return nullptr;
+    }
+    const std::size_t byte_size = static_cast<std::size_t>(dst_w) * static_cast<std::size_t>(dst_h) * 4ULL;
+
+    SDL_GPUTextureCreateInfo tex_info{};
+    tex_info.type = SDL_GPU_TEXTURETYPE_2D;
+    tex_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+    tex_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    tex_info.width = static_cast<std::uint32_t>(dst_w);
+    tex_info.height = static_cast<std::uint32_t>(dst_h);
+    tex_info.layer_count_or_depth = 1;
+    tex_info.num_levels = 1;
+    tex_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+
+    SDL_GPUTexture* tex = SDL_CreateGPUTexture(device_, &tex_info);
+    if (tex == nullptr) {
+        return nullptr;
+    }
+
+    SDL_GPUTransferBufferCreateInfo tb_info{};
+    tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+    tb_info.size = static_cast<std::uint32_t>(byte_size);
+    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device_, &tb_info);
+    if (tb == nullptr) {
+        SDL_ReleaseGPUTexture(device_, tex);
+        return nullptr;
+    }
+
+    void* mapped = SDL_MapGPUTransferBuffer(device_, tb, false);
+    if (mapped == nullptr) {
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        SDL_ReleaseGPUTexture(device_, tex);
+        return nullptr;
+    }
+    std::memcpy(mapped, rgba, byte_size);
+    SDL_UnmapGPUTransferBuffer(device_, tb);
+
+    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (cmd == nullptr) {
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        SDL_ReleaseGPUTexture(device_, tex);
+        return nullptr;
+    }
+    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+    SDL_GPUTextureTransferInfo src{};
+    src.transfer_buffer = tb;
+    src.offset = 0;
+    src.pixels_per_row = static_cast<std::uint32_t>(dst_w);
+    src.rows_per_layer = static_cast<std::uint32_t>(dst_h);
+
+    SDL_GPUTextureRegion dst{};
+    dst.texture = tex;
+    dst.w = static_cast<std::uint32_t>(dst_w);
+    dst.h = static_cast<std::uint32_t>(dst_h);
+    dst.d = 1;
+    SDL_UploadToGPUTexture(copy_pass, &src, &dst, false);
+    SDL_EndGPUCopyPass(copy_pass);
+    SDL_SubmitGPUCommandBuffer(cmd);
+    SDL_ReleaseGPUTransferBuffer(device_, tb);
+    return tex;
 }
 
 SDL_GPUTexture* UiThumbnailCache::upload_png_bytes(
@@ -220,64 +298,10 @@ SDL_GPUTexture* UiThumbnailCache::upload_png_bytes(
         upload_ptr = scaled.data();
     }
 
-    const std::size_t byte_size = static_cast<std::size_t>(dst_w) * static_cast<std::size_t>(dst_h) * 4ULL;
-
-    SDL_GPUTextureCreateInfo tex_info{};
-    tex_info.type = SDL_GPU_TEXTURETYPE_2D;
-    tex_info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-    tex_info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-    tex_info.width = static_cast<std::uint32_t>(dst_w);
-    tex_info.height = static_cast<std::uint32_t>(dst_h);
-    tex_info.layer_count_or_depth = 1;
-    tex_info.num_levels = 1;
-    tex_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-
-    SDL_GPUTexture* tex = SDL_CreateGPUTexture(device_, &tex_info);
+    SDL_GPUTexture* tex = upload_rgba_pixels(upload_ptr, dst_w, dst_h);
     if (tex == nullptr) {
         return nullptr;
     }
-
-    SDL_GPUTransferBufferCreateInfo tb_info{};
-    tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
-    tb_info.size = static_cast<std::uint32_t>(byte_size);
-    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(device_, &tb_info);
-    if (tb == nullptr) {
-        SDL_ReleaseGPUTexture(device_, tex);
-        return nullptr;
-    }
-
-    void* mapped = SDL_MapGPUTransferBuffer(device_, tb, false);
-    if (mapped == nullptr) {
-        SDL_ReleaseGPUTransferBuffer(device_, tb);
-        SDL_ReleaseGPUTexture(device_, tex);
-        return nullptr;
-    }
-    std::memcpy(mapped, upload_ptr, byte_size);
-    SDL_UnmapGPUTransferBuffer(device_, tb);
-
-    SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
-    if (cmd == nullptr) {
-        SDL_ReleaseGPUTransferBuffer(device_, tb);
-        SDL_ReleaseGPUTexture(device_, tex);
-        return nullptr;
-    }
-    SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
-    SDL_GPUTextureTransferInfo src{};
-    src.transfer_buffer = tb;
-    src.offset = 0;
-    src.pixels_per_row = static_cast<std::uint32_t>(dst_w);
-    src.rows_per_layer = static_cast<std::uint32_t>(dst_h);
-
-    SDL_GPUTextureRegion dst{};
-    dst.texture = tex;
-    dst.w = static_cast<std::uint32_t>(dst_w);
-    dst.h = static_cast<std::uint32_t>(dst_h);
-    dst.d = 1;
-    SDL_UploadToGPUTexture(copy_pass, &src, &dst, false);
-    SDL_EndGPUCopyPass(copy_pass);
-    SDL_SubmitGPUCommandBuffer(cmd);
-    SDL_ReleaseGPUTransferBuffer(device_, tb);
-
     out_w = dst_w;
     out_h = dst_h;
     return tex;
@@ -288,6 +312,9 @@ ImTextureID UiThumbnailCache::get_world_icon(const std::filesystem::path& world_
         return 0;
     }
     const std::string key = "w:" + mmep::io::path_to_utf8(world_dir);
+    if (missing_icons_.contains(key)) {
+        return 0;
+    }
     auto it = textures_.find(key);
     if (it != textures_.end()) {
         return static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(it->second.texture));
@@ -296,11 +323,17 @@ ImTextureID UiThumbnailCache::get_world_icon(const std::filesystem::path& world_
         return 0;
     }
 
+    const auto png = read_small_file(world_dir / "icon.png");
+    if (png.empty()) {
+        missing_icons_.insert(key);
+        return 0;
+    }
     TextureEntry entry{};
     entry.attempted = true;
-    const auto png = read_small_file(world_dir / "icon.png");
-    if (!png.empty()) {
-        entry.texture = upload_png_bytes(png, entry.width, entry.height);
+    entry.texture = upload_png_bytes(png, entry.width, entry.height);
+    if (entry.texture == nullptr) {
+        missing_icons_.insert(key);
+        return 0;
     }
     const ImTextureID id = static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(entry.texture));
     textures_.emplace(key, entry);
@@ -312,6 +345,9 @@ ImTextureID UiThumbnailCache::get_pack_icon(const std::filesystem::path& pack_or
         return 0;
     }
     const std::string key = "p:" + mmep::io::path_to_utf8(pack_or_mod_path);
+    if (missing_icons_.contains(key)) {
+        return 0;
+    }
     auto it = textures_.find(key);
     if (it != textures_.end()) {
         return static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(it->second.texture));
@@ -320,15 +356,116 @@ ImTextureID UiThumbnailCache::get_pack_icon(const std::filesystem::path& pack_or
         return 0;
     }
 
+    const auto png = extract_pack_or_mod_icon_png(pack_or_mod_path);
+    if (png.empty()) {
+        missing_icons_.insert(key);
+        return 0;
+    }
     TextureEntry entry{};
     entry.attempted = true;
-    const auto png = extract_pack_or_mod_icon_png(pack_or_mod_path);
-    if (!png.empty()) {
-        entry.texture = upload_png_bytes(png, entry.width, entry.height);
+    entry.texture = upload_png_bytes(png, entry.width, entry.height);
+    if (entry.texture == nullptr) {
+        missing_icons_.insert(key);
+        return 0;
     }
     const ImTextureID id = static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(entry.texture));
     textures_.emplace(key, entry);
     return id;
+}
+
+ImTextureID UiThumbnailCache::get_block_icon(
+    std::string_view block_id,
+    std::uint64_t vfs_gen,
+    mmep::assets::ModelResolver* models,
+    mmep::assets::TextureRegistry* textures) {
+    if (device_ == nullptr || block_id.empty() || models == nullptr || textures == nullptr) {
+        return 0;
+    }
+    if (block_icons_vfs_gen_ != vfs_gen) {
+        for (auto& [k, e] : block_icons_) {
+            (void)k;
+            if (e.texture != nullptr) {
+                SDL_ReleaseGPUTexture(device_, e.texture);
+            }
+        }
+        block_icons_.clear();
+        block_icons_vfs_gen_ = vfs_gen;
+    }
+
+    const std::string key(block_id);
+    if (auto it = block_icons_.find(key); it != block_icons_.end()) {
+        return static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(it->second.texture));
+    }
+    if (block_icons_.size() >= kMaxCachedBlockIcons) {
+        return 0;
+    }
+
+    std::string tex_id;
+    const auto app = models->resolve(block_id, {}, 0);
+    if (!app.is_missing_fallback) {
+        // Prefer front/north or top face for recognizable block thumbnails
+        for (const auto& part : app.parts) {
+            if (!part.model) continue;
+            for (const auto& elem : part.model->elements) {
+                for (const auto dir : {mmep::assets::Direction::North,
+                                       mmep::assets::Direction::South,
+                                       mmep::assets::Direction::Up,
+                                       mmep::assets::Direction::East}) {
+                    const auto& f = elem.faces[static_cast<std::size_t>(dir)];
+                    if (f.has_value() && !f->texture.empty()) {
+                        tex_id = f->texture;
+                        break;
+                    }
+                }
+                if (!tex_id.empty()) break;
+            }
+            if (!tex_id.empty()) break;
+        }
+        if (tex_id.empty()) {
+            for (const auto& part : app.parts) {
+                if (!part.model) continue;
+                if (auto pit = part.model->textures.find("particle");
+                    pit != part.model->textures.end() && !pit->second.empty()) {
+                    tex_id = pit->second;
+                    break;
+                }
+            }
+        }
+    }
+    if (tex_id.empty()) {
+        std::string_view ns = "minecraft";
+        std::string_view path = block_id;
+        if (const auto colon = block_id.find(':'); colon != std::string_view::npos) {
+            ns = block_id.substr(0, colon);
+            path = block_id.substr(colon + 1);
+        }
+        tex_id = std::string(ns) + ":block/" + std::string(path);
+    }
+
+    TextureEntry entry{};
+    entry.attempted = true;
+    auto dec_res = textures->load_texture(tex_id);
+    if (dec_res && dec_res.value() != nullptr && dec_res.value()->frame_width > 0 && dec_res.value()->frame_height > 0) {
+        const auto& dt = *dec_res.value();
+        constexpr int kIconSz = 16;
+        std::vector<std::uint8_t> icon_rgba(kIconSz * kIconSz * 4, 0);
+        for (int y = 0; y < kIconSz; ++y) {
+            const int sy = std::min(dt.frame_height - 1, (y * dt.frame_height) / kIconSz);
+            for (int x = 0; x < kIconSz; ++x) {
+                const int sx = std::min(dt.frame_width - 1, (x * dt.frame_width) / kIconSz);
+                const std::size_t si = (static_cast<std::size_t>(sy) * static_cast<std::size_t>(dt.frame_width) +
+                                        static_cast<std::size_t>(sx)) * 4ULL;
+                const std::size_t di = (static_cast<std::size_t>(y) * kIconSz + static_cast<std::size_t>(x)) * 4ULL;
+                std::memcpy(icon_rgba.data() + di, dt.rgba_first_frame.data() + si, 4);
+            }
+        }
+        entry.texture = upload_rgba_pixels(icon_rgba.data(), kIconSz, kIconSz);
+        entry.width = kIconSz;
+        entry.height = kIconSz;
+    }
+    const ImTextureID tid = static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(entry.texture));
+    block_icons_.emplace(key, entry);
+    return tid;
 }
 
 const CachedWorldCardMeta& UiThumbnailCache::get_world_card_meta(const std::filesystem::path& world_dir) {

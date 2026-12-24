@@ -111,7 +111,14 @@ void draw_export_2d_preview(
         const ImVec2 mp0 = w2s(mx0, mz0);
         const ImVec2 mp1 = w2s(mx1, mz1);
         const ImTextureID tid = static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(map_tex));
+        ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+        if (pio.DrawCallback_SetSamplerNearest != nullptr) {
+            dl->AddCallback(pio.DrawCallback_SetSamplerNearest, nullptr);
+        }
         dl->AddImage(tid, mp0, mp1);
+        if (pio.DrawCallback_SetSamplerLinear != nullptr) {
+            dl->AddCallback(pio.DrawCallback_SetSamplerLinear, nullptr);
+        }
     }
 
     const ImVec2 s0 = w2s(static_cast<double>(lo.x), static_cast<double>(lo.z));

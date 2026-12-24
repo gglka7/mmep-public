@@ -508,6 +508,19 @@ void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColor
                     continue;
                 }
                 const bool selected = (state.active_block_id == block_id);
+                const ImTextureID bicon = state.get_block_icon_ui(block_id);
+                if (bicon != 0) {
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+                    if (pio.DrawCallback_SetSamplerNearest != nullptr) {
+                        dl->AddCallback(pio.DrawCallback_SetSamplerNearest, nullptr);
+                    }
+                    ImGui::Image(bicon, ImVec2(16.0f, 16.0f));
+                    if (pio.DrawCallback_SetSamplerLinear != nullptr) {
+                        dl->AddCallback(pio.DrawCallback_SetSamplerLinear, nullptr);
+                    }
+                    ImGui::SameLine(0.0f, 5.0f);
+                }
                 const std::string row_text = label_ru + "  [" + block_id + "]##blk_" + block_id;
                 if (ImGui::Selectable(row_text.c_str(), selected)) {
                     state.active_block_id = block_id;
@@ -766,44 +779,77 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     if (draw_icon_button(UiIcon::LeafOff, "Без растений", colors, state.mesh_options.hide_plants, ImVec2(half_w, 28.0f))) {
         state.mesh_options.hide_plants = !state.mesh_options.hide_plants;
     }
+    if (ImGui::BeginPopupContextItem("##CtxHidePlants")) {
+        ImGui::Checkbox("Скрывать растения/цветы/листву", &state.mesh_options.hide_plants);
+        ImGui::Checkbox("Сплошная листва (быстрее)", &state.mesh_options.solid_leaves);
+        ImGui::EndPopup();
+    }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Скрыть траву, цветы, листву и кусты, чтобы лучше видеть постройки и рельеф");
+        ImGui::SetTooltip("Скрыть траву, цветы, листву и кусты\nПКМ — доп. параметры");
     }
     ImGui::SameLine(0.0f, 6.0f);
     if (draw_icon_button(UiIcon::FilterFunnel, "X-Ray (руды)", colors, state.mesh_options.hide_stone_and_deepslate, ImVec2(-1.0f, 28.0f))) {
         state.mesh_options.hide_stone_and_deepslate = !state.mesh_options.hide_stone_and_deepslate;
     }
+    if (ImGui::BeginPopupContextItem("##CtxXRay")) {
+        ImGui::Checkbox("Скрыть камень и сланец", &state.mesh_options.hide_stone_and_deepslate);
+        ImGui::Checkbox("Скрыть пещеры", &state.mesh_options.cull_caves);
+        ImGui::EndPopup();
+    }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Скрыть камень, глубинный сланец, гранит, андезит и диорит");
+        ImGui::SetTooltip("Скрыть камень, глубинный сланец, гранит, андезит и диорит\nПКМ — доп. параметры");
     }
 
     if (draw_icon_button(UiIcon::Stop, "Барьеры", colors, state.mesh_options.show_barrier_blocks, ImVec2(half_w, 26.0f))) {
         state.mesh_options.show_barrier_blocks = !state.mesh_options.show_barrier_blocks;
         state.settings.show_barrier_blocks = state.mesh_options.show_barrier_blocks;
     }
+    if (ImGui::BeginPopupContextItem("##CtxBarriers")) {
+        if (ImGui::Checkbox("Показывать minecraft:barrier", &state.mesh_options.show_barrier_blocks)) {
+            state.settings.show_barrier_blocks = state.mesh_options.show_barrier_blocks;
+        }
+        ImGui::Checkbox("Показывать отсутствующие блоки", &state.mesh_options.emit_missing_cubes);
+        ImGui::EndPopup();
+    }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Отображать блоки барьеров (minecraft:barrier) красным знаком запрета");
+        ImGui::SetTooltip("Отображать блоки барьеров (minecraft:barrier) красным знаком запрета\nПКМ — доп. параметры");
     }
     ImGui::SameLine(0.0f, 6.0f);
     if (draw_icon_button(UiIcon::Cube3D, "Дальний LOD", colors, state.settings.enable_distant_lod, ImVec2(-1.0f, 26.0f))) {
         state.settings.enable_distant_lod = !state.settings.enable_distant_lod;
     }
+    if (ImGui::BeginPopupContextItem("##CtxDistantLod")) {
+        ImGui::Checkbox("Включить дальний 4×4 LOD", &state.settings.enable_distant_lod);
+        ImGui::Checkbox("Только поверхность", &state.mesh_options.surface_only);
+        ImGui::EndPopup();
+    }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Оптимизация дальних чанков (4×4 супер-чанки LOD) — огромный прирост FPS на больших картах");
+        ImGui::SetTooltip("Оптимизация дальних чанков (4×4 супер-чанки LOD)\nПКМ — доп. параметры");
     }
 
     if (draw_icon_button(UiIcon::Check, "Сущности", colors, state.mesh_options.include_entities, ImVec2(half_w, 26.0f))) {
         state.mesh_options.include_entities = !state.mesh_options.include_entities;
     }
+    if (ImGui::BeginPopupContextItem("##CtxEntities")) {
+        ImGui::Checkbox("Включать 3D-сущности (картины, рамки, лодки, кристаллы, шалкеры)", &state.mesh_options.include_entities);
+        ImGui::BeginDisabled(!state.mesh_options.include_entities);
+        ImGui::Checkbox("Показывать маркеры мобов (упрощённые)", &state.mesh_options.include_generic_mob_markers);
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Отображать сущности мира: картины, рамки, лодки, стойки для брони, вагонетки");
+        ImGui::SetTooltip("Отображать сущности мира: картины, рамки, лодки, стойки, вагонетки, кристаллы\nПКМ — доп. параметры (включая маркеры мобов)");
     }
     ImGui::SameLine(0.0f, 6.0f);
     if (draw_icon_button(UiIcon::LeafOff, "Сплош. листва", colors, state.mesh_options.solid_leaves, ImVec2(-1.0f, 26.0f))) {
         state.mesh_options.solid_leaves = !state.mesh_options.solid_leaves;
     }
+    if (ImGui::BeginPopupContextItem("##CtxSolidLeaves")) {
+        ImGui::Checkbox("Сплошная листва с отсечением граней", &state.mesh_options.solid_leaves);
+        ImGui::EndPopup();
+    }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Непрозрачная листва с отсечением внутренних граней (резко снижает число треугольников)");
+        ImGui::SetTooltip("Непрозрачная листва с отсечением внутренних граней\nПКМ — доп. параметры");
     }
 
     if (filter_surface_on) {
@@ -950,6 +996,18 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
                 ImGui::SetTooltip(is_hidden ? "Блок скрыт — нажмите, чтобы вернуть" : "Скрыть этот блок в 3D и экспорте");
             }
             ImGui::SameLine(0.0f, 5.0f);
+            if (const ImTextureID bicon = state.get_block_icon_ui(bid); bicon != 0) {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+                if (pio.DrawCallback_SetSamplerNearest != nullptr) {
+                    dl->AddCallback(pio.DrawCallback_SetSamplerNearest, nullptr);
+                }
+                ImGui::Image(bicon, ImVec2(16.0f, 16.0f));
+                if (pio.DrawCallback_SetSamplerLinear != nullptr) {
+                    dl->AddCallback(pio.DrawCallback_SetSamplerLinear, nullptr);
+                }
+                ImGui::SameLine(0.0f, 5.0f);
+            }
             if (is_hidden) {
                 ImGui::TextDisabled("%s", ru_name.c_str());
             } else {
