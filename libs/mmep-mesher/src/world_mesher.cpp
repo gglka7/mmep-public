@@ -2521,7 +2521,37 @@ io::Result<MeshResult> mesh_snapshot_box(
                             }
                         }
                     } else if (bid.find("shulker_box") != std::string_view::npos) {
-                        emit_builtin_box({0.0f, 0.0f, 0.0f}, {16.0f, 16.0f, 16.0f}, builtin_particle_tex);
+                        std::string_view col_sv = bid;
+                        if (col_sv.starts_with("minecraft:")) col_sv.remove_prefix(10);
+                        std::string sh_tex = "minecraft:entity/shulker/shulker";
+                        if (col_sv != "shulker_box" && col_sv.ends_with("_shulker_box")) {
+                            col_sv.remove_suffix(12);
+                            const std::string colored = "minecraft:entity/shulker/shulker_" + std::string(col_sv);
+                            if (textures.load_texture(colored).ok()) {
+                                sh_tex = colored;
+                            }
+                        }
+                        if (textures.load_texture(sh_tex).ok()) {
+                            std::string f = "up";
+                            if (auto fit = st.properties.find("facing"); fit != st.properties.end()) {
+                                f = fit->second;
+                            }
+                            Vec3 rot{0.0f, 0.0f, 0.0f};
+                            if (f == "down")       rot = {180.0f, 0.0f, 0.0f};
+                            else if (f == "north") rot = {-90.0f, 0.0f, 0.0f};
+                            else if (f == "south") rot = {90.0f, 0.0f, 0.0f};
+                            else if (f == "west")  rot = {0.0f, 0.0f, 90.0f};
+                            else if (f == "east")  rot = {0.0f, 0.0f, -90.0f};
+                            const Vec3 piv{8.0f, 8.0f, 8.0f};
+                            emit_entity_uv_box({0.0f, 0.0f, 0.0f}, {16.0f, 8.0f, 16.0f}, sh_tex,
+                                               0.0f, 28.0f, 16.0f, 8.0f, 16.0f, 64.0f, 64.0f,
+                                               0.0f, false, 0U, piv, rot, {255, 255, 255, 255}, assets::AlphaClass::Cutout);
+                            emit_entity_uv_box({-0.02f, 4.0f, -0.02f}, {16.02f, 16.0f, 16.02f}, sh_tex,
+                                               0.0f, 0.0f, 16.0f, 12.0f, 16.0f, 64.0f, 64.0f,
+                                               0.0f, false, 0U, piv, rot, {255, 255, 255, 255}, assets::AlphaClass::Cutout);
+                        } else {
+                            emit_builtin_box({0.0f, 0.0f, 0.0f}, {16.0f, 16.0f, 16.0f}, builtin_particle_tex);
+                        }
                     } else if (bid.find("copper_golem_statue") != std::string_view::npos) {
                         std::string_view base_id = bid;
                         if (base_id.starts_with("minecraft:")) {
@@ -2675,14 +2705,66 @@ io::Result<MeshResult> mesh_snapshot_box(
                             emit_builtin_box({4.0f, 17.0f, 4.0f}, {12.0f, 20.0f, 12.0f}, builtin_particle_tex);
                         }
                     } else if (bid == "minecraft:conduit") {
-                        emit_builtin_box({5.0f, 5.0f, 5.0f}, {11.0f, 11.0f, 11.0f}, builtin_particle_tex);
+                        const std::string cbase = "minecraft:entity/conduit/base";
+                        const std::string ccage = "minecraft:entity/conduit/cage";
+                        if (textures.load_texture(cbase).ok()) {
+                            emit_entity_uv_box({5.0f, 5.0f, 5.0f}, {11.0f, 11.0f, 11.0f}, cbase,
+                                               0.0f, 0.0f, 6.0f, 6.0f, 6.0f, 32.0f, 16.0f, 0.0f);
+                            if (textures.load_texture(ccage).ok()) {
+                                emit_entity_uv_box({4.0f, 4.0f, 4.0f}, {12.0f, 12.0f, 12.0f}, ccage,
+                                                   0.0f, 0.0f, 8.0f, 8.0f, 8.0f, 32.0f, 16.0f,
+                                                   0.0f, false, 0U, {8.0f, 8.0f, 8.0f}, {0.0f, 0.0f, 0.0f},
+                                                   {255, 255, 255, 255}, assets::AlphaClass::Cutout);
+                            }
+                        } else {
+                            emit_builtin_box({5.0f, 5.0f, 5.0f}, {11.0f, 11.0f, 11.0f}, builtin_particle_tex);
+                        }
                     } else if (bid.find("hanging_sign") != std::string_view::npos) {
-                        emit_builtin_box({1.0f, 2.0f, 7.0f}, {15.0f, 12.0f, 9.0f}, builtin_particle_tex);
+                        std::string_view wood = bid;
+                        if (wood.starts_with("minecraft:")) wood.remove_prefix(10);
+                        if (const auto pos = wood.find("_wall_hanging_sign"); pos != std::string_view::npos) wood = wood.substr(0, pos);
+                        else if (const auto pos2 = wood.find("_hanging_sign"); pos2 != std::string_view::npos) wood = wood.substr(0, pos2);
+                        const std::string htex = "minecraft:entity/signs/hanging/" + std::string(wood);
+                        if (textures.load_texture(htex).ok()) {
+                            const bool is_wall_hs = (bid.find("wall_hanging_sign") != std::string_view::npos);
+                            const float hyaw = is_wall_hs
+                                ? facing_deg
+                                : (static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f);
+                            emit_entity_uv_box({1.0f, 0.0f, 7.0f}, {15.0f, 10.0f, 9.0f}, htex,
+                                               0.0f, 12.0f, 14.0f, 10.0f, 2.0f, 64.0f, 32.0f, hyaw);
+                            if (is_wall_hs) {
+                                emit_entity_uv_box({0.0f, 14.0f, 6.0f}, {16.0f, 16.0f, 10.0f}, htex,
+                                                   0.0f, 0.0f, 16.0f, 2.0f, 4.0f, 64.0f, 32.0f, hyaw);
+                            }
+                        } else {
+                            emit_builtin_box({1.0f, 2.0f, 7.0f}, {15.0f, 12.0f, 9.0f}, builtin_particle_tex);
+                        }
                     } else if (bid.find("wall_sign") != std::string_view::npos) {
-                        emit_builtin_box({0.0f, 4.5f, 14.5f}, {16.0f, 12.5f, 16.0f}, builtin_particle_tex);
+                        std::string_view wood = bid;
+                        if (wood.starts_with("minecraft:")) wood.remove_prefix(10);
+                        if (const auto pos = wood.find("_wall_sign"); pos != std::string_view::npos) wood = wood.substr(0, pos);
+                        const std::string stex = "minecraft:entity/signs/" + std::string(wood);
+                        if (textures.load_texture(stex).ok()) {
+                            emit_entity_uv_box({0.0f, 4.5f, 14.67f}, {16.0f, 12.5f, 16.0f}, stex,
+                                               0.0f, 0.0f, 24.0f, 12.0f, 2.0f, 64.0f, 32.0f, facing_deg);
+                        } else {
+                            emit_builtin_box({0.0f, 4.5f, 14.5f}, {16.0f, 12.5f, 16.0f}, builtin_particle_tex);
+                        }
                     } else if (bid.find("sign") != std::string_view::npos) {
-                        emit_builtin_box({7.0f, 0.0f, 7.0f}, {9.0f, 9.0f, 9.0f}, builtin_particle_tex);
-                        emit_builtin_box({0.0f, 9.0f, 7.0f}, {16.0f, 17.0f, 9.0f}, builtin_particle_tex);
+                        std::string_view wood = bid;
+                        if (wood.starts_with("minecraft:")) wood.remove_prefix(10);
+                        if (const auto pos = wood.find("_sign"); pos != std::string_view::npos) wood = wood.substr(0, pos);
+                        const std::string stex = "minecraft:entity/signs/" + std::string(wood);
+                        const float syaw = static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f;
+                        if (textures.load_texture(stex).ok()) {
+                            emit_entity_uv_box({7.33f, 0.0f, 7.33f}, {8.67f, 9.33f, 8.67f}, stex,
+                                               0.0f, 14.0f, 2.0f, 14.0f, 2.0f, 64.0f, 32.0f, syaw);
+                            emit_entity_uv_box({0.0f, 9.0f, 7.33f}, {16.0f, 17.0f, 8.67f}, stex,
+                                               0.0f, 0.0f, 24.0f, 12.0f, 2.0f, 64.0f, 32.0f, syaw);
+                        } else {
+                            emit_builtin_box({7.0f, 0.0f, 7.0f}, {9.0f, 9.0f, 9.0f}, builtin_particle_tex);
+                            emit_builtin_box({0.0f, 9.0f, 7.0f}, {16.0f, 17.0f, 9.0f}, builtin_particle_tex);
+                        }
                     } else if (bid.find("banner") != std::string_view::npos) {
                         // Authentic 2-block-tall vanilla BannerModel (64x64 banner_base.png + entity/banner/base.png
                         // + real layered NBT banner patterns from BlockEntity `patterns` / `Patterns`!).
