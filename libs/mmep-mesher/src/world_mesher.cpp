@@ -1166,9 +1166,17 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                 // 1. Fluid volume (authentic Minecraft 4-corner sloped water/lava + inset waterlogged)
                 if (options.include_fluids && fluid != FluidKind::None) {
+                    auto is_ice_cap = [&](world::RuntimeStateId sid) noexcept -> bool {
+                        if (fluid != FluidKind::Water || sid == world::kAirStateId) {
+                            return false;
+                        }
+                        const auto& n_id = block_interner.get(sid).id;
+                        return n_id == "minecraft:ice" || n_id == "minecraft:frosted_ice";
+                    };
                     const auto above_sid = get_block_fast(wx, wy + 1, wz);
                     const bool same_above = (above_sid != world::kAirStateId) &&
-                        (detect_fluid_kind(block_interner.get(above_sid)) == fluid);
+                        ((detect_fluid_kind(block_interner.get(above_sid)) == fluid) ||
+                         is_ice_cap(above_sid));
 
                     const std::string raw_still = (fluid == FluidKind::Water)
                         ? "minecraft:block/water_still"
@@ -1212,6 +1220,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
                             if (options.face_culling && n_sid != world::kAirStateId) {
                                 if (detect_fluid_kind(block_interner.get(n_sid)) == fluid ||
+                                    is_ice_cap(n_sid) ||
                                     is_full_opaque_occluder(n_sid)) {
                                     ++result.stats.faces_culled;
                                     continue;
@@ -1242,7 +1251,8 @@ io::Result<MeshResult> mesh_snapshot_box(
                             }
                             const auto ab_sid = get_block_fast(fx, fy + 1, fz);
                             if (ab_sid != world::kAirStateId &&
-                                detect_fluid_kind(block_interner.get(ab_sid)) == fluid) {
+                                (detect_fluid_kind(block_interner.get(ab_sid)) == fluid ||
+                                 is_ice_cap(ab_sid))) {
                                 out_is_source_or_falling = true;
                                 return 1.0f;
                             }
@@ -1268,7 +1278,8 @@ io::Result<MeshResult> mesh_snapshot_box(
                                     const std::int32_t sz = wz + cz + dz;
                                     const auto up_sid = get_block_fast(sx, wy + 1, sz);
                                     if (up_sid != world::kAirStateId &&
-                                        detect_fluid_kind(block_interner.get(up_sid)) == fluid) {
+                                        (detect_fluid_kind(block_interner.get(up_sid)) == fluid ||
+                                         is_ice_cap(up_sid))) {
                                         return 1.0f;
                                     }
                                     bool is_src = false;
@@ -1359,6 +1370,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
                             if (options.face_culling && n_sid != world::kAirStateId) {
                                 if (detect_fluid_kind(block_interner.get(n_sid)) == fluid ||
+                                    is_ice_cap(n_sid) ||
                                     is_full_opaque_occluder(n_sid)) {
                                     ++result.stats.faces_culled;
                                     continue;

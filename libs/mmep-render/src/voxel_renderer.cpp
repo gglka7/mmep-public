@@ -287,7 +287,7 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     mip_sampler_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     mip_sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     mip_sampler_info.min_lod = 0.0f;
-    mip_sampler_info.max_lod = 3.0f;
+    mip_sampler_info.max_lod = 2.0f;
     mip_sampler_info.enable_anisotropy = true;
     mip_sampler_info.max_anisotropy = 4.0f;
     mipmapped_sampler_ = SDL_CreateGPUSampler(device_, &mip_sampler_info);

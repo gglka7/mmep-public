@@ -812,7 +812,9 @@ int main(int argc, char** argv) {
                     (state.dragging_selection_face >= 0)
                         ? state.dragging_selection_face
                         : state.hovered_selection_face;
-                frame_params.show_cursor_box = state.viewport_show_cursor_box;
+                frame_params.show_cursor_box =
+                    state.viewport_show_cursor_box &&
+                    (state.active_workspace != mmep::desktop::StudioWorkspace::Overview);
                 const float view_blocks = static_cast<float>(std::max(16, state.stream_radius_chunks * 16));
                 const float alt_bonus = std::max(0.0f, static_cast<float>(viewport_cam.position().y) - 100.0f) * 1.8f;
                 frame_params.fog_start = std::max(320.0f, view_blocks * 1.15f) + alt_bonus;

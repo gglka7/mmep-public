@@ -95,7 +95,7 @@ glm::dvec3 Camera::position() const noexcept {
     if (mode_ == CameraMode::Perspective) {
         return eye_;
     }
-    return iso_target_ - forward() * std::clamp(ortho_height_ * 1.5, 32.0, 2048.0);
+    return iso_target_ - forward() * std::clamp(ortho_height_ * 1.5, 32.0, 16384.0);
 }
 
 void Camera::set_yaw_pitch_deg(double yaw, double pitch) noexcept {
@@ -347,7 +347,7 @@ glm::mat4 Camera::projection(float aspect) const noexcept {
         // Ортографическая Reverse-Z проекция: z_view in [-H, +H] -> z_ndc in [0.0, 1.0]
         const float half_h = static_cast<float>(ortho_height_ * 0.5);
         const float half_w = half_h * safe_aspect;
-        const float half_d = static_cast<float>(std::max(ortho_half_depth_, ortho_height_ * 1.5));
+        const float half_d = static_cast<float>(std::max({ortho_half_depth_, ortho_height_ * 4.0, 16384.0}));
         p[0][0] = 1.0f / half_w;
         p[1][1] = 1.0f / half_h;
         p[2][2] = 0.5f / half_d;
@@ -379,7 +379,7 @@ Ray64 Camera::screen_ray(float ndc_x, float ndc_y, float aspect) const noexcept 
 
     const double half_h = ortho_height_ * 0.5;
     const double half_w = half_h * static_cast<double>(safe_aspect);
-    const double eff_half_d = std::max(ortho_half_depth_, ortho_height_ * 1.5);
+    const double eff_half_d = std::max({ortho_half_depth_, ortho_height_ * 4.0, 16384.0});
     const glm::dvec3 origin =
         iso_target_ +
         r * (static_cast<double>(ndc_x) * half_w) +

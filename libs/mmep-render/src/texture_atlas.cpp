@@ -633,6 +633,12 @@ void DynamicTextureAtlas::reset() {
     fallback_uv_ = allocate_and_blit(16, 16, fallback_checker_.data());
     solid_fallback_uv_ = allocate_and_blit(16, 16, solid_fallback_tile_.data());
     barrier_fallback_uv_ = allocate_and_blit(16, 16, barrier_fallback_tile_.data());
+    // Изолируем полку 0 с ярким красным barrier_fallback, чтобы мипмапы/анизотропия
+    // соседних блоков (bedrock, end_stone и т.д.) никогда не подтягивали красный градиент.
+    if (!shelves_.empty()) {
+        shelves_[0].cursor_x = width_;
+    }
+    next_shelf_y_ = std::max(next_shelf_y_, 32);
 }
 
 void DynamicTextureAtlas::mark_dirty_rows(int y0, int y1) noexcept {
