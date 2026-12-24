@@ -200,7 +200,17 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    auto apply_swapchain_present_mode = [&](int requested_mode, std::string& out_label, bool wait_idle = false) -> SDL_GPUPresentMode {
+    const char* active_driver = SDL_GetGPUDeviceDriver(gpu_device);
+    const char* video_driver = SDL_GetCurrentVideoDriver();
+    const bool is_d3d12 = (active_driver != nullptr && std::string_view(active_driver) == "direct3d12");
+    const bool is_x11 = (video_driver != nullptr && std::string_view(video_driver) == "x11");
+    SDL_GPUPresentMode current_present_mode = SDL_GPU_PRESENTMODE_VSYNC; // SDL_ClaimWindowForGPUDevice default
+    std::uint32_t current_frames_in_flight = 2U;                         // SDL3 default
+
+    auto apply_swapchain_present_mode = [&](int requested_mode,
+                                            std::string& out_label,
+                                            bool wait_idle = false,
+                                            bool force_reapply = false) -> SDL_GPUPresentMode {
         SDL_GPUPresentMode desired = SDL_GPU_PRESENTMODE_VSYNC;
         if (requested_mode == 0) {
             desired = SDL_GPU_PRESENTMODE_IMMEDIATE;
@@ -219,35 +229,48 @@ int main(int argc, char** argv) {
                 effective = SDL_GPU_PRESENTMODE_VSYNC;
             }
         }
-        if (wait_idle) {
+        // На Direct3D 12 SDL3 3.4.x при каждом вызове SDL_SetGPUAllowedFramesInFlight
+        // безусловно пересоздаёт swapchain (и зажимает swapchainTextureCount в 2..3),
+        // что на Windows может привести к сбою CreateSwapChainForHwnd и dangling activeTexture.
+        const std::uint32_t desired_frames = (effective == SDL_GPU_PRESENTMODE_VSYNC) ? 1U : 2U;
+        const bool need_frames_change = !is_d3d12 && (desired_frames != current_frames_in_flight);
+        const bool need_params_change = (effective != current_present_mode) || (force_reapply && is_x11);
+
+        if (wait_idle && (need_frames_change || need_params_change)) {
             SDL_WaitForGPUIdle(gpu_device);
         }
-        // Строгий 1 кадр в очереди для VSync/FIFO исключает рассинхронизацию present-очереди и микро-сдвиги на X11/NVIDIA
-        SDL_SetGPUAllowedFramesInFlight(gpu_device, (effective == SDL_GPU_PRESENTMODE_VSYNC) ? 1 : 2);
-        if (SDL_WindowSupportsGPUSwapchainComposition(gpu_device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR)) {
-            const bool ok = SDL_SetGPUSwapchainParameters(
-                gpu_device,
-                window,
-                SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
-                effective);
-            if (!ok) {
+        if (need_frames_change) {
+            if (SDL_SetGPUAllowedFramesInFlight(gpu_device, desired_frames)) {
+                current_frames_in_flight = desired_frames;
+            } else {
+                spdlog::warn("SDL_SetGPUAllowedFramesInFlight({}) failed: {}", desired_frames, SDL_GetError());
+            }
+        }
+        if (need_params_change &&
+            SDL_WindowSupportsGPUSwapchainComposition(gpu_device, window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR)) {
+            if (SDL_SetGPUSwapchainParameters(
+                    gpu_device,
+                    window,
+                    SDL_GPU_SWAPCHAINCOMPOSITION_SDR,
+                    effective)) {
+                current_present_mode = effective;
+            } else {
                 spdlog::warn("SDL_SetGPUSwapchainParameters failed: {}", SDL_GetError());
             }
         }
-        switch (effective) {
+        switch (current_present_mode) {
             case SDL_GPU_PRESENTMODE_IMMEDIATE: out_label = "Без VSync (Immediate)"; break;
             case SDL_GPU_PRESENTMODE_MAILBOX:   out_label = "Mailbox (без разрывов)"; break;
             case SDL_GPU_PRESENTMODE_VSYNC:
-            default:                            out_label = "VSync / FIFO (1 кадр, без разрывов)"; break;
+            default:
+                out_label = (current_frames_in_flight == 1U)
+                    ? "VSync / FIFO (1 кадр, без разрывов)"
+                    : "VSync / FIFO (без разрывов)";
+                break;
         }
-        return effective;
+        return current_present_mode;
     };
 
-    std::string initial_present_label;
-    SDL_GPUPresentMode active_present_mode = apply_swapchain_present_mode(1, initial_present_label, false);
-
-    const char* active_driver = SDL_GetGPUDeviceDriver(gpu_device);
-    const char* video_driver = SDL_GetCurrentVideoDriver();
     std::string gpu_driver_info;
 #ifdef SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING
     if (const SDL_PropertiesID dev_props = SDL_GetGPUDeviceProperties(gpu_device); dev_props != 0) {
@@ -320,7 +343,8 @@ int main(int argc, char** argv) {
             mmep::desktop::StatusSeverity::Warning,
             "Обнаружен файл сбоя предыдущей сессии (crash.log/crash.dmp). Вы можете собрать баг-репорт (.zip) в меню «Справка» или панели логов.");
     }
-    active_present_mode = apply_swapchain_present_mode(state.settings.vsync_mode, state.active_present_mode_label);
+    SDL_GPUPresentMode active_present_mode =
+        apply_swapchain_present_mode(state.settings.vsync_mode, state.active_present_mode_label, false, false);
     state.request_swapchain_sync = false;
     spdlog::info("Swapchain PresentMode: {}", state.active_present_mode_label);
     if (state.safe_rss_budget_bytes == 0) {
@@ -451,8 +475,11 @@ int main(int argc, char** argv) {
             } else if (ev.type == SDL_EVENT_WINDOW_RESIZED ||
                        ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
                        ev.type == SDL_EVENT_WINDOW_RESTORED) {
-                // Повторно подтверждаем режим VSync после пересоздания swapchain (защита от tearing на X11/NVIDIA)
-                state.request_swapchain_sync = true;
+                // Повторное подтверждение PresentMode после resize нужно только для X11/Vulkan (защита от tearing на X11/NVIDIA).
+                // На Windows Direct3D 12 SDL3 сам безопасно обновляет буферы через IDXGISwapChain::ResizeBuffers.
+                if (is_x11) {
+                    state.request_swapchain_sync = true;
+                }
             }
         };
 
@@ -473,7 +500,7 @@ int main(int argc, char** argv) {
 
         if (state.request_swapchain_sync) {
             active_present_mode = apply_swapchain_present_mode(
-                state.settings.vsync_mode, state.active_present_mode_label, true);
+                state.settings.vsync_mode, state.active_present_mode_label, true, is_x11);
             state.request_swapchain_sync = false;
         }
 

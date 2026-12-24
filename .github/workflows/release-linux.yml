@@ -130,6 +130,10 @@ jobs:
               cp "$doc" "${STAGE_DIR}/"
             fi
           done
+          if [ -f "docs/MODDING_API.md" ]; then
+            mkdir -p "${STAGE_DIR}/docs"
+            cp "docs/MODDING_API.md" "${STAGE_DIR}/docs/"
+          fi
 
           cat > "${STAGE_DIR}/PORTABLE_README.txt" <<EOF
           MMEP Portable (${LABEL}, Linux x64)
@@ -138,9 +142,12 @@ jobs:
           Quick Start:
             - Launch 3D World Editor & Exporter (Vulkan / SDL3):
                 ./mmep-desktop
-            - Logs & bug reports:
+            - Logs & crash reports:
                 Written next to the executable in ./logs/mmep-desktop.log (fallback: ~/.local/state/mmep/logs).
+                Crash diagnostics (crash.log) are saved next to the executable / logs folder.
                 Use Help -> "Собрать баг-репорт (.zip)" (or Log panel button) to gather sanitized logs.
+            - Declarative Mod Adapters (mmep_adapter.json v1):
+                Place custom adapter JSON files in ./adapters/*.json (see docs/MODDING_API.md).
             - Optional CLI flags for mmep-desktop:
                 ./mmep-desktop --safe-mode
                 ./mmep-desktop --world="/path/to/world" --read-only
@@ -150,8 +157,8 @@ jobs:
                 ./mmep-cli version
                 ./mmep-cli schem-info house.schem
                 ./mmep-cli paste-schem /path/to/world house.schem --x 0 --y 64 --z 0 --rotate 90
-            - Blender 3.6-5.x Addon:
-                Install blender/mmep_blender_import.py via Blender Preferences -> Add-ons.
+            - Blender 3.6-5.x Add-on:
+                Install blender/mmep_blender_import.py via Blender Preferences -> Add-ons (see blender/README.md).
 
           License: MPL-2.0 (see LICENSE, NOTICE, THIRD_PARTY_NOTICES.md).
           EOF

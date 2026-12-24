@@ -13,7 +13,8 @@ Licensed separately under **GNU GPL-3.0-or-later** (`blender_manifest.toml` incl
 
 - Forces **Closest (Nearest)** texture interpolation on every imported image texture for crisp pixel-art blocks.
 - Preserves and wires biome vertex colors (`COLOR_0`, linear RGB per glTF 2.0) into `Principled BSDF -> Base Color` without double-multiplying.
-- Configures cutout alpha clipping on foliage/plants/rails and glossy `IOR 1.333` shading on translucent water/glass/ice layers (handling both Blender 3.6–4.1 `blend_method` and Blender 4.2–5.x `surface_render_method` with zero deprecation warnings).
+- Configures cutout alpha clipping on foliage/plants/rails and glossy `IOR 1.333` shading on translucent water/glass/ice layers (handling both Blender 3.6–4.1 `blend_method` and Blender 4.2–5.x `surface_render_method = "DITHERED"` with zero deprecation warnings).
+- Works seamlessly with MMEP's OBJ `_alpha.png` masks (`R=G=B=A`, compatible with both Blender 5.x `Alpha`-socket wiring and luminance-based `.mtl` importers) as well as `.glb` exports.
 - Optional one-click **Daylight Sky** world setup (`MULTIPLE_SCATTERING` on Blender 5.x, `NISHITA` on Blender 3.6–4.x, with balanced AgX/Filmic exposure).
 
 ## Installation

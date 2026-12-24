@@ -175,11 +175,16 @@ jobs:
             }
           }
 
-          # Copy license, attribution, and Blender addon files
+          # Copy license, attribution, docs, and Blender addon files
           foreach ($doc in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "README.md")) {
             if (Test-Path $doc) {
               Copy-Item -Path $doc -Destination $stageDir
             }
+          }
+          if (Test-Path "docs\MODDING_API.md") {
+            $docsDir = Join-Path $stageDir "docs"
+            New-Item -ItemType Directory -Force -Path $docsDir | Out-Null
+            Copy-Item -Path "docs\MODDING_API.md" -Destination $docsDir
           }
           if (Test-Path "tools\blender\mmep_blender_import.py") {
             $blenderDir = Join-Path $stageDir "blender"
@@ -197,7 +202,10 @@ jobs:
             - Double-click mmep-desktop.exe to launch the 3D World Editor & Exporter (Direct3D 12 default, Vulkan supported).
             - Logs & crash reports:
                 Written next to mmep-desktop.exe in .\logs\mmep-desktop.log (fallback: %LOCALAPPDATA%\mmep\logs).
-                Use Help -> "Собрать баг-репорт (.zip)" (or Log panel button) to gather sanitized logs/crash dumps.
+                Crash diagnostics (crash.log / crash.dmp) are written next to the executable / logs folder.
+                Use Help -> "Собрать баг-репорт (.zip)" (or Log panel button) to gather sanitized logs and crash dumps.
+            - Declarative Mod Adapters (mmep_adapter.json v1):
+                Place custom adapter JSON files in .\adapters\*.json (see docs\MODDING_API.md).
             - Optional CLI flags for mmep-desktop.exe:
                 mmep-desktop.exe --safe-mode
                 mmep-desktop.exe --world="C:\path\to\world" --read-only
@@ -206,6 +214,8 @@ jobs:
             - CLI utility:
                 mmep-cli.exe version
                 mmep-cli.exe modrinth-search sodium --mc 1.20.1 --loader fabric
+            - Blender 3.6-5.x Add-on:
+                Install blender\mmep_blender_import.py via Blender Preferences -> Add-ons (see blender\README.md).
 
           License: MPL-2.0 (see LICENSE, NOTICE, THIRD_PARTY_NOTICES.md).
           "@ | Set-Content -Path (Join-Path $stageDir "PORTABLE_README.txt") -Encoding UTF8
