@@ -790,6 +790,10 @@ std::vector<DialogEvent> DialogQueue::drain() {
 
 AppState::AppState()
     : vfs(std::make_shared<mmep::assets::AssetVfs>()) {
+    auto init_adapters = std::make_shared<mmep::assets::ModAdapterRegistry>();
+    init_adapters->load_builtin_defaults();
+    mod_adapters = std::move(init_adapters);
+    mesh_options.adapters = mod_adapters.get();
     settings = load_user_settings();
     apply_export_preset(ExportPreset::BlenderGlb);
     apply_settings_to_runtime();

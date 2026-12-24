@@ -5,6 +5,7 @@
 
 #include "mmep/assets/biome_colors.hpp"
 #include "mmep/assets/block_model.hpp"
+#include "mmep/assets/mod_adapter.hpp"
 #include "mmep/assets/texture_registry.hpp"
 #include "mmep/io/result.hpp"
 #include "mmep/mesher/mesh_data.hpp"
@@ -41,6 +42,7 @@ struct MeshOptions {
     bool hide_stone_and_deepslate = false; // Скрыть камень/глубинный сланец (удобно для просмотра руд/построек)
     std::set<std::string> excluded_block_ids; // Точные ID блоков, исключённых из меша
     std::string only_block_substring;    // Если не пусто — строить только блоки, содержащие подстроку (без учёта регистра)
+    const assets::ModAdapterRegistry* adapters = nullptr; // Опциональный реестр декларативных JSON-адаптеров модов
 };
 
 // Thread-safe read-only snapshot of preloaded chunks for lock-free multithreaded meshing.

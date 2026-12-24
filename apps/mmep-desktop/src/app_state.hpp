@@ -605,6 +605,7 @@ public:
     // Стек Asset VFS (shared_ptr для безопасного фонового чтения 2D-картой)
     mmep::assets::AssetProfile asset_profile;
     std::shared_ptr<mmep::assets::AssetVfs> vfs;
+    std::shared_ptr<const mmep::assets::ModAdapterRegistry> mod_adapters;
     std::size_t vfs_indexed_files = 0;
     std::uint64_t vfs_generation = 0;
     std::vector<std::string> vfs_block_ids;

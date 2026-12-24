@@ -683,6 +683,9 @@ bool is_skipped_technical_block(std::string_view id, const MeshOptions& options)
     if (id == "minecraft:barrier") {
         return !options.show_barrier_blocks;
     }
+    if (options.adapters != nullptr && options.adapters->is_hidden_technical_block(id)) {
+        return true;
+    }
     return assets::is_invisible_technical_block(id);
 }
 
@@ -1638,7 +1641,31 @@ io::Result<MeshResult> mesh_snapshot_box(
                     effective_props = &dynamic_props;
                 }
                 const auto pos_hash = assets::hash_block_position(wx, wy, wz);
-                const auto app = models.resolve(st.id, *effective_props, pos_hash);
+                std::string resolve_block_id = st.id;
+                const assets::AdapterTintSpec* adapter_tint_override = nullptr;
+                std::optional<assets::AlphaClass> adapter_alpha_override;
+                if (options.adapters != nullptr) {
+                    if (const auto* alias = options.adapters->find_block_alias(st.id)) {
+                        resolve_block_id = alias->target_block_id;
+                        if (!alias->property_overrides.empty()) {
+                            if (effective_props != &dynamic_props) {
+                                dynamic_props = st.properties;
+                                effective_props = &dynamic_props;
+                            }
+                            for (const auto& [pk, pv] : alias->property_overrides) {
+                                dynamic_props[pk] = pv;
+                            }
+                        }
+                        if (alias->tint.has_value()) {
+                            adapter_tint_override = &(*alias->tint);
+                        }
+                    }
+                    if (adapter_tint_override == nullptr) {
+                        adapter_tint_override = options.adapters->find_block_tint(st.id);
+                    }
+                    adapter_alpha_override = options.adapters->find_alpha_override(st.id);
+                }
+                const auto app = models.resolve(resolve_block_id, *effective_props, pos_hash);
                 const bool is_direct_entity =
                     (st.id != "minecraft:piston_head") &&
                     (st.id.ends_with("chest") ||
@@ -1919,20 +1946,46 @@ io::Result<MeshResult> mesh_snapshot_box(
                             if (part.uvlock && (part.rot_x != 0 || part.rot_y != 0 || part.rot_z != 0)) {
                                 apply_uvlock_to_face_uvs(uvs, base_dir, part.rot_x, part.rot_y, part.rot_z);
                             }
-                            const auto color = (face.tintindex >= 0 && tint_kind != TintKind::None)
+                            auto color = (face.tintindex >= 0 && tint_kind != TintKind::None)
                                 ? sample_blended_tint(wx, wy, wz, tint_kind, &st, face.tintindex)
                                 : std::array<std::uint8_t, 4>{255, 255, 255, 255};
+                            if (adapter_tint_override != nullptr) {
+                                switch (adapter_tint_override->kind) {
+                                    case assets::AdapterTintKind::Grass:
+                                        color = sample_blended_tint(wx, wy, wz, TintKind::Grass, &st, face.tintindex);
+                                        break;
+                                    case assets::AdapterTintKind::Foliage:
+                                        color = sample_blended_tint(wx, wy, wz, TintKind::Foliage, &st, face.tintindex);
+                                        break;
+                                    case assets::AdapterTintKind::Water:
+                                        color = sample_blended_tint(wx, wy, wz, TintKind::Water, &st, face.tintindex);
+                                        break;
+                                    case assets::AdapterTintKind::Fixed:
+                                        color = adapter_tint_override->fixed_rgba;
+                                        break;
+                                    case assets::AdapterTintKind::None:
+                                        break;
+                                }
+                            }
 
                             // Respect actual texture alpha: plain glass/glass_pane (0/255 alpha) stays Cutout
                             // even if MC 26.x tags it force_translucent, preventing depth-write occlusion bugs & d=0.75 haze.
-                            std::optional<assets::AlphaClass> alpha_override = std::nullopt;
-                            if (self_is_leaves && options.solid_leaves) {
-                                alpha_override = assets::AlphaClass::Opaque;
-                            } else if (face.force_translucent && is_genuinely_translucent_block(st.id)) {
-                                alpha_override = assets::AlphaClass::Translucent;
+                            std::optional<assets::AlphaClass> alpha_override = adapter_alpha_override;
+                            if (!alpha_override.has_value()) {
+                                if (self_is_leaves && options.solid_leaves) {
+                                    alpha_override = assets::AlphaClass::Opaque;
+                                } else if (face.force_translucent && is_genuinely_translucent_block(st.id)) {
+                                    alpha_override = assets::AlphaClass::Translucent;
+                                }
+                            }
+                            std::string_view final_face_tex = face.texture;
+                            if (options.adapters != nullptr) {
+                                if (auto alias_tex = options.adapters->find_texture_alias(face.texture)) {
+                                    final_face_tex = *alias_tex;
+                                }
                             }
                             (void)world_face_dir;
-                            collector.emit_quad(face.texture, alpha_override, corners, shading_normal, uvs, color);
+                            collector.emit_quad(std::string(final_face_tex), alpha_override, corners, shading_normal, uvs, color);
                         }
                     }
                 }

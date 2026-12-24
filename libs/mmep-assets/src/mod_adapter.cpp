@@ -1,0 +1,349 @@
+// SPDX-License-Identifier: MPL-2.0
+// Copyright (c) 2026 MMEP Contributors
+
+#include "mmep/assets/mod_adapter.hpp"
+
+#include "mmep/io/path_utf8.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <sstream>
+
+namespace mmep::assets {
+namespace {
+
+std::string normalize_id(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size() + 10);
+    for (char c : raw) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    if (!out.empty() && out.find(':') == std::string::npos) {
+        out.insert(0, "minecraft:");
+    }
+    return out;
+}
+
+std::optional<AdapterTintSpec> parse_tint_spec(const nlohmann::json& j) {
+    if (!j.is_string()) {
+        return std::nullopt;
+    }
+    std::string s = j.get<std::string>();
+    std::string low;
+    low.reserve(s.size());
+    for (char c : s) {
+        low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    AdapterTintSpec spec{};
+    if (low == "grass") {
+        spec.kind = AdapterTintKind::Grass;
+        return spec;
+    }
+    if (low == "foliage" || low == "leaves") {
+        spec.kind = AdapterTintKind::Foliage;
+        return spec;
+    }
+    if (low == "water") {
+        spec.kind = AdapterTintKind::Water;
+        return spec;
+    }
+    if (low.size() == 7 && low[0] == '#') {
+        auto hex_byte = [](char hi, char lo) -> std::optional<std::uint8_t> {
+            auto digit = [](char c) -> int {
+                if (c >= '0' && c <= '9') return c - '0';
+                if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+                return -1;
+            };
+            const int h = digit(hi);
+            const int l = digit(lo);
+            if (h < 0 || l < 0) return std::nullopt;
+            return static_cast<std::uint8_t>((h << 4) | l);
+        };
+        const auto r = hex_byte(low[1], low[2]);
+        const auto g = hex_byte(low[3], low[4]);
+        const auto b = hex_byte(low[5], low[6]);
+        if (r && g && b) {
+            spec.kind = AdapterTintKind::Fixed;
+            spec.fixed_rgba = {*r, *g, *b, 255};
+            return spec;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<AlphaClass> parse_alpha_class(const nlohmann::json& j) {
+    if (!j.is_string()) {
+        return std::nullopt;
+    }
+    std::string low = j.get<std::string>();
+    for (char& c : low) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (low == "opaque") return AlphaClass::Opaque;
+    if (low == "cutout" || low == "mask") return AlphaClass::Cutout;
+    if (low == "translucent" || low == "blend") return AlphaClass::Translucent;
+    return std::nullopt;
+}
+
+} // namespace
+
+void ModAdapterRegistry::clear() {
+    block_aliases_.clear();
+    texture_aliases_.clear();
+    block_tints_.clear();
+    alpha_overrides_.clear();
+    hidden_technical_blocks_.clear();
+    loaded_sources_.clear();
+}
+
+void ModAdapterRegistry::load_builtin_defaults() {
+    // Pure data-driven defaults for widely used invisible technical blocks & foliage/grass tints.
+    // Mods and users can override any entry via `mmep_adapter.json`.
+    static constexpr const char* kBuiltinJson = R"json({
+        "schema_version": 1,
+        "hidden_technical_blocks": [
+            "minecraft:light",
+            "minecraft:structure_void",
+            "minecraft:air",
+            "minecraft:cave_air",
+            "minecraft:void_air",
+            "create:gantry_carriage_dummy",
+            "create:copycat_base",
+            "framedblocks:framed_block",
+            "supplementaries:light_block",
+            "lightoverlay:light",
+            "chiselsandbits:chiseled",
+            "modernfix:dummy",
+            "flywheel:dummy"
+        ],
+        "block_aliases": {
+            "framedblocks:framed_cube": { "target": "minecraft:oak_planks" },
+            "framedblocks:framed_slab": { "target": "minecraft:oak_slab" },
+            "framedblocks:framed_stairs": { "target": "minecraft:oak_stairs" },
+            "copycats:copycat_block": { "target": "minecraft:smooth_stone" },
+            "copycats:copycat_slab": { "target": "minecraft:smooth_stone_slab" },
+            "create:copycat_panel": { "target": "minecraft:iron_block" },
+            "create:copycat_step": { "target": "minecraft:smooth_stone_slab" }
+        },
+        "block_tints": {
+            "biomesoplenty:origin_grass_block": "grass",
+            "biomesoplenty:mossy_black_sand": "grass",
+            "biomesoplenty:flowering_oak_leaves": "foliage",
+            "biomesoplenty:cypress_leaves": "foliage",
+            "biomesoplenty:fir_leaves": "foliage",
+            "biomesoplenty:pine_leaves": "foliage",
+            "biomesoplenty:mahogany_leaves": "foliage",
+            "biomesoplenty:willow_leaves": "foliage",
+            "regions_unexplored:alpha_grass_block": "grass",
+            "regions_unexplored:peat_grass_block": "grass",
+            "regions_unexplored:silt_grass_block": "grass",
+            "regions_unexplored:oak_shrub": "foliage",
+            "biomeswevegone:lush_grass_block": "grass",
+            "farmersdelight:rich_soil_farmland": "#FFFFFF"
+        }
+    })json";
+    (void)load_from_json(kBuiltinJson, "builtin:defaults");
+}
+
+io::Result<std::size_t> ModAdapterRegistry::load_from_json(
+    std::string_view json_text,
+    std::string_view source_name) {
+    if (json_text.empty()) {
+        return std::size_t{0};
+    }
+
+    const auto j = nlohmann::json::parse(json_text, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        return io::make_error("Invalid JSON in mmep_adapter: " + std::string(source_name));
+    }
+
+    std::size_t added = 0;
+
+    if (j.contains("block_aliases") && j["block_aliases"].is_object()) {
+        for (auto it = j["block_aliases"].begin(); it != j["block_aliases"].end(); ++it) {
+            const std::string key = normalize_id(it.key());
+            if (key.empty()) continue;
+            BlockAliasRule rule{};
+            if (it.value().is_string()) {
+                rule.target_block_id = normalize_id(it.value().get<std::string>());
+            } else if (it.value().is_object()) {
+                const auto& obj = it.value();
+                if (obj.contains("target") && obj["target"].is_string()) {
+                    rule.target_block_id = normalize_id(obj["target"].get<std::string>());
+                }
+                if (obj.contains("properties") && obj["properties"].is_object()) {
+                    for (auto pit = obj["properties"].begin(); pit != obj["properties"].end(); ++pit) {
+                        if (pit.value().is_string()) {
+                            rule.property_overrides[pit.key()] = pit.value().get<std::string>();
+                        } else if (pit.value().is_boolean()) {
+                            rule.property_overrides[pit.key()] = pit.value().get<bool>() ? "true" : "false";
+                        } else if (pit.value().is_number_integer()) {
+                            rule.property_overrides[pit.key()] = std::to_string(pit.value().get<std::int64_t>());
+                        }
+                    }
+                }
+                if (obj.contains("tint")) {
+                    rule.tint = parse_tint_spec(obj["tint"]);
+                }
+            }
+            if (!rule.target_block_id.empty()) {
+                block_aliases_[key] = std::move(rule);
+                ++added;
+            }
+        }
+    }
+
+    if (j.contains("texture_aliases") && j["texture_aliases"].is_object()) {
+        for (auto it = j["texture_aliases"].begin(); it != j["texture_aliases"].end(); ++it) {
+            if (!it.value().is_string()) continue;
+            const std::string k = normalize_id(it.key());
+            const std::string v = normalize_id(it.value().get<std::string>());
+            if (!k.empty() && !v.empty()) {
+                texture_aliases_[k] = v;
+                ++added;
+            }
+        }
+    }
+
+    if (j.contains("block_tints") && j["block_tints"].is_object()) {
+        for (auto it = j["block_tints"].begin(); it != j["block_tints"].end(); ++it) {
+            const std::string k = normalize_id(it.key());
+            const auto spec = parse_tint_spec(it.value());
+            if (!k.empty() && spec.has_value()) {
+                block_tints_[k] = *spec;
+                ++added;
+            }
+        }
+    }
+
+    if (j.contains("alpha_overrides") && j["alpha_overrides"].is_object()) {
+        for (auto it = j["alpha_overrides"].begin(); it != j["alpha_overrides"].end(); ++it) {
+            const std::string k = normalize_id(it.key());
+            const auto ac = parse_alpha_class(it.value());
+            if (!k.empty() && ac.has_value()) {
+                alpha_overrides_[k] = *ac;
+                ++added;
+            }
+        }
+    }
+
+    if (j.contains("hidden_technical_blocks") && j["hidden_technical_blocks"].is_array()) {
+        for (const auto& item : j["hidden_technical_blocks"]) {
+            if (!item.is_string()) continue;
+            const std::string k = normalize_id(item.get<std::string>());
+            if (!k.empty()) {
+                hidden_technical_blocks_.insert(k);
+                ++added;
+            }
+        }
+    }
+
+    if (added > 0) {
+        loaded_sources_.emplace_back(source_name);
+    }
+    return added;
+}
+
+std::size_t ModAdapterRegistry::load_from_vfs(const AssetVfs& vfs) {
+    std::size_t total = 0;
+    auto files = vfs.list_paths("assets", "/mmep_adapter.json");
+    std::vector<std::string> adapter_paths;
+    if (vfs.exists("mmep_adapter.json")) {
+        adapter_paths.push_back("mmep_adapter.json");
+    }
+    for (const auto& f : files) {
+        // Only direct assets/<namespace>/mmep_adapter.json
+        const std::size_t slash_count = static_cast<std::size_t>(std::count(f.begin(), f.end(), '/'));
+        if (slash_count == 2) {
+            adapter_paths.push_back(f);
+        }
+    }
+    std::sort(adapter_paths.begin(), adapter_paths.end());
+    adapter_paths.erase(std::unique(adapter_paths.begin(), adapter_paths.end()), adapter_paths.end());
+
+    for (const auto& p : adapter_paths) {
+        if (auto txt = vfs.read_string(p)) {
+            if (auto cnt = load_from_json(txt.value(), "vfs:" + p)) {
+                total += cnt.value();
+            }
+        }
+    }
+    return total;
+}
+
+std::size_t ModAdapterRegistry::load_from_directory(const std::filesystem::path& dir) {
+    std::error_code ec;
+    if (dir.empty() || !std::filesystem::is_directory(dir, ec) || ec) {
+        return 0;
+    }
+    std::vector<std::filesystem::path> json_files;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        std::error_code fec;
+        if (entry.is_regular_file(fec) && !fec && entry.path().extension() == ".json") {
+            json_files.push_back(entry.path());
+        }
+    }
+    std::sort(json_files.begin(), json_files.end());
+
+    std::size_t total = 0;
+    for (const auto& f : json_files) {
+        const std::uint64_t fsz = std::filesystem::file_size(f, ec);
+        if (ec || fsz == 0 || fsz > 4ULL * 1024ULL * 1024ULL) {
+            continue;
+        }
+        std::ifstream in(f, std::ios::binary);
+        if (!in) continue;
+        std::ostringstream oss;
+        oss << in.rdbuf();
+        if (auto cnt = load_from_json(oss.str(), io::path_to_utf8(f))) {
+            total += cnt.value();
+        }
+    }
+    return total;
+}
+
+const BlockAliasRule* ModAdapterRegistry::find_block_alias(std::string_view block_id) const noexcept {
+    if (auto it = block_aliases_.find(normalize_id(block_id)); it != block_aliases_.end()) {
+        return &it->second;
+    }
+    return nullptr;
+}
+
+std::optional<std::string_view> ModAdapterRegistry::find_texture_alias(std::string_view texture_id) const noexcept {
+    if (auto it = texture_aliases_.find(normalize_id(texture_id)); it != texture_aliases_.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+const AdapterTintSpec* ModAdapterRegistry::find_block_tint(std::string_view block_id) const noexcept {
+    if (auto it = block_tints_.find(normalize_id(block_id)); it != block_tints_.end()) {
+        return &it->second;
+    }
+    return nullptr;
+}
+
+std::optional<AlphaClass> ModAdapterRegistry::find_alpha_override(std::string_view block_id) const noexcept {
+    if (auto it = alpha_overrides_.find(normalize_id(block_id)); it != alpha_overrides_.end()) {
+        return it->second;
+    }
+    return std::nullopt;
+}
+
+bool ModAdapterRegistry::is_hidden_technical_block(std::string_view block_id) const noexcept {
+    return hidden_technical_blocks_.contains(normalize_id(block_id));
+}
+
+std::size_t ModAdapterRegistry::total_rule_count() const noexcept {
+    return block_aliases_.size() +
+           texture_aliases_.size() +
+           block_tints_.size() +
+           alpha_overrides_.size() +
+           hidden_technical_blocks_.size();
+}
+
+} // namespace mmep::assets
