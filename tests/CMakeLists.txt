@@ -23,6 +23,8 @@ add_executable(mmep-tests
     test_step_r_features.cpp
     test_step_s_fixes.cpp
     test_step_t_features.cpp
+    test_step_x_features.cpp
+    test_step_y_v001t3.cpp
 )
 
 target_include_directories(mmep-tests

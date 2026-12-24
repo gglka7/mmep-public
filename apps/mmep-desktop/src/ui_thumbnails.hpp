@@ -9,8 +9,15 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+
+namespace mmep::assets {
+class ModelResolver;
+class TextureRegistry;
+}
 
 namespace mmep::desktop {
 
@@ -42,6 +49,13 @@ public:
     // Возвращает ImTextureID иконки pack.png из ресурспака (.zip / папка) или иконки мода (.jar).
     [[nodiscard]] ImTextureID get_pack_icon(const std::filesystem::path& pack_or_mod_path);
 
+    // Возвращает ImTextureID 16×16 текстуры блока для фильтров и палитры (авто-сброс при смене vfs_gen).
+    [[nodiscard]] ImTextureID get_block_icon(
+        std::string_view block_id,
+        std::uint64_t vfs_gen,
+        mmep::assets::ModelResolver* models,
+        mmep::assets::TextureRegistry* textures);
+
     // Кэшированные метаданные мира (версия MC, DataVersion, размер) для карточек на стартовом экране.
     [[nodiscard]] const CachedWorldCardMeta& get_world_card_meta(const std::filesystem::path& world_dir);
 
@@ -53,6 +67,11 @@ private:
         int height = 0;
     };
 
+    [[nodiscard]] SDL_GPUTexture* upload_rgba_pixels(
+        const std::uint8_t* rgba,
+        int width,
+        int height);
+
     [[nodiscard]] SDL_GPUTexture* upload_png_bytes(
         const std::vector<std::uint8_t>& png_bytes,
         int& out_w,
@@ -60,6 +79,9 @@ private:
 
     SDL_GPUDevice* device_ = nullptr;
     std::unordered_map<std::string, TextureEntry> textures_;
+    std::unordered_set<std::string> missing_icons_;
+    std::unordered_map<std::string, TextureEntry> block_icons_;
+    std::uint64_t block_icons_vfs_gen_ = 0;
     std::unordered_map<std::string, CachedWorldCardMeta> world_meta_;
 };
 

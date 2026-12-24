@@ -30,7 +30,7 @@ concurrency:
 
 jobs:
   package-linux-portable:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -138,7 +138,11 @@ jobs:
           Quick Start:
             - Launch 3D World Editor & Exporter (Vulkan / SDL3):
                 ./mmep-desktop
+            - Logs & bug reports:
+                Written next to the executable in ./logs/mmep-desktop.log (fallback: ~/.local/state/mmep/logs).
+                Use Help -> "Собрать баг-репорт (.zip)" (or Log panel button) to gather sanitized logs.
             - Optional CLI flags for mmep-desktop:
+                ./mmep-desktop --safe-mode
                 ./mmep-desktop --world="/path/to/world" --read-only
                 ./mmep-desktop --dimension=minecraft:the_nether --whole-world
                 ./mmep-desktop --view=2d | --view=3d | --view=ortho | --view=indev
@@ -154,6 +158,8 @@ jobs:
 
           echo "Dynamic dependencies of mmep-desktop:"
           ldd "${STAGE_DIR}/mmep-desktop"
+          echo "Max GLIBC symbols required by mmep-desktop:"
+          objdump -T "${STAGE_DIR}/mmep-desktop" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
 
           echo "Running portable CLI smoke test:"
           "${STAGE_DIR}/mmep-cli" version

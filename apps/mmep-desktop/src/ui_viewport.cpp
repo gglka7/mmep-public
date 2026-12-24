@@ -208,6 +208,21 @@ void step_camera_walk_physics(
     glm::dvec3 feet = state.camera.position() -
                       glm::dvec3(0.0, kWalkEyeHeight + state.camera_smooth_step_y, 0.0);
 
+    // Замораживаем гравитацию, если чанк под игроком ещё не загружен — чтобы игрок никогда не падал в пустоту!
+    const mmep::world::ChunkPos foot_chunk{
+        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(feet.x))),
+        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(feet.z))),
+    };
+    const bool chunk_ready =
+        (session.find_loaded_chunk_shared(foot_chunk) != nullptr) &&
+        (state.loaded_3d_chunks.empty() || state.loaded_3d_chunks.contains(foot_chunk));
+    if (!chunk_ready) {
+        state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+        state.walk_physics_frozen_loading = true;
+        return;
+    }
+    state.walk_physics_frozen_loading = false;
+
     // Если игрок включил физику внутри твёрдого блока — мягко поднимаем его до 4 блоков вверх
     if (aabb_collides_world(session, feet)) {
         for (int lift = 1; lift <= 4; ++lift) {
@@ -468,6 +483,11 @@ void handle_viewport_camera_input(
             }
             return;
         }
+        if (ImGui::IsKeyPressed(ImGuiKey_F3, false)) {
+            state.viewport_show_hud = !state.viewport_show_hud;
+            state.settings.show_viewport_hud = state.viewport_show_hud;
+            state.save_settings();
+        }
         if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.toggle_hd_frame), false)) {
             state.hd_screenshot.show_frame_overlay = !state.hd_screenshot.show_frame_overlay;
             state.camera_interaction_active = true;
@@ -563,7 +583,12 @@ void handle_viewport_camera_input(
         }
     }
 
-    if (!is_ortho && state.camera_walk_physics && state.session != nullptr && !state.is_job_running()) {
+    if (!is_ortho && state.camera_walk_physics && state.session != nullptr) {
+        if (state.is_job_running() || state.has_pending_stream_batches()) {
+            state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+            state.walk_physics_frozen_loading = true;
+            return;
+        }
         step_camera_walk_physics(
             state,
             move_fwd,
@@ -575,6 +600,7 @@ void handle_viewport_camera_input(
             dt_seconds);
         return;
     }
+    state.walk_physics_frozen_loading = false;
 
     if (move_fwd != 0.0 || move_right != 0.0 || move_up != 0.0) {
         state.camera_interaction_active = true;
@@ -806,7 +832,7 @@ void handle_viewport_3d_editing(
     }
 
     mmep::render::RaycastOptions ray_opts{};
-    ray_opts.max_distance = state.camera.is_ortho() ? 8192.0 : 512.0;
+    ray_opts.max_distance = state.camera.is_ortho() ? 32768.0 : 512.0;
     ray_opts.max_steps = state.camera.is_ortho() ? 4096 : 1024;
     // Быстрый отсев на большой высоте (например, полёт на Y=3000+): не запускаем DDA по пустоте
     if (!state.camera.is_ortho()) {
@@ -839,8 +865,77 @@ void handle_viewport_3d_editing(
     ray_opts.cached_chunks_only = true;
     ray_opts.allowed_chunks = state.loaded_3d_chunks.empty() ? nullptr : &state.loaded_3d_chunks;
 
-    const auto hit = mmep::render::raycast_world_box(
+    auto hit = mmep::render::raycast_world_box(
         *state.session, ray, state.loaded_3d_min, state.loaded_3d_max, ray_opts);
+    // Если видимый в 3D VRAM чанк вытеснился из 128 МБ LRU-кэша WorldSession, ховер начинает мигать.
+    // Аккуратно подгружаем 1–2 пересечённых чанка (<=12 Гц и только при сдвиге мыши >2 px), когда воркеры свободны.
+    if (!hit.has_value() && !state.loaded_3d_chunks.empty() &&
+        !state.is_streaming_3d_running() && !state.is_job_running()) {
+        static double s_last_reload_t = 0.0;
+        static ImVec2 s_last_reload_mouse(-1e6f, -1e6f);
+        const ImVec2 mp = ImGui::GetIO().MousePos;
+        const double now_t = ImGui::GetTime();
+        const float mdx = mp.x - s_last_reload_mouse.x;
+        const float mdy = mp.y - s_last_reload_mouse.y;
+        if ((now_t - s_last_reload_t) >= (1.0 / 12.0) && (mdx * mdx + mdy * mdy) >= 4.0f) {
+            s_last_reload_t = now_t;
+            s_last_reload_mouse = mp;
+            const double dir_len = glm::length(ray.direction);
+            if (std::isfinite(dir_len) && dir_len > 1e-9) {
+                const glm::dvec3 dir = ray.direction / dir_len;
+                const double bmin[3] = {
+                    static_cast<double>(state.loaded_3d_min.x),
+                    static_cast<double>(state.loaded_3d_min.y),
+                    static_cast<double>(state.loaded_3d_min.z)};
+                const double bmax[3] = {
+                    static_cast<double>(state.loaded_3d_max.x + 1),
+                    static_cast<double>(state.loaded_3d_max.y + 1),
+                    static_cast<double>(state.loaded_3d_max.z + 1)};
+                const double orig[3] = {ray.origin.x, ray.origin.y, ray.origin.z};
+                const double d[3] = {dir.x, dir.y, dir.z};
+                double t0 = 0.0;
+                double t1 = ray_opts.max_distance;
+                bool slab_ok = true;
+                for (int i = 0; i < 3; ++i) {
+                    if (std::fabs(d[i]) < 1e-12) {
+                        if (orig[i] < bmin[i] || orig[i] >= bmax[i]) { slab_ok = false; break; }
+                    } else {
+                        const double inv = 1.0 / d[i];
+                        double a = (bmin[i] - orig[i]) * inv;
+                        double b = (bmax[i] - orig[i]) * inv;
+                        if (a > b) std::swap(a, b);
+                        t0 = std::max(t0, a);
+                        t1 = std::min(t1, b);
+                        if (t0 > t1) { slab_ok = false; break; }
+                    }
+                }
+                if (slab_ok) {
+                    int loaded_now = 0;
+                    mmep::world::ChunkPos prev_cp{std::numeric_limits<int32_t>::min(), 0};
+                    for (double t = t0; t <= t1 && loaded_now < 2; t += 8.0) {
+                        const glm::dvec3 p = ray.origin + dir * t;
+                        const mmep::world::ChunkPos cp{
+                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(p.x))),
+                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(p.z)))};
+                        if (cp == prev_cp) {
+                            continue;
+                        }
+                        prev_cp = cp;
+                        if (state.loaded_3d_chunks.contains(cp) &&
+                            state.session->find_loaded_chunk_shared(cp) == nullptr) {
+                            if (state.session->get_chunk_shared(cp)) {
+                                ++loaded_now;
+                            }
+                        }
+                    }
+                    if (loaded_now > 0) {
+                        hit = mmep::render::raycast_world_box(
+                            *state.session, ray, state.loaded_3d_min, state.loaded_3d_max, ray_opts);
+                    }
+                }
+            }
+        }
+    }
     state.hover_hit_3d = hit;
 
     if (!hit.has_value()) {
@@ -1176,7 +1271,7 @@ void draw_center_viewport(
                 static constexpr int kRadiusOptions[] = {8, 12, 16, 24, 32, 48, 64, 96, 128};
                 char rad_label[24];
                 std::snprintf(rad_label, sizeof(rad_label), "R:%d", state.stream_radius_chunks);
-                ImGui::SetNextItemWidth(66.0f);
+                ImGui::SetNextItemWidth(78.0f);
                 if (ImGui::BeginCombo("##StreamRadiusCombo", rad_label)) {
                     for (int r : kRadiusOptions) {
                         char item[48];
@@ -1386,6 +1481,10 @@ void draw_center_viewport(
                                         state.resolved_worker_thread_count());
                     ImGui::Separator();
                     ImGui::Checkbox("Сетка осей", &state.viewport_show_grid);
+                    if (ImGui::Checkbox("HUD телеметрии (F3)", &state.viewport_show_hud)) {
+                        state.settings.show_viewport_hud = state.viewport_show_hud;
+                        state.save_settings();
+                    }
                     ImGui::Checkbox("Рамка выделения (редактирование)", &state.viewport_show_selection_box);
                     if (ImGui::Checkbox("Граница мира (World Border)", &state.show_world_border_overlay)) {
                         state.map_2d_view.show_world_border = state.show_world_border_overlay;
@@ -1582,8 +1681,11 @@ void draw_center_viewport(
         }
 
         // 1c-bis. Умное предупреждение для реально больших миров (> 2048 чанков или > 32 регионов):
-        // предлагает быстрый 2D-режим «вокруг камеры» вместо тяжёлого полного сканирования
-        if (state.session != nullptr && state.is_huge_world() && !state.huge_world_banner_dismissed) {
+        // показывается ТОЛЬКО в 2D-карте (не мешает в 3D и 2.5D!).
+        if (state.session != nullptr &&
+            state.viewport_mode == ViewportMode::Map2D &&
+            state.is_huge_world() &&
+            !state.huge_world_banner_dismissed) {
             const float banner_h = ImGui::GetFrameHeight() + 6.0f;
             ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.14f, 0.22f, 0.28f, 0.96f));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 3.0f));
@@ -1893,36 +1995,10 @@ void draw_center_viewport(
                     io.MousePos.x >= tpanel_min.x && io.MousePos.x <= tpanel_max.x &&
                     io.MousePos.y >= tpanel_min.y && io.MousePos.y <= tpanel_max.y;
 
-                // В рабочей зоне «Обзор» показываем компактный индикатор режима просмотра + 1-клик в «Редактирование»
-                bool over_overview_badge = false;
-                if (!is_editing_ws && canvas_size.x > 260.0f && canvas_size.y > 160.0f) {
-                    const ImVec2 ob_min(canvas_pos.x + 10.0f, canvas_pos.y + 10.0f);
-                    ImGui::SetCursorScreenPos(ob_min);
-                    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.11f, 0.13f, 0.17f, 0.88f));
-                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
-                    if (ImGui::BeginChild(
-                            "##ViewportOverviewPill",
-                            ImVec2(0.0f, 0.0f),
-                            ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY,
-                            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
-                        ImGui::AlignTextToFramePadding();
-                        ImGui::TextColored(colors.accent_hover, "Обзор");
-                        ImGui::SameLine(0.0f, 6.0f);
-                        ImGui::TextDisabled("• инспекция и фильтры (без правок)");
-                        ImGui::SameLine(0.0f, 8.0f);
-                        if (ImGui::SmallButton("Редактировать")) {
-                            state.set_studio_workspace(StudioWorkspace::Editing);
-                        }
-                        over_overview_badge = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
-                    }
-                    ImGui::EndChild();
-                    ImGui::PopStyleVar();
-                    ImGui::PopStyleColor();
-                }
-
+                // Плавающий бейдж «Обзор • инспекция и фильтры» убран по итогам QA, чтобы не закрывать сцену
                 handle_viewport_camera_input(
                     state,
-                    canvas_hovered && !over_tpanel && !over_overview_badge,
+                    canvas_hovered && !over_tpanel,
                     viewport_focused,
                     canvas_size.y,
                     dt_seconds);
@@ -1932,7 +2008,7 @@ void draw_center_viewport(
                     colors,
                     canvas_pos,
                     canvas_size,
-                    canvas_hovered && !over_tpanel && !over_overview_badge,
+                    canvas_hovered && !over_tpanel,
                     viewport_focused);
 
                 if (show_tpanel) {
@@ -2013,12 +2089,14 @@ void draw_center_viewport(
                         state.camera);
                 }
 
-                // 3. Компактный клик-сквозной HUD телеметрии (справа от T-панели)
+                // 3. Компактный клик-сквозной HUD телеметрии (справа от T-панели / под плашкой «Обзор», скрывается по F3)
+                if (state.viewport_show_hud) {
                 const auto scene_stats = renderer.scene_stats();
                 const bool is_ortho = state.camera.is_ortho();
                 const glm::dvec3 ref_pt = is_ortho ? state.camera.iso_target() : state.camera.position();
 
-                ImGui::SetCursorScreenPos(ImVec2(canvas_pos.x + (show_tpanel ? 62.0f : 10.0f), canvas_pos.y + 10.0f));
+                const float hud_y = canvas_pos.y + 10.0f;
+                ImGui::SetCursorScreenPos(ImVec2(canvas_pos.x + (show_tpanel ? 62.0f : 10.0f), hud_y));
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.09f, 0.10f, 0.12f, 0.80f));
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
                 if (ImGui::BeginChild(
@@ -2033,12 +2111,13 @@ void draw_center_viewport(
                     }
                     if (!is_ortho && state.camera_walk_physics) {
                         ImGui::Text(
-                            "X:%.0f  Y:%.0f  Z:%.0f  |  Чанк (%d, %d)  |  [ХОДЬБА]",
+                            "X:%.0f  Y:%.0f  Z:%.0f  |  Чанк (%d, %d)  |  %s",
                             ref_pt.x,
                             ref_pt.y,
                             ref_pt.z,
                             mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.x))),
-                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))));
+                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))),
+                            state.walk_physics_frozen_loading ? "[ХОДЬБА • ЗАГРУЗКА]" : "[ХОДЬБА]");
                     } else {
                         ImGui::Text(
                             "X:%.0f  Y:%.0f  Z:%.0f  |  Чанк (%d, %d)  |  %.0f бл/с",
@@ -2124,6 +2203,7 @@ void draw_center_viewport(
                 ImGui::EndChild();
                 ImGui::PopStyleVar();
                 ImGui::PopStyleColor();
+                } // if (state.viewport_show_hud)
             }
 
             // 3b. Опциональная шпаргалка управления (с переносом строк — ничего не обрезается!)

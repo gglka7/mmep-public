@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mmep::world {
@@ -20,7 +21,7 @@ inline constexpr std::int32_t kMinFlatteningDataVersion = 1451;    // Minecraft 
 inline constexpr std::int32_t kMin3DBiomeDataVersion = 2203;       // Minecraft 1.15 (19w36a)
 inline constexpr std::int32_t kMinPaddedLongsDataVersion = 2529;   // Minecraft 1.16 (20w17a)
 inline constexpr std::int32_t kMinTier1DataVersion = 2825;         // Minecraft 1.18 (21w37a)
-inline constexpr std::int32_t kMinPerBlockBiomeDataVersion = 5136; // Minecraft 26.4 16x16x16 per-block biomes
+inline constexpr std::int32_t kMinPerBlockBiomeDataVersion = 5119; // Minecraft 26.4-snapshot-1+ 16x16x16 per-block biomes
 inline constexpr std::int32_t kMaxVerifiedDataVersion = 5200;
 
 enum class ChunkStorageFormat : std::uint8_t {
@@ -66,6 +67,11 @@ struct WorldEntity {
     bool show_arms = false;    // ArmorStand ShowArms
     bool no_base_plate = false;// ArmorStand NoBasePlate
     bool is_small = false;     // ArmorStand Small
+    bool show_bottom = true;   // EndCrystal ShowBottom (true by default in vanilla)
+    std::int8_t color = -1;    // Shulker Color dye id 0..15 (-1 = default uncolored purple)
+    int attach_face = 0;       // Shulker AttachFace (0=Down..5=East)
+    std::string custom_name;   // Optional entity CustomName
+    bool is_living_mob = false;// True for other LivingEntity mobs (renders compact 3D mob marker)
 };
 
 struct ChunkData {
@@ -146,7 +152,8 @@ struct ChunkData {
     const nbt::NamedTag& root,
     BlockStateInterner& block_interner,
     BiomeInterner& biome_interner,
-    std::uint8_t source_compression_id = 2);
+    std::uint8_t source_compression_id = 2,
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids = nullptr);
 
 [[nodiscard]] io::Result<nbt::NamedTag> encode_chunk_nbt(
     const ChunkData& chunk,

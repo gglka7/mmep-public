@@ -77,7 +77,7 @@ int cmd_export(int argc, char** argv) {
         return 1;
     }
 
-    const std::filesystem::path world_dir = argv[2];
+    const std::filesystem::path world_dir = io::path_from_utf8(argv[2]);
     std::filesystem::path out_path;
     std::filesystem::path client_jar;
     std::vector<std::filesystem::path> mod_jars;
@@ -102,15 +102,15 @@ int cmd_export(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--out" && i + 1 < argc) {
-            out_path = argv[++i];
+            out_path = io::path_from_utf8(argv[++i]);
         } else if (arg == "--jar" && i + 1 < argc) {
-            client_jar = argv[++i];
+            client_jar = io::path_from_utf8(argv[++i]);
         } else if (arg == "--mod" && i + 1 < argc) {
-            mod_jars.emplace_back(argv[++i]);
+            mod_jars.emplace_back(io::path_from_utf8(argv[++i]));
         } else if (arg == "--mods-dir" && i + 1 < argc) {
-            mod_dirs.emplace_back(argv[++i]);
+            mod_dirs.emplace_back(io::path_from_utf8(argv[++i]));
         } else if (arg == "--rp" && i + 1 < argc) {
-            resource_packs.emplace_back(argv[++i]);
+            resource_packs.emplace_back(io::path_from_utf8(argv[++i]));
         } else if (arg == "--dim" && i + 1 < argc) {
             dimension_id = argv[++i];
         } else if (arg == "--scale" && i + 1 < argc) {
@@ -168,7 +168,7 @@ int cmd_export(int argc, char** argv) {
         return 1;
     }
 
-    const std::string ext = to_lower_ascii(out_path.extension().string());
+    const std::string ext = to_lower_ascii(io::path_to_utf8(out_path.extension()));
     const auto t0 = std::chrono::steady_clock::now();
 
     world::WorldSessionOptions wopt;
@@ -234,7 +234,7 @@ int cmd_export(int argc, char** argv) {
         }
         std::vector<std::filesystem::path> found;
         for (const auto& entry : std::filesystem::directory_iterator(mdir, ec)) {
-            if (entry.is_regular_file() && entry.path().filename().string().ends_with(".jar")) {
+            if (entry.is_regular_file() && io::path_to_utf8(entry.path().filename()).ends_with(".jar")) {
                 found.push_back(entry.path());
             }
         }

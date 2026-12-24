@@ -132,6 +132,7 @@ io::Result<SchemImportResult> decode_schem_nbt(
     // Locate block Palette, BlockData/Data, and BlockEntities for v1/v2 vs v3
     const nbt::NbtCompound* palette_comp = nullptr;
     const nbt::ByteArray* block_data_raw = nullptr;
+    const nbt::IntArray* block_data_i32 = nullptr;
     const nbt::NbtList* be_list = nullptr;
     const nbt::NbtCompound* biome_palette_comp = nullptr;
     const nbt::ByteArray* biome_data_raw = nullptr;
@@ -144,6 +145,7 @@ io::Result<SchemImportResult> decode_schem_nbt(
         palette_comp = blocks_comp->get_compound("Palette");
         if (const auto* dt = blocks_comp->get("Data")) {
             block_data_raw = dt->as_byte_array();
+            block_data_i32 = dt->as_int_array();
         }
         be_list = blocks_comp->get_list("BlockEntities");
 
@@ -157,6 +159,7 @@ io::Result<SchemImportResult> decode_schem_nbt(
         palette_comp = root->get_compound("Palette");
         if (const auto* dt = root->get("BlockData")) {
             block_data_raw = dt->as_byte_array();
+            block_data_i32 = dt->as_int_array();
         }
         be_list = root->get_list("BlockEntities");
         if (be_list == nullptr) {
@@ -168,13 +171,14 @@ io::Result<SchemImportResult> decode_schem_nbt(
         }
     }
 
-    if (palette_comp == nullptr || block_data_raw == nullptr) {
+    if (palette_comp == nullptr || (block_data_raw == nullptr && block_data_i32 == nullptr)) {
         return io::make_error("Sponge schematic missing Palette or BlockData");
     }
 
     // Build normalized clipboard palette with index 0 guaranteed to be minecraft:air
     res.clipboard.palette.push_back(world::BlockState{"minecraft:air", {}, std::nullopt, false});
     std::unordered_map<std::uint32_t, std::uint32_t> schem_pid_to_clip_pid;
+    std::uint32_t max_raw_pid = 0U;
 
     for (const auto& [state_str, val_tag] : palette_comp->entries) {
         const auto pid_opt = val_tag.as_int();
@@ -186,6 +190,7 @@ io::Result<SchemImportResult> decode_schem_nbt(
             continue;
         }
         const auto raw_pid = static_cast<std::uint32_t>(*pid_opt);
+        max_raw_pid = std::max(max_raw_pid, raw_pid);
         if (parsed_st.value().is_air()) {
             schem_pid_to_clip_pid[raw_pid] = 0U;
         } else {
@@ -195,14 +200,34 @@ io::Result<SchemImportResult> decode_schem_nbt(
         }
     }
 
-    auto decoded_blocks = decode_varint_stream(*block_data_raw, volume);
-    if (!decoded_blocks) {
-        return decoded_blocks.error();
+    // Sponge v1 schematics exported by Mine-imator / older tools may store IntArray[volume]
+    // (when PaletteMax > 256) or raw uint8_t ByteArray[volume] (when PaletteMax in [129..256]).
+    std::vector<std::uint32_t> decoded_indices;
+    if (block_data_i32 != nullptr) {
+        if (block_data_i32->size() < volume) {
+            return io::make_error("Corrupt Sponge schematic: IntArray BlockData shorter than volume");
+        }
+        decoded_indices.resize(volume);
+        for (std::size_t i = 0; i < volume; ++i) {
+            const std::int32_t v = (*block_data_i32)[i];
+            decoded_indices[i] = (v >= 0) ? static_cast<std::uint32_t>(v) : 0U;
+        }
+    } else if (version == 1 && block_data_raw->size() == volume && max_raw_pid >= 128U && max_raw_pid <= 255U) {
+        decoded_indices.resize(volume);
+        for (std::size_t i = 0; i < volume; ++i) {
+            decoded_indices[i] = static_cast<std::uint8_t>((*block_data_raw)[i]);
+        }
+    } else {
+        auto decoded_blocks = decode_varint_stream(*block_data_raw, volume);
+        if (!decoded_blocks) {
+            return decoded_blocks.error();
+        }
+        decoded_indices = std::move(decoded_blocks.value());
     }
 
     res.clipboard.blocks.resize(volume, 0U);
     for (std::size_t i = 0; i < volume; ++i) {
-        const std::uint32_t raw_pid = decoded_blocks.value()[i];
+        const std::uint32_t raw_pid = decoded_indices[i];
         if (auto it = schem_pid_to_clip_pid.find(raw_pid); it != schem_pid_to_clip_pid.end()) {
             res.clipboard.blocks[i] = it->second;
         } else {

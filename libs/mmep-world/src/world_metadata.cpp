@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 
@@ -46,6 +47,22 @@ std::string normalize_uuid_key(std::string_view s) {
 
 std::string read_env_meta(const char* name) {
     return io::get_env_utf8(name);
+}
+
+std::string format_uuid_from_most_least(std::int64_t most, std::int64_t least) {
+    const auto m = static_cast<std::uint64_t>(most);
+    const auto l = static_cast<std::uint64_t>(least);
+    char buf[40];
+    std::snprintf(
+        buf,
+        sizeof(buf),
+        "%08x-%04x-%04x-%04x-%012llx",
+        static_cast<unsigned>((m >> 32U) & 0xFFFFFFFFU),
+        static_cast<unsigned>((m >> 16U) & 0xFFFFU),
+        static_cast<unsigned>(m & 0xFFFFU),
+        static_cast<unsigned>((l >> 48U) & 0xFFFFU),
+        static_cast<unsigned long long>(l & 0xFFFFFFFFFFFFULL));
+    return buf;
 }
 
 std::string format_uuid_from_int_array(const std::vector<std::int32_t>& arr) {
@@ -126,6 +143,13 @@ bool parse_player_compound(
             } else if (const auto* str = uuid_tag->as_string()) {
                 out.uuid = *str;
             }
+        }
+    }
+    if (out.uuid.empty()) {
+        const auto um = comp.get_long("UUIDMost");
+        const auto ul = comp.get_long("UUIDLeast");
+        if (um && ul && (*um != 0 || *ul != 0)) {
+            out.uuid = format_uuid_from_most_least(*um, *ul);
         }
     }
 
@@ -221,7 +245,13 @@ void load_prism_accounts_file(
             }
             const auto& prof = acc["profile"];
             const std::string id = prof.value("id", std::string{});
-            const std::string name = prof.value("name", std::string{});
+            std::string name = prof.value("name", std::string{});
+            if (name.empty() && acc.contains("ygg") && acc["ygg"].is_object()) {
+                const auto& ygg = acc["ygg"];
+                if (ygg.contains("extra") && ygg["extra"].is_object()) {
+                    name = ygg["extra"].value("userName", std::string{});
+                }
+            }
             if (!id.empty() && !name.empty()) {
                 out_map[normalize_uuid_key(id)] = name;
             }
@@ -268,6 +298,7 @@ void load_local_launcher_usernames(
         load_prism_accounts_file(ad / "PrismLauncher" / "accounts.json", out_map);
         load_prism_accounts_file(ad / "PolyMC" / "accounts.json", out_map);
         load_official_launcher_accounts_file(ad / ".minecraft" / "launcher_accounts.json", out_map);
+        load_usercache_file(ad / ".minecraft" / "usercache.json", out_map);
     }
 #else
     if (const std::string home = read_env_meta("HOME"); !home.empty()) {
@@ -282,6 +313,7 @@ void load_local_launcher_usernames(
         load_prism_accounts_file(h / ".local" / "share" / "PolyMC" / "accounts.json", out_map);
         load_prism_accounts_file(h / ".local" / "share" / "multimc" / "accounts.json", out_map);
         load_official_launcher_accounts_file(h / ".minecraft" / "launcher_accounts.json", out_map);
+        load_usercache_file(h / ".minecraft" / "usercache.json", out_map);
     }
 #endif
 }
@@ -292,8 +324,12 @@ std::string data_version_to_mc_label(std::int32_t dv) {
     if (dv <= 0) {
         return "Неизвестно / старый формат";
     }
-    if (dv >= 5000) return "26.4+ (Snapshot)";
-    if (dv >= 4850) return "26.2 – 26.3";
+    if (dv >= 5141) return "26.4.1";
+    if (dv >= 5136) return "26.4";
+    if (dv >= 5119) return "26.4-snapshot";
+    if (dv >= 5023) return "26.3";
+    if (dv >= 4903) return "26.2";
+    if (dv >= 4790) return "26.1.2";
     if (dv >= 4650) return "26.1";
     if (dv >= 4435) return "1.21.6 – 1.21.11";
     if (dv >= 4325) return "1.21.5";
@@ -407,6 +443,55 @@ WorldSummary inspect_world_summary(
                     if (auto lp = data->get_long("LastPlayed")) {
                         s.last_played_ms = *lp;
                     }
+
+                    // Извлекаем заявленные моды карты из DataPacks/Enabled и Forge FML/ModList (мгновенно без скана чанков)
+                    std::set<std::string> mod_ids;
+                    auto try_add_mod_id = [&](std::string_view raw_id) {
+                        std::string id = to_lower_ascii_str(raw_id);
+                        if (id.starts_with("mod:")) {
+                            id = id.substr(4);
+                        } else if (id.starts_with("fabric/")) {
+                            id = id.substr(7);
+                        }
+                        if (id.empty() || id == "vanilla" || id == "minecraft" || id == "mcp" ||
+                            id == "fml" || id == "forge" || id == "neoforge" || id == "fabric" ||
+                            id == "fabricloader" || id == "java" || id == "quilt_loader" ||
+                            id == "bundle" || id == "trade_rebalance" || id == "redstone_experiments" ||
+                            id == "minecart_improvements" || id.starts_with("update_") ||
+                            id.starts_with("file/") || id.starts_with("programer_art") ||
+                            id.starts_with("programmer_art") || id.starts_with("high_contrast")) {
+                            return;
+                        }
+                        // Отсекаем служебные подмодули fabric-api (fabric-*-v0/v1), чтобы не засорять список
+                        if (id.starts_with("fabric-") && id.find("-v") != std::string::npos) {
+                            return;
+                        }
+                        mod_ids.insert(std::move(id));
+                    };
+
+                    if (const auto* dp = data->get_compound("DataPacks")) {
+                        if (const auto* en = dp->get_list("Enabled")) {
+                            for (const auto& item : en->items) {
+                                if (const auto* str = item.as_string()) {
+                                    if (str->starts_with("mod:") || str->starts_with("fabric/")) {
+                                        try_add_mod_id(*str);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (const auto* fml = root->get_compound("FML")) {
+                        if (const auto* mlist = fml->get_list("ModList")) {
+                            for (const auto& item : mlist->items) {
+                                if (const auto* mc = item.as_compound()) {
+                                    if (const auto* mid = mc->get_string("ModId")) {
+                                        try_add_mod_id(*mid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    s.declared_mod_ids.assign(mod_ids.begin(), mod_ids.end());
                 }
             }
         }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 MMEP Contributors
 
+#include "app_bug_report.hpp"
+#include "app_crash_handler.hpp"
 #include "app_logging.hpp"
 #include "app_state.hpp"
 #include "ui_layout.hpp"
@@ -23,9 +25,11 @@
 #include <exception>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -44,12 +48,13 @@ struct LaunchOptions {
     bool png_opaque = false;
     bool read_only = false;
     bool whole_world = false;
+    bool safe_mode = false;
 };
 
-LaunchOptions parse_launch_options(int argc, char** argv) {
+LaunchOptions parse_launch_options(std::span<const std::string> args) {
     LaunchOptions opts{};
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg = argv[i];
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        const std::string_view arg = args[i];
         if (arg == "--backend=vulkan") {
             opts.requested_driver = "vulkan";
             opts.gpu_pref = mmep::desktop::GpuBackendPreference::Vulkan;
@@ -71,6 +76,8 @@ LaunchOptions parse_launch_options(int argc, char** argv) {
             opts.read_only = true;
         } else if (arg == "--whole-world") {
             opts.whole_world = true;
+        } else if (arg == "--safe-mode") {
+            opts.safe_mode = true;
         } else if (arg == "--png-opaque") {
             opts.png_opaque = true;
         } else if (arg.starts_with("--world=")) {
@@ -103,7 +110,9 @@ LaunchOptions parse_launch_options(int argc, char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const LaunchOptions launch = parse_launch_options(argc, argv);
+    mmep::desktop::configure_allocator_for_streaming();
+    const std::vector<std::string> utf8_args = mmep::io::get_cli_args_utf8(argc, argv);
+    const LaunchOptions launch = parse_launch_options(utf8_args);
 
     // КРИТИЧНО для Linux X11 (KDE Plasma / KWin + NVIDIA): не отключаем композитор рабочего стола
     // (SDL3 по умолчанию ставит _NET_WM_BYPASS_COMPOSITOR=1, что вызывает полосу сдвига / screen tearing даже при VSync/FIFO!).
@@ -116,6 +125,13 @@ int main(int argc, char** argv) {
 
     const std::filesystem::path active_log_path =
         mmep::desktop::init_desktop_logging(launch.log_file);
+    const std::filesystem::path active_log_dir =
+        active_log_path.empty() ? std::filesystem::path{} : active_log_path.parent_path();
+    const bool prev_crash_found = mmep::desktop::has_previous_crash_artifact(active_log_dir);
+    mmep::desktop::install_crash_handlers(active_log_dir);
+    if (launch.safe_mode) {
+        spdlog::warn("[SAFE MODE] Запущен безопасный режим: мипмапы и RAM-кэш выключены, снижены потоки и VRAM-лимит.");
+    }
     const bool is_headless_export = !launch.export_indev_png.empty();
 
     auto report_fatal_error = [&](SDL_Window* parent_win, const char* title, const std::string& detail) {
@@ -150,12 +166,27 @@ int main(int argc, char** argv) {
 
     const SDL_GPUShaderFormat shader_formats =
         mmep::render::VoxelRenderer::embedded_shader_formats() | SDL_GPU_SHADERFORMAT_MSL;
-    SDL_GPUDevice* gpu_device = SDL_CreateGPUDevice(
-        shader_formats,
-        false,
-        launch.requested_driver);
+    const SDL_PropertiesID gpu_props = SDL_CreateProperties();
+    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, false);
+    if (launch.requested_driver != nullptr) {
+        SDL_SetStringProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, launch.requested_driver);
+    }
+    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN,
+                           (shader_formats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
+    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN,
+                           (shader_formats & SDL_GPU_SHADERFORMAT_DXIL) != 0);
+    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN,
+                           (shader_formats & SDL_GPU_SHADERFORMAT_DXBC) != 0);
+    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
+                           (shader_formats & SDL_GPU_SHADERFORMAT_MSL) != 0);
+#ifdef SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN
+    // Разрешаем D3D12 Resource Binding Tier 1 (Haswell/Broadwell), т.к. MMEP использует <= 1 сэмплера + 1 UBO.
+    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN, true);
+#endif
+    SDL_GPUDevice* gpu_device = SDL_CreateGPUDeviceWithProperties(gpu_props);
+    SDL_DestroyProperties(gpu_props);
     if (gpu_device == nullptr) {
-        report_fatal_error(window, "MMEP GPU Error", std::string("SDL_CreateGPUDevice failed: ") + SDL_GetError());
+        report_fatal_error(window, "MMEP GPU Error", std::string("SDL_CreateGPUDeviceWithProperties failed: ") + SDL_GetError());
         SDL_DestroyWindow(window);
         SDL_Quit();
         return 1;
@@ -217,6 +248,15 @@ int main(int argc, char** argv) {
 
     const char* active_driver = SDL_GetGPUDeviceDriver(gpu_device);
     const char* video_driver = SDL_GetCurrentVideoDriver();
+    std::string gpu_driver_info;
+#ifdef SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING
+    if (const SDL_PropertiesID dev_props = SDL_GetGPUDeviceProperties(gpu_device); dev_props != 0) {
+        const char* info = SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, "");
+        if (info != nullptr && info[0] != '\0') {
+            gpu_driver_info = info;
+        }
+    }
+#endif
     float refresh_hz = 0.0f;
     if (const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)); dm != nullptr) {
         refresh_hz = dm->refresh_rate;
@@ -224,18 +264,22 @@ int main(int argc, char** argv) {
     const auto& gpu_hw = mmep::desktop::query_gpu_hardware_info();
     if (gpu_hw.detected) {
         spdlog::info(
-            "SDL_GPU initialized using backend: {} (video: {}, {:.1f} Hz) | GPU: {} ({} MiB VRAM)",
+            "SDL_GPU initialized using backend: {} (video: {}, {:.1f} Hz) | GPU: {} ({} MiB VRAM){}{}",
             active_driver ? active_driver : "unknown",
             video_driver ? video_driver : "unknown",
             refresh_hz,
             gpu_hw.device_name,
-            gpu_hw.dedicated_vram_bytes / (1024ULL * 1024ULL));
+            gpu_hw.dedicated_vram_bytes / (1024ULL * 1024ULL),
+            gpu_driver_info.empty() ? "" : " | Driver: ",
+            gpu_driver_info);
     } else {
         spdlog::info(
-            "SDL_GPU initialized using backend: {} (video: {}, {:.1f} Hz)",
+            "SDL_GPU initialized using backend: {} (video: {}, {:.1f} Hz){}{}",
             active_driver ? active_driver : "unknown",
             video_driver ? video_driver : "unknown",
-            refresh_hz);
+            refresh_hz,
+            gpu_driver_info.empty() ? "" : " | Driver: ",
+            gpu_driver_info);
     }
 
     mmep::render::VoxelRenderer voxel_renderer;
@@ -258,6 +302,24 @@ int main(int argc, char** argv) {
     mmep::desktop::AppState state;
     state.thumbnails.init(gpu_device);
     state.active_log_path = active_log_path;
+    state.active_gpu_driver_info = gpu_driver_info;
+    state.active_video_driver = (video_driver != nullptr) ? video_driver : "unknown";
+    state.active_display_scale = ui_scale;
+    state.safe_mode_active = launch.safe_mode;
+    state.previous_crash_detected = prev_crash_found;
+    if (launch.safe_mode) {
+        state.settings.use_atlas_mipmaps = false;
+        state.settings.enable_ram_mesh_cache = false;
+        state.settings.max_gpu_vram_mb = std::min(state.settings.max_gpu_vram_mb, 2048);
+        state.settings.worker_threads = std::min(
+            state.settings.worker_threads > 0 ? state.settings.worker_threads : 4, 4);
+        state.apply_settings_to_runtime();
+    }
+    if (prev_crash_found) {
+        state.log_status(
+            mmep::desktop::StatusSeverity::Warning,
+            "Обнаружен файл сбоя предыдущей сессии (crash.log/crash.dmp). Вы можете собрать баг-репорт (.zip) в меню «Справка» или панели логов.");
+    }
     active_present_mode = apply_swapchain_present_mode(state.settings.vsync_mode, state.active_present_mode_label);
     state.request_swapchain_sync = false;
     spdlog::info("Swapchain PresentMode: {}", state.active_present_mode_label);
@@ -750,7 +812,9 @@ int main(int argc, char** argv) {
                     (state.dragging_selection_face >= 0)
                         ? state.dragging_selection_face
                         : state.hovered_selection_face;
-                frame_params.show_cursor_box = state.viewport_show_cursor_box;
+                frame_params.show_cursor_box =
+                    state.viewport_show_cursor_box &&
+                    (state.active_workspace != mmep::desktop::StudioWorkspace::Overview);
                 const float view_blocks = static_cast<float>(std::max(16, state.stream_radius_chunks * 16));
                 const float alt_bonus = std::max(0.0f, static_cast<float>(viewport_cam.position().y) - 100.0f) * 1.8f;
                 frame_params.fog_start = std::max(320.0f, view_blocks * 1.15f) + alt_bonus;
@@ -806,8 +870,10 @@ int main(int argc, char** argv) {
         }
         SDL_SubmitGPUCommandBuffer(cmd);
 
-        // Опциональный точный ограничитель FPS (если задан пользователем в Настройках)
-        if (state.settings.max_fps > 0 && !state.hd_screenshot.exit_after_export) {
+        // Опциональный точный ограничитель FPS (не мешает VSync / FIFO)
+        if (active_present_mode != SDL_GPU_PRESENTMODE_VSYNC &&
+            state.settings.max_fps > 0 &&
+            !state.hd_screenshot.exit_after_export) {
             const std::uint64_t target_ns =
                 1'000'000'000ULL / static_cast<std::uint64_t>(std::clamp(state.settings.max_fps, 15, 360));
             const std::uint64_t elapsed_ns = SDL_GetTicksNS() - frame_start_ns;

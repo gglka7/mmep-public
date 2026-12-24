@@ -35,8 +35,9 @@ struct DimensionInfo {
 };
 
 enum class WorldCopyMode : std::uint8_t {
-    HardlinkOrReflink = 0, // Zero-write-amplification: CoW reflink / hardlink for unchanged files (atomic rename protects source)
+    ReflinkOrCopy     = 0, // Safe default: true CoW reflink (Btrfs/XFS, 0 SSD bytes) or independent copy on ext4/NTFS so Minecraft in-place writes NEVER mutate source!
     FullCopy          = 1, // Traditional full byte-for-byte copy of every file
+    HardlinkOrReflink = 2, // Explicit opt-in for read-only archives only (unsafe if Minecraft opens the copy in write mode on ext4/NTFS)
 };
 
 struct WorldSessionOptions {
@@ -47,7 +48,7 @@ struct WorldSessionOptions {
     bool allow_proto_chunk_edits = false;             // Guard ungenerated proto-chunks (Status != minecraft:full)
     bool invalidate_neighbor_lighting_on_save = true; // Reset lighting on 1-chunk neighbor ring when border blocks change
     bool incremental_autosave = true;                 // Reuse unchanged dirty chunks in autosave snapshots to reduce SSD wear
-    WorldCopyMode world_copy_mode = WorldCopyMode::HardlinkOrReflink;
+    WorldCopyMode world_copy_mode = WorldCopyMode::ReflinkOrCopy;
     std::size_t max_cache_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL; // 2 GiB LRU cap
     std::size_t max_undo_steps = 128;
     std::size_t max_undo_bytes = 512ULL * 1024ULL * 1024ULL; // 512 MiB adaptive COW undo memory budget
@@ -126,6 +127,9 @@ public:
     [[nodiscard]] std::int32_t world_data_version() const noexcept { return world_data_version_; }
     [[nodiscard]] std::int32_t min_valid_y() const noexcept { return min_valid_y_; }
     [[nodiscard]] std::int32_t max_valid_y() const noexcept { return max_valid_y_; }
+    [[nodiscard]] const std::unordered_map<std::uint16_t, std::string>& legacy_fml_block_ids() const noexcept {
+        return legacy_fml_block_ids_;
+    }
 
     [[nodiscard]] BlockStateInterner& block_interner() noexcept { return block_interner_; }
     [[nodiscard]] const BlockStateInterner& block_interner() const noexcept { return block_interner_; }
@@ -150,6 +154,8 @@ public:
         return cached_bytes_.load(std::memory_order_relaxed);
     }
     void set_max_cache_bytes(std::size_t bytes);
+    // Evicts all clean (non-dirty, non-active-tx) cached chunks immediately to free RAM.
+    void clear_clean_cache();
     void set_max_undo_bytes(std::size_t bytes);
     [[nodiscard]] std::size_t undo_memory_bytes() const noexcept;
     [[nodiscard]] std::uint64_t edit_revision() const noexcept { return edit_revision_; }
@@ -268,6 +274,7 @@ private:
     std::int32_t world_data_version_ = 0;
     std::int32_t min_valid_y_ = -64;
     std::int32_t max_valid_y_ = 319;
+    std::unordered_map<std::uint16_t, std::string> legacy_fml_block_ids_;
     std::optional<SessionLock> session_lock_;
 
     BlockStateInterner block_interner_;

@@ -37,6 +37,10 @@ add_executable(mmep-desktop
     src/main.cpp
     src/app_logging.hpp
     src/app_logging.cpp
+    src/app_crash_handler.hpp
+    src/app_crash_handler.cpp
+    src/app_bug_report.hpp
+    src/app_bug_report.cpp
     src/app_settings.hpp
     src/app_settings.cpp
     src/block_catalog.hpp
@@ -63,8 +67,6 @@ add_executable(mmep-desktop
     src/ui_layout_internal.hpp
     src/ui_layout.cpp
     src/ui_start_screen.cpp
-    src/ui_benchmark.hpp
-    src/ui_benchmark.cpp
     src/ui_export_studio.hpp
     src/ui_export_studio.cpp
     src/ui_preferences.cpp
@@ -96,16 +98,39 @@ target_link_libraries(mmep-desktop
 )
 
 if(WIN32)
-    target_link_libraries(mmep-desktop PRIVATE psapi)
+    target_link_libraries(mmep-desktop PRIVATE psapi dbghelp)
 elseif(UNIX AND NOT APPLE)
     target_link_libraries(mmep-desktop PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
+# Embed short git commit hash for crash logs, bug-report ZIPs, and About dialog
+set(MMEP_GIT_COMMIT_HASH "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        OUTPUT_VARIABLE _mmep_git_hash
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+        RESULT_VARIABLE _mmep_git_res
+    )
+    if(_mmep_git_res EQUAL 0 AND NOT _mmep_git_hash STREQUAL "")
+        set(MMEP_GIT_COMMIT_HASH "${_mmep_git_hash}")
+    endif()
+endif()
+target_compile_definitions(mmep-desktop PRIVATE MMEP_GIT_COMMIT_HASH="${MMEP_GIT_COMMIT_HASH}")
+
 if(MSVC)
+    target_sources(mmep-desktop PRIVATE "${CMAKE_SOURCE_DIR}/cmake/mmep-win-utf8.manifest")
     # В Release-сборке запускаем mmep-desktop.exe как чистое GUI-приложение без консольного окна,
     # сохраняя стандартную точку входа main(argc, argv) для CLI-флагов (--backend, --world и т.д.).
+    target_compile_options(mmep-desktop PRIVATE $<$<CONFIG:Release>:/Zi>)
     target_link_options(mmep-desktop PRIVATE
         $<$<CONFIG:Release>:/SUBSYSTEM:WINDOWS>
         $<$<CONFIG:Release>:/ENTRY:mainCRTStartup>
+        $<$<CONFIG:Release>:/DEBUG>
+        $<$<CONFIG:Release>:/OPT:REF>
+        $<$<CONFIG:Release>:/OPT:ICF>
     )
 endif()

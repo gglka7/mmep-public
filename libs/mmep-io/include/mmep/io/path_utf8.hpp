@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace mmep::io {
 
@@ -46,5 +47,13 @@ namespace mmep::io {
     return (v != nullptr) ? std::string(v) : std::string{};
 #endif
 }
+
+// Returns process command-line arguments encoded as UTF-8 on all platforms.
+// On Windows uses GetCommandLineW() + CommandLineToArgvW() so Cyrillic/Unicode
+// CLI paths never degrade through the legacy ANSI code page (even under Wine/older Windows).
+[[nodiscard]] std::vector<std::string> get_cli_args_utf8(int argc, char** argv);
+
+// Switches the attached Windows console to UTF-8 code page (no-op on POSIX).
+void init_console_utf8() noexcept;
 
 } // namespace mmep::io

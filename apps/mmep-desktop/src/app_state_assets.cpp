@@ -32,7 +32,14 @@ namespace mmep::desktop {
 using namespace mmep::desktop::detail;
 
 void AppState::refresh_local_instances() {
-    local_instances = mmep::assets::discover_local_instances();
+    std::vector<std::filesystem::path> extra_dirs;
+    extra_dirs.reserve(settings.custom_launcher_dirs.size());
+    for (const auto& d : settings.custom_launcher_dirs) {
+        if (!d.empty()) {
+            extra_dirs.push_back(mmep::io::path_from_utf8(d));
+        }
+    }
+    local_instances = mmep::assets::discover_local_instances(extra_dirs);
     if (selected_instance_idx >= static_cast<int>(local_instances.size())) {
         selected_instance_idx = local_instances.empty() ? -1 : 0;
     }
@@ -86,21 +93,232 @@ void AppState::apply_instance_assets(const mmep::assets::DiscoveredInstance& ins
             std::to_string(asset_profile.resource_packs.size()));
 }
 
-void AppState::set_vanilla_jar(const std::filesystem::path& jar_path) {
+void AppState::set_vanilla_jar(const std::filesystem::path& jar_path, bool make_global_default) {
     if (is_streaming_3d_running()) {
         cancel_and_join_worker();
     } else if (is_job_running()) {
         log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед сменой client.jar.");
         return;
     }
-    asset_profile.vanilla_client_jar = jar_path;
     dismiss_missing_jar_banner = false;
+    if (session != nullptr && !make_global_default) {
+        // Меняем JAR строго для текущей вкладки и запоминаем привязку за этим миром!
+        session_client_jar = jar_path;
+        WorldAssetBinding b{};
+        if (const auto* existing = find_world_asset_binding(current_world_dir)) {
+            b = *existing;
+        }
+        b.world_path = mmep::io::path_to_utf8(current_world_dir);
+        b.client_jar = mmep::io::path_to_utf8(jar_path);
+        upsert_world_asset_binding(current_world_dir, b);
+        save_settings();
+        rebuild_vfs();
+        log_status(
+            StatusSeverity::Success,
+            "Подключен client.jar для этой карты: " + format_client_jar_label(jar_path));
+        return;
+    }
+    asset_profile.vanilla_client_jar = jar_path;
+    if (make_global_default) {
+        session_client_jar.clear();
+    }
     settings.default_vanilla_client_jar = mmep::io::path_to_utf8(jar_path);
     save_settings();
     rebuild_vfs();
     log_status(
         StatusSeverity::Success,
-        "Подключен client.jar: " + mmep::io::path_to_utf8(jar_path.filename()));
+        "Подключен общий client.jar: " + format_client_jar_label(jar_path));
+}
+
+ImTextureID AppState::get_block_icon_ui(std::string_view block_id) {
+    ensure_editor_asset_caches();
+    return thumbnails.get_block_icon(
+        block_id, vfs_generation, editor_models_.get(), editor_textures_.get());
+}
+
+namespace {
+std::string normalize_world_binding_key(const std::filesystem::path& world_dir) {
+    std::error_code ec;
+    const auto canon = std::filesystem::weakly_canonical(world_dir, ec);
+    return mmep::io::path_to_utf8(ec ? world_dir : canon);
+}
+
+bool looks_like_pre_114_jar_path(const std::filesystem::path& jar_path) {
+    const std::string low = to_lower_ascii(format_client_jar_label(jar_path));
+    for (const std::string_view tok : {
+             "1.8", "1.9", "1.10", "1.11", "1.12", "1.13",
+             "15w", "16w", "17w", "18w", "1.rv", "b1.", "a1.", "c0.", "inf-", "in-"}) {
+        if (low.find(tok) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+const WorldAssetBinding* AppState::find_world_asset_binding(
+    const std::filesystem::path& world_dir) const {
+    const std::string key = normalize_world_binding_key(world_dir);
+    for (const auto& b : settings.world_asset_bindings) {
+        if (b.world_path == key || b.world_path == mmep::io::path_to_utf8(world_dir)) {
+            return &b;
+        }
+    }
+    return nullptr;
+}
+
+void AppState::upsert_world_asset_binding(
+    const std::filesystem::path& world_dir,
+    const WorldAssetBinding& binding) {
+    const std::string key = normalize_world_binding_key(world_dir);
+    WorldAssetBinding copy = binding;
+    copy.world_path = key;
+    for (auto& existing : settings.world_asset_bindings) {
+        if (existing.world_path == key || existing.world_path == mmep::io::path_to_utf8(world_dir)) {
+            existing = std::move(copy);
+            return;
+        }
+    }
+    if (settings.world_asset_bindings.size() >= 64) {
+        settings.world_asset_bindings.erase(settings.world_asset_bindings.begin());
+    }
+    settings.world_asset_bindings.push_back(std::move(copy));
+}
+
+void AppState::remove_world_asset_binding(const std::filesystem::path& world_dir) {
+    const std::string key = normalize_world_binding_key(world_dir);
+    settings.world_asset_bindings.erase(
+        std::remove_if(
+            settings.world_asset_bindings.begin(),
+            settings.world_asset_bindings.end(),
+            [&](const WorldAssetBinding& b) {
+                return b.world_path == key || b.world_path == mmep::io::path_to_utf8(world_dir);
+            }),
+        settings.world_asset_bindings.end());
+}
+
+void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& world_dir) {
+    bool need_rebuild = false;
+    std::error_code ec;
+
+    // 1. Явная сохранённая привязка для этого мира
+    if (const auto* b = find_world_asset_binding(world_dir)) {
+        if (!b->client_jar.empty()) {
+            const auto jp = mmep::io::path_from_utf8(b->client_jar);
+            if (std::filesystem::is_regular_file(jp, ec) && !ec) {
+                session_client_jar = jp;
+                need_rebuild = true;
+            }
+        }
+        if (b->isolate_global_assets) {
+            session_isolate_global_assets = true;
+            need_rebuild = true;
+        }
+        if (b->has_programmer_art_override) {
+            if (!b->use_programmer_art) {
+                session_use_programmer_art = false;
+                need_rebuild = true;
+            } else if (!programmer_art_path.empty()) {
+                session_use_programmer_art = true;
+                need_rebuild = true;
+            }
+        }
+        for (const auto& mp : b->mods) {
+            const auto p = mmep::io::path_from_utf8(mp.path);
+            if (std::filesystem::exists(p, ec) && !ec) {
+                mmep::assets::SourceDescriptor desc{};
+                desc.id = "local_mod:" + mmep::io::path_to_utf8(p.filename());
+                desc.display_name = mmep::io::path_to_utf8(p.filename());
+                desc.layer = mmep::assets::SourceLayer::Mod;
+                desc.path = p;
+                desc.enabled = mp.enabled;
+                local_mods.push_back(std::move(desc));
+                need_rebuild = true;
+            }
+        }
+        for (const auto& rp : b->resource_packs) {
+            const auto p = mmep::io::path_from_utf8(rp.path);
+            if (std::filesystem::exists(p, ec) && !ec) {
+                mmep::assets::SourceDescriptor desc{};
+                desc.id = "local_rp:" + mmep::io::path_to_utf8(p.filename());
+                desc.display_name = mmep::io::path_to_utf8(p.filename());
+                desc.layer = mmep::assets::SourceLayer::ResourcePack;
+                desc.path = p;
+                desc.enabled = rp.enabled;
+                local_resource_packs.push_back(std::move(desc));
+                need_rebuild = true;
+            }
+        }
+    } else if (settings.auto_mount_instance_mods) {
+        // 2. Авто-подхват инстанса лаунчера (строго для этой вкладки!)
+        const std::string wkey = normalize_world_binding_key(world_dir);
+        for (const auto& inst : local_instances) {
+            bool owns_world = false;
+            for (const auto& iw : inst.worlds) {
+                if (normalize_world_binding_key(iw.path) == wkey) {
+                    owns_world = true;
+                    break;
+                }
+            }
+            if (!owns_world) {
+                continue;
+            }
+            const int dv = (world_summary.data_version > 0)
+                ? world_summary.data_version
+                : (session != nullptr ? session->world_data_version() : 0);
+            if (inst.vanilla_client_jar.has_value() &&
+                std::filesystem::is_regular_file(*inst.vanilla_client_jar, ec) && !ec &&
+                (dv >= 1451 || settings.prefer_legacy_jar_for_old_worlds ||
+                 looks_like_pre_114_jar_path(*inst.vanilla_client_jar))) {
+                session_client_jar = *inst.vanilla_client_jar;
+                need_rebuild = true;
+            }
+            if (!inst.mods.empty() || !inst.resource_packs.empty()) {
+                for (const auto& m : inst.mods) {
+                    if (!m.enabled) continue;
+                    mmep::assets::SourceDescriptor desc{};
+                    desc.id = "inst_mod:" + (m.id.empty() ? mmep::io::path_to_utf8(m.path.filename()) : m.id);
+                    desc.display_name = m.display_name.empty() ? mmep::io::path_to_utf8(m.path.filename()) : m.display_name;
+                    desc.layer = mmep::assets::SourceLayer::Mod;
+                    desc.path = m.path;
+                    desc.enabled = true;
+                    local_mods.push_back(std::move(desc));
+                    need_rebuild = true;
+                }
+                for (const auto& rp : inst.resource_packs) {
+                    if (!rp.enabled) continue;
+                    mmep::assets::SourceDescriptor desc{};
+                    desc.id = "inst_rp:" + mmep::io::path_to_utf8(rp.path.filename());
+                    desc.display_name = rp.name.empty() ? mmep::io::path_to_utf8(rp.path.filename()) : rp.name;
+                    desc.layer = mmep::assets::SourceLayer::ResourcePack;
+                    desc.path = rp.path;
+                    desc.enabled = true;
+                    local_resource_packs.push_back(std::move(desc));
+                    need_rebuild = true;
+                }
+            }
+            break;
+        }
+    }
+
+    // 3. Programmer Art строго по факту: для миров <1.14 на современном JAR >=1.14 и если пак существует
+    if (!session_use_programmer_art.has_value()) {
+        const int dv = (world_summary.data_version > 0)
+            ? world_summary.data_version
+            : (session != nullptr ? session->world_data_version() : 0);
+        const auto& eff_jar = effective_vanilla_jar();
+        const bool is_old_world = (dv > 0 && dv < 1952);
+        const bool pa_exists = !programmer_art_path.empty() &&
+            std::filesystem::is_regular_file(programmer_art_path, ec) && !ec;
+        if (is_old_world && pa_exists && !eff_jar.empty() && !looks_like_pre_114_jar_path(eff_jar)) {
+            session_use_programmer_art = true;
+            need_rebuild = true;
+        }
+    }
+
+    if (need_rebuild) {
+        rebuild_vfs();
+    }
 }
 
 void AppState::toggle_programmer_art(bool enabled) {
@@ -582,7 +800,9 @@ void AppState::reset_editor_asset_caches() {
     editor_textures_.reset();
     editor_biomes_.reset();
     streaming_atlas_.reset();
+    clear_ram_mesh_cache();
     streaming_scene_initialized = false;
+    release_unused_heap_memory();
 }
 
 void AppState::ensure_editor_asset_caches() {
@@ -602,17 +822,42 @@ void AppState::ensure_editor_asset_caches() {
 
 void AppState::ensure_streaming_atlas() {
     if (!streaming_atlas_) {
-        streaming_atlas_ = std::make_unique<mmep::render::DynamicTextureAtlas>(2048, 2048, 4);
+        const bool has_packs_or_many_mods =
+            !local_resource_packs.empty() ||
+            (!session_isolate_global_assets && !asset_profile.resource_packs.empty()) ||
+            (local_mods.size() + (session_isolate_global_assets ? 0 : asset_profile.mods.size()) > 20);
+        const int dim = has_packs_or_many_mods ? 4096 : 2048;
+        streaming_atlas_ = std::make_unique<mmep::render::DynamicTextureAtlas>(dim, dim, 4);
     }
 }
 
 void AppState::rebuild_vfs_block_index() {
+    ++vfs_generation;
+    vfs_mounted_namespaces.clear();
+    missing_mods_cache_valid_ = false;
+
+    auto collect_mod_ids = [&](const std::vector<mmep::assets::SourceDescriptor>& mods) {
+        for (const auto& m : mods) {
+            if (!m.enabled || m.path.empty()) {
+                continue;
+            }
+            const auto& meta = mod_meta_cache.get(m.path);
+            if (!meta.mod_id.empty()) {
+                vfs_mounted_namespaces.insert(to_lower_ascii(meta.mod_id));
+            }
+        }
+    };
+    collect_mod_ids(local_mods);
+    if (session == nullptr || !session_isolate_global_assets) {
+        collect_mod_ids(asset_profile.mods);
+    }
+
     if (vfs == nullptr || vfs_indexed_files == 0) {
         vfs_block_ids = default_fallback_block_ids();
         return;
     }
 
-    const auto paths = vfs->list_paths("assets/", ".json");
+    const auto paths = vfs->list_paths("assets/");
     std::set<std::string> unique_blocks;
     unique_blocks.insert("minecraft:air");
 
@@ -622,17 +867,26 @@ void AppState::rebuild_vfs_block_index() {
 
     for (const auto& p : paths) {
         const std::string_view sv(p);
-        if (!sv.starts_with(kAssetsPrefix) || !sv.ends_with(kJsonExt)) {
+        if (!sv.starts_with(kAssetsPrefix)) {
             continue;
         }
-        const std::size_t seg_pos = sv.find(kBlockstatesSeg, kAssetsPrefix.size());
-        if (seg_pos == std::string_view::npos) {
+        const std::size_t first_slash = sv.find('/', kAssetsPrefix.size());
+        if (first_slash == std::string_view::npos || first_slash == kAssetsPrefix.size()) {
             continue;
         }
-        const std::string_view ns = sv.substr(kAssetsPrefix.size(), seg_pos - kAssetsPrefix.size());
-        const std::size_t name_start = seg_pos + kBlockstatesSeg.size();
+        const std::string_view ns = sv.substr(kAssetsPrefix.size(), first_slash - kAssetsPrefix.size());
+        vfs_mounted_namespaces.insert(to_lower_ascii(ns));
+
+        if (!sv.ends_with(kJsonExt)) {
+            continue;
+        }
+        const std::string_view after_ns = sv.substr(first_slash);
+        if (!after_ns.starts_with(kBlockstatesSeg)) {
+            continue;
+        }
+        const std::size_t name_start = first_slash + kBlockstatesSeg.size();
         const std::size_t name_len = sv.size() - name_start - kJsonExt.size();
-        if (ns.empty() || name_len == 0) {
+        if (name_len == 0) {
             continue;
         }
         const std::string_view block_name = sv.substr(name_start, name_len);
@@ -865,7 +1119,11 @@ void AppState::clear_session_assets() {
 }
 
 void AppState::add_local_mod_source(const std::filesystem::path& path) {
-    if (session == nullptr || path.empty()) {
+    add_local_mod_sources_batch({path});
+}
+
+void AppState::add_local_mod_sources_batch(const std::vector<std::filesystem::path>& paths) {
+    if (session == nullptr || paths.empty()) {
         return;
     }
     if (is_streaming_3d_running()) {
@@ -873,25 +1131,50 @@ void AppState::add_local_mod_source(const std::filesystem::path& path) {
     } else if (is_job_running()) {
         return;
     }
-    std::error_code ec;
-    const auto norm = std::filesystem::weakly_canonical(path, ec);
-    const auto& final_p = ec ? path : norm;
-    for (const auto& existing : local_mods) {
-        if (existing.path == final_p) {
-            return;
+    std::size_t added = 0;
+    std::string last_fname;
+    for (const auto& path : paths) {
+        if (path.empty()) {
+            continue;
         }
+        std::error_code ec;
+        const auto norm = std::filesystem::weakly_canonical(path, ec);
+        const auto& final_p = ec ? path : norm;
+        bool dup = false;
+        for (const auto& existing : local_mods) {
+            if (existing.path == final_p) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        const std::string fname = mmep::io::path_to_utf8(final_p.filename());
+        mmep::assets::SourceDescriptor desc{};
+        desc.id = make_unique_source_id(local_mods, "lmod", fname);
+        desc.display_name = fname;
+        desc.layer = mmep::assets::SourceLayer::Mod;
+        desc.path = final_p;
+        desc.enabled = true;
+        desc.order_in_layer = static_cast<int>(local_mods.size());
+        local_mods.push_back(std::move(desc));
+        last_fname = fname;
+        ++added;
     }
-    const std::string fname = mmep::io::path_to_utf8(final_p.filename());
-    mmep::assets::SourceDescriptor desc{};
-    desc.id = make_unique_source_id(local_mods, "lmod", fname);
-    desc.display_name = fname;
-    desc.layer = mmep::assets::SourceLayer::Mod;
-    desc.path = final_p;
-    desc.enabled = true;
-    desc.order_in_layer = static_cast<int>(local_mods.size());
-    local_mods.push_back(std::move(desc));
+    if (added == 0) {
+        return;
+    }
+    mark_session_modified();
     rebuild_vfs();
-    log_status(StatusSeverity::Success, "Локальный мод карты добавлен: " + fname);
+    if (added == 1) {
+        log_status(StatusSeverity::Success, "Локальный мод карты добавлен: " + last_fname);
+    } else {
+        log_status(
+            StatusSeverity::Success,
+            "Локальные моды карты добавлены: +" + std::to_string(added) +
+                " (всего: " + std::to_string(local_mods.size()) + ")");
+    }
 }
 
 void AppState::add_local_mods_from_directory(const std::filesystem::path& dir_path) {
@@ -946,6 +1229,7 @@ void AppState::add_local_mods_from_directory(const std::filesystem::path& dir_pa
         ++added;
     }
     if (added > 0) {
+        mark_session_modified();
         rebuild_vfs();
         log_status(
             StatusSeverity::Success,
@@ -954,7 +1238,11 @@ void AppState::add_local_mods_from_directory(const std::filesystem::path& dir_pa
 }
 
 void AppState::add_local_resource_pack_source(const std::filesystem::path& path) {
-    if (session == nullptr || path.empty()) {
+    add_local_resource_pack_sources_batch({path});
+}
+
+void AppState::add_local_resource_pack_sources_batch(const std::vector<std::filesystem::path>& paths) {
+    if (session == nullptr || paths.empty()) {
         return;
     }
     if (is_streaming_3d_running()) {
@@ -962,24 +1250,46 @@ void AppState::add_local_resource_pack_source(const std::filesystem::path& path)
     } else if (is_job_running()) {
         return;
     }
-    std::error_code ec;
-    const auto norm = std::filesystem::weakly_canonical(path, ec);
-    const auto& final_p = ec ? path : norm;
-    for (const auto& existing : local_resource_packs) {
-        if (existing.path == final_p) {
-            return;
+    std::size_t added = 0;
+    std::string last_fname;
+    for (const auto& path : paths) {
+        if (path.empty()) {
+            continue;
         }
+        std::error_code ec;
+        const auto norm = std::filesystem::weakly_canonical(path, ec);
+        const auto& final_p = ec ? path : norm;
+        bool dup = false;
+        for (const auto& existing : local_resource_packs) {
+            if (existing.path == final_p) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+        const std::string fname = mmep::io::path_to_utf8(final_p.filename());
+        mmep::assets::SourceDescriptor desc{};
+        desc.id = make_unique_source_id(local_resource_packs, "lrp", fname);
+        desc.display_name = fname;
+        desc.layer = mmep::assets::SourceLayer::ResourcePack;
+        desc.path = final_p;
+        desc.enabled = true;
+        local_resource_packs.insert(local_resource_packs.begin(), std::move(desc));
+        last_fname = fname;
+        ++added;
     }
-    const std::string fname = mmep::io::path_to_utf8(final_p.filename());
-    mmep::assets::SourceDescriptor desc{};
-    desc.id = make_unique_source_id(local_resource_packs, "lrp", fname);
-    desc.display_name = fname;
-    desc.layer = mmep::assets::SourceLayer::ResourcePack;
-    desc.path = final_p;
-    desc.enabled = true;
-    local_resource_packs.insert(local_resource_packs.begin(), std::move(desc));
+    if (added == 0) {
+        return;
+    }
+    mark_session_modified();
     rebuild_vfs();
-    log_status(StatusSeverity::Success, "Локальный ресурспак карты добавлен: " + fname);
+    if (added == 1) {
+        log_status(StatusSeverity::Success, "Локальный ресурспак карты добавлен: " + last_fname);
+    } else {
+        log_status(StatusSeverity::Success, "Локальные ресурспаки карты добавлены: +" + std::to_string(added));
+    }
 }
 
 void AppState::set_local_mod_enabled(std::size_t idx, bool enabled) {
@@ -1091,6 +1401,238 @@ void AppState::remove_local_resource_pack(std::size_t idx) {
     }
     local_resource_packs.erase(local_resource_packs.begin() + static_cast<std::ptrdiff_t>(idx));
     rebuild_vfs();
+}
+
+std::string AppState::infer_world_mc_version_id() const {
+    if (session == nullptr) {
+        return {};
+    }
+
+    auto normalize_ver_label = [](std::string s) -> std::string {
+        auto trim = [](std::string& v) {
+            while (!v.empty() && std::isspace(static_cast<unsigned char>(v.front()))) v.erase(v.begin());
+            while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back()))) v.pop_back();
+        };
+        trim(s);
+        if (s.empty()) {
+            return {};
+        }
+        auto replace_all_ci = [](std::string& target, std::string_view from_lower, std::string_view to) {
+            for (;;) {
+                std::string low = to_lower_ascii(target);
+                const std::size_t pos = low.find(from_lower);
+                if (pos == std::string::npos) {
+                    break;
+                }
+                target.replace(pos, from_lower.size(), to);
+            }
+        };
+        replace_all_ci(s, " snapshot ", "-snapshot-");
+        replace_all_ci(s, " pre-release ", "-pre");
+        replace_all_ci(s, " release candidate ", "-rc");
+        trim(s);
+
+        // Отсекаем описательные диапазоны вроде "1.20.x", "26.4+ (Snapshot)", "1.2 – 1.8.9",
+        // но РАЗРЕШАЕМ реальные версии Mojang с пробелами вроде "3D Shareware v1.34"!
+        if (s.find(" – ") != std::string::npos || s.find(" - ") != std::string::npos ||
+            s.find('+') != std::string::npos || s.find('(') != std::string::npos ||
+            s.find(')') != std::string::npos || s.find("...") != std::string::npos) {
+            return {};
+        }
+        // Отсекаем суффикс ".x" (например "1.20.x")
+        if (s.find(".x") != std::string::npos || s.find(".X") != std::string::npos) {
+            return {};
+        }
+        bool has_digit = false;
+        for (unsigned char c : s) {
+            if (std::isdigit(c)) {
+                has_digit = true;
+            } else if (!(std::isalpha(c) || c == '.' || c == '-' || c == '_' || c == ' ')) {
+                return {};
+            }
+        }
+        if (!has_digit || s == "26.4-snapshot") {
+            return {};
+        }
+        return s;
+    };
+
+    if (std::string v = normalize_ver_label(world_summary.mc_version_label); !v.empty()) {
+        return v;
+    }
+
+    const std::int32_t dv = (world_summary.data_version > 0)
+        ? world_summary.data_version
+        : session->world_data_version();
+    switch (dv) {
+        case 5141: return "26.4.1";
+        case 5136: return "26.4";
+        case 5120: return "26.4-snapshot-2";
+        case 5119: return "26.4-snapshot-1";
+        case 5023: return "26.3";
+        case 4903: return "26.2";
+        case 4790: return "26.1.2";
+        case 4440: return "1.21.8";
+        case 4189: return "1.21.4";
+        case 3955: return "1.21.1";
+        case 3839: return "1.20.6";
+        case 3700: return "1.20.4";
+        case 3465: return "1.20.1";
+        case 3337: return "1.19.4";
+        case 2975: return "1.18.2";
+        case 2586: return "1.16.5";
+        case 1343: return "1.12.2";
+        default:   return {};
+    }
+}
+
+std::vector<MissingModReport> AppState::compute_missing_mods_report() const {
+    std::vector<MissingModReport> out;
+    if (session == nullptr) {
+        return out;
+    }
+
+    auto extract_non_vanilla_ns = [](std::string_view block_id) -> std::string {
+        const std::size_t colon = block_id.find(':');
+        if (colon == std::string_view::npos || colon == 0) {
+            return {};
+        }
+        std::string ns = to_lower_ascii(block_id.substr(0, colon));
+        if (ns.empty() || ns == "minecraft" || ns == "legacy" || ns == "realms" || ns == "vanilla") {
+            return {};
+        }
+        return ns;
+    };
+
+    std::map<std::string, MissingModReport> by_ns;
+    std::map<std::string, std::set<std::string>> unique_ids_by_ns;
+
+    auto push_sample = [](MissingModReport& rep, const std::string& block_id) {
+        if (rep.sample_blocks.size() >= 5) {
+            return;
+        }
+        if (std::find(rep.sample_blocks.begin(), rep.sample_blocks.end(), block_id) == rep.sample_blocks.end()) {
+            rep.sample_blocks.push_back(block_id);
+        }
+    };
+
+    // 1. Заявленные моды из level.dat (DataPacks/Enabled и FML/ModList)
+    for (const auto& raw_id : world_summary.declared_mod_ids) {
+        const std::string ns = to_lower_ascii(raw_id);
+        if (ns.empty() || ns == "minecraft" || ns == "vanilla" || ns == "realms" || ns == "legacy") {
+            continue;
+        }
+        auto& rep = by_ns[ns];
+        rep.mod_namespace = ns;
+        rep.declared_in_level_dat = true;
+    }
+
+    // 2. Все неванильные пространства имён из загруженных чанков сессии (BlockStateInterner)
+    const auto& interner = session->block_interner();
+    const std::size_t n_states = interner.size();
+    for (std::size_t i = 0; i < n_states; ++i) {
+        const auto& bs = interner.get(static_cast<mmep::world::RuntimeStateId>(i));
+        const std::string ns = extract_non_vanilla_ns(bs.id);
+        if (ns.empty()) {
+            continue;
+        }
+        unique_ids_by_ns[ns].insert(bs.id);
+        auto& rep = by_ns[ns];
+        rep.mod_namespace = ns;
+        push_sample(rep, bs.id);
+    }
+    for (auto& [ns, ids] : unique_ids_by_ns) {
+        by_ns[ns].unique_ids = ids.size();
+    }
+
+    // 3. Недостающие модели блоков из последней 3D-сцены (Mesher missing_block_counts)
+    std::map<std::string, std::size_t> missing_snapshot;
+    {
+        std::lock_guard lock(job.mutex);
+        if (job.has_mesh_stats) {
+            missing_snapshot = job.last_mesh_stats.missing_block_counts;
+        }
+    }
+    for (const auto& [block_id, cnt] : missing_snapshot) {
+        const std::string ns = extract_non_vanilla_ns(block_id);
+        if (ns.empty()) {
+            continue;
+        }
+        auto& rep = by_ns[ns];
+        rep.mod_namespace = ns;
+        rep.missing_blocks += cnt;
+        push_sample(rep, block_id);
+    }
+
+    // 4. Сверка со смонтированными пространствами имён в Asset VFS
+    for (auto& [ns, rep] : by_ns) {
+        rep.mounted_in_vfs = vfs_mounted_namespaces.contains(ns);
+        if (!rep.mounted_in_vfs || rep.missing_blocks > 0) {
+            out.push_back(std::move(rep));
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const MissingModReport& a, const MissingModReport& b) {
+        if (a.missing_blocks != b.missing_blocks) return a.missing_blocks > b.missing_blocks;
+        if (a.mounted_in_vfs != b.mounted_in_vfs) return !a.mounted_in_vfs && b.mounted_in_vfs;
+        if (a.unique_ids != b.unique_ids) return a.unique_ids > b.unique_ids;
+        if (a.declared_in_level_dat != b.declared_in_level_dat) return a.declared_in_level_dat && !b.declared_in_level_dat;
+        return a.mod_namespace < b.mod_namespace;
+    });
+    return out;
+}
+
+const std::vector<MissingModReport>& AppState::cached_missing_mods_report() const {
+    MissingModsCacheKey key{};
+    key.session_ptr = session.get();
+    key.interner_size = (session != nullptr) ? session->block_interner().size() : 0;
+    key.vfs_gen = vfs_generation;
+    key.declared_count = world_summary.declared_mod_ids.size();
+    {
+        std::lock_guard lock(job.mutex);
+        if (job.has_mesh_stats) {
+            key.missing_total = job.last_mesh_stats.missing_model_blocks;
+            key.missing_unique = job.last_mesh_stats.missing_block_counts.size();
+        }
+    }
+    if (!missing_mods_cache_valid_ || !(key == missing_mods_cache_key_)) {
+        missing_mods_cache_ = compute_missing_mods_report();
+        missing_mods_cache_key_ = key;
+        missing_mods_cache_valid_ = true;
+    }
+    return missing_mods_cache_;
+}
+
+void AppState::open_modrinth_for_resource_packs(bool target_session) {
+    modrinth.project_type = mmep::net::ModrinthProjectType::ResourcePack;
+    modrinth.category_idx = 0;
+    modrinth.offset = 0;
+    modrinth.append_next_results = false;
+    modrinth.mount_into_session = (target_session && session != nullptr);
+    if (modrinth.game_version.empty() && session != nullptr) {
+        modrinth.game_version = infer_world_mc_version_id();
+    }
+    set_studio_workspace(StudioWorkspace::Resources, 4);
+    start_modrinth_search();
+}
+
+void AppState::open_modrinth_for_missing_mod(std::string_view mod_namespace, bool target_session) {
+    modrinth.project_type = mmep::net::ModrinthProjectType::Mod;
+    std::string q(mod_namespace);
+    std::replace(q.begin(), q.end(), '_', ' ');
+    modrinth.query = std::move(q);
+    modrinth.loader_idx = 0;
+    modrinth.category_idx = 0;
+    modrinth.offset = 0;
+    modrinth.append_next_results = false;
+    modrinth.mount_into_session = (target_session && session != nullptr);
+    if (session != nullptr) {
+        if (const std::string ver = infer_world_mc_version_id(); !ver.empty()) {
+            modrinth.game_version = ver;
+        }
+    }
+    set_studio_workspace(StudioWorkspace::Resources, 4);
+    start_modrinth_search();
 }
 
 

@@ -10,6 +10,7 @@
 #include "mmep/assets/instance_scanner.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/jar_classifier.hpp"
+#include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/chunk.hpp"
 #include "mmep/world/region_file.hpp"
@@ -22,7 +23,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -59,7 +62,7 @@ int cmd_inspect_jar(const std::filesystem::path& path) {
 
     const auto& info = inspection.value();
     nlohmann::json out = {
-        {"path", path.filename().string()},
+        {"path", mmep::io::path_to_utf8(path.filename())},
         {"kind", mmep::io::jar_kind_to_string(info.kind)},
         {"entry_count", info.entry_count},
         {"has_client_assets", info.has_client_assets},
@@ -93,7 +96,7 @@ int cmd_inspect_nbt(const std::filesystem::path& path, std::uint32_t max_depth) 
         return 1;
     }
     auto j = nlohmann::json::parse(json_str.value());
-    j["file"] = path.filename().string();
+    j["file"] = mmep::io::path_to_utf8(path.filename());
     j["compression"] = mmep::nbt::compression_kind_name(comp);
     std::cout << j.dump(2) << '\n';
     return 0;
@@ -108,7 +111,7 @@ int cmd_inspect_mca(const std::filesystem::path& path, int target_cx, int target
     }
 
     nlohmann::json out = {
-        {"file", path.filename().string()},
+        {"file", mmep::io::path_to_utf8(path.filename())},
         {"region_x", rpos.x},
         {"region_z", rpos.z},
         {"present_chunks", keys.value().size()}
@@ -166,7 +169,7 @@ int cmd_inspect_mca(const std::filesystem::path& path, int target_cx, int target
 
 int cmd_inspect_world(const std::filesystem::path& world_dir) {
     if (!std::filesystem::is_directory(world_dir)) {
-        spdlog::error("World directory not found: {}", world_dir.string());
+        spdlog::error("World directory not found: {}", mmep::io::path_to_utf8(world_dir));
         return 1;
     }
 
@@ -187,7 +190,7 @@ int cmd_inspect_world(const std::filesystem::path& world_dir) {
     }
 
     nlohmann::json out = {
-        {"world_dir", world_dir.filename().string()},
+        {"world_dir", mmep::io::path_to_utf8(world_dir.filename())},
         {"session_locked", locked},
         {"layout", is_26_layout ? "java_26.1+_dimensions" : "classic_anvil"},
         {"overworld_region_files", region_count}
@@ -244,7 +247,7 @@ nlohmann::json instance_to_json(const mmep::assets::DiscoveredInstance& inst) {
 
 int cmd_scan_instances(int argc, char** argv) {
     if (argc >= 3) {
-        auto res = mmep::assets::scan_instance_directory(argv[2]);
+        auto res = mmep::assets::scan_instance_directory(mmep::io::path_from_utf8(argv[2]));
         if (!res) {
             spdlog::error("scan-instances failed: {}", res.error().message);
             return 1;
@@ -264,6 +267,17 @@ int cmd_scan_instances(int argc, char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
+    mmep::io::init_console_utf8();
+    const std::vector<std::string> utf8_args = mmep::io::get_cli_args_utf8(argc, argv);
+    std::vector<char*> utf8_argv;
+    utf8_argv.reserve(utf8_args.size() + 1);
+    for (const auto& s : utf8_args) {
+        utf8_argv.push_back(const_cast<char*>(s.c_str()));
+    }
+    utf8_argv.push_back(nullptr);
+    argc = static_cast<int>(utf8_args.size());
+    argv = utf8_argv.data();
+
     if (argc <= 1 || std::string_view(argv[1]) == "version") {
         nlohmann::json info = {
             {"name", "MMEP"},
@@ -278,7 +292,7 @@ int main(int argc, char** argv) {
 
     const std::string_view cmd = argv[1];
     if (cmd == "inspect-jar" && argc >= 3) {
-        return cmd_inspect_jar(argv[2]);
+        return cmd_inspect_jar(mmep::io::path_from_utf8(argv[2]));
     }
     if (cmd == "versions") {
         return mmep::cli::cmd_versions(argc, argv);
@@ -314,7 +328,7 @@ int main(int argc, char** argv) {
         return cmd_scan_instances(argc, argv);
     }
     if (cmd == "inspect-world" && argc >= 3) {
-        return cmd_inspect_world(argv[2]);
+        return cmd_inspect_world(mmep::io::path_from_utf8(argv[2]));
     }
     if (cmd == "inspect-nbt" && argc >= 3) {
         std::uint32_t depth = 6;
@@ -322,7 +336,7 @@ int main(int argc, char** argv) {
             std::string_view sv(argv[3]);
             std::from_chars(sv.data(), sv.data() + sv.size(), depth);
         }
-        return cmd_inspect_nbt(argv[2], depth);
+        return cmd_inspect_nbt(mmep::io::path_from_utf8(argv[2]), depth);
     }
     if (cmd == "inspect-mca" && argc >= 3) {
         int cx = -1;
@@ -333,7 +347,7 @@ int main(int argc, char** argv) {
             std::from_chars(sx.data(), sx.data() + sx.size(), cx);
             std::from_chars(sz.data(), sz.data() + sz.size(), cz);
         }
-        return cmd_inspect_mca(argv[2], cx, cz);
+        return cmd_inspect_mca(mmep::io::path_from_utf8(argv[2]), cx, cz);
     }
 
     print_usage();

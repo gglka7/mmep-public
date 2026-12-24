@@ -4,7 +4,6 @@
 #include "ui_layout.hpp"
 #include "ui_layout_internal.hpp"
 
-#include "ui_benchmark.hpp"
 #include "ui_export_studio.hpp"
 #include "ui_icons.hpp"
 #include "ui_mods_manager.hpp"
@@ -14,7 +13,6 @@
 
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
-#include "mmep/world/world_generator.hpp"
 
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -25,6 +23,10 @@
 #include <ctime>
 #include <memory>
 #include <string>
+
+#ifndef MMEP_GIT_COMMIT_HASH
+#define MMEP_GIT_COMMIT_HASH "unknown"
+#endif
 
 namespace mmep::desktop {
 
@@ -649,6 +651,10 @@ void draw_log_panel_if_open(AppState& state, const UiColors& colors) {
                 open_log_folder_in_os(state);
             }
             ImGui::SameLine();
+            if (draw_icon_small_button(UiIcon::ExportOut, "Собрать баг-репорт (.zip)##LogBugZip", colors)) {
+                state.generate_bug_report_zip();
+            }
+            ImGui::SameLine();
             if (state.fonts.mono != nullptr) {
                 ImGui::PushFont(state.fonts.mono);
             }
@@ -822,6 +828,7 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
         case DialogAction::AddResourcePackFolder:
         case DialogAction::SaveWorldCopyFolder:
         case DialogAction::AddLocalModsFolder:
+        case DialogAction::AddLocalResourcePackFolder:
             SDL_ShowOpenFolderDialog(on_sdl_dialog_completed, ctx, window, nullptr, false);
             break;
 
@@ -843,6 +850,14 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
 
         case DialogAction::SaveProfileJson:
             SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, "mmep_profile.json");
+            break;
+
+        case DialogAction::ExportSettingsJson:
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, "mmep_settings.json");
+            break;
+
+        case DialogAction::ImportSettingsJson:
+            SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, nullptr, false);
             break;
 
         case DialogAction::SaveMmepProjectFile:
@@ -946,9 +961,7 @@ void process_pending_dialogs(AppState& state) {
                 break;
             case DialogAction::AddLocalModFile:
                 if (!ev.paths.empty()) {
-                    for (const auto& p : ev.paths) {
-                        state.add_local_mod_source(p);
-                    }
+                    state.add_local_mod_sources_batch(ev.paths);
                 } else {
                     state.add_local_mod_source(ev.path);
                 }
@@ -957,7 +970,18 @@ void process_pending_dialogs(AppState& state) {
                 state.add_local_mods_from_directory(ev.path);
                 break;
             case DialogAction::AddLocalResourcePackFile:
-                state.add_local_resource_pack_source(ev.path);
+            case DialogAction::AddLocalResourcePackFolder:
+                if (!ev.paths.empty()) {
+                    state.add_local_resource_pack_sources_batch(ev.paths);
+                } else {
+                    state.add_local_resource_pack_source(ev.path);
+                }
+                break;
+            case DialogAction::ExportSettingsJson:
+                state.export_settings_file(ev.path);
+                break;
+            case DialogAction::ImportSettingsJson:
+                state.import_settings_file(ev.path);
                 break;
             case DialogAction::None:
                 break;
@@ -998,33 +1022,6 @@ bool draw_desktop_ui(
             }
             if (ImGui::MenuItem("Скачать client.jar (Mojang)...", nullptr, false, !non_stream_busy)) {
                 state.open_mojang_downloader();
-            }
-            if (ImGui::BeginMenu("Тестовые миры (стенды)", !non_stream_busy)) {
-                for (const auto& p : mmep::world::bench_world_presets()) {
-                    const std::string item_lbl = std::string(p.display_name) + "##MenuBench_" + std::string(p.id);
-                    if (ImGui::MenuItem(item_lbl.c_str())) {
-                        state.generate_and_open_bench_world(p.id, false);
-                    }
-                    if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("%.*s", static_cast<int>(p.description.size()), p.description.data());
-                    }
-                }
-                ImGui::Separator();
-                if (ImGui::MenuItem("Открыть папку тестовых миров")) {
-                    std::error_code ec;
-                    const std::filesystem::path bdir = state.bench_worlds_dir();
-                    std::filesystem::create_directories(bdir, ec);
-                    const std::string url = "file://" + mmep::io::path_to_utf8(bdir);
-                    if (!SDL_OpenURL(url.c_str())) {
-                        state.log_status(
-                            StatusSeverity::Info,
-                            "Папка тестовых миров: " + mmep::io::path_to_utf8(bdir));
-                    }
-                }
-                ImGui::EndMenu();
-            }
-            if (ImGui::MenuItem("Бенчмарк производительности ПК...", nullptr, false, !non_stream_busy)) {
-                state.show_benchmark_modal = true;
             }
             ImGui::Separator();
 
@@ -1143,6 +1140,10 @@ bool draw_desktop_ui(
         if (ImGui::BeginMenu("Вид")) {
             ImGui::MenuItem("Панель «Проект и Ресурсы»", nullptr, &state.show_left_panel);
             ImGui::MenuItem("Панель «Свойства»", nullptr, &state.show_right_panel);
+            if (ImGui::MenuItem("HUD телеметрии во вьюпорте", "F3", &state.viewport_show_hud)) {
+                state.settings.show_viewport_hud = state.viewport_show_hud;
+                state.save_settings();
+            }
             ImGui::MenuItem("Журнал событий", nullptr, &state.show_log_panel);
             ImGui::MenuItem("Шпаргалка управления", nullptr, &state.show_controls_help);
             ImGui::Separator();
@@ -1190,8 +1191,8 @@ bool draw_desktop_ui(
         }
 
         if (ImGui::BeginMenu("Справка")) {
-            if (ImGui::MenuItem("Бенчмарк производительности ПК...")) {
-                state.show_benchmark_modal = true;
+            if (ImGui::MenuItem("Собрать баг-репорт (.zip)", nullptr, false, !state.active_log_path.empty())) {
+                state.generate_bug_report_zip();
             }
             if (ImGui::MenuItem("Открыть папку логов", nullptr, false, !state.active_log_path.empty())) {
                 open_log_folder_in_os(state);
@@ -1293,11 +1294,10 @@ bool draw_desktop_ui(
         viewport->WorkSize.x,
         status_h);
 
-    // 5. Модальные окна (Менеджер модов Prism, Настройки, Восстановление Blender, Бенчмарк, Подтверждение сохранения, О программе)
+    // 5. Модальные окна (Менеджер модов, Настройки, Восстановление, Подтверждение сохранения, О программе)
     draw_mods_manager_modal(window, state, colors);
     draw_preferences_modal(window, state, colors);
     draw_recovery_browser_modal(state, colors);
-    draw_benchmark_modal(window, state, colors);
 
     if (state.show_save_confirm_modal) {
         ImGui::OpenPopup("Сохранение изменений мира");
@@ -1470,9 +1470,12 @@ bool draw_desktop_ui(
     }
     if (ImGui::BeginPopupModal("О программе MMEP", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         const auto& gpu_hw = query_gpu_hardware_info();
-        ImGui::Text("MMEP - 3D World Editor & Exporter (v0.0.1)");
+        ImGui::Text("MMEP - 3D World Editor & Exporter (v0.0.1, commit %s)", MMEP_GIT_COMMIT_HASH);
         ImGui::TextDisabled("Лицензия ядра: MPL-2.0 (независимая реализация на C++20) | Blender-аддон: GPL-3.0-or-later");
-        ImGui::TextDisabled("Графический бэкенд: SDL3 + SDL_GPU (%s)", state.active_gpu_driver.c_str());
+        ImGui::TextDisabled("Графический бэкенд: SDL3 + SDL_GPU (%s)%s%s",
+                            state.active_gpu_driver.c_str(),
+                            state.active_gpu_driver_info.empty() ? "" : " | ",
+                            state.active_gpu_driver_info.c_str());
         if (gpu_hw.detected) {
             ImGui::TextDisabled("Видеокарта: %s (%llu МиБ VRAM)",
                                 gpu_hw.device_name.c_str(),

@@ -82,7 +82,7 @@ int cmd_install_version(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--data-dir" && i + 1 < argc) {
-            data_dir = argv[++i];
+            data_dir = io::path_from_utf8(argv[++i]);
         }
     }
 

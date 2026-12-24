@@ -161,10 +161,31 @@ def tune_mmep_objects(
                     mat.blend_method = "CLIP"
                 if hasattr(mat, "shadow_method"):
                     mat.shadow_method = "CLIP"
+                if hasattr(mat, "surface_render_method"):
+                    mat.surface_render_method = "DITHERED"
                 if hasattr(mat, "alpha_threshold"):
                     mat.alpha_threshold = 0.5
-                if tex_nodes and bsdf.inputs.get("Alpha") is not None and not bsdf.inputs["Alpha"].is_linked:
-                    nt.links.new(tex_nodes[0].outputs["Alpha"], bsdf.inputs["Alpha"])
+                alpha_in = bsdf.inputs.get("Alpha")
+                if alpha_in is not None:
+                    # Legacy OBJ exports pointed map_d at the colored diffuse PNG, linking Color -> Alpha.
+                    # Rewire to the diffuse texture's Alpha output for crisp cutout foliage in EEVEE/Cycles.
+                    if alpha_in.is_linked:
+                        lnk = alpha_in.links[0]
+                        src_node = lnk.from_node
+                        if src_node.type == "TEX_IMAGE" and src_node.image is not None:
+                            img_name = src_node.image.name.lower()
+                            if "_alpha" not in img_name and lnk.from_socket.name != "Alpha":
+                                nt.links.remove(lnk)
+                                nt.links.new(src_node.outputs["Alpha"], alpha_in)
+                    elif tex_nodes:
+                        alpha_tex = next(
+                            (t for t in tex_nodes if t.image is not None and "_alpha" in t.image.name.lower()),
+                            None,
+                        )
+                        if alpha_tex is not None:
+                            nt.links.new(alpha_tex.outputs["Color"], alpha_in)
+                        else:
+                            nt.links.new(tex_nodes[0].outputs["Alpha"], alpha_in)
 
             elif kind == "translucent":
                 mat.use_backface_culling = False

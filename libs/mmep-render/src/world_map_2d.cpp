@@ -493,6 +493,20 @@ SelectedChunkBounds select_chunks_for_map(
         out.min_cz = std::min(out.min_cz, c.z);
         out.max_cz = std::max(out.max_cz, c.z);
     }
+    // Пересчитываем масштаб строго под фактически вырезанное окно, иначе после обрезки
+    // далёкого выброса (например, World Border) карта остаётся размытой при bpp=16.
+    const std::int64_t cropped_span = std::max(
+        static_cast<std::int64_t>(out.max_cx) - static_cast<std::int64_t>(out.min_cx) + 1,
+        static_cast<std::int64_t>(out.max_cz) - static_cast<std::int64_t>(out.min_cz) + 1);
+    int recalc_bpp = 16;
+    for (const int cand : {1, 2, 4, 8, 16}) {
+        const int px_per_chunk = 16 / cand;
+        if (cropped_span * px_per_chunk <= max_tex) {
+            recalc_bpp = cand;
+            break;
+        }
+    }
+    out.blocks_per_pixel = recalc_bpp;
     return out;
 }
 

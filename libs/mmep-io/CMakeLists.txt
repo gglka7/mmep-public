@@ -5,6 +5,7 @@ add_library(mmep-io STATIC
     src/atomic_file.cpp
     src/hash.cpp
     src/compression.cpp
+    src/path_utf8.cpp
     src/zip_archive.cpp
     src/jar_classifier.cpp
 )
@@ -24,3 +25,7 @@ target_link_libraries(mmep-io
         nlohmann_json::nlohmann_json
         spdlog::spdlog
 )
+
+if(WIN32)
+    target_link_libraries(mmep-io PRIVATE shell32)
+endif()

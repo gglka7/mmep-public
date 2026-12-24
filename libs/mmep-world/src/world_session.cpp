@@ -186,6 +186,25 @@ io::Result<std::unique_ptr<WorldSession>> WorldSession::open(
         }
     }
     if (!chosen.has_value()) {
+        // Detect Purpur / LeavesMC .linear zstd region format and provide clear guidance
+        auto has_linear_files = [&](const std::filesystem::path& rdir) -> bool {
+            std::error_code lec;
+            if (!std::filesystem::is_directory(rdir, lec) || lec) return false;
+            for (const auto& entry : std::filesystem::directory_iterator(rdir, lec)) {
+                if (lec) break;
+                if (entry.is_regular_file(lec) && !lec &&
+                    io::path_to_utf8(entry.path().extension()) == ".linear") {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (has_linear_files(world_dir / "region") ||
+            has_linear_files(world_dir / "dimensions" / "minecraft" / "overworld" / "region")) {
+            return io::make_error(
+                "Обнаружен серверный формат регионов .linear (Purpur/LeavesMC zstd). "
+                "Конвертируйте мир в стандартный Anvil (.mca) перед открытием в MMEP.");
+        }
         return io::make_error(
             "Dimension '" + std::string(dimension_id) + "' not found in " + io::path_to_utf8(world_dir));
     }
@@ -204,7 +223,8 @@ io::Result<std::unique_ptr<WorldSession>> WorldSession::open(
         session->session_lock_ = std::move(lock.value());
     }
 
-    // Read optional world-level DataVersion (or pre-1.9 Anvil 'version' == 19133) from level.dat
+    // Read optional world-level DataVersion (or pre-1.9 Anvil 'version' == 19133)
+    // and Forge 1.7.10-1.12.2 FML numeric block ID registry from level.dat
     bool detected_pre_118_anvil = false;
     const auto level_dat = world_dir / "level.dat";
     if (std::filesystem::is_regular_file(level_dat, ec) && !ec) {
@@ -214,6 +234,38 @@ io::Result<std::unique_ptr<WorldSession>> WorldSession::open(
                     session->world_data_version_ = data->get_int("DataVersion").value_or(0);
                     if (session->world_data_version_ == 0 && data->get_int("version").value_or(0) == 19133) {
                         detected_pre_118_anvil = true;
+                    }
+                }
+                if (const auto* fml = root->get_compound("FML")) {
+                    // MC 1.12.2 Forge: FML/Registries/minecraft:blocks/ids
+                    if (const auto* regs = fml->get_compound("Registries")) {
+                        if (const auto* blk_reg = regs->get_compound("minecraft:blocks")) {
+                            if (const auto* ids = blk_reg->get_list("ids")) {
+                                for (const auto& entry : ids->items) {
+                                    const auto* c = entry.as_compound();
+                                    if (!c) continue;
+                                    const auto* k = c->get_string("K");
+                                    const auto v = c->get_int("V");
+                                    if (k && !k->empty() && v && *v >= 0 && *v <= 65535) {
+                                        session->legacy_fml_block_ids_[static_cast<std::uint16_t>(*v)] = *k;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // MC 1.7.10 - 1.11.2 Forge: FML/ItemData (prefix '\x01' marks blocks)
+                    if (session->legacy_fml_block_ids_.empty()) {
+                        if (const auto* item_data = fml->get_list("ItemData")) {
+                            for (const auto& entry : item_data->items) {
+                                const auto* c = entry.as_compound();
+                                if (!c) continue;
+                                const auto* k = c->get_string("K");
+                                const auto v = c->get_int("V");
+                                if (k && k->size() >= 2 && (*k)[0] == '\x01' && v && *v >= 0 && *v <= 65535) {
+                                    session->legacy_fml_block_ids_[static_cast<std::uint16_t>(*v)] = k->substr(1);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -402,8 +454,9 @@ io::Result<std::shared_ptr<ChunkData>> WorldSession::get_chunk_shared(ChunkPos p
         return parsed.error();
     }
 
+    const auto* fml_ptr = legacy_fml_block_ids_.empty() ? nullptr : &legacy_fml_block_ids_;
     auto decoded = decode_chunk_nbt(
-        parsed.value(), block_interner_, biome_interner_, raw.value()->compression_id);
+        parsed.value(), block_interner_, biome_interner_, raw.value()->compression_id, fml_ptr);
     if (!decoded) {
         return decoded.error();
     }
@@ -487,6 +540,30 @@ std::shared_ptr<const ChunkSection> WorldSession::get_section_snapshot(
 void WorldSession::set_max_cache_bytes(std::size_t bytes) {
     options_.max_cache_bytes = std::max<std::size_t>(bytes, 32ULL * 1024ULL * 1024ULL);
     evict_lru_if_needed(std::nullopt);
+}
+
+void WorldSession::clear_clean_cache() {
+    for (auto it = chunks_.begin(); it != chunks_.end();) {
+        const ChunkPos pos = it->first;
+        const bool is_dirty = it->second.chunk && it->second.chunk->dirty;
+        const bool in_active_tx = active_tx_.has_value() && active_tx_->before.contains(pos);
+        if (is_dirty || in_active_tx) {
+            ++it;
+            continue;
+        }
+        std::size_t cur = cached_bytes_.load(std::memory_order_relaxed);
+        cur = (cur >= it->second.tracked_bytes) ? (cur - it->second.tracked_bytes) : 0;
+        cached_bytes_.store(cur, std::memory_order_relaxed);
+        if (it->second.tracked_dirty) {
+            const std::size_t prev_d = dirty_chunk_count_.load(std::memory_order_relaxed);
+            if (prev_d > 0) {
+                dirty_chunk_count_.store(prev_d - 1, std::memory_order_relaxed);
+            }
+        }
+        lru_order_.erase(it->second.lru_it);
+        it = chunks_.erase(it);
+    }
+    loaded_chunk_count_.store(chunks_.size(), std::memory_order_relaxed);
 }
 
 void WorldSession::set_max_undo_bytes(std::size_t bytes) {
@@ -1678,8 +1755,9 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
     SaveStats stats;
 
     // Clone source world files safely (skip session.lock and backup files).
-    // HardlinkOrReflink uses zero-copy CoW reflinks / hardlinks for unchanged files (0 bytes SSD write!),
-    // while dirty regions below are written via atomic temp+rename which creates fresh inodes and never mutates source.
+    // ReflinkOrCopy uses true CoW reflinks (FICLONE on Btrfs/XFS, 0 SSD bytes & isolated from Minecraft's
+    // in-place RandomAccessFile writes) and falls back to an independent copy on ext4/NTFS.
+    // HardlinkOrReflink is only used when explicitly requested for archive-only copies.
     for (auto it = std::filesystem::recursive_directory_iterator(
              world_dir_, std::filesystem::directory_options::skip_permission_denied, ec);
          !ec && it != std::filesystem::recursive_directory_iterator();
@@ -1700,9 +1778,11 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
                 return io::make_error("Failed creating directory in world copy: " + ec.message());
             }
         } else if (it->is_regular_file(ec)) {
-            if (copy_mode == WorldCopyMode::HardlinkOrReflink) {
+            if (copy_mode == WorldCopyMode::ReflinkOrCopy ||
+                copy_mode == WorldCopyMode::HardlinkOrReflink) {
+                const bool allow_hardlink = (copy_mode == WorldCopyMode::HardlinkOrReflink);
                 bool zero_copy = false;
-                auto cl = io::clone_or_link_file(it->path(), dst_path, true, &zero_copy);
+                auto cl = io::clone_or_link_file(it->path(), dst_path, allow_hardlink, &zero_copy);
                 if (!cl) {
                     return cl.error();
                 }

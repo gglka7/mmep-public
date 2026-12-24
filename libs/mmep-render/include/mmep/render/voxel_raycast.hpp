@@ -25,7 +25,7 @@ struct VoxelHit {
 };
 
 struct RaycastOptions {
-    double max_distance = 5000.0;
+    double max_distance = 32768.0;
     bool include_fluids = true;
     int max_steps = 8192;
     // When true, never triggers disk .mca reads or LRU cache mutations (safe for 60 FPS hover raycast)

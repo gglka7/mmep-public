@@ -75,6 +75,7 @@ struct WorldSummary {
     std::size_t chunk_count = 0;
     std::uint64_t disk_size_bytes = 0;
     std::int64_t last_played_ms = 0;
+    std::vector<std::string> declared_mod_ids;
 };
 
 // Одна запись в журнале изменений мира (хранится в метаданных проекта .mmep).

@@ -758,29 +758,53 @@ TEST_CASE("Golden chunk NBT round-trip, lighting/neighbor ring invalidation, tic
     REQUIRE_FALSE(c1->get_list("sections")->items[0].as_compound()->contains("BlockLight"));
     REQUIRE_FALSE(c1->get_list("sections")->items[0].as_compound()->contains("SkyLight"));
 
-    // 3. DataVersion biome guard: pre-26.4 chunk (< 5136) with 16x16x16 biome section must downsample to 4x4x4 on encode
+    // 3. DataVersion biome guard: pre-26.4 chunks (< 5119, e.g. 1.21.4 / 26.3) must emit 4x4x4 (1 long),
+    // while 26.4-snapshot-1+ (>= 5119, e.g. 5120 / 5141) must emit 16x16x16 (64 longs) on encode!
     {
         BlockStateInterner b_int;
         BiomeInterner bm_int;
         const auto b1 = bm_int.intern("minecraft:plains");
         const auto b2 = bm_int.intern("minecraft:desert");
-        ChunkData old_c;
-        old_c.pos = {0, 0};
-        old_c.data_version = 4189; // Pre-26.4!
-        auto sec = std::make_shared<ChunkSection>();
-        sec->fill_biomes(b1, BiomeResolution::PerBlock16x16x16);
-        sec->set_biome(4, 4, 4, b2); // Triggers palette size 2 with 4096 entries
-        old_c.sections[0] = std::move(sec);
 
-        auto enc = encode_chunk_nbt(old_c, b_int, bm_int);
-        REQUIRE(enc.ok());
-        const auto* bm_tag = enc.value().tag.as_compound()->get_list("sections")->items[0]
-                                 .as_compound()->get_compound("biomes");
-        REQUIRE(bm_tag != nullptr);
-        const auto* longs = bm_tag->get("data")->as_long_array();
-        REQUIRE(longs != nullptr);
-        // 4x4x4 with 2 biomes (1 bit each) packs 64 entries into 1 Long (NOT 64 Longs for 4096 entries!)
-        REQUIRE(longs->size() == 1);
+        for (std::int32_t old_dv : {4189, 5023}) {
+            ChunkData old_c;
+            old_c.pos = {0, 0};
+            old_c.data_version = old_dv;
+            auto sec = std::make_shared<ChunkSection>();
+            sec->fill_biomes(b1, BiomeResolution::PerBlock16x16x16);
+            sec->set_biome(4, 4, 4, b2); // Triggers palette size 2 with 4096 entries
+            old_c.sections[0] = std::move(sec);
+
+            auto enc = encode_chunk_nbt(old_c, b_int, bm_int);
+            REQUIRE(enc.ok());
+            const auto* bm_tag = enc.value().tag.as_compound()->get_list("sections")->items[0]
+                                     .as_compound()->get_compound("biomes");
+            REQUIRE(bm_tag != nullptr);
+            const auto* longs = bm_tag->get("data")->as_long_array();
+            REQUIRE(longs != nullptr);
+            // 4x4x4 with 2 biomes (1 bit each) packs 64 entries into 1 Long (NOT 64 Longs for 4096 entries!)
+            REQUIRE(longs->size() == 1);
+        }
+
+        for (std::int32_t modern_dv : {5119, 5120, 5136, 5141}) {
+            ChunkData new_c;
+            new_c.pos = {0, 0};
+            new_c.data_version = modern_dv;
+            auto sec = std::make_shared<ChunkSection>();
+            sec->fill_biomes(b1, BiomeResolution::Grid4x4x4);
+            sec->set_biome(4, 4, 4, b2); // Even if edited as 4x4x4, 26.4+ must upsample to 16x16x16!
+            new_c.sections[0] = std::move(sec);
+
+            auto enc = encode_chunk_nbt(new_c, b_int, bm_int);
+            REQUIRE(enc.ok());
+            const auto* bm_tag = enc.value().tag.as_compound()->get_list("sections")->items[0]
+                                     .as_compound()->get_compound("biomes");
+            REQUIRE(bm_tag != nullptr);
+            const auto* longs = bm_tag->get("data")->as_long_array();
+            REQUIRE(longs != nullptr);
+            // 16x16x16 with 2 biomes (1 bit each) packs 4096 entries into 64 Longs
+            REQUIRE(longs->size() == 64);
+        }
     }
 }
 
@@ -806,7 +830,7 @@ TEST_CASE("SSD write-amplification guards: zero-copy world copy, incremental aut
     WorldSessionOptions opts;
     opts.safe_copy_mode = true;
     opts.incremental_autosave = true;
-    opts.world_copy_mode = WorldCopyMode::HardlinkOrReflink;
+    opts.world_copy_mode = WorldCopyMode::ReflinkOrCopy;
     auto ws_res = WorldSession::open(src_dir, "minecraft:overworld", opts);
     REQUIRE(ws_res.ok());
     auto& ws = *ws_res.value();
@@ -817,7 +841,25 @@ TEST_CASE("SSD write-amplification guards: zero-copy world copy, incremental aut
         REQUIRE(ws.set_block(BlockPos{cx * 16 + 2, 64, 2}, gold).ok());
     }
 
-    // 1. WorldCopyMode::HardlinkOrReflink vs FullCopy write amplification
+    // 1a. Default safe WorldCopyMode::ReflinkOrCopy MUST isolate untouched regions even when Minecraft
+    // opens the copy with RandomAccessFile("rw") and overwrites bytes IN PLACE!
+    const auto safe_copy_dir = tmp.dir / "copy_safe_reflink_or_copy";
+    auto safe_res = ws.save_as_world_copy(safe_copy_dir, WorldCopyMode::ReflinkOrCopy);
+    REQUIRE(safe_res.ok());
+    {
+        // Simulate Minecraft opening untouched copy/region/r.1.0.mca in-place (rw) and mutating header bytes
+        std::fstream mc_rw(safe_copy_dir / "region" / "r.1.0.mca", std::ios::binary | std::ios::in | std::ios::out);
+        REQUIRE(mc_rw.is_open());
+        const char mutated[8] = {'M', 'C', '_', 'R', 'W', '!', '!', '!'};
+        mc_rw.seekp(0);
+        mc_rw.write(mutated, 8);
+        mc_rw.flush();
+    }
+    // Original source world MUST remain 100% byte-for-byte untouched!
+    REQUIRE(mmep::io::read_file_bytes(src_dir / "region" / "r.0.0.mca").value() == orig_r0.value());
+    REQUIRE(mmep::io::read_file_bytes(src_dir / "region" / "r.1.0.mca").value() == orig_r1.value());
+
+    // 1b. Explicit archive-only WorldCopyMode::HardlinkOrReflink vs FullCopy write amplification
     mmep::io::reset_session_bytes_written();
     auto full_res = ws.save_as_world_copy(tmp.dir / "copy_full", WorldCopyMode::FullCopy);
     REQUIRE(full_res.ok());

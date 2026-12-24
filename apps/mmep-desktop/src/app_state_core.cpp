@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 MMEP Contributors
 
+#include "app_bug_report.hpp"
 #include "app_logging.hpp"
 #include "app_state_internal.hpp"
 
@@ -271,11 +272,9 @@ bool probe_chunk_non_air_y(
         if (!sec || !sec->has_block_states()) {
             continue;
         }
+        (void)nether_mode;
         const std::int32_t base_y = static_cast<std::int32_t>(sec_y) * 16;
-        if (nether_mode && base_y > 126) {
-            continue;
-        }
-        const int max_ly = (nether_mode && base_y + 15 > 126) ? (126 - base_y) : 15;
+        constexpr int max_ly = 15;
 
         if (sec->is_uniform_blocks()) {
             const auto only_sid = sec->block_palette().empty()
@@ -373,11 +372,9 @@ bool probe_box_non_air_y(
                 if (!sec || !sec->has_block_states()) {
                     continue;
                 }
+                (void)nether_mode;
                 const std::int32_t base_y = static_cast<std::int32_t>(sec_y) * 16;
-                if (nether_mode && base_y > 126) {
-                    continue;
-                }
-                const int max_ly = (nether_mode && base_y + 15 > 126) ? (126 - base_y) : 15;
+                constexpr int max_ly = 15;
 
                 if (sec->is_uniform_blocks()) {
                     const auto only_sid = sec->block_palette().empty()
@@ -797,7 +794,7 @@ AppState::AppState()
     apply_export_preset(ExportPreset::BlenderGlb);
     apply_settings_to_runtime();
     vfs_block_ids = default_fallback_block_ids();
-    discovered_client_jars = discover_local_client_jars();
+    discovered_client_jars = discover_local_client_jars(settings.custom_launcher_dirs);
     discovered_programmer_art_packs = discover_local_programmer_art_packs();
     refresh_local_instances();
 
@@ -884,6 +881,10 @@ void AppState::apply_settings_to_runtime() {
     theme = settings.theme;
     accent = settings.accent;
     ui_rounding = std::clamp(settings.ui_rounding, 0.0f, 8.0f);
+    viewport_show_hud = settings.show_viewport_hud;
+    if (!settings.enable_ram_mesh_cache) {
+        clear_ram_mesh_cache();
+    }
     request_swapchain_sync = true;
     const float min_spd = std::clamp(settings.camera_speed_min, 0.5f, 50.0f);
     const float max_spd = std::clamp(settings.camera_speed_max, std::max(min_spd + 1.0f, 50.0f), 50000.0f);
@@ -930,7 +931,7 @@ void AppState::apply_settings_to_runtime() {
                ? std::clamp<std::size_t>(safe_rss_budget_bytes / 5ULL, 128ULL * 1024ULL * 1024ULL, 2048ULL * 1024ULL * 1024ULL)
                : (512ULL * 1024ULL * 1024ULL));
     const auto copy_mode = settings.world_copy_zero_write
-        ? mmep::world::WorldCopyMode::HardlinkOrReflink
+        ? mmep::world::WorldCopyMode::ReflinkOrCopy
         : mmep::world::WorldCopyMode::FullCopy;
 
     if (session != nullptr && !is_job_running()) {
@@ -956,6 +957,7 @@ void AppState::save_settings() {
     settings.theme = theme;
     settings.accent = accent;
     settings.ui_rounding = ui_rounding;
+    settings.show_viewport_hud = viewport_show_hud;
     settings.default_stream_radius = stream_radius_chunks;
     settings.max_gpu_vram_mb = static_cast<int>(stream_max_gpu_mb);
     settings.auto_cull_caves = stream_cull_caves_auto;
@@ -981,6 +983,38 @@ void AppState::save_settings() {
         }
     }
     (void)save_user_settings(settings);
+}
+
+void AppState::export_settings_file(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return;
+    }
+    save_settings();
+    if (save_user_settings_to_path(settings, path)) {
+        log_status(StatusSeverity::Success, "Настройки экспортированы: " + mmep::io::path_to_utf8(path.filename()));
+    } else {
+        log_status(StatusSeverity::Error, "Не удалось экспортировать настройки в " + mmep::io::path_to_utf8(path));
+    }
+}
+
+void AppState::import_settings_file(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return;
+    }
+    bool ok = false;
+    UserSettings imported = load_user_settings_from_path(path, &ok);
+    if (!ok) {
+        log_status(StatusSeverity::Error, "Не удалось прочитать JSON-настройки из " + mmep::io::path_to_utf8(path.filename()));
+        return;
+    }
+    if (imported.recent_worlds.empty()) {
+        imported.recent_worlds = settings.recent_worlds;
+    }
+    settings = std::move(imported);
+    apply_settings_to_runtime();
+    apply_desktop_theme(theme, accent, ui_rounding);
+    save_settings();
+    log_status(StatusSeverity::Success, "Настройки импортированы: " + mmep::io::path_to_utf8(path.filename()));
 }
 
 void AppState::persist_asset_stack_if_enabled() {
@@ -1018,6 +1052,24 @@ AppState::~AppState() {
 }
 
 void AppState::log_status(StatusSeverity severity, std::string message) {
+    const auto now = std::chrono::steady_clock::now();
+    // Подавляем спам одинаковых предупреждений/инфо-сообщений чаще чем раз в 2 секунды
+    if ((severity == StatusSeverity::Warning || severity == StatusSeverity::Info) &&
+        !last_status_dedup_msg_.empty() &&
+        severity == last_status_dedup_sev_ &&
+        message == last_status_dedup_msg_ &&
+        (now - last_status_dedup_time_) < std::chrono::seconds(2)) {
+        ++last_status_dedup_count_;
+        return;
+    }
+    if (last_status_dedup_count_ > 0) {
+        spdlog::info("(повторено ещё {} раз)", last_status_dedup_count_);
+        last_status_dedup_count_ = 0;
+    }
+    last_status_dedup_msg_ = message;
+    last_status_dedup_sev_ = severity;
+    last_status_dedup_time_ = now;
+
     switch (severity) {
         case StatusSeverity::Info:
             spdlog::info("{}", message);
@@ -1037,6 +1089,78 @@ void AppState::log_status(StatusSeverity severity, std::string message) {
     while (status_log.size() > kMaxLogEntries) {
         status_log.pop_front();
     }
+}
+
+void AppState::generate_bug_report_zip() {
+    BugReportInput inp{};
+    inp.active_log_path = active_log_path;
+    inp.log_dir = active_log_path.empty() ? std::filesystem::path{} : active_log_path.parent_path();
+    inp.gpu_driver = active_gpu_driver;
+    inp.gpu_driver_info = active_gpu_driver_info;
+    const auto& gpu_hw = query_gpu_hardware_info();
+    inp.gpu_device_name = gpu_hw.device_name;
+    inp.gpu_vram_bytes = gpu_hw.dedicated_vram_bytes;
+    inp.video_driver = active_video_driver;
+    inp.display_scale = active_display_scale;
+    inp.rss_bytes = get_process_rss_bytes();
+    inp.total_ram_bytes = get_system_total_ram_bytes();
+    inp.max_gpu_vram_mb = settings.max_gpu_vram_mb;
+    inp.worker_threads = static_cast<int>(resolved_worker_thread_count());
+    inp.safe_mode = safe_mode_active;
+    inp.use_mipmaps = settings.use_atlas_mipmaps;
+    if (session != nullptr) {
+        inp.world_data_version = session->world_data_version();
+        inp.world_dimension_id = session->dimension().id;
+    }
+    const auto eff_jar = effective_vanilla_jar();
+    if (!eff_jar.empty()) {
+        const auto parent = eff_jar.parent_path().filename();
+        const auto fname = eff_jar.filename();
+        if (fname == "client.jar" && !parent.empty()) {
+            inp.client_jar_label = mmep::io::path_to_utf8(parent) + " (client.jar)";
+        } else {
+            inp.client_jar_label = mmep::io::path_to_utf8(fname);
+        }
+    }
+    auto append_src_list = [](const std::vector<mmep::assets::SourceDescriptor>& src,
+                              std::vector<std::pair<std::string, std::uint64_t>>& dst) {
+        std::error_code ec;
+        for (const auto& d : src) {
+            if (!d.enabled) continue;
+            std::uint64_t sz = 0;
+            if (std::filesystem::is_regular_file(d.path, ec) && !ec) {
+                sz = std::filesystem::file_size(d.path, ec);
+            }
+            ec.clear();
+            dst.emplace_back(mmep::io::path_to_utf8(d.path.filename()), sz);
+        }
+    };
+    if (!session_isolate_global_assets || session == nullptr) {
+        append_src_list(asset_profile.mods, inp.enabled_mods);
+        append_src_list(asset_profile.resource_packs, inp.enabled_resource_packs);
+    }
+    append_src_list(local_mods, inp.enabled_mods);
+    append_src_list(local_resource_packs, inp.enabled_resource_packs);
+    {
+        std::lock_guard lock(job.mutex);
+        if (job.has_mesh_stats) {
+            for (const auto& [bid, cnt] : job.last_mesh_stats.missing_block_counts) {
+                inp.missing_blocks.emplace_back(bid, cnt);
+            }
+        }
+    }
+    std::sort(inp.missing_blocks.begin(), inp.missing_blocks.end(),
+              [](const auto& a, const auto& b) { return a.second > b.second; });
+
+    auto res = create_bug_report_zip(inp);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Не удалось собрать баг-репорт ZIP: " + res.error().message);
+        return;
+    }
+    log_status(StatusSeverity::Success,
+               "Баг-репорт сохранён (без паролей и личных путей): " + mmep::io::path_to_utf8(res.value()));
+    const std::string url = "file://" + mmep::io::path_to_utf8(res.value().parent_path());
+    (void)SDL_OpenURL(url.c_str());
 }
 
 const StatusEntry* AppState::latest_status() const noexcept {
@@ -1077,16 +1201,18 @@ void AppState::clear_active_world_fields() {
     streaming_scene_initialized = false;
     has_stream_center = false;
     has_lod_upgrade_check = false;
-    loaded_3d_chunks.clear();
-    loaded_3d_detailed_chunks.clear();
-    loaded_3d_lod_chunks.clear();
-    detailed_super_members_.clear();
-    lod_super_members_.clear();
-    queued_incremental_remesh_.clear();
+    std::set<mmep::world::ChunkPos>{}.swap(loaded_3d_chunks);
+    std::set<mmep::world::ChunkPos>{}.swap(loaded_3d_detailed_chunks);
+    std::set<mmep::world::ChunkPos>{}.swap(loaded_3d_lod_chunks);
+    std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>>{}.swap(detailed_super_members_);
+    std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>>{}.swap(lod_super_members_);
+    std::set<mmep::world::ChunkPos>{}.swap(queued_incremental_remesh_);
     map_2d_dirty_needs_refresh = false;
-    active_atlas_uvs.clear();
-    pending_chunk_updates.clear();
+    std::unordered_map<std::string, mmep::render::AtlasUvRect>{}.swap(active_atlas_uvs);
+    std::vector<mmep::render::PackedChunkMesh>{}.swap(pending_chunk_updates);
     streaming_atlas_.reset();
+    clear_ram_mesh_cache();
+    release_unused_heap_memory();
     hover_hit_3d.reset();
     hover_block_label.clear();
     hover_biome_label.clear();
@@ -1129,6 +1255,10 @@ void AppState::stash_active_doc() {
     auto& doc = *open_docs[static_cast<std::size_t>(active_doc_idx)];
     doc.world_dir = current_world_dir;
     doc.read_only = (session != nullptr) ? session->is_read_only() : open_read_only;
+    if (session != nullptr) {
+        // Не держим до 128 МиБ чистых чанков в неактивной вкладке
+        session->clear_clean_cache();
+    }
     doc.session = std::move(session);
     doc.dimensions = dimensions;
     doc.selected_dimension_idx = selected_dimension_idx;
@@ -1303,7 +1433,8 @@ bool AppState::has_any_unsaved_docs() const noexcept {
     return false;
 }
 
-void AppState::set_studio_workspace(StudioWorkspace ws) noexcept {
+void AppState::set_studio_workspace(StudioWorkspace ws, int preferred_resources_tab) noexcept {
+    const StudioWorkspace prev = active_workspace;
     active_workspace = ws;
     if (ws == StudioWorkspace::Overview) {
         // Обзор: инспекция мира, навигация, игроки и 3D-фильтры видимости (без инструментов кисти/заливки)
@@ -1316,9 +1447,13 @@ void AppState::set_studio_workspace(StudioWorkspace ws) noexcept {
         show_left_panel = true;
         show_right_panel = true;
         right_panel_tab_request = 0; // Вкладка Редактор
-    } else if (ws == StudioWorkspace::Resources && session != nullptr) {
-        // В разделе «Ресурсы» при открытом мире сразу открываем управление ресурсами ЭТОЙ сессии мира
-        mods_manager_tab = 1;
+    } else if (ws == StudioWorkspace::Resources) {
+        if (preferred_resources_tab >= 0) {
+            mods_manager_tab = preferred_resources_tab;
+        } else if (prev != StudioWorkspace::Resources && session != nullptr) {
+            // При переходе в «Ресурсы» из верхней панели открываем ресурсы ЭТОЙ карты
+            mods_manager_tab = 1;
+        }
     }
 }
 
@@ -1457,6 +1592,7 @@ void AppState::close_doc_tab(int doc_index) {
         --active_doc_idx;
     }
 
+    release_unused_heap_memory();
     log_status(StatusSeverity::Info, "Вкладка закрыта: " + closed_title);
 }
 
@@ -1554,7 +1690,7 @@ bool AppState::open_world(
     opts.reuse_existing_region_backup = settings.reuse_existing_region_backup;
     opts.incremental_autosave = settings.incremental_autosave;
     opts.world_copy_mode = settings.world_copy_zero_write
-        ? mmep::world::WorldCopyMode::HardlinkOrReflink
+        ? mmep::world::WorldCopyMode::ReflinkOrCopy
         : mmep::world::WorldCopyMode::FullCopy;
     opts.max_cache_bytes =
         static_cast<std::size_t>(std::clamp(settings.world_cache_mb, 128, 262144)) * 1024ULL * 1024ULL;
@@ -1618,16 +1754,18 @@ bool AppState::open_world(
     streaming_scene_initialized = false;
     has_stream_center = false;
     has_lod_upgrade_check = false;
-    loaded_3d_chunks.clear();
-    loaded_3d_detailed_chunks.clear();
-    loaded_3d_lod_chunks.clear();
-    detailed_super_members_.clear();
-    lod_super_members_.clear();
-    queued_incremental_remesh_.clear();
+    std::set<mmep::world::ChunkPos>{}.swap(loaded_3d_chunks);
+    std::set<mmep::world::ChunkPos>{}.swap(loaded_3d_detailed_chunks);
+    std::set<mmep::world::ChunkPos>{}.swap(loaded_3d_lod_chunks);
+    std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>>{}.swap(detailed_super_members_);
+    std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>>{}.swap(lod_super_members_);
+    std::set<mmep::world::ChunkPos>{}.swap(queued_incremental_remesh_);
     map_2d_dirty_needs_refresh = false;
-    active_atlas_uvs.clear();
-    pending_chunk_updates.clear();
+    std::unordered_map<std::string, mmep::render::AtlasUvRect>{}.swap(active_atlas_uvs);
+    std::vector<mmep::render::PackedChunkMesh>{}.swap(pending_chunk_updates);
     streaming_atlas_.reset();
+    clear_ram_mesh_cache();
+    release_unused_heap_memory();
     hover_hit_3d.reset();
     hover_block_label.clear();
     hover_biome_label.clear();
@@ -1813,8 +1951,9 @@ bool AppState::open_world(
                 : (session->is_safe_copy_mode() ? " [Безопасная копия]" : " [Прямая запись]"));
     log_status(StatusSeverity::Success, oss.str());
 
-    // 3b. Сводка мира, World Border, игроки и метаданные .mmep (история изменений)
+    // 3b. Сводка мира, per-world привязка JAR/модов, World Border, игроки и метаданные .mmep
     refresh_world_summary();
+    apply_world_asset_binding_on_open(world_dir);
     world_border = mmep::world::read_world_border(world_dir);
     world_border_modified = false;
     refresh_world_players();
@@ -2454,12 +2593,31 @@ void AppState::poll_background_job() {
     }
 
     if (ready_search.has_value()) {
-        modrinth.hits = std::move(ready_search->hits);
-        modrinth.total_hits = ready_search->total_hits;
-        modrinth.selected_hit_idx = modrinth.hits.empty() ? -1 : 0;
-        modrinth.versions.clear();
-        modrinth.versions_project_id.clear();
-        modrinth.selected_version_idx = 0;
+        if (modrinth.append_next_results) {
+            for (auto& hit : ready_search->hits) {
+                const bool dup = std::any_of(
+                    modrinth.hits.begin(),
+                    modrinth.hits.end(),
+                    [&](const auto& ex) {
+                        return !hit.project_id.empty() && ex.project_id == hit.project_id;
+                    });
+                if (!dup) {
+                    modrinth.hits.push_back(std::move(hit));
+                }
+            }
+            modrinth.total_hits = ready_search->total_hits;
+            modrinth.append_next_results = false;
+        } else {
+            modrinth.hits = std::move(ready_search->hits);
+            modrinth.total_hits = ready_search->total_hits;
+            modrinth.selected_hit_idx = modrinth.hits.empty() ? -1 : 0;
+            modrinth.versions.clear();
+            modrinth.versions_project_id.clear();
+            modrinth.selected_version_idx = 0;
+            if (modrinth.hits.size() == 1 && !is_modrinth_job_running()) {
+                start_modrinth_fetch_versions(0);
+            }
+        }
     }
     if (ready_versions.has_value()) {
         modrinth.versions_project_id = std::move(ready_versions->first);
@@ -2468,47 +2626,62 @@ void AppState::poll_background_job() {
     }
 
     bool vfs_changed = false;
+    const bool mount_to_session = (modrinth.mount_into_session && session != nullptr);
+    auto& target_mods = mount_to_session ? local_mods : asset_profile.mods;
+    auto& target_rps = mount_to_session ? local_resource_packs : asset_profile.resource_packs;
+    const std::string_view mod_prefix = mount_to_session ? "lmod" : "mod";
+    const std::string_view rp_prefix = mount_to_session ? "lrp" : "rp";
+
     for (const auto& mod_path : mount_mods) {
         const bool already_present = std::any_of(
-            asset_profile.mods.begin(),
-            asset_profile.mods.end(),
+            target_mods.begin(),
+            target_mods.end(),
             [&](const auto& existing) { return existing.path == mod_path; });
         if (already_present) {
             continue;
         }
         const std::string filename = mmep::io::path_to_utf8(mod_path.filename());
         mmep::assets::SourceDescriptor desc{};
-        desc.id = make_unique_source_id(asset_profile.mods, "mod", filename);
+        desc.id = make_unique_source_id(target_mods, mod_prefix, filename);
         desc.display_name = filename;
         desc.layer = mmep::assets::SourceLayer::Mod;
         desc.path = mod_path;
         desc.enabled = true;
-        desc.order_in_layer = static_cast<int>(asset_profile.mods.size());
-        asset_profile.mods.push_back(std::move(desc));
+        desc.order_in_layer = static_cast<int>(target_mods.size());
+        target_mods.push_back(std::move(desc));
         vfs_changed = true;
     }
     for (const auto& rp_path : mount_rps) {
         const bool already_present = std::any_of(
-            asset_profile.resource_packs.begin(),
-            asset_profile.resource_packs.end(),
+            target_rps.begin(),
+            target_rps.end(),
             [&](const auto& existing) { return existing.path == rp_path; });
         if (already_present) {
             continue;
         }
         const std::string filename = mmep::io::path_to_utf8(rp_path.filename());
         mmep::assets::SourceDescriptor desc{};
-        desc.id = make_unique_source_id(asset_profile.resource_packs, "rp", filename);
+        desc.id = make_unique_source_id(target_rps, rp_prefix, filename);
         desc.display_name = filename;
         desc.layer = mmep::assets::SourceLayer::ResourcePack;
         desc.path = rp_path;
         desc.enabled = true;
-        desc.order_in_layer = static_cast<int>(asset_profile.resource_packs.size());
-        asset_profile.resource_packs.push_back(std::move(desc));
+        // Вставляем в начало списка (наивысший приоритет, как в Minecraft)
+        target_rps.insert(target_rps.begin(), std::move(desc));
         vfs_changed = true;
     }
-    if (vfs_changed && !is_job_running()) {
-        persist_asset_stack_if_enabled();
-        rebuild_vfs();
+    if (vfs_changed) {
+        if (mount_to_session) {
+            mark_session_modified();
+        } else {
+            persist_asset_stack_if_enabled();
+        }
+        if (is_streaming_3d_running()) {
+            cancel_and_join_worker();
+        }
+        if (!is_job_running()) {
+            rebuild_vfs();
+        }
     }
 
     if (has_mr_notice) {
@@ -2519,7 +2692,7 @@ void AppState::poll_background_job() {
     bool has_mj_notice = false;
     StatusSeverity mj_sev = StatusSeverity::Info;
     std::string mj_msg;
-    std::optional<std::vector<mmep::net::MojangVersionEntry>> ready_manifest;
+    std::optional<mmep::net::ManifestFetchResult> ready_manifest;
     std::optional<std::filesystem::path> ready_client_jar;
     std::optional<std::filesystem::path> ready_pa_zip;
     {
@@ -2544,7 +2717,9 @@ void AppState::poll_background_job() {
         }
     }
     if (ready_manifest.has_value()) {
-        mojang.all_versions = std::move(*ready_manifest);
+        mojang.manifest_source = ready_manifest->source;
+        mojang.manifest_source_note = std::move(ready_manifest->diagnostic_note);
+        mojang.all_versions = std::move(ready_manifest->versions);
         if (mojang.selected_version_id.empty()) {
             for (const auto& v : mojang.all_versions) {
                 if (v.type == "release") {
@@ -3056,7 +3231,7 @@ void AppState::load_mmep_project(const std::filesystem::path& mmep_path) {
         mesh_options.show_barrier_blocks = sv.show_barrier_blocks;
         mesh_options.hide_plants = sv.hide_plants;
         mesh_options.hide_stone_and_deepslate = sv.hide_stone_and_deepslate;
-        mesh_options.surface_margin_below = std::clamp(sv.surface_margin_below, 2, 32);
+        mesh_options.surface_margin_below = std::clamp(sv.surface_margin_below, 2, 384);
         mesh_options.only_block_substring = sv.only_block_substring;
         mesh_options.excluded_block_ids.clear();
         for (const auto& bid : sv.excluded_block_ids) {

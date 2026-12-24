@@ -7,7 +7,6 @@
 #include "ui_panels.hpp"
 
 #include "mmep/io/path_utf8.hpp"
-#include "mmep/world/world_generator.hpp"
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -84,6 +83,9 @@ std::string format_world_size(std::uint64_t bytes) {
     return buf;
 }
 
+std::filesystem::path g_world_opts_target_dir;
+bool g_world_opts_open_req = false;
+
 // Унифицированная карточка мира (icon.png 44x44 + название + бейдж версии MC + размер + кнопка папки)
 bool draw_world_card(
     AppState& state,
@@ -140,9 +142,9 @@ bool draw_world_card(
         ImGui::SameLine(0.0f, 10.0f);
         ImGui::BeginGroup();
 
-        // Верхняя строка: выровненное название мира + кнопка папки справа
+        // Верхняя строка: выровненное название мира + кнопки настроек и папки справа
         const float row_top_y = ImGui::GetCursorPosY();
-        const float text_col_w = std::max(80.0f, ImGui::GetContentRegionAvail().x - 32.0f);
+        const float text_col_w = std::max(60.0f, ImGui::GetContentRegionAvail().x - 58.0f);
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_subtle);
         ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
@@ -158,6 +160,12 @@ bool draw_world_card(
         }
 
         ImGui::SameLine(0.0f, 4.0f);
+        ImGui::SetCursorPosY(row_top_y + 1.0f);
+        if (draw_icon_tool_button(UiIcon::SettingsGear, "wopts_gear", "Параметры открытия (JAR, моды, Programmer Art)", 22.0f, false, colors)) {
+            g_world_opts_target_dir = world_dir;
+            g_world_opts_open_req = true;
+        }
+        ImGui::SameLine(0.0f, 3.0f);
         ImGui::SetCursorPosY(row_top_y + 1.0f);
         if (draw_icon_tool_button(UiIcon::Folder, "open_wdir", "Открыть папку мира в проводнике", 22.0f, false, colors)) {
             open_dir_in_os(world_dir, state);
@@ -272,19 +280,11 @@ void draw_start_home_workspace(
                 state.open_mojang_downloader();
             }
             if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Загрузить официальный client.jar напрямую с серверов Mojang (1.8–26.4+, SHA-1)");
+                ImGui::SetTooltip("Скачать официальный client.jar (1.12.2–26.4+)");
             }
             ImGui::SameLine(0.0f, 6.0f);
             if (draw_icon_button(UiIcon::SettingsGear, "Настройки", colors, false, ImVec2(120.0f, 32.0f))) {
                 state.show_preferences_modal = true;
-            }
-            ImGui::SameLine(0.0f, 6.0f);
-            if (draw_icon_button(UiIcon::Refresh, "Бенчмарк ПК", colors, false, ImVec2(142.0f, 32.0f),
-                                 ImGui::ColorConvertFloat4ToU32(colors.status_ok))) {
-                state.show_benchmark_modal = true;
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Запустить настоящий тест производительности движка MMEP (Anvil, 3D-мешер MT, 2D-карта, GLB, Bulk-редактор)");
             }
 
             ImGui::SameLine(0.0f, 14.0f);
@@ -317,7 +317,7 @@ void draw_start_home_workspace(
                 ImGui::Spacing();
                 if (!state.discovered_client_jars.empty()) {
                     const std::string jar_name =
-                        mmep::io::path_to_utf8(state.discovered_client_jars.front().filename());
+                        format_client_jar_label(state.discovered_client_jars.front());
                     const std::string btn = "Подключить найденный: " + jar_name;
                     if (draw_icon_small_button(UiIcon::Check, btn.c_str(), colors, true)) {
                         state.set_vanilla_jar(state.discovered_client_jars.front());
@@ -608,7 +608,7 @@ void draw_start_home_workspace(
                 ImGui::TextColored(
                     colors.status_ok,
                     "client.jar: %s",
-                    mmep::io::path_to_utf8(state.asset_profile.vanilla_client_jar.filename()).c_str());
+                    format_client_jar_label(state.asset_profile.vanilla_client_jar).c_str());
                 ImGui::SameLine();
                 if (draw_icon_tool_button(UiIcon::Folder, "open_cjar_home", "Открыть папку client.jar", 20.0f, false, colors)) {
                     open_dir_in_os(state.asset_profile.vanilla_client_jar.parent_path(), state);
@@ -647,58 +647,6 @@ void draw_start_home_workspace(
             }
 
             ImGui::Spacing();
-            ImGui::SeparatorText("Бенчмарк производительности");
-            if (draw_icon_button(
-                    UiIcon::Refresh,
-                    "Запустить бенчмарк ПК (6 этапов)...",
-                    colors,
-                    true,
-                    ImVec2(-1.0f, 28.0f))) {
-                state.show_benchmark_modal = true;
-            }
-            ImGui::TextDisabled("Anvil, 3D-мешер 1T vs MT, 2D-карта, GLB, Bulk 1M.");
-
-            ImGui::Spacing();
-            ImGui::SeparatorText("Тестовые миры (стенды)");
-            static bool s_force_regen_bench = false;
-            const auto& bench_presets = mmep::world::bench_world_presets();
-            const std::filesystem::path bench_root = state.bench_worlds_dir();
-            const float col_w = std::max(100.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f);
-            std::error_code bec;
-            for (std::size_t bi = 0; bi < bench_presets.size(); ++bi) {
-                const auto& p = bench_presets[bi];
-                if ((bi % 2) == 1) {
-                    ImGui::SameLine(0.0f, 6.0f);
-                }
-                const std::filesystem::path pdir = bench_root / mmep::io::path_from_utf8(p.folder_name);
-                const bool exists = std::filesystem::is_regular_file(pdir / "level.dat", bec) && !bec;
-                std::string btn_lbl = std::string(p.display_name) + "##BenchPreset_" + std::string(p.id);
-                if (draw_icon_button(
-                        exists ? UiIcon::World : UiIcon::Plus,
-                        btn_lbl.c_str(),
-                        colors,
-                        false,
-                        ImVec2((bi % 2) == 0 ? col_w : -1.0f, 25.0f),
-                        exists ? ImGui::ColorConvertFloat4ToU32(colors.status_ok) : 0U)) {
-                    state.generate_and_open_bench_world(p.id, s_force_regen_bench);
-                }
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip(
-                        "%.*s\n%s\nПапка: %s",
-                        static_cast<int>(p.description.size()),
-                        p.description.data(),
-                        exists ? "Готов (устаревшие версии обновляются автоматически)" : "Будет создан и открыт автоматически",
-                        mmep::io::path_to_utf8(pdir).c_str());
-                }
-            }
-            ImGui::Checkbox("Пересоздать заново##BenchForceRegen", &s_force_regen_bench);
-            ImGui::SameLine();
-            if (draw_icon_small_button(UiIcon::Folder, "Папка##OpenBenchDir", colors)) {
-                std::filesystem::create_directories(bench_root, bec);
-                open_dir_in_os(bench_root, state);
-            }
-
-            ImGui::Spacing();
             ImGui::SeparatorText("Открытые вкладки карт");
             if (state.open_docs.empty()) {
                 ImGui::TextDisabled("Можно открывать сразу несколько миров во вкладках сверху.");
@@ -730,6 +678,87 @@ void draw_start_home_workspace(
         ImGui::PopStyleVar();
         ImGui::PopStyleColor();
     }
+
+    // Модальное окно индивидуальных параметров открытия мира (кнопка ⚙ на карточке)
+    if (g_world_opts_open_req) {
+        ImGui::OpenPopup("Параметры открытия мира##WorldOpenOptsModal");
+        g_world_opts_open_req = false;
+    }
+    ImGui::SetNextWindowSize(ImVec2(560.0f, 0.0f), ImGuiCond_Appearing);
+    if (ImGui::BeginPopupModal("Параметры открытия мира##WorldOpenOptsModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(colors.accent_hover, "%s", mmep::io::path_to_utf8(g_world_opts_target_dir.filename()).c_str());
+        ImGui::TextDisabled("%s", mmep::io::path_to_utf8(g_world_opts_target_dir).c_str());
+        ImGui::Separator();
+
+        WorldAssetBinding cur{};
+        const bool had_binding = (state.find_world_asset_binding(g_world_opts_target_dir) != nullptr);
+        if (const auto* existing = state.find_world_asset_binding(g_world_opts_target_dir)) {
+            cur = *existing;
+        } else {
+            cur.world_path = mmep::io::path_to_utf8(g_world_opts_target_dir);
+        }
+
+        ImGui::TextUnformatted("client.jar для этого мира:");
+        ImGui::SetNextItemWidth(-1.0f);
+        const std::string cur_jar_lbl = cur.client_jar.empty()
+            ? "Авто / по умолчанию"
+            : format_client_jar_label(mmep::io::path_from_utf8(cur.client_jar));
+        if (ImGui::BeginCombo("##WOJarCombo", cur_jar_lbl.c_str())) {
+            if (ImGui::Selectable("Авто / по умолчанию", cur.client_jar.empty())) {
+                cur.client_jar.clear();
+                state.upsert_world_asset_binding(g_world_opts_target_dir, cur);
+                state.save_settings();
+            }
+            for (const auto& j : state.discovered_client_jars) {
+                const std::string jp = mmep::io::path_to_utf8(j);
+                const std::string jl = std::string(is_mmep_cached_client_jar(j) ? "[Кэш] " : "[Лаунчер] ") + format_client_jar_label(j);
+                if (ImGui::Selectable(jl.c_str(), cur.client_jar == jp)) {
+                    cur.client_jar = jp;
+                    state.upsert_world_asset_binding(g_world_opts_target_dir, cur);
+                    state.save_settings();
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        ImGui::Spacing();
+        const char* pa_items[] = {"Авто (по версии мира)", "Выкл (современная ванилла)", "Вкл (Programmer Art)"};
+        int pa_idx = !cur.has_programmer_art_override ? 0 : (cur.use_programmer_art ? 2 : 1);
+        ImGui::SetNextItemWidth(260.0f);
+        if (ImGui::Combo("Текстуры##WOPaCombo", &pa_idx, pa_items, 3)) {
+            cur.has_programmer_art_override = (pa_idx != 0);
+            cur.use_programmer_art = (pa_idx == 2);
+            state.upsert_world_asset_binding(g_world_opts_target_dir, cur);
+            state.save_settings();
+        }
+        if (ImGui::Checkbox("Авто-подхват модов и JAR из сборки лаунчера", &state.settings.auto_mount_instance_mods)) {
+            state.save_settings();
+        }
+        if (ImGui::Checkbox("Предпочитать старый client.jar для миров < 1.13", &state.settings.prefer_legacy_jar_for_old_worlds)) {
+            state.save_settings();
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        if (draw_icon_button(UiIcon::Folder, "Открыть мир", colors, true, ImVec2(150.0f, 28.0f))) {
+            const auto target = g_world_opts_target_dir;
+            ImGui::CloseCurrentPopup();
+            state.open_world(target);
+        }
+        if (had_binding) {
+            ImGui::SameLine(0.0f, 8.0f);
+            if (draw_icon_button(UiIcon::Trash, "Сбросить привязку", colors, false, ImVec2(160.0f, 28.0f))) {
+                state.remove_world_asset_binding(g_world_opts_target_dir);
+                state.save_settings();
+            }
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ImGui::Button("Закрыть", ImVec2(100.0f, 28.0f))) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+
     ImGui::End();
 
     ImGui::PopStyleVar();

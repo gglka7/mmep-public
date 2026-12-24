@@ -104,15 +104,20 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
         if (state.preferences_tab == 0) {
             ImGui::SeparatorText("Тема и внешний вид");
             if (begin_pref_table("##PrefUiTbl")) {
-                pref_row("Цветовая тема", "Палитра панелей, вьюпорта и границ элементов.", [&]() {
+                pref_row("Цветовая тема", "Палитра панелей, вьюпорта и границ элементов (включая светлую и пиксельную).", [&]() {
                     int theme_i = static_cast<int>(state.theme);
                     static constexpr ThemePreset kThemes[] = {
                         ThemePreset::BlenderDark,
                         ThemePreset::DarkSlate,
                         ThemePreset::WarmCharcoal,
+                        ThemePreset::Obsidian,
+                        ThemePreset::NordFrost,
+                        ThemePreset::DeepForest,
+                        ThemePreset::LightStudio,
+                        ThemePreset::MinecraftPixel,
                     };
                     if (ImGui::BeginCombo("##PrefTheme", theme_preset_name(state.theme).data())) {
-                        for (int i = 0; i < 3; ++i) {
+                        for (int i = 0; i < static_cast<int>(std::size(kThemes)); ++i) {
                             const bool sel = (theme_i == i);
                             if (ImGui::Selectable(theme_preset_name(kThemes[i]).data(), sel)) {
                                 state.theme = kThemes[i];
@@ -130,9 +135,11 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                         AccentPreset::AmberCopper,
                         AccentPreset::EmeraldTeal,
                         AccentPreset::Amethyst,
+                        AccentPreset::CrimsonRed,
+                        AccentPreset::GoldBlock,
                     };
                     if (ImGui::BeginCombo("##PrefAccent", accent_preset_name(state.accent).data())) {
-                        for (int i = 0; i < 4; ++i) {
+                        for (int i = 0; i < static_cast<int>(std::size(kAccents)); ++i) {
                             const bool sel = (state.accent == kAccents[i]);
                             if (ImGui::Selectable(accent_preset_name(kAccents[i]).data(), sel)) {
                                 state.accent = kAccents[i];
@@ -144,10 +151,21 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                         ImGui::EndCombo();
                     }
                 });
-                pref_row("Скругление кнопок и полей", "Радиус углов всех элементов интерфейса (0–8 px).", [&]() {
+                pref_row("Скругление кнопок и полей",
+                         state.theme == ThemePreset::MinecraftPixel
+                             ? "В пиксельной теме автоматически зафиксировано 0 px."
+                             : "Радиус углов всех элементов интерфейса (0–8 px).", [&]() {
+                    ImGui::BeginDisabled(state.theme == ThemePreset::MinecraftPixel);
                     if (ImGui::SliderFloat("##PrefRounding", &state.ui_rounding, 0.0f, 8.0f, "%.0f px")) {
                         state.settings.ui_rounding = state.ui_rounding;
                         apply_desktop_theme(state.theme, state.accent, state.ui_rounding);
+                    }
+                    ImGui::EndDisabled();
+                });
+                pref_row("HUD телеметрии во вьюпорте",
+                         "Панель координат, чанков, треугольников и VRAM поверх 3D (быстро скрыть/показать — F3).", [&]() {
+                    if (ImGui::Checkbox("Показывать HUD (F3)##PrefShowHud", &state.viewport_show_hud)) {
+                        state.settings.show_viewport_hud = state.viewport_show_hud;
                     }
                 });
                 ImGui::EndTable();
@@ -302,6 +320,30 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                     } else {
                         ImGui::TextDisabled("%.2f ГиБ (физический объём GPU не определён ОС)",
                                             static_cast<double>(eff_v) / 1024.0);
+                    }
+                });
+                pref_row("Кэширование 3D-мешей в ОЗУ (VRAM + RAM)",
+                         "По умолчанию выключено (только VRAM). При включении готовые 3D-меши чанков кэшируются в RAM и мгновенно возвращаются на GPU без повторного мешинга.", [&]() {
+                    if (ImGui::Checkbox("Использовать RAM-кэш мешей (опционально)##PrefRamMeshCache", &state.settings.enable_ram_mesh_cache)) {
+                        if (!state.settings.enable_ram_mesh_cache) {
+                            state.clear_ram_mesh_cache();
+                        }
+                    }
+                    if (state.settings.enable_ram_mesh_cache) {
+                        int rc_mb = state.settings.ram_mesh_cache_mb;
+                        if (ImGui::InputInt("МиБ##PrefRamMeshMb", &rc_mb, 256, 1024)) {
+                            state.settings.ram_mesh_cache_mb = std::clamp(rc_mb, 256, 32768);
+                        }
+                        const auto [c_cnt, c_bytes] = state.ram_mesh_cache_stats();
+                        ImGui::TextDisabled("В кэше: %zu ч. (%.1f МиБ)",
+                                            c_cnt,
+                                            static_cast<double>(c_bytes) / (1024.0 * 1024.0));
+                        if (c_cnt > 0) {
+                            ImGui::SameLine(0.0f, 8.0f);
+                            if (ImGui::SmallButton("Очистить##ClrRamMesh")) {
+                                state.clear_ram_mesh_cache();
+                            }
+                        }
                     }
                 });
                 ImGui::EndTable();
@@ -462,9 +504,9 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                          "4-уровневая пирамида текстур + 4× анизотропная фильтрация: чёткие пиксели вблизи, ноль ряби и выше FPS вдали.", [&]() {
                     ImGui::Checkbox("Включены (рекомендуется)##PrefMipmaps", &state.settings.use_atlas_mipmaps);
                 });
-                pref_row("Оптимизация дальних чанков (LOD)",
-                         "Объединяет дальние чанки в лёгкие 4×4 супер-чанки (50× меньше полигонов и 16× меньше draw calls — вся карта 20k+ чанков в 60+ FPS).", [&]() {
-                    ImGui::Checkbox("Включён дальний LOD##PrefDistantLod", &state.settings.enable_distant_lod);
+                pref_row("Авто-LOD дальних чанков",
+                         "Включён по желанию пользователя: объединяет дальние чанки в лёгкие 4×4 LOD-блоки для плавного обзора больших карт. Отключите для полной детализации на всём радиусе.", [&]() {
+                    ImGui::Checkbox("Включить авто-LOD##PrefDistantLod", &state.settings.enable_distant_lod);
                 });
                 pref_row("Дистанция детальной прорисовки (до LOD)",
                          "Ближе N чанков от камеры строятся все блоки 1:1, дальше автоматически включается быстрый LOD (8..64 чанков).", [&]() {
@@ -549,8 +591,8 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                     }
                 });
                 pref_row("Копирование мира без износа SSD",
-                         "Использует CoW Reflink / Hardlink для нетронутых файлов .mca (0 Б записи на SSD; изменённые регионы пишутся атомарно в новые файлы).", [&]() {
-                    if (ImGui::Checkbox("Reflink / Hardlink для нетронутых файлов##PrefZeroCopy",
+                         "На ФС с поддержкой CoW (Btrfs/XFS) использует Reflink для нетронутых .mca (0 Б записи на SSD и полная изоляция). На ext4/NTFS безопасно создаёт независимую копию (hardlink отключён, т.к. Minecraft пишет в .mca поверх файла).", [&]() {
+                    if (ImGui::Checkbox("CoW Reflink для нетронутых файлов (Btrfs/XFS)##PrefZeroCopy",
                                         &state.settings.world_copy_zero_write)) {
                         state.apply_settings_to_runtime();
                     }
@@ -632,7 +674,53 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                          "Восстанавливать глобальный стек модов и ресурспаков при следующем запуске.", [&]() {
                     ImGui::Checkbox("Включено##PrefRemMods", &state.settings.remember_mods_on_startup);
                 });
+                pref_row("Авто-подхват инстанса лаунчера",
+                         "Автоматически подключать client.jar и моды сборки лаунчера строго для открытой вкладки мира.", [&]() {
+                    ImGui::Checkbox("Авто-подключать моды и JAR сборки##PrefAutoMountInst", &state.settings.auto_mount_instance_mods);
+                    ImGui::Checkbox("Предпочитать старый JAR для миров < 1.13##PrefLegacyJar", &state.settings.prefer_legacy_jar_for_old_worlds);
+                });
+                pref_row("Свои папки лаунчеров",
+                         "Дополнительные каталоги со сборками, инстансами или versions/ (помимо стандартных).", [&]() {
+                    static std::string s_new_launcher_dir;
+                    const float add_w = 96.0f;
+                    ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - add_w - 6.0f));
+                    input_text_std("##PrefCustomLauncherInput", s_new_launcher_dir);
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ImGui::Button("Добавить##PrefAddLDir", ImVec2(add_w, 0.0f)) && !s_new_launcher_dir.empty()) {
+                        state.settings.custom_launcher_dirs.push_back(s_new_launcher_dir);
+                        s_new_launcher_dir.clear();
+                        state.save_settings();
+                    }
+                    int rm_idx = -1;
+                    for (std::size_t i = 0; i < state.settings.custom_launcher_dirs.size(); ++i) {
+                        ImGui::PushID(static_cast<int>(i + 700));
+                        if (ImGui::SmallButton("×")) {
+                            rm_idx = static_cast<int>(i);
+                        }
+                        ImGui::SameLine(0.0f, 5.0f);
+                        ImGui::TextUnformatted(state.settings.custom_launcher_dirs[i].c_str());
+                        ImGui::PopID();
+                    }
+                    if (rm_idx >= 0) {
+                        state.settings.custom_launcher_dirs.erase(
+                            state.settings.custom_launcher_dirs.begin() + rm_idx);
+                        state.save_settings();
+                    }
+                    if (draw_icon_small_button(UiIcon::Refresh, "Пересканировать лаунчеры##PrefRescanLaunchers", colors)) {
+                        state.refresh_local_instances();
+                        state.discovered_client_jars = discover_local_client_jars(state.settings.custom_launcher_dirs);
+                    }
+                });
                 ImGui::EndTable();
+            }
+            ImGui::Spacing();
+            ImGui::SeparatorText("Резервное копирование настроек (JSON)");
+            if (draw_icon_button(UiIcon::ExportOut, "Экспорт настроек (.json)...", colors, false, ImVec2(235.0f, 0.0f))) {
+                open_native_dialog(window, state, DialogAction::ExportSettingsJson);
+            }
+            ImGui::SameLine(0.0f, 6.0f);
+            if (draw_icon_button(UiIcon::Folder, "Импорт настроек (.json)...", colors, false, ImVec2(235.0f, 0.0f))) {
+                open_native_dialog(window, state, DialogAction::ImportSettingsJson);
             }
             ImGui::Spacing();
             ImGui::TextDisabled("Файл настроек: %s",

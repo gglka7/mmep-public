@@ -589,7 +589,8 @@ io::Result<ChunkData> decode_legacy_level_chunk(
     std::optional<std::int32_t> dv,
     BlockStateInterner& block_interner,
     BiomeInterner& biome_interner,
-    std::uint8_t source_compression_id) {
+    std::uint8_t source_compression_id,
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids) {
     (void)root_comp;
     ChunkData chunk;
     chunk.has_data_version = dv.has_value();
@@ -630,7 +631,15 @@ io::Result<ChunkData> decode_legacy_level_chunk(
         }
     }
 
-    if (has_blocks_byte_array || (!has_palette_list && (!dv.has_value() || *dv < kMinFlatteningDataVersion))) {
+    // JEID (JustEnoughIDs) backports 1.13 Palette/BlockStates into 1.12.2 chunks (DataVersion < 1451),
+    // so ALWAYS check Palette presence before falling back to DataVersion!
+    if (has_palette_list) {
+        if (chunk.data_version >= kMinPaddedLongsDataVersion) {
+            chunk.storage_format = ChunkStorageFormat::Anvil116To117;
+        } else {
+            chunk.storage_format = ChunkStorageFormat::Anvil113To115;
+        }
+    } else if (has_blocks_byte_array || !dv.has_value() || *dv < kMinFlatteningDataVersion) {
         chunk.storage_format = ChunkStorageFormat::AnvilPreFlattening;
     } else if (chunk.data_version >= kMinPaddedLongsDataVersion) {
         chunk.storage_format = ChunkStorageFormat::Anvil116To117;
@@ -750,7 +759,20 @@ io::Result<ChunkData> decode_legacy_level_chunk(
                         const std::uint32_t packed_key = (static_cast<std::uint32_t>(bid) << 4U) | meta;
                         auto [it, inserted] = key_to_pal.emplace(packed_key, static_cast<std::uint16_t>(palette.size()));
                         if (inserted) {
-                            palette.push_back(block_interner.intern(legacy_block_to_modern(bid, meta)));
+                            BlockState mapped_state;
+                            if (fml_block_ids != nullptr && bid >= 256U) {
+                                if (auto fit = fml_block_ids->find(bid); fit != fml_block_ids->end() && !fit->second.empty()) {
+                                    mapped_state.id = fit->second;
+                                    if (meta != 0) {
+                                        mapped_state.properties["meta"] = std::to_string(meta);
+                                    }
+                                } else {
+                                    mapped_state = legacy_block_to_modern(bid, meta);
+                                }
+                            } else {
+                                mapped_state = legacy_block_to_modern(bid, meta);
+                            }
+                            palette.push_back(block_interner.intern(std::move(mapped_state)));
                         }
                         indices[i] = it->second;
                     }
@@ -824,16 +846,56 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
     level.set("xPos", nbt::NbtTag(chunk.pos.x));
     level.set("zPos", nbt::NbtTag(chunk.pos.z));
 
+    const bool is_pre_flattening = (chunk.storage_format == ChunkStorageFormat::AnvilPreFlattening);
     const bool invalidate_light = chunk.dirty || chunk.light_invalidation_only;
-    if (chunk.dirty) {
+    if (chunk.dirty && !is_pre_flattening) {
         level.entries.erase("Heightmaps");
         level.entries.erase("HeightMap");
     }
     if (invalidate_light) {
-        if (chunk.storage_format == ChunkStorageFormat::AnvilPreFlattening) {
+        if (is_pre_flattening) {
             level.set("LightPopulated", nbt::NbtTag(static_cast<std::int8_t>(0)));
         } else {
             level.set("isLightOn", nbt::NbtTag(static_cast<std::int8_t>(0)));
+        }
+    }
+
+    // Minecraft 1.2 - 1.12.2 AnvilChunkLoader requires a valid 256-int HeightMap and valid 2048-byte
+    // BlockLight & SkyLight nibble arrays on EVERY section (missing arrays throw IllegalArgumentException
+    // "ChunkNibbleArrays should be 2048 bytes not: 0" and force Minecraft to regenerate/wipe the chunk!).
+    nbt::IntArray pre_flat_heightmap;
+    if (is_pre_flattening) {
+        pre_flat_heightmap.assign(256, 0);
+        for (int lz = 0; lz < 16; ++lz) {
+            for (int lx = 0; lx < 16; ++lx) {
+                int top_y = 0;
+                for (auto it = chunk.sections.rbegin(); it != chunk.sections.rend(); ++it) {
+                    const std::int8_t sy = it->first;
+                    if (sy < 0 || sy > 15 || !it->second || !it->second->has_block_states()) {
+                        continue;
+                    }
+                    bool found = false;
+                    for (int ly = 15; ly >= 0; --ly) {
+                        const RuntimeStateId sid = it->second->get_block(lx, ly, lz);
+                        if (sid != kAirStateId && !block_interner.get(sid).is_air()) {
+                            top_y = static_cast<int>(sy) * 16 + ly + 1;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) {
+                        break;
+                    }
+                }
+                pre_flat_heightmap[static_cast<std::size_t>(lz * 16 + lx)] = std::clamp(top_y, 0, 256);
+            }
+        }
+        const auto* existing_hm = level.get("HeightMap");
+        const bool existing_hm_valid =
+            existing_hm != nullptr && existing_hm->as_int_array() != nullptr &&
+            existing_hm->as_int_array()->size() == 256;
+        if (chunk.dirty || !existing_hm_valid) {
+            level.set("HeightMap", nbt::NbtTag(pre_flat_heightmap));
         }
     }
 
@@ -844,8 +906,40 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
     for (const auto& [sy, sec_ptr] : chunk.sections) {
         if (!sec_ptr) continue;
         const ChunkSection& sec = *sec_ptr;
+        if (is_pre_flattening && (sy < 0 || sy > 15 || !sec.has_block_states())) {
+            continue;
+        }
         nbt::NbtCompound sec_nbt = sec.passthrough_nbt();
-        if (invalidate_light) {
+        if (is_pre_flattening) {
+            const auto* existing_bl = sec_nbt.get("BlockLight");
+            const bool bl_valid =
+                existing_bl != nullptr && existing_bl->as_byte_array() != nullptr &&
+                existing_bl->as_byte_array()->size() == 2048;
+            if (invalidate_light || !bl_valid) {
+                sec_nbt.set("BlockLight", nbt::NbtTag(nbt::ByteArray(2048, 0)));
+            }
+            const auto* existing_sl = sec_nbt.get("SkyLight");
+            const bool sl_valid =
+                existing_sl != nullptr && existing_sl->as_byte_array() != nullptr &&
+                existing_sl->as_byte_array()->size() == 2048;
+            if (invalidate_light || !sl_valid) {
+                nbt::ByteArray sky_light(2048, 0);
+                for (int ly = 0; ly < 16; ++ly) {
+                    const int wy = static_cast<int>(sy) * 16 + ly;
+                    for (int lz = 0; lz < 16; ++lz) {
+                        for (int lx = 0; lx < 16; ++lx) {
+                            if (wy >= pre_flat_heightmap[static_cast<std::size_t>(lz * 16 + lx)]) {
+                                const std::size_t idx = static_cast<std::size_t>(ly * 256 + lz * 16 + lx);
+                                auto& sb = reinterpret_cast<std::uint8_t&>(sky_light[idx >> 1U]);
+                                sb = (idx & 1U) ? static_cast<std::uint8_t>(sb | 0xF0U)
+                                                : static_cast<std::uint8_t>(sb | 0x0FU);
+                            }
+                        }
+                    }
+                }
+                sec_nbt.set("SkyLight", nbt::NbtTag(std::move(sky_light)));
+            }
+        } else if (invalidate_light) {
             sec_nbt.entries.erase("BlockLight");
             sec_nbt.entries.erase("SkyLight");
         }
@@ -1014,8 +1108,26 @@ std::vector<WorldEntity> parse_entities_nbt_list(
     auto normalize_entity_id = [](std::string_view raw) -> std::string {
         if (raw == "Painting")         return "minecraft:painting";
         if (raw == "ItemFrame")        return "minecraft:item_frame";
+        if (raw == "Item")             return "minecraft:item";
+        if (raw == "XPOrb")            return "minecraft:experience_orb";
+        if (raw == "Arrow")            return "minecraft:arrow";
+        if (raw == "FallingSand")      return "minecraft:falling_block";
+        if (raw == "PrimedTnt")        return "minecraft:tnt";
+        if (raw == "LeashKnot")        return "minecraft:leash_knot";
         if (raw == "Boat")             return "minecraft:boat";
         if (raw == "ArmorStand")       return "minecraft:armor_stand";
+        if (raw == "EnderCrystal")     return "minecraft:end_crystal";
+        if (raw == "Shulker")          return "minecraft:shulker";
+        if (raw == "EnderDragon")      return "minecraft:ender_dragon";
+        if (raw == "WitherBoss")       return "minecraft:wither";
+        if (raw == "Villager")         return "minecraft:villager";
+        if (raw == "VillagerGolem")    return "minecraft:iron_golem";
+        if (raw == "SnowMan")          return "minecraft:snow_golem";
+        if (raw == "PigZombie")        return "minecraft:zombified_piglin";
+        if (raw == "LavaSlime")        return "minecraft:magma_cube";
+        if (raw == "MushroomCow")      return "minecraft:mooshroom";
+        if (raw == "EntityHorse")      return "minecraft:horse";
+        if (raw == "Ozelot")           return "minecraft:ocelot";
         if (raw == "MinecartRideable") return "minecraft:minecart";
         if (raw == "MinecartChest")    return "minecraft:chest_minecart";
         if (raw == "MinecartTNT")      return "minecraft:tnt_minecart";
@@ -1132,6 +1244,44 @@ std::vector<WorldEntity> parse_entities_nbt_list(
         if (auto sm = c->get_byte("Small")) {
             e.is_small = (*sm != 0);
         }
+        if (auto sb = c->get_byte("ShowBottom")) {
+            e.show_bottom = (*sb != 0);
+        }
+        if (auto col = c->get_byte("Color")) {
+            const int cv = static_cast<int>(static_cast<std::uint8_t>(*col));
+            e.color = (cv >= 0 && cv <= 15) ? static_cast<std::int8_t>(cv) : static_cast<std::int8_t>(-1);
+        }
+        if (auto af = c->get_byte("AttachFace")) {
+            e.attach_face = std::clamp(static_cast<int>(*af), 0, 5);
+        }
+        if (const auto* cn = c->get_string("CustomName"); cn != nullptr && !cn->empty()) {
+            e.custom_name = *cn;
+        }
+        if (c->get("Health") != nullptr &&
+            e.id != "minecraft:armor_stand" &&
+            e.id != "minecraft:shulker" &&
+            e.id != "minecraft:end_crystal" &&
+            e.id != "minecraft:player" &&
+            e.id != "minecraft:item" &&
+            e.id != "minecraft:experience_orb" &&
+            e.id != "minecraft:arrow" &&
+            e.id != "minecraft:spectral_arrow" &&
+            e.id != "minecraft:trident" &&
+            e.id != "minecraft:falling_block" &&
+            e.id != "minecraft:tnt" &&
+            e.id != "minecraft:painting" &&
+            e.id != "minecraft:item_frame" &&
+            e.id != "minecraft:glow_item_frame" &&
+            e.id != "minecraft:marker" &&
+            e.id != "minecraft:area_effect_cloud" &&
+            e.id != "minecraft:leash_knot" &&
+            e.id != "minecraft:interaction" &&
+            !e.id.ends_with("minecart") &&
+            !e.id.ends_with("boat") &&
+            !e.id.ends_with("_raft") &&
+            !e.id.ends_with("_display")) {
+            e.is_living_mob = true;
+        }
 
         out.push_back(std::move(e));
     }
@@ -1142,7 +1292,8 @@ io::Result<ChunkData> decode_chunk_nbt(
     const nbt::NamedTag& root,
     BlockStateInterner& block_interner,
     BiomeInterner& biome_interner,
-    std::uint8_t source_compression_id) {
+    std::uint8_t source_compression_id,
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids) {
     const auto* comp = root.tag.as_compound();
     if (!comp) return io::make_error("Chunk NBT root is not Compound");
 
@@ -1150,7 +1301,7 @@ io::Result<ChunkData> decode_chunk_nbt(
 
     // Pre-1.18 Anvil chunks wrap payload inside root "Level" compound (1.2 - 1.17.1)
     if (const auto* level = comp->get_compound("Level"); level != nullptr && comp->get_list("sections") == nullptr) {
-        return decode_legacy_level_chunk(*comp, *level, dv, block_interner, biome_interner, source_compression_id);
+        return decode_legacy_level_chunk(*comp, *level, dv, block_interner, biome_interner, source_compression_id, fml_block_ids);
     }
 
     if (!dv || *dv < kMinTier1DataVersion) return io::make_error("Chunk DataVersion outside Tier 1 (1.18+)");
@@ -1346,14 +1497,10 @@ io::Result<nbt::NamedTag> encode_chunk_nbt(
             bm.set("palette", nbt::NbtTag(std::move(pal_list)));
             if (bpal.size() > 1) {
                 std::vector<std::uint16_t> indices = sec.export_biome_indices();
-                // DataVersion guard: never emit 16x16x16 (4096) biome storage into pre-26.4 chunks
-                // (which causes Minecraft ChunkMap.handleChunkLoadFailure to regenerate the chunk),
-                // and upsample 4x4x4 to 16x16x16 when chunk schema requires per-block biomes!
-                const bool target_per_block =
-                    (chunk.data_version >= kMinPerBlockBiomeDataVersion)
-                        ? (chunk.default_biome_resolution == BiomeResolution::PerBlock16x16x16 ||
-                           sec.biome_resolution() == BiomeResolution::PerBlock16x16x16)
-                        : false;
+                // DataVersion guard: pre-26.4 chunks (< 5119) require 4x4x4 (64 entries),
+                // while 26.4-snapshot-1+ chunks (>= 5119) require 16x16x16 (4096 entries) whenever palette > 1.
+                // Mismatched storage length causes Minecraft ChunkMap/SerializableChunkData to reject & regenerate the chunk.
+                const bool target_per_block = (chunk.data_version >= kMinPerBlockBiomeDataVersion);
                 if (!target_per_block && indices.size() == ChunkSection::kBlockCount) {
                     std::vector<std::uint16_t> down(ChunkSection::kBiome4x4x4Count, 0);
                     for (std::size_t by = 0; by < 4; ++by) {

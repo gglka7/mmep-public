@@ -106,6 +106,52 @@ void parse_modrinth_profile_json(const std::filesystem::path& profile_path, Disc
     } catch (...) {}
 }
 
+void parse_curseforge_instance_json(const std::filesystem::path& json_path, DiscoveredInstance& inst) {
+    auto text = read_text_file(json_path);
+    if (!text) {
+        return;
+    }
+    try {
+        const auto j = nlohmann::json::parse(*text);
+        if (j.contains("name") && j["name"].is_string()) {
+            inst.name = j["name"].get<std::string>();
+        }
+        if (j.contains("gameVersion") && j["gameVersion"].is_string()) {
+            inst.minecraft_version = j["gameVersion"].get<std::string>();
+        }
+        if (j.contains("baseModLoader") && j["baseModLoader"].is_object()) {
+            const std::string lname = j["baseModLoader"].value("name", "");
+            if (lname.find("neoforge") != std::string::npos) inst.mod_loader = "neoforge";
+            else if (lname.find("fabric") != std::string::npos) inst.mod_loader = "fabric";
+            else if (lname.find("quilt") != std::string::npos) inst.mod_loader = "quilt";
+            else if (lname.find("forge") != std::string::npos) inst.mod_loader = "forge";
+        }
+    } catch (...) {}
+}
+
+void parse_atlauncher_instance_json(const std::filesystem::path& json_path, DiscoveredInstance& inst) {
+    auto text = read_text_file(json_path);
+    if (!text) {
+        return;
+    }
+    try {
+        const auto j = nlohmann::json::parse(*text);
+        if (j.contains("launcher") && j["launcher"].is_object()) {
+            const auto& l = j["launcher"];
+            if (l.contains("name") && l["name"].is_string()) {
+                inst.name = l["name"].get<std::string>();
+            }
+            if (l.contains("loaderVersion") && l["loaderVersion"].is_object()) {
+                const std::string t = l["loaderVersion"].value("type", "");
+                if (!t.empty()) inst.mod_loader = t;
+            }
+        }
+        if (j.contains("id") && j["id"].is_string()) {
+            inst.minecraft_version = j["id"].get<std::string>();
+        }
+    } catch (...) {}
+}
+
 void scan_mods_folder(const std::filesystem::path& mods_dir, std::vector<DiscoveredMod>& out) {
     std::error_code ec;
     if (!std::filesystem::is_directory(mods_dir, ec) || ec) {
@@ -241,6 +287,12 @@ std::string_view launcher_kind_name(LauncherKind kind) noexcept {
         case LauncherKind::PrismLauncher:     return "prism_launcher";
         case LauncherKind::MultiMC:           return "multimc";
         case LauncherKind::ModrinthApp:       return "modrinth_app";
+        case LauncherKind::CurseForge:        return "curseforge";
+        case LauncherKind::ATLauncher:        return "atlauncher";
+        case LauncherKind::GDLauncher:        return "gdlauncher";
+        case LauncherKind::FTBApp:            return "ftb_app";
+        case LauncherKind::XMCL:              return "xmcl";
+        case LauncherKind::LegacyLauncher:    return "legacy_launcher";
     }
     return "custom";
 }
@@ -291,6 +343,21 @@ io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::pa
                 inst.vanilla_client_jar = shared_jar;
             }
         }
+    } else if (std::filesystem::is_regular_file(instance_dir / "minecraftinstance.json", ec)) {
+        // CurseForge App instance layout
+        inst.launcher = LauncherKind::CurseForge;
+        parse_curseforge_instance_json(instance_dir / "minecraftinstance.json", inst);
+        if (inst.minecraft_version) {
+            const auto shared_jar = instance_dir.parent_path().parent_path() /
+                "Install" / "versions" / *inst.minecraft_version / (*inst.minecraft_version + ".jar");
+            if (std::filesystem::is_regular_file(shared_jar, ec)) {
+                inst.vanilla_client_jar = shared_jar;
+            }
+        }
+    } else if (std::filesystem::is_regular_file(instance_dir / "instance.json", ec)) {
+        // ATLauncher instance layout
+        inst.launcher = LauncherKind::ATLauncher;
+        parse_atlauncher_instance_json(instance_dir / "instance.json", inst);
     } else if (std::filesystem::is_directory(instance_dir / "versions", ec)) {
         inst.launcher = LauncherKind::OfficialMinecraft;
         inst.vanilla_client_jar = find_vanilla_jar_in_versions(
@@ -299,11 +366,27 @@ io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::pa
 
     scan_mods_folder(inst.game_dir / "mods", inst.mods);
     scan_resourcepacks_folder(inst.game_dir / "resourcepacks", inst.resource_packs);
+
+    // Auto-discover runtime-generated asset caches (KubeJS & Moonlight Lib / EveryCompat).
+    // Note: Moonlight Lib uses the exact spelling "dynamic_rescource_pack_cache".
+    auto try_add_runtime_rp = [&](const std::filesystem::path& dir, std::string label) {
+        std::error_code rec;
+        if (std::filesystem::is_directory(dir, rec) && !rec) {
+            inst.resource_packs.push_back(DiscoveredResourcePack{std::move(label), dir, true});
+        }
+    };
+    if (std::filesystem::is_directory(inst.game_dir / "kubejs" / "assets", ec) && !ec) {
+        try_add_runtime_rp(inst.game_dir / "kubejs", "[Runtime] KubeJS Assets");
+    }
+    try_add_runtime_rp(inst.game_dir / "dynamic_rescource_pack_cache", "[Runtime] EveryCompat Cache");
+    try_add_runtime_rp(inst.game_dir / "dynamic_resource_pack_cache", "[Runtime] Dynamic RP Cache");
+
     scan_saves_folder(inst.game_dir / "saves", inst.worlds);
     return inst;
 }
 
-std::vector<DiscoveredInstance> discover_local_instances() {
+std::vector<DiscoveredInstance> discover_local_instances(
+    const std::vector<std::filesystem::path>& extra_search_dirs) {
     std::vector<DiscoveredInstance> out;
     std::set<std::filesystem::path> seen_roots;
     std::error_code ec;
@@ -354,29 +437,128 @@ std::vector<DiscoveredInstance> discover_local_instances() {
 #ifdef _WIN32
     if (auto appdata = get_env_path("APPDATA")) {
         try_scan_single(*appdata / ".minecraft", LauncherKind::OfficialMinecraft);
+        try_scan_single(*appdata / ".tlauncher" / "legacy" / "Minecraft" / "game", LauncherKind::LegacyLauncher);
         try_scan_children(*appdata / "PrismLauncher" / "instances", LauncherKind::PrismLauncher);
         try_scan_children(*appdata / "PolyMC" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(*appdata / "PollyMC" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(*appdata / "ElyPrismLauncher" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(*appdata / "FjordLauncher" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(*appdata / "MultiMC" / "instances", LauncherKind::MultiMC);
+        try_scan_children(*appdata / "UltimMC" / "instances", LauncherKind::MultiMC);
         try_scan_children(*appdata / "ModrinthApp" / "profiles", LauncherKind::ModrinthApp);
+        try_scan_children(*appdata / "com.modrinth.theseus" / "profiles", LauncherKind::ModrinthApp);
+        try_scan_children(*appdata / "ATLauncher" / "instances", LauncherKind::ATLauncher);
+        try_scan_children(*appdata / "gdlauncher_next" / "instances", LauncherKind::GDLauncher);
+        try_scan_children(*appdata / "gdlauncher_carbon" / "data" / "instances", LauncherKind::GDLauncher);
+        try_scan_children(*appdata / "xmcl" / "instances", LauncherKind::XMCL);
+        // Isolated versions inside .minecraft/versions/<ver>/ (TLauncher / SKlauncher)
+        const auto mc_vers = *appdata / ".minecraft" / "versions";
+        if (std::filesystem::is_directory(mc_vers, ec) && !ec) {
+            for (const auto& entry : std::filesystem::directory_iterator(mc_vers, ec)) {
+                if (ec) break;
+                std::error_code fec;
+                if (entry.is_directory(fec) && !fec &&
+                    (std::filesystem::is_directory(entry.path() / "saves", fec) ||
+                     std::filesystem::is_directory(entry.path() / "mods", fec))) {
+                    try_scan_single(entry.path(), LauncherKind::OfficialMinecraft);
+                }
+            }
+        }
+    }
+    if (auto local_app = get_env_path("LOCALAPPDATA")) {
+        try_scan_children(*local_app / "Programs" / "MultiMC" / "instances", LauncherKind::MultiMC);
+        try_scan_children(*local_app / "FTBA" / "instances", LauncherKind::FTBApp);
+        try_scan_children(*local_app / "xmcl" / "instances", LauncherKind::XMCL);
+    }
+    if (auto userprofile = get_env_path("USERPROFILE")) {
+        try_scan_children(*userprofile / "curseforge" / "minecraft" / "Instances", LauncherKind::CurseForge);
+        try_scan_children(*userprofile / ".ftba" / "instances", LauncherKind::FTBApp);
+        try_scan_children(*userprofile / "ATLauncher" / "instances", LauncherKind::ATLauncher);
     }
 #else
+    auto scan_xdg_data_root = [&](const std::filesystem::path& data_root) {
+        try_scan_children(data_root / "PrismLauncher" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(data_root / "PolyMC" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(data_root / "PollyMC" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(data_root / "ElyPrismLauncher" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(data_root / "FjordLauncher" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(data_root / "multimc" / "instances", LauncherKind::MultiMC);
+        try_scan_children(data_root / "UltimMC" / "instances", LauncherKind::MultiMC);
+        try_scan_children(data_root / "ModrinthApp" / "profiles", LauncherKind::ModrinthApp);
+        try_scan_children(data_root / "com.modrinth.theseus" / "profiles", LauncherKind::ModrinthApp);
+        try_scan_children(data_root / "ATLauncher" / "instances", LauncherKind::ATLauncher);
+        try_scan_children(data_root / "atlauncher" / "instances", LauncherKind::ATLauncher);
+        try_scan_children(data_root / "xmcl" / "instances", LauncherKind::XMCL);
+    };
+    if (auto xdg_data = get_env_path("XDG_DATA_HOME")) {
+        scan_xdg_data_root(*xdg_data);
+    }
+    if (auto xdg_cfg = get_env_path("XDG_CONFIG_HOME")) {
+        try_scan_children(*xdg_cfg / "ModrinthApp" / "profiles", LauncherKind::ModrinthApp);
+        try_scan_children(*xdg_cfg / "gdlauncher_next" / "instances", LauncherKind::GDLauncher);
+        try_scan_children(*xdg_cfg / "gdlauncher_carbon" / "data" / "instances", LauncherKind::GDLauncher);
+    }
     if (auto home = get_env_path("HOME")) {
         try_scan_single(*home / ".minecraft", LauncherKind::OfficialMinecraft);
-        try_scan_children(*home / ".local" / "share" / "PrismLauncher" / "instances", LauncherKind::PrismLauncher);
+        try_scan_single(*home / ".tlauncher" / "legacy" / "Minecraft" / "game", LauncherKind::LegacyLauncher);
+        scan_xdg_data_root(*home / ".local" / "share");
+        try_scan_children(*home / ".config" / "ModrinthApp" / "profiles", LauncherKind::ModrinthApp);
+        try_scan_children(*home / ".config" / "gdlauncher_next" / "instances", LauncherKind::GDLauncher);
+        try_scan_children(*home / ".config" / "gdlauncher_carbon" / "data" / "instances", LauncherKind::GDLauncher);
+        try_scan_children(*home / "curseforge" / "minecraft" / "Instances", LauncherKind::CurseForge);
+        try_scan_children(*home / ".ftba" / "instances", LauncherKind::FTBApp);
+        // Flatpak sandboxes
         try_scan_children(
             *home / ".var" / "app" / "org.prismlauncher.PrismLauncher" / "data" / "PrismLauncher" / "instances",
             LauncherKind::PrismLauncher);
-        try_scan_children(*home / ".local" / "share" / "PolyMC" / "instances", LauncherKind::PrismLauncher);
         try_scan_children(
             *home / ".var" / "app" / "org.polymc.PolyMC" / "data" / "PolyMC" / "instances",
             LauncherKind::PrismLauncher);
-        try_scan_children(*home / ".local" / "share" / "multimc" / "instances", LauncherKind::MultiMC);
-        try_scan_children(*home / ".config" / "ModrinthApp" / "profiles", LauncherKind::ModrinthApp);
-        try_scan_children(*home / ".local" / "share" / "ModrinthApp" / "profiles", LauncherKind::ModrinthApp);
+        try_scan_children(
+            *home / ".var" / "app" / "io.github.elyprismlauncher.ElyPrismLauncher" / "data" / "ElyPrismLauncher" / "instances",
+            LauncherKind::PrismLauncher);
         try_scan_children(
             *home / ".var" / "app" / "com.modrinth.ModrinthApp" / "data" / "ModrinthApp" / "profiles",
             LauncherKind::ModrinthApp);
+        try_scan_children(
+            *home / ".var" / "app" / "com.atlauncher.ATLauncher" / "data" / "ATLauncher" / "instances",
+            LauncherKind::ATLauncher);
+        // Snap packages
+        try_scan_single(*home / "snap" / "mc-installer" / "current" / ".minecraft", LauncherKind::OfficialMinecraft);
+        // Isolated versions inside ~/.minecraft/versions/<ver>/
+        const auto mc_vers = *home / ".minecraft" / "versions";
+        if (std::filesystem::is_directory(mc_vers, ec) && !ec) {
+            for (const auto& entry : std::filesystem::directory_iterator(mc_vers, ec)) {
+                if (ec) break;
+                std::error_code fec;
+                if (entry.is_directory(fec) && !fec &&
+                    (std::filesystem::is_directory(entry.path() / "saves", fec) ||
+                     std::filesystem::is_directory(entry.path() / "mods", fec))) {
+                    try_scan_single(entry.path(), LauncherKind::OfficialMinecraft);
+                }
+            }
+        }
     }
 #endif
+
+    // User-added portable launcher / instance directories (e.g. D:\Games\PrismLauncher)
+    for (const auto& custom_dir : extra_search_dirs) {
+        if (!std::filesystem::is_directory(custom_dir, ec) || ec) {
+            continue;
+        }
+        if (std::filesystem::is_directory(custom_dir / "instances", ec) && !ec) {
+            try_scan_children(custom_dir / "instances", LauncherKind::CustomDirectory);
+        } else if (std::filesystem::is_directory(custom_dir / "profiles", ec) && !ec) {
+            try_scan_children(custom_dir / "profiles", LauncherKind::CustomDirectory);
+        } else if (std::filesystem::is_directory(custom_dir / "saves", ec) ||
+                   std::filesystem::is_regular_file(custom_dir / "mmc-pack.json", ec) ||
+                   std::filesystem::is_regular_file(custom_dir / "profile.json", ec) ||
+                   std::filesystem::is_regular_file(custom_dir / "minecraftinstance.json", ec)) {
+            try_scan_single(custom_dir, LauncherKind::CustomDirectory);
+        } else {
+            try_scan_children(custom_dir, LauncherKind::CustomDirectory);
+        }
+    }
 
     return out;
 }

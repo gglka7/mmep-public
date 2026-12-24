@@ -508,6 +508,19 @@ void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColor
                     continue;
                 }
                 const bool selected = (state.active_block_id == block_id);
+                const ImTextureID bicon = state.get_block_icon_ui(block_id);
+                if (bicon != 0) {
+                    ImDrawList* dl = ImGui::GetWindowDrawList();
+                    ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+                    if (pio.DrawCallback_SetSamplerNearest != nullptr) {
+                        dl->AddCallback(pio.DrawCallback_SetSamplerNearest, nullptr);
+                    }
+                    ImGui::Image(bicon, ImVec2(16.0f, 16.0f));
+                    if (pio.DrawCallback_SetSamplerLinear != nullptr) {
+                        dl->AddCallback(pio.DrawCallback_SetSamplerLinear, nullptr);
+                    }
+                    ImGui::SameLine(0.0f, 5.0f);
+                }
                 const std::string row_text = label_ru + "  [" + block_id + "]##blk_" + block_id;
                 if (ImGui::Selectable(row_text.c_str(), selected)) {
                     state.active_block_id = block_id;
@@ -766,50 +779,110 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     if (draw_icon_button(UiIcon::LeafOff, "Без растений", colors, state.mesh_options.hide_plants, ImVec2(half_w, 28.0f))) {
         state.mesh_options.hide_plants = !state.mesh_options.hide_plants;
     }
+    if (ImGui::BeginPopupContextItem("##CtxHidePlants")) {
+        ImGui::Checkbox("Скрывать растения/цветы/листву", &state.mesh_options.hide_plants);
+        ImGui::Checkbox("Сплошная листва (быстрее)", &state.mesh_options.solid_leaves);
+        ImGui::EndPopup();
+    }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Скрыть траву, цветы, листву и кусты, чтобы лучше видеть постройки и рельеф");
+        ImGui::SetTooltip("Скрыть траву, цветы, листву и кусты\nПКМ — доп. параметры");
     }
     ImGui::SameLine(0.0f, 6.0f);
     if (draw_icon_button(UiIcon::FilterFunnel, "X-Ray (руды)", colors, state.mesh_options.hide_stone_and_deepslate, ImVec2(-1.0f, 28.0f))) {
         state.mesh_options.hide_stone_and_deepslate = !state.mesh_options.hide_stone_and_deepslate;
     }
+    if (ImGui::BeginPopupContextItem("##CtxXRay")) {
+        ImGui::Checkbox("Скрыть камень и сланец", &state.mesh_options.hide_stone_and_deepslate);
+        ImGui::Checkbox("Скрыть пещеры", &state.mesh_options.cull_caves);
+        ImGui::EndPopup();
+    }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Скрыть камень, глубинный сланец, гранит, андезит и диорит");
+        ImGui::SetTooltip("Скрыть камень, глубинный сланец, гранит, андезит и диорит\nПКМ — доп. параметры");
     }
 
     if (draw_icon_button(UiIcon::Stop, "Барьеры", colors, state.mesh_options.show_barrier_blocks, ImVec2(half_w, 26.0f))) {
         state.mesh_options.show_barrier_blocks = !state.mesh_options.show_barrier_blocks;
         state.settings.show_barrier_blocks = state.mesh_options.show_barrier_blocks;
     }
+    if (ImGui::BeginPopupContextItem("##CtxBarriers")) {
+        if (ImGui::Checkbox("Показывать minecraft:barrier", &state.mesh_options.show_barrier_blocks)) {
+            state.settings.show_barrier_blocks = state.mesh_options.show_barrier_blocks;
+        }
+        ImGui::Checkbox("Показывать отсутствующие блоки", &state.mesh_options.emit_missing_cubes);
+        ImGui::EndPopup();
+    }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Отображать блоки барьеров (minecraft:barrier) красным знаком запрета");
+        ImGui::SetTooltip("Отображать блоки барьеров (minecraft:barrier) красным знаком запрета\nПКМ — доп. параметры");
     }
     ImGui::SameLine(0.0f, 6.0f);
     if (draw_icon_button(UiIcon::Cube3D, "Дальний LOD", colors, state.settings.enable_distant_lod, ImVec2(-1.0f, 26.0f))) {
         state.settings.enable_distant_lod = !state.settings.enable_distant_lod;
     }
+    if (ImGui::BeginPopupContextItem("##CtxDistantLod")) {
+        ImGui::Checkbox("Включить дальний 4×4 LOD", &state.settings.enable_distant_lod);
+        ImGui::Checkbox("Только поверхность", &state.mesh_options.surface_only);
+        ImGui::EndPopup();
+    }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Оптимизация дальних чанков (4×4 супер-чанки LOD) — огромный прирост FPS на больших картах");
+        ImGui::SetTooltip("Оптимизация дальних чанков (4×4 супер-чанки LOD)\nПКМ — доп. параметры");
     }
 
     if (draw_icon_button(UiIcon::Check, "Сущности", colors, state.mesh_options.include_entities, ImVec2(half_w, 26.0f))) {
         state.mesh_options.include_entities = !state.mesh_options.include_entities;
     }
+    if (ImGui::BeginPopupContextItem("##CtxEntities")) {
+        ImGui::Checkbox("Включать 3D-сущности (картины, рамки, лодки, кристаллы, шалкеры)", &state.mesh_options.include_entities);
+        ImGui::BeginDisabled(!state.mesh_options.include_entities);
+        ImGui::Checkbox("Показывать маркеры мобов (упрощённые)", &state.mesh_options.include_generic_mob_markers);
+        ImGui::EndDisabled();
+        ImGui::EndPopup();
+    }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Отображать сущности мира: картины, рамки, лодки, стойки для брони, вагонетки");
+        ImGui::SetTooltip("Отображать сущности мира: картины, рамки, лодки, стойки, вагонетки, кристаллы\nПКМ — доп. параметры (включая маркеры мобов)");
     }
     ImGui::SameLine(0.0f, 6.0f);
     if (draw_icon_button(UiIcon::LeafOff, "Сплош. листва", colors, state.mesh_options.solid_leaves, ImVec2(-1.0f, 26.0f))) {
         state.mesh_options.solid_leaves = !state.mesh_options.solid_leaves;
     }
+    if (ImGui::BeginPopupContextItem("##CtxSolidLeaves")) {
+        ImGui::Checkbox("Сплошная листва с отсечением граней", &state.mesh_options.solid_leaves);
+        ImGui::EndPopup();
+    }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Непрозрачная листва с отсечением внутренних граней (резко снижает число треугольников)");
+        ImGui::SetTooltip("Непрозрачная листва с отсечением внутренних граней\nПКМ — доп. параметры");
     }
 
     if (filter_surface_on) {
         ImGui::Spacing();
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::SliderInt("##SurfMargin", &state.mesh_options.surface_margin_below, 2, 32, "Глубина обрывов: %d бл.");
+        ImGui::SliderInt("##SurfMargin", &state.mesh_options.surface_margin_below, 2, 256, "Глубина обрывов: %d бл.");
+        state.mesh_options.surface_margin_below = std::clamp(state.mesh_options.surface_margin_below, 2, 384);
+    }
+
+    // Пользовательский горизонтальный срез по высоте Y (работает во всех измерениях: Незер, Обычный, Энд)
+    ImGui::Spacing();
+    if (ImGui::Checkbox("Срез по высоте (Макс. Y)", &state.mesh_options.custom_y_cut_enabled)) {
+        if (state.mesh_options.custom_y_cut_enabled) {
+            const bool is_nether = (state.session != nullptr && state.session->dimension().id == "minecraft:the_nether");
+            state.mesh_options.custom_y_cut_max = is_nether
+                ? 126
+                : std::clamp(state.mesh_options.custom_y_cut_max, state.world_bounds_min_y, state.world_bounds_max_y);
+        }
+    }
+    if (state.mesh_options.custom_y_cut_enabled) {
+        const int y_lo = std::min(state.world_bounds_min_y, -64);
+        const int y_hi = std::max(state.world_bounds_max_y, 320);
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::SliderInt("##CustomYCutMax", &state.mesh_options.custom_y_cut_max, y_lo, y_hi, "Срез выше Y = %d");
+        if (state.session != nullptr && state.session->dimension().id == "minecraft:the_nether") {
+            if (ImGui::SmallButton("Под бедроком (126)")) {
+                state.mesh_options.custom_y_cut_max = 126;
+            }
+            ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::SmallButton("С крышей (255)")) {
+                state.mesh_options.custom_y_cut_max = 255;
+            }
+        }
     }
 
     // 2. Показать только совпадающие (с быстрыми тегами-примерами)
@@ -923,6 +996,18 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
                 ImGui::SetTooltip(is_hidden ? "Блок скрыт — нажмите, чтобы вернуть" : "Скрыть этот блок в 3D и экспорте");
             }
             ImGui::SameLine(0.0f, 5.0f);
+            if (const ImTextureID bicon = state.get_block_icon_ui(bid); bicon != 0) {
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+                if (pio.DrawCallback_SetSamplerNearest != nullptr) {
+                    dl->AddCallback(pio.DrawCallback_SetSamplerNearest, nullptr);
+                }
+                ImGui::Image(bicon, ImVec2(16.0f, 16.0f));
+                if (pio.DrawCallback_SetSamplerLinear != nullptr) {
+                    dl->AddCallback(pio.DrawCallback_SetSamplerLinear, nullptr);
+                }
+                ImGui::SameLine(0.0f, 5.0f);
+            }
             if (is_hidden) {
                 ImGui::TextDisabled("%s", ru_name.c_str());
             } else {
@@ -1760,10 +1845,12 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
 
                 ImGui::Spacing();
 
-                // 2. Единый компактный Outliner-список слоёв (26px на строку, без громоздких карточек)
+                // 2. Единый компактный Outliner-список слоёв (динамическая высота без пустой дыры)
                 std::uint64_t toggle_vis_id = 0;
-                const float footer_h = has_active_layer ? 116.0f : 48.0f;
-                const float list_h = std::max(140.0f, ImGui::GetContentRegionAvail().y - footer_h - 8.0f);
+                const float footer_h = has_active_layer ? 116.0f : 56.0f;
+                const float max_list_h = std::max(84.0f, ImGui::GetContentRegionAvail().y - footer_h - 10.0f);
+                const float desired_list_h = static_cast<float>(layers_vec.size() + 1) * 30.0f + 16.0f;
+                const float list_h = std::clamp(desired_list_h, 68.0f, max_list_h);
 
                 auto format_delta_badge = [](std::size_t n) -> std::string {
                     char buf[24];
@@ -1913,11 +2000,12 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                     state.toggle_edit_layer_visible(toggle_vis_id);
                 }
 
-                // 3. Компактный инспектор свойств выбранного слоя
+                // 3. Компактный инспектор свойств выбранного слоя (сразу под списком, без пустой области)
                 ImGui::Spacing();
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
-                if (ImGui::BeginChild("##ActiveLayerInspector", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders)) {
+                if (ImGui::BeginChild("##ActiveLayerInspector", ImVec2(0.0f, 0.0f),
+                                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
                     if (auto* al = state.edit_layers.active_layer()) {
                         ImGui::TextDisabled("Слой: %s (%zu бл., %zu ч.)",
                                             al->name.c_str(),
@@ -1958,340 +2046,690 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
             }
 
             // =================================================================
-            // Вкладка 3: РЕСУРСЫ (прямое управление сессией текущего мира «в лоб» + общий стек)
+            // Вкладка 3: РЕСУРСЫ (чистый компактный вид: шапка + поиск/фильтры + 1 список)
             // =================================================================
+            const auto& missing_mods = state.cached_missing_mods_report();
+            const std::size_t active_mods_cnt =
+                state.local_mods.size() + (state.session_isolate_global_assets ? 0 : state.asset_profile.mods.size());
+            const std::size_t active_rps_cnt =
+                state.local_resource_packs.size() + (state.session_isolate_global_assets ? 0 : state.asset_profile.resource_packs.size());
+
             char res_tab_label[64];
-            const std::size_t session_res_cnt =
-                state.local_mods.size() + state.local_resource_packs.size();
-            const std::size_t global_res_cnt =
-                state.session_isolate_global_assets
-                    ? 0
-                    : (state.asset_profile.mods.size() + state.asset_profile.resource_packs.size());
             std::snprintf(
                 res_tab_label,
                 sizeof(res_tab_label),
                 "Ресурсы (%zu)###LeftResTab",
-                session_res_cnt + global_res_cnt);
+                active_mods_cnt + active_rps_cnt);
             if (ImGui::BeginTabItem(res_tab_label, nullptr, tab_flags(2))) {
                 ImGui::BeginDisabled(non_stream_busy);
 
-                // 0. Прямая панель управления ресурсами ТЕКУЩЕЙ СЕССИИ МИРА («в лоб»)
-                if (state.session != nullptr) {
-                    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
-                    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 6.0f));
-                    if (ImGui::BeginChild(
-                            "##SessionAssetsDirectCard",
-                            ImVec2(0.0f, 0.0f),
-                            ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                // -------------------------------------------------------------
+                // 1. Компактная шапка: Карта/Стек + Сборка + Client JAR + Warning
+                // -------------------------------------------------------------
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(7.0f, 6.0f));
+                if (ImGui::BeginChild(
+                        "##LeftResHeaderCard",
+                        ImVec2(0.0f, 0.0f),
+                        ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+                    const float inner_w = ImGui::GetContentRegionAvail().x;
+
+                    // Строка 1: имя карты (+ сброс) и отдельной строкой чёткий тумблер [Общие | Только карта] (без обрезки!)
+                    if (state.session != nullptr) {
                         const std::string wname = mmep::io::path_to_utf8(state.current_world_dir.filename());
-                        ImGui::TextColored(colors.accent_hover, "Сессия мира: %s", wname.c_str());
-
-                        bool isolate = state.session_isolate_global_assets;
-                        if (ImGui::Checkbox("Только ресурсы этой карты (изолировать)", &isolate)) {
-                            state.set_session_isolate_global_assets(isolate);
-                        }
-                        if (ImGui::IsItemHovered()) {
-                            ImGui::SetTooltip(
-                                "Если включено, глобальные моды и ресурспаки временно отключаются для ЭТОЙ вкладки мира.\n"
-                                "Удобно, когда одновременно открыты карты из разных сборок!");
-                        }
-
-                        // 1-клик подтянуть сборку из лаунчера прямо в эту сессию мира
-                        if (!state.local_instances.empty()) {
-                            ImGui::SetNextItemWidth(-1.0f);
-                            if (ImGui::BeginCombo("##ApplyInstToSessionCombo", "Подтянуть моды/паки из сборки...")) {
-                                for (std::size_t ii = 0; ii < state.local_instances.size(); ++ii) {
-                                    const auto& inst = state.local_instances[ii];
-                                    char ilbl[160];
-                                    std::snprintf(ilbl, sizeof(ilbl), "%s (м:%zu п:%zu)##SessInst_%zu",
-                                                  inst.name.c_str(),
-                                                  inst.mods.size(),
-                                                  inst.resource_packs.size(),
-                                                  ii);
-                                    if (ImGui::Selectable(ilbl)) {
-                                        state.apply_instance_assets_to_session(inst, true);
-                                    }
-                                }
-                                ImGui::EndCombo();
-                            }
-                        }
-
-                        // Быстрое добавление прямо в текущую сессию
-                        if (draw_icon_small_button(UiIcon::Plus, "+ Мод", colors, true)) {
-                            open_native_dialog(window, state, DialogAction::AddLocalModFile);
-                        }
-                        ImGui::SameLine(0.0f, 3.0f);
-                        if (draw_icon_small_button(UiIcon::Folder, "+ Папка", colors)) {
-                            open_native_dialog(window, state, DialogAction::AddLocalModsFolder);
-                        }
-                        ImGui::SameLine(0.0f, 3.0f);
-                        if (draw_icon_small_button(UiIcon::ResourcePack, "+ Пак", colors)) {
-                            open_native_dialog(window, state, DialogAction::AddLocalResourcePackFile);
-                        }
                         const bool has_session_custom =
                             !state.local_mods.empty() || !state.local_resource_packs.empty() ||
                             state.session_isolate_global_assets || !state.session_client_jar.empty() ||
                             state.session_use_programmer_art.has_value();
+
+                        const float reset_w = has_session_custom ? 24.0f : 0.0f;
+                        const float title_w = std::max(40.0f, inner_w - reset_w - 4.0f);
+                        const ImVec2 tp0 = ImGui::GetCursorScreenPos();
+                        ImGui::PushClipRect(
+                            ImVec2(tp0.x - 1.0f, tp0.y),
+                            ImVec2(tp0.x + title_w, tp0.y + ImGui::GetFrameHeight()),
+                            true);
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextColored(colors.accent_hover, "%s", wname.c_str());
+                        ImGui::PopClipRect();
                         if (has_session_custom) {
-                            ImGui::SameLine(0.0f, 3.0f);
-                            if (draw_icon_small_button(UiIcon::Trash, "Сброс##ClearSessRes", colors)) {
+                            ImGui::SameLine();
+                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 20.0f));
+                            if (draw_icon_tool_button(
+                                    UiIcon::Trash,
+                                    "ClearSessResCompact",
+                                    "Сбросить локальные ресурсы карты",
+                                    20.0f,
+                                    false,
+                                    colors)) {
                                 state.clear_session_assets();
                             }
-                            if (ImGui::IsItemHovered()) {
-                                ImGui::SetTooltip("Сбросить локальные моды/паки/JAR этой карты и вернуться к общему стеку");
-                            }
                         }
-                    }
-                    ImGui::EndChild();
-                    ImGui::PopStyleVar();
-                    ImGui::PopStyleColor();
-                    ImGui::Spacing();
-                }
 
-                if (draw_icon_button(UiIcon::ModPuzzle, "Открыть менеджер «Ресурсы»...", colors, false, ImVec2(-1.0f, 26.0f))) {
-                    state.mods_manager_tab = (state.session != nullptr) ? 1 : 0;
-                    state.set_studio_workspace(StudioWorkspace::Resources);
-                }
-                ImGui::Spacing();
-
-                // 1. Клиент Minecraft (учитывает локальный client.jar текущей сессии!)
-                ImGui::SeparatorText("Клиент и базовые текстуры");
-                const auto& eff_jar = state.effective_vanilla_jar();
-                const bool is_sess_jar = (state.session != nullptr && !state.session_client_jar.empty());
-                if (eff_jar.empty()) {
-                    ImGui::TextColored(colors.status_warn, "client.jar не выбран (цветной режим)");
-                } else {
-                    ImGui::TextColored(
-                        is_sess_jar ? colors.accent_hover : colors.status_ok,
-                        "%s%s",
-                        is_sess_jar ? "[Карта] " : "client.jar: ",
-                        mmep::io::path_to_utf8(eff_jar.filename()).c_str());
-                    ImGui::SameLine();
-                    if (draw_icon_tool_button(UiIcon::Folder, "open_cjar_left", "Открыть папку client.jar", 18.0f, false, colors)) {
-                        const std::string url = "file://" + mmep::io::path_to_utf8(eff_jar.parent_path());
-                        (void)SDL_OpenURL(url.c_str());
-                    }
-                }
-                if (state.session != nullptr) {
-                    if (draw_icon_small_button(UiIcon::JavaJar, "JAR карты...", colors)) {
-                        open_native_dialog(window, state, DialogAction::SelectSessionVanillaJar);
-                    }
-                    if (is_sess_jar) {
+                        const bool iso = state.session_isolate_global_assets;
+                        const float half_scope_w = std::max(54.0f, (ImGui::GetContentRegionAvail().x - 3.0f) * 0.5f);
+                        auto draw_scope_pill = [&](const char* lbl, bool active, float w) -> bool {
+                            if (active) {
+                                ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+                                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
+                                ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
+                                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                            }
+                            const bool clicked = ImGui::Button(lbl, ImVec2(w, 21.0f));
+                            if (active) {
+                                ImGui::PopStyleColor(4);
+                            }
+                            return clicked;
+                        };
+                        if (draw_scope_pill("Общие##ResScopeAll", !iso, half_scope_w)) {
+                            state.set_session_isolate_global_assets(false);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Общий стек + локальные ресурсы карты");
+                        }
                         ImGui::SameLine(0.0f, 3.0f);
-                        if (ImGui::SmallButton("Общий##ResetSessJar")) {
-                            state.set_session_vanilla_jar({});
+                        if (draw_scope_pill("Только карта##ResScopeMap", iso, -1.0f)) {
+                            state.set_session_isolate_global_assets(true);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Только моды, паки и client.jar этой карты");
                         }
                     }
-                    ImGui::SameLine(0.0f, 3.0f);
-                } else {
-                    if (draw_icon_small_button(UiIcon::JavaJar, "client.jar...", colors)) {
-                        open_native_dialog(window, state, DialogAction::SelectVanillaJar);
-                    }
-                    ImGui::SameLine(0.0f, 3.0f);
-                }
-                if (draw_icon_small_button(
-                        UiIcon::DownloadCloud,
-                        "Mojang",
-                        colors,
-                        !state.has_vanilla_client_loaded())) {
-                    state.open_mojang_downloader();
-                }
 
-                // Быстрое переключение Ванилла / Programmer Art прямо для текущей сессии
-                const bool eff_pa = state.effective_use_programmer_art();
-                if (draw_icon_small_button(UiIcon::ResourcePack, "Ванилла##LeftVan", colors, !eff_pa)) {
-                    if (state.session != nullptr) state.set_session_programmer_art(false);
-                    else state.toggle_programmer_art(false);
-                }
-                ImGui::SameLine(0.0f, 3.0f);
-                if (draw_icon_small_button(UiIcon::ResourcePack, "Prog. Art##LeftPA", colors, eff_pa)) {
-                    if (state.session != nullptr) state.set_session_programmer_art(true);
-                    else state.toggle_programmer_art(true);
-                }
-                ImGui::TextDisabled("Активно: м.%zu | п.%zu | VFS: %zu ф.",
-                                    state.local_mods.size() + (state.session_isolate_global_assets ? 0 : state.asset_profile.mods.size()),
-                                    state.local_resource_packs.size() + (state.session_isolate_global_assets ? 0 : state.asset_profile.resource_packs.size()),
-                                    state.vfs_indexed_files);
-
-                // 1b. Единый стек ресурспаков (приоритет сверху вниз для 3D и экспорта)
-                ImGui::Spacing();
-                ImGui::SeparatorText("Ресурспаки (приоритет сверху вниз)");
-                if (draw_icon_small_button(UiIcon::ResourcePack, "+ Пак карты", colors, true)) {
-                    open_native_dialog(window, state, DialogAction::AddLocalResourcePackFile);
-                }
-                ImGui::SameLine(0.0f, 4.0f);
-                if (draw_icon_small_button(UiIcon::Plus, "+ Общий", colors)) {
-                    open_native_dialog(window, state, DialogAction::AddResourcePackFile);
-                }
-                ImGui::SameLine(0.0f, 4.0f);
-                if (draw_icon_small_button(UiIcon::Folder, "Папка", colors)) {
-                    open_native_dialog(window, state, DialogAction::AddResourcePackFolder);
-                }
-
-                {
-                    int mv_lrp = -1, mv_lrp_d = 0, rm_lrp = -1;
-                    int mv_grp = -1, mv_grp_d = 0, rm_grp = -1;
-                    if (ImGui::BeginChild("##UnifiedRpOrderList", ImVec2(0.0f, 120.0f), ImGuiChildFlags_Borders)) {
-                        for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
-                            auto& lrp = state.local_resource_packs[i];
-                            ImGui::PushID(static_cast<int>(i + 2000));
-                            bool en = lrp.enabled;
-                            if (ImGui::Checkbox("##lrp_en", &en)) {
-                                state.set_local_resource_pack_enabled(i, en);
+                    // Строка 2: быстрый выбор сборки лаунчера (если найдены)
+                    if (!state.local_instances.empty()) {
+                        ImGui::SetNextItemWidth(-1.0f);
+                        const char* combo_preview = (state.session != nullptr)
+                            ? "Сборка лаунчера в карту..."
+                            : "Сборка лаунчера...";
+                        if (ImGui::BeginCombo("##LeftResInstanceCombo", combo_preview)) {
+                            for (std::size_t ii = 0; ii < state.local_instances.size(); ++ii) {
+                                const auto& inst = state.local_instances[ii];
+                                char ilbl[180];
+                                std::snprintf(
+                                    ilbl,
+                                    sizeof(ilbl),
+                                    "%s  (м:%zu, п:%zu)##LeftInst_%zu",
+                                    inst.name.c_str(),
+                                    inst.mods.size(),
+                                    inst.resource_packs.size(),
+                                    ii);
+                                if (ImGui::Selectable(ilbl)) {
+                                    if (state.session != nullptr) {
+                                        state.apply_instance_assets_to_session(inst, true);
+                                    } else {
+                                        state.apply_instance_assets(inst);
+                                    }
+                                }
                             }
-                            ImGui::SameLine(0.0f, 3.0f);
-                            ImGui::BeginDisabled(i == 0);
-                            if (ImGui::SmallButton("^")) { mv_lrp = static_cast<int>(i); mv_lrp_d = -1; }
-                            ImGui::EndDisabled();
-                            ImGui::SameLine(0.0f, 2.0f);
-                            ImGui::BeginDisabled(i + 1 >= state.local_resource_packs.size());
-                            if (ImGui::SmallButton("v")) { mv_lrp = static_cast<int>(i); mv_lrp_d = +1; }
-                            ImGui::EndDisabled();
-                            ImGui::SameLine(0.0f, 4.0f);
-                            ImGui::TextColored(
-                                en ? colors.accent_hover : colors.text_muted,
-                                "[Карта] %s", lrp.display_name.c_str());
-                            ImGui::SameLine();
-                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
-                            if (ImGui::SmallButton("×")) {
-                                rm_lrp = static_cast<int>(i);
-                            }
-                            ImGui::PopID();
+                            ImGui::EndCombo();
                         }
-                        if (state.session_isolate_global_assets && !state.asset_profile.resource_packs.empty()) {
-                            ImGui::TextDisabled("--- Общие паки скрыты (изоляция ВКЛ) ---");
+                    }
+
+                    // Строка 3: client.jar в ОДНУ строку + векторные кнопки [JAR] [↓] [ProgrammerArt] (без обрезки!)
+                    {
+                        const auto& eff_jar = state.effective_vanilla_jar();
+                        const bool is_sess_jar = (state.session != nullptr && !state.session_client_jar.empty());
+                        const bool eff_pa = state.effective_use_programmer_art();
+                        constexpr float kBtnSz = 21.0f;
+                        const int btn_cnt = is_sess_jar ? 4 : 3;
+                        const float btns_w = static_cast<float>(btn_cnt) * kBtnSz + static_cast<float>(btn_cnt - 1) * 2.0f;
+                        const float row_right = ImGui::GetWindowContentRegionMax().x;
+                        const float jar_text_w = std::max(44.0f, ImGui::GetContentRegionAvail().x - btns_w - 6.0f);
+
+                        const ImVec2 jar_pos = ImGui::GetCursorScreenPos();
+                        ImGui::PushClipRect(
+                            ImVec2(jar_pos.x - 1.0f, jar_pos.y),
+                            ImVec2(jar_pos.x + jar_text_w, jar_pos.y + kBtnSz + 2.0f),
+                            true);
+                        ImGui::AlignTextToFramePadding();
+                        if (eff_jar.empty()) {
+                            ImGui::TextColored(colors.status_warn, "JAR: не выбран");
                         } else {
-                            for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
-                                auto& rp = state.asset_profile.resource_packs[i];
-                                ImGui::PushID(static_cast<int>(i + 3000));
-                                bool en = rp.enabled;
-                                if (ImGui::Checkbox("##grp_en", &en)) {
-                                    state.set_resource_pack_enabled(i, en);
-                                }
-                                ImGui::SameLine(0.0f, 3.0f);
-                                ImGui::BeginDisabled(i == 0);
-                                if (ImGui::SmallButton("^")) { mv_grp = static_cast<int>(i); mv_grp_d = -1; }
-                                ImGui::EndDisabled();
-                                ImGui::SameLine(0.0f, 2.0f);
-                                ImGui::BeginDisabled(i + 1 >= state.asset_profile.resource_packs.size());
-                                if (ImGui::SmallButton("v")) { mv_grp = static_cast<int>(i); mv_grp_d = +1; }
-                                ImGui::EndDisabled();
-                                ImGui::SameLine(0.0f, 4.0f);
-                                if (!en) {
-                                    ImGui::TextDisabled("%s", rp.display_name.c_str());
-                                } else {
-                                    ImGui::TextUnformatted(rp.display_name.c_str());
-                                }
-                                ImGui::SameLine();
-                                ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
-                                if (ImGui::SmallButton("×")) {
-                                    rm_grp = static_cast<int>(i);
-                                }
-                                ImGui::PopID();
+                            ImGui::TextColored(
+                                is_sess_jar ? colors.accent_hover : colors.status_ok,
+                                "%s%s",
+                                is_sess_jar ? "[Карта] " : "JAR: ",
+                                mmep::io::path_to_utf8(eff_jar.filename()).c_str());
+                        }
+                        ImGui::PopClipRect();
+                        if (ImGui::IsItemHovered() && !eff_jar.empty()) {
+                            ImGui::SetTooltip("%s\nVFS: %zu файлов",
+                                              mmep::io::path_to_utf8(eff_jar).c_str(),
+                                              state.vfs_indexed_files);
+                        }
+
+                        ImGui::SameLine();
+                        ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, row_right - btns_w));
+                        if (draw_icon_tool_button(
+                                UiIcon::JavaJar,
+                                "LeftPickJar",
+                                (state.session != nullptr) ? "Выбрать client.jar карты" : "Выбрать client.jar",
+                                kBtnSz,
+                                is_sess_jar,
+                                colors)) {
+                            open_native_dialog(
+                                window,
+                                state,
+                                (state.session != nullptr) ? DialogAction::SelectSessionVanillaJar : DialogAction::SelectVanillaJar);
+                        }
+                        if (is_sess_jar) {
+                            ImGui::SameLine(0.0f, 2.0f);
+                            if (draw_icon_tool_button(
+                                    UiIcon::Undo,
+                                    "LeftResetSessJar",
+                                    "Вернуть общий client.jar",
+                                    kBtnSz,
+                                    false,
+                                    colors)) {
+                                state.set_session_vanilla_jar({});
                             }
                         }
-                        if (state.local_resource_packs.empty() &&
-                            (state.session_isolate_global_assets || state.asset_profile.resource_packs.empty())) {
-                            ImGui::TextDisabled("Ресурспаки не добавлены (верхний имеет высший приоритет).");
+                        ImGui::SameLine(0.0f, 2.0f);
+                        if (draw_icon_tool_button(
+                                UiIcon::DownloadCloud,
+                                "LeftDlMojang",
+                                "Скачать client.jar (Mojang)",
+                                kBtnSz,
+                                !state.has_vanilla_client_loaded(),
+                                colors)) {
+                            state.open_mojang_downloader();
+                        }
+                        ImGui::SameLine(0.0f, 2.0f);
+                        if (draw_icon_tool_button(
+                                UiIcon::ProgrammerArt,
+                                "LeftTogglePA",
+                                eff_pa ? "Programmer Art (вкл) — вернуть современную Ваниллу"
+                                       : "Включить Programmer Art (классические текстуры)",
+                                kBtnSz,
+                                eff_pa,
+                                colors)) {
+                            if (state.session != nullptr) state.set_session_programmer_art(!eff_pa);
+                            else state.toggle_programmer_art(!eff_pa);
                         }
                     }
-                    ImGui::EndChild();
-                    if (mv_lrp >= 0) state.move_local_resource_pack(static_cast<std::size_t>(mv_lrp), mv_lrp_d);
-                    if (rm_lrp >= 0) state.remove_local_resource_pack(static_cast<std::size_t>(rm_lrp));
-                    if (mv_grp >= 0) state.move_resource_pack(static_cast<std::size_t>(mv_grp), mv_grp_d);
-                    if (rm_grp >= 0) state.remove_resource_pack(static_cast<std::size_t>(rm_grp));
-                }
 
-                // 2. Моды ЭТОЙ сессии карты (перекрывают общие!)
-                ImGui::Spacing();
-                ImGui::SeparatorText("Моды этой сессии карты");
-                int rm_lmod = -1;
-                int mv_lmod = -1, mv_lmod_d = 0;
-                if (ImGui::BeginChild("##LocalModsMiniList", ImVec2(0.0f, 96.0f), ImGuiChildFlags_Borders)) {
-                    if (state.local_mods.empty()) {
-                        ImGui::TextDisabled("Нажмите «+ Мод» / «+ Папка» или выберите сборку выше.");
-                    } else {
-                        for (std::size_t i = 0; i < state.local_mods.size(); ++i) {
-                            auto& lm = state.local_mods[i];
-                            ImGui::PushID(static_cast<int>(i));
-                            bool en = lm.enabled;
-                            if (ImGui::Checkbox("##lm_en", &en)) {
-                                state.set_local_mod_enabled(i, en);
-                            }
-                            ImGui::SameLine(0.0f, 3.0f);
-                            ImGui::BeginDisabled(i == 0);
-                            if (ImGui::SmallButton("^")) { mv_lmod = static_cast<int>(i); mv_lmod_d = -1; }
-                            ImGui::EndDisabled();
-                            ImGui::SameLine(0.0f, 2.0f);
-                            ImGui::BeginDisabled(i + 1 >= state.local_mods.size());
-                            if (ImGui::SmallButton("v")) { mv_lmod = static_cast<int>(i); mv_lmod_d = +1; }
-                            ImGui::EndDisabled();
-                            ImGui::SameLine(0.0f, 4.0f);
-                            ImGui::TextUnformatted(lm.display_name.c_str());
-                            ImGui::SameLine();
-                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
-                            if (ImGui::SmallButton("×")) {
-                                rm_lmod = static_cast<int>(i);
-                            }
-                            ImGui::PopID();
+                    // Строка 4 (условно): баннер недостающих модов карты
+                    if (!missing_mods.empty()) {
+                        ImGui::Separator();
+                        const ImVec2 icon_pos = ImGui::GetCursorScreenPos();
+                        draw_ui_icon(
+                            ImGui::GetWindowDrawList(),
+                            ImVec2(icon_pos.x, icon_pos.y + 3.0f),
+                            13.0f,
+                            UiIcon::Warning,
+                            ImGui::ColorConvertFloat4ToU32(colors.status_warn));
+                        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 17.0f);
+                        ImGui::AlignTextToFramePadding();
+                        ImGui::TextColored(colors.status_warn, "Не хватает модов: %zu", missing_mods.size());
+                        ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, inner_w - 64.0f + ImGui::GetStyle().WindowPadding.x));
+                        if (ImGui::SmallButton("Показать##ShowMissingLeft")) {
+                            state.left_res_subtab = 2;
                         }
                     }
                 }
                 ImGui::EndChild();
-                if (mv_lmod >= 0) {
-                    state.move_local_mod(static_cast<std::size_t>(mv_lmod), mv_lmod_d);
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+
+                ImGui::Spacing();
+
+                // -------------------------------------------------------------
+                // 2. Поиск + кнопка Фильтров
+                // -------------------------------------------------------------
+                const bool has_active_filters =
+                    (state.left_res_status_filter != 0) ||
+                    (state.left_res_subtab == 0 && state.left_res_loader_filter != 0);
+                const float filter_btn_w = 26.0f;
+                const float clear_search_w = state.left_res_search.empty() ? 0.0f : 22.0f;
+                const float search_w = std::max(60.0f, ImGui::GetContentRegionAvail().x - filter_btn_w - clear_search_w - (clear_search_w > 0.0f ? 6.0f : 4.0f));
+                ImGui::SetNextItemWidth(search_w);
+                {
+                    char sbuf[128];
+                    std::snprintf(sbuf, sizeof(sbuf), "%s", state.left_res_search.c_str());
+                    if (ImGui::InputTextWithHint("##LeftResSearch", "Поиск модов и паков...", sbuf, sizeof(sbuf))) {
+                        state.left_res_search = sbuf;
+                    }
                 }
-                if (rm_lmod >= 0) {
-                    state.remove_local_mod(static_cast<std::size_t>(rm_lmod));
+                if (!state.left_res_search.empty()) {
+                    ImGui::SameLine(0.0f, 2.0f);
+                    if (ImGui::Button("×##ClearLeftResSearch", ImVec2(20.0f, 0.0f))) {
+                        state.left_res_search.clear();
+                    }
+                }
+                ImGui::SameLine(0.0f, 4.0f);
+                if (draw_icon_tool_button(
+                        UiIcon::FilterFunnel,
+                        "LeftResFilterBtn",
+                        has_active_filters ? "Фильтры списка (активны)" : "Фильтры списка",
+                        ImGui::GetFrameHeight(),
+                        has_active_filters,
+                        colors)) {
+                    ImGui::OpenPopup("##LeftResFilterPopup");
+                }
+                if (ImGui::BeginPopup("##LeftResFilterPopup")) {
+                    ImGui::TextDisabled("Статус");
+                    const char* st_labels[] = {"Все", "Включённые", "Выключенные", "Только этой карты", "С моделями/текстурами"};
+                    for (int i = 0; i < 5; ++i) {
+                        if (ImGui::RadioButton(st_labels[i], state.left_res_status_filter == i)) {
+                            state.left_res_status_filter = i;
+                        }
+                    }
+                    if (state.left_res_subtab == 0) {
+                        ImGui::Separator();
+                        ImGui::TextDisabled("Загрузчик (моды)");
+                        const char* ld_labels[] = {"Все загрузчики", "Fabric", "Forge", "NeoForge", "Quilt"};
+                        for (int i = 0; i < 5; ++i) {
+                            if (ImGui::RadioButton(ld_labels[i], state.left_res_loader_filter == i)) {
+                                state.left_res_loader_filter = i;
+                            }
+                        }
+                    }
+                    if (has_active_filters) {
+                        ImGui::Separator();
+                        if (ImGui::Button("Сбросить фильтры", ImVec2(-1.0f, 0.0f))) {
+                            state.left_res_status_filter = 0;
+                            state.left_res_loader_filter = 0;
+                            ImGui::CloseCurrentPopup();
+                        }
+                    }
+                    ImGui::EndPopup();
                 }
 
-                // 3. Общие моды (отключаются, если включена изоляция сессии)
                 ImGui::Spacing();
-                ImGui::SeparatorText(state.session_isolate_global_assets ? "Общие моды (выкл. изоляцией)" : "Общие моды");
-                int remove_mod_idx = -1;
-                const float gmod_h = std::max(84.0f, ImGui::GetContentRegionAvail().y - 34.0f);
-                ImGui::BeginDisabled(state.session_isolate_global_assets);
-                if (ImGui::BeginChild("##VfsModsList", ImVec2(0.0f, gmod_h), ImGuiChildFlags_Borders)) {
-                    if (state.asset_profile.mods.empty()) {
-                        ImGui::TextDisabled("Общие моды не добавлены.");
-                    } else {
-                        for (std::size_t i = 0; i < state.asset_profile.mods.size(); ++i) {
-                            const auto& mod = state.asset_profile.mods[i];
+
+                // -------------------------------------------------------------
+                // 3. Три сегментные подвкладки: Моды | Паки | Нет
+                // -------------------------------------------------------------
+                {
+                    const float avail_w = ImGui::GetContentRegionAvail().x;
+                    const float tab_w = std::max(44.0f, (avail_w - 4.0f) / 3.0f);
+                    auto draw_subtab_btn = [&](int idx, const char* label, bool warn_badge) {
+                        const bool active = (state.left_res_subtab == idx);
+                        if (active) {
+                            ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+                            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
+                            ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                        } else if (warn_badge) {
+                            ImGui::PushStyleColor(ImGuiCol_Button, colors.bg_control);
+                            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.bg_control_hover);
+                            ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.bg_header);
+                            ImGui::PushStyleColor(ImGuiCol_Text, colors.status_warn);
+                        }
+                        if (ImGui::Button(label, ImVec2(tab_w, 24.0f))) {
+                            state.left_res_subtab = idx;
+                        }
+                        if (active || warn_badge) {
+                            ImGui::PopStyleColor(4);
+                        }
+                    };
+                    char t0[48], t1[48], t2[48];
+                    std::snprintf(t0, sizeof(t0), "Моды (%zu)##LResT0", active_mods_cnt);
+                    std::snprintf(t1, sizeof(t1), "Паки (%zu)##LResT1", active_rps_cnt);
+                    std::snprintf(t2, sizeof(t2), "Нет (%zu)##LResT2", missing_mods.size());
+                    draw_subtab_btn(0, t0, false);
+                    ImGui::SameLine(0.0f, 2.0f);
+                    draw_subtab_btn(1, t1, false);
+                    ImGui::SameLine(0.0f, 2.0f);
+                    draw_subtab_btn(2, t2, !missing_mods.empty());
+                }
+
+                // -------------------------------------------------------------
+                // 4. ОДИН просторный прокручиваемый список
+                // -------------------------------------------------------------
+                auto passes_loader_filter = [&](std::string_view loader) -> bool {
+                    switch (state.left_res_loader_filter) {
+                        case 1: return contains_case_insensitive(loader, "fabric");
+                        case 2: return contains_case_insensitive(loader, "forge") && !contains_case_insensitive(loader, "neoforge");
+                        case 3: return contains_case_insensitive(loader, "neoforge");
+                        case 4: return contains_case_insensitive(loader, "quilt");
+                        default: return true;
+                    }
+                };
+                auto passes_item_filters = [&](
+                    const mmep::assets::SourceDescriptor& src,
+                    const ModFileMetadata& meta,
+                    bool is_local,
+                    bool is_mod) -> bool {
+                    if (state.left_res_status_filter == 1 && !src.enabled) return false;
+                    if (state.left_res_status_filter == 2 && src.enabled) return false;
+                    if (state.left_res_status_filter == 3 && !is_local) return false;
+                    if (state.left_res_status_filter == 4 && meta.model_count == 0 && meta.texture_count == 0) return false;
+                    if (is_mod && !passes_loader_filter(meta.loader)) return false;
+                    if (!state.left_res_search.empty()) {
+                        const bool hit =
+                            contains_case_insensitive(src.display_name, state.left_res_search) ||
+                            contains_case_insensitive(meta.display_name, state.left_res_search) ||
+                            contains_case_insensitive(meta.mod_id, state.left_res_search) ||
+                            contains_case_insensitive(meta.loader, state.left_res_search);
+                        if (!hit) return false;
+                    }
+                    return true;
+                };
+
+                const float list_h = std::max(120.0f, ImGui::GetContentRegionAvail().y - 58.0f);
+                int rm_lmod = -1, rm_gmod = -1;
+                int mv_lrp = -1, mv_lrp_d = 0, rm_lrp = -1;
+                int mv_grp = -1, mv_grp_d = 0, rm_grp = -1;
+                std::string search_missing_on_modrinth;
+
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+                if (ImGui::BeginChild("##LeftResUnifiedList", ImVec2(0.0f, list_h), ImGuiChildFlags_Borders)) {
+                    const float row_max_x = ImGui::GetWindowContentRegionMax().x;
+
+                    if (state.left_res_subtab == 0) {
+                        // ===== ПОДВКЛАДКА: МОДЫ =====
+                        int shown = 0;
+                        auto draw_mod_row = [&](std::size_t idx, const mmep::assets::SourceDescriptor& mod, bool is_local) {
                             const ModFileMetadata& meta = state.mod_meta_cache.get(mod.path);
-                            ImGui::PushID(static_cast<int>(i));
-                            bool enabled = mod.enabled;
-                            if (ImGui::Checkbox("##ModEn", &enabled)) {
-                                state.set_mod_enabled(i, enabled);
+                            if (!passes_item_filters(mod, meta, is_local, true)) {
+                                return;
+                            }
+                            ++shown;
+                            ImGui::PushID(is_local ? static_cast<int>(idx + 10000) : static_cast<int>(idx + 20000));
+                            bool en = mod.enabled;
+                            if (ImGui::Checkbox("##m_en", &en)) {
+                                if (is_local) state.set_local_mod_enabled(idx, en);
+                                else state.set_mod_enabled(idx, en);
                             }
                             ImGui::SameLine(0.0f, 4.0f);
                             const std::string& label = meta.display_name.empty() ? mod.display_name : meta.display_name;
-                            if (!enabled) {
+                            const float text_clip_x = ImGui::GetWindowPos().x + row_max_x - 24.0f;
+                            const ImVec2 tpos = ImGui::GetCursorScreenPos();
+                            ImGui::PushClipRect(tpos, ImVec2(text_clip_x, tpos.y + ImGui::GetFrameHeight()), true);
+                            if (is_local) {
+                                ImGui::TextColored(en ? colors.accent_hover : colors.text_muted, "[К] %s", label.c_str());
+                            } else if (!en) {
                                 ImGui::TextDisabled("%s", label.c_str());
                             } else {
                                 ImGui::TextUnformatted(label.c_str());
                             }
+                            ImGui::PopClipRect();
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip(
+                                    "%s%s\nID: %s | Загрузчик: %s | Версия: %s\nАссеты: %zu мод. / %zu текс.\n%s",
+                                    is_local ? "[Локальный мод карты] " : "[Общий стек] ",
+                                    label.c_str(),
+                                    meta.mod_id.empty() ? "—" : meta.mod_id.c_str(),
+                                    meta.loader.empty() ? "—" : meta.loader.c_str(),
+                                    meta.version.empty() ? "—" : meta.version.c_str(),
+                                    meta.model_count,
+                                    meta.texture_count,
+                                    mmep::io::path_to_utf8(mod.path).c_str());
+                            }
                             ImGui::SameLine();
-                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 22.0f));
+                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 2.0f, row_max_x - 20.0f));
                             if (ImGui::SmallButton("×")) {
-                                remove_mod_idx = static_cast<int>(i);
+                                if (is_local) rm_lmod = static_cast<int>(idx);
+                                else rm_gmod = static_cast<int>(idx);
                             }
                             ImGui::PopID();
+                        };
+
+                        for (std::size_t i = 0; i < state.local_mods.size(); ++i) {
+                            draw_mod_row(i, state.local_mods[i], true);
+                        }
+                        if (!state.session_isolate_global_assets) {
+                            for (std::size_t i = 0; i < state.asset_profile.mods.size(); ++i) {
+                                draw_mod_row(i, state.asset_profile.mods[i], false);
+                            }
+                        } else if (!state.asset_profile.mods.empty() && state.left_res_status_filter != 3) {
+                            ImGui::Spacing();
+                            ImGui::TextDisabled("Общие моды (%zu) скрыты режимом «Карта».", state.asset_profile.mods.size());
+                        }
+                        if (shown == 0) {
+                            ImGui::TextDisabled(
+                                (state.left_res_search.empty() && !has_active_filters)
+                                    ? "Моды не подключены.\nДобавьте файлы .jar / папку или скачайте с Modrinth."
+                                    : "По текущему поиску/фильтру моды не найдены.");
+                        }
+                    } else if (state.left_res_subtab == 1) {
+                        // ===== ПОДВКЛАДКА: РЕСУРСПАКИ (приоритет сверху вниз) =====
+                        int shown = 0;
+                        auto draw_rp_row = [&](std::size_t idx, std::size_t total_in_group, const mmep::assets::SourceDescriptor& rp, bool is_local) {
+                            const ModFileMetadata& meta = state.mod_meta_cache.get(rp.path);
+                            if (!passes_item_filters(rp, meta, is_local, false)) {
+                                return;
+                            }
+                            ++shown;
+                            ImGui::PushID(is_local ? static_cast<int>(idx + 30000) : static_cast<int>(idx + 40000));
+                            bool en = rp.enabled;
+                            if (ImGui::Checkbox("##rp_en", &en)) {
+                                if (is_local) state.set_local_resource_pack_enabled(idx, en);
+                                else state.set_resource_pack_enabled(idx, en);
+                            }
+                            ImGui::SameLine(0.0f, 2.0f);
+                            ImGui::BeginDisabled(idx == 0);
+                            if (ImGui::SmallButton("^")) {
+                                if (is_local) { mv_lrp = static_cast<int>(idx); mv_lrp_d = -1; }
+                                else { mv_grp = static_cast<int>(idx); mv_grp_d = -1; }
+                            }
+                            ImGui::EndDisabled();
+                            ImGui::SameLine(0.0f, 2.0f);
+                            ImGui::BeginDisabled(idx + 1 >= total_in_group);
+                            if (ImGui::SmallButton("v")) {
+                                if (is_local) { mv_lrp = static_cast<int>(idx); mv_lrp_d = +1; }
+                                else { mv_grp = static_cast<int>(idx); mv_grp_d = +1; }
+                            }
+                            ImGui::EndDisabled();
+                            ImGui::SameLine(0.0f, 4.0f);
+
+                            const float text_clip_x = ImGui::GetWindowPos().x + row_max_x - 24.0f;
+                            const ImVec2 tpos = ImGui::GetCursorScreenPos();
+                            ImGui::PushClipRect(tpos, ImVec2(text_clip_x, tpos.y + ImGui::GetFrameHeight()), true);
+                            if (is_local) {
+                                ImGui::TextColored(en ? colors.accent_hover : colors.text_muted, "[К] %s", rp.display_name.c_str());
+                            } else if (!en) {
+                                ImGui::TextDisabled("%s", rp.display_name.c_str());
+                            } else {
+                                ImGui::TextUnformatted(rp.display_name.c_str());
+                            }
+                            ImGui::PopClipRect();
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip(
+                                    "%s%s\nПриоритет: верхний пак перекрывает нижние\nАссеты: %zu мод. / %zu текс.\n%s",
+                                    is_local ? "[Ресурспак карты] " : "[Общий ресурспак] ",
+                                    rp.display_name.c_str(),
+                                    meta.model_count,
+                                    meta.texture_count,
+                                    mmep::io::path_to_utf8(rp.path).c_str());
+                            }
+                            ImGui::SameLine();
+                            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 2.0f, row_max_x - 20.0f));
+                            if (ImGui::SmallButton("×")) {
+                                if (is_local) rm_lrp = static_cast<int>(idx);
+                                else rm_grp = static_cast<int>(idx);
+                            }
+                            ImGui::PopID();
+                        };
+
+                        for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
+                            draw_rp_row(i, state.local_resource_packs.size(), state.local_resource_packs[i], true);
+                        }
+                        if (!state.session_isolate_global_assets) {
+                            for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
+                                draw_rp_row(i, state.asset_profile.resource_packs.size(), state.asset_profile.resource_packs[i], false);
+                            }
+                        } else if (!state.asset_profile.resource_packs.empty() && state.left_res_status_filter != 3) {
+                            ImGui::Spacing();
+                            ImGui::TextDisabled("Общие паки (%zu) скрыты режимом «Карта».", state.asset_profile.resource_packs.size());
+                        }
+                        if (shown == 0) {
+                            ImGui::TextDisabled(
+                                (state.left_res_search.empty() && !has_active_filters)
+                                    ? "Ресурспаки не добавлены (верхний = высший приоритет)."
+                                    : "По текущему поиску/фильтру ресурспаки не найдены.");
+                            if (state.left_res_search.empty() && !has_active_filters) {
+                                ImGui::Spacing();
+                                if (draw_icon_small_button(UiIcon::DownloadCloud, "Найти паки на Modrinth", colors, true)) {
+                                    state.open_modrinth_for_resource_packs(state.session != nullptr);
+                                }
+                            }
+                        }
+                    } else {
+                        // ===== ПОДВКЛАДКА: НЕ ХВАТАЕТ МОДОВ ДЛЯ КАРТЫ =====
+                        if (state.session == nullptr) {
+                            ImGui::TextDisabled("Откройте мир, чтобы проверить недостающие моды.");
+                        } else if (missing_mods.empty()) {
+                            const ImVec2 ipos = ImGui::GetCursorScreenPos();
+                            draw_ui_icon(
+                                ImGui::GetWindowDrawList(),
+                                ImVec2(ipos.x, ipos.y + 2.0f),
+                                14.0f,
+                                UiIcon::Check,
+                                ImGui::ColorConvertFloat4ToU32(colors.status_ok));
+                            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 18.0f);
+                            ImGui::TextColored(colors.status_ok, "Недостающих модов не найдено");
+                            ImGui::Spacing();
+                            ImGui::TextWrapped(
+                                "Проверены level.dat (DataPacks/FML), загруженные чанки и модели текущей 3D-сцены.");
+                        } else {
+                            int shown = 0;
+                            for (std::size_t i = 0; i < missing_mods.size(); ++i) {
+                                const auto& rep = missing_mods[i];
+                                if (!state.left_res_search.empty() &&
+                                    !contains_case_insensitive(rep.mod_namespace, state.left_res_search)) {
+                                    continue;
+                                }
+                                ++shown;
+                                ImGui::PushID(static_cast<int>(i + 50000));
+                                const float btn_w = 66.0f;
+                                const float text_clip_x = ImGui::GetWindowPos().x + row_max_x - btn_w - 6.0f;
+                                const ImVec2 tpos = ImGui::GetCursorScreenPos();
+                                ImGui::PushClipRect(tpos, ImVec2(text_clip_x, tpos.y + ImGui::GetFrameHeight()), true);
+                                const ImVec4 badge_col = (rep.missing_blocks > 0) ? colors.status_warn : colors.text_primary;
+                                if (rep.missing_blocks > 0) {
+                                    ImGui::TextColored(badge_col, "%s (%zu бл.)", rep.mod_namespace.c_str(), rep.missing_blocks);
+                                } else if (rep.unique_ids > 0) {
+                                    ImGui::TextColored(badge_col, "%s (%zu ID)", rep.mod_namespace.c_str(), rep.unique_ids);
+                                } else {
+                                    ImGui::TextColored(colors.text_muted, "%s (level.dat)", rep.mod_namespace.c_str());
+                                }
+                                ImGui::PopClipRect();
+                                if (ImGui::IsItemHovered()) {
+                                    std::string tip = "Пространство имён: " + rep.mod_namespace;
+                                    if (rep.mounted_in_vfs) {
+                                        tip += "\nСтатус: смонтирован в VFS, но часть моделей блоков отсутствует (другая версия или аддон).";
+                                    } else {
+                                        tip += "\nСтатус: не найден в подключённых ресурсах VFS.";
+                                    }
+                                    if (rep.missing_blocks > 0) {
+                                        tip += "\nБлоков без модели в 3D: " + std::to_string(rep.missing_blocks);
+                                    }
+                                    if (rep.unique_ids > 0) {
+                                        tip += "\nУникальных ID в чанках: " + std::to_string(rep.unique_ids);
+                                    }
+                                    if (rep.declared_in_level_dat) {
+                                        tip += "\nУказан в level.dat карты.";
+                                    }
+                                    if (!rep.sample_blocks.empty()) {
+                                        tip += "\nПримеры блоков:";
+                                        for (const auto& sb : rep.sample_blocks) {
+                                            tip += "\n  • " + sb;
+                                        }
+                                    }
+                                    ImGui::SetTooltip("%s", tip.c_str());
+                                }
+                                ImGui::SameLine();
+                                ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 2.0f, row_max_x - btn_w));
+                                if (ImGui::SmallButton("Modrinth")) {
+                                    search_missing_on_modrinth = rep.mod_namespace;
+                                }
+                                ImGui::PopID();
+                            }
+                            if (shown == 0) {
+                                ImGui::TextDisabled("Нет совпадений по фильтру.");
+                            }
                         }
                     }
                 }
                 ImGui::EndChild();
-                ImGui::EndDisabled();
-                if (remove_mod_idx >= 0) {
-                    state.remove_mod(static_cast<std::size_t>(remove_mod_idx));
+                ImGui::PopStyleColor();
+
+                if (rm_lmod >= 0) state.remove_local_mod(static_cast<std::size_t>(rm_lmod));
+                if (rm_gmod >= 0) state.remove_mod(static_cast<std::size_t>(rm_gmod));
+                if (mv_lrp >= 0) state.move_local_resource_pack(static_cast<std::size_t>(mv_lrp), mv_lrp_d);
+                if (rm_lrp >= 0) state.remove_local_resource_pack(static_cast<std::size_t>(rm_lrp));
+                if (mv_grp >= 0) state.move_resource_pack(static_cast<std::size_t>(mv_grp), mv_grp_d);
+                if (rm_grp >= 0) state.remove_resource_pack(static_cast<std::size_t>(rm_grp));
+                if (!search_missing_on_modrinth.empty()) {
+                    state.open_modrinth_for_missing_mod(search_missing_on_modrinth, true);
                 }
 
+                // -------------------------------------------------------------
+                // 5. Контекстная нижняя панель действий + ссылка в менеджер
+                // -------------------------------------------------------------
                 ImGui::Spacing();
-                if (ImGui::Button("Сохранить профиль", ImVec2(ImGui::GetContentRegionAvail().x * 0.5f - 3.0f, 0.0f))) {
-                    open_native_dialog(window, state, DialogAction::SaveProfileJson);
+                if (state.left_res_subtab == 0) {
+                    if (draw_icon_small_button(UiIcon::Plus, "+ Мод", colors, true)) {
+                        open_native_dialog(window, state, (state.session != nullptr) ? DialogAction::AddLocalModFile : DialogAction::AddModFile);
+                    }
+                    ImGui::SameLine(0.0f, 3.0f);
+                    if (draw_icon_small_button(UiIcon::Folder, "Папка", colors)) {
+                        open_native_dialog(window, state, (state.session != nullptr) ? DialogAction::AddLocalModsFolder : DialogAction::AddModsFolder);
+                    }
+                    ImGui::SameLine(0.0f, 3.0f);
+                    if (draw_icon_small_button(UiIcon::DownloadCloud, "Modrinth", colors)) {
+                        state.modrinth.project_type = mmep::net::ModrinthProjectType::Mod;
+                        state.modrinth.category_idx = 0;
+                        state.modrinth.offset = 0;
+                        state.modrinth.append_next_results = false;
+                        state.modrinth.mount_into_session = (state.session != nullptr);
+                        if (state.modrinth.game_version.empty() && state.session != nullptr) {
+                            state.modrinth.game_version = state.infer_world_mc_version_id();
+                        }
+                        state.set_studio_workspace(StudioWorkspace::Resources, 4);
+                        if (state.modrinth.hits.empty()) {
+                            state.start_modrinth_search();
+                        }
+                    }
+                } else if (state.left_res_subtab == 1) {
+                    if (draw_icon_small_button(UiIcon::Plus, "+ Пак", colors, true)) {
+                        open_native_dialog(window, state, (state.session != nullptr) ? DialogAction::AddLocalResourcePackFile : DialogAction::AddResourcePackFile);
+                    }
+                    ImGui::SameLine(0.0f, 3.0f);
+                    if (draw_icon_small_button(UiIcon::Folder, "Папка", colors)) {
+                        open_native_dialog(window, state, (state.session != nullptr) ? DialogAction::AddLocalResourcePackFolder : DialogAction::AddResourcePackFolder);
+                    }
+                    ImGui::SameLine(0.0f, 3.0f);
+                    if (draw_icon_small_button(UiIcon::DownloadCloud, "Modrinth", colors)) {
+                        state.open_modrinth_for_resource_packs(state.session != nullptr);
+                    }
+                } else {
+                    if (draw_icon_small_button(UiIcon::Plus, "+ Мод", colors, true)) {
+                        open_native_dialog(window, state, (state.session != nullptr) ? DialogAction::AddLocalModFile : DialogAction::AddModFile);
+                    }
+                    ImGui::SameLine(0.0f, 3.0f);
+                    if (draw_icon_small_button(UiIcon::Folder, "Папка", colors)) {
+                        open_native_dialog(window, state, (state.session != nullptr) ? DialogAction::AddLocalModsFolder : DialogAction::AddModsFolder);
+                    }
+                    ImGui::SameLine(0.0f, 3.0f);
+                    if (draw_icon_small_button(UiIcon::Refresh, "Обновить", colors)) {
+                        state.rebuild_vfs();
+                    }
                 }
-                ImGui::SameLine();
-                if (ImGui::Button("Загрузить профиль", ImVec2(-1.0f, 0.0f))) {
-                    open_native_dialog(window, state, DialogAction::LoadProfileJson);
+
+                // Нижняя строка: Менеджер «Ресурсы» + компактные иконки сохранения/загрузки профиля
+                {
+                    const float footer_avail = ImGui::GetContentRegionAvail().x;
+                    const float mgr_w = std::max(80.0f, footer_avail - 50.0f);
+                    if (draw_icon_button(UiIcon::ModPuzzle, "Менеджер «Ресурсы»", colors, false, ImVec2(mgr_w, 24.0f))) {
+                        if (state.left_res_subtab == 1) {
+                            state.mods_manager_tab = 2;
+                        } else {
+                            state.mods_manager_tab = (state.session != nullptr) ? 1 : 0;
+                        }
+                        state.set_studio_workspace(StudioWorkspace::Resources);
+                    }
+                    ImGui::SameLine(0.0f, 3.0f);
+                    if (draw_icon_tool_button(UiIcon::Save, "LeftSaveProf", "Сохранить профиль ресурсов (.json)...", 24.0f, false, colors)) {
+                        open_native_dialog(window, state, DialogAction::SaveProfileJson);
+                    }
+                    ImGui::SameLine(0.0f, 2.0f);
+                    if (draw_icon_tool_button(UiIcon::Folder, "LeftLoadProf", "Загрузить профиль ресурсов (.json)...", 24.0f, false, colors)) {
+                        open_native_dialog(window, state, DialogAction::LoadProfileJson);
+                    }
                 }
 
                 ImGui::EndDisabled();

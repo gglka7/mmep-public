@@ -24,3 +24,7 @@ target_link_libraries(mmep-cli
         nlohmann_json::nlohmann_json
         spdlog::spdlog
 )
+
+if(MSVC)
+    target_sources(mmep-cli PRIVATE "${CMAKE_SOURCE_DIR}/cmake/mmep-win-utf8.manifest")
+endif()

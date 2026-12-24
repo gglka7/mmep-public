@@ -42,6 +42,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -156,7 +157,10 @@ enum class DialogAction {
     AddLocalModFile,
     AddLocalModsFolder,
     AddLocalResourcePackFile,
+    AddLocalResourcePackFolder,
     SelectSessionVanillaJar,
+    ExportSettingsJson,
+    ImportSettingsJson,
 };
 
 enum class HdScreenshotCameraMode {
@@ -274,13 +278,27 @@ struct Map2DJobState {
     std::optional<mmep::render::Map2DImage> ready_map;
 };
 
+struct MissingModReport {
+    std::string mod_namespace;
+    std::size_t missing_blocks = 0; // Кол-во блоков без модели в последней 3D-сцене
+    std::size_t unique_ids = 0;     // Уникальных ID блоков этого namespace в загруженных чанках
+    std::vector<std::string> sample_blocks;
+    bool declared_in_level_dat = false;
+    bool mounted_in_vfs = false;
+};
+
 struct ModrinthBrowserState {
     // Поля фильтров (UI-поток)
     std::string query;
     mmep::net::ModrinthProjectType project_type = mmep::net::ModrinthProjectType::Mod;
     std::string game_version;
-    int loader_idx = 0; // 0=Любой, 1=fabric, 2=forge, 3=neoforge, 4=quilt
+    int loader_idx = 0;    // 0=Любой, 1=fabric, 2=forge, 3=neoforge, 4=quilt
+    int category_idx = 0;  // 0=Любая категория (список зависит от типа: моды vs ресурспаки)
     mmep::net::ModrinthSortIndex sort = mmep::net::ModrinthSortIndex::Relevance;
+    std::uint32_t offset = 0;
+    bool append_next_results = false;
+    bool mount_into_session = false; // Подключать скачанное напрямую в текущую карту (сессию)
+    bool download_required_deps = true; // Автоматически докачивать обязательные зависимости (как в Prism Launcher)
     bool focus_tab_requested = false;
 
     // Результаты поиска и версий (UI-поток)
@@ -314,10 +332,12 @@ struct MojangDownloaderState {
     std::string search_query;
     bool show_snapshots = false;
     bool auto_fetch_attempted = false;
+    mmep::net::ManifestSource manifest_source = mmep::net::ManifestSource::FrozenBuildSnapshot;
+    std::string manifest_source_note;
     std::vector<mmep::net::MojangVersionEntry> all_versions;
     std::string selected_version_id;
 
-    // Фоновый поток загрузки с piston-meta.mojang.com
+    // Фоновый поток загрузки с piston-meta.mojang.com + резервные зеркала и кэш
     mutable std::mutex mutex;
     bool running = false;
     bool worker_finished = false;
@@ -329,7 +349,7 @@ struct MojangDownloaderState {
     StatusSeverity completion_severity = StatusSeverity::Info;
     std::string completion_message;
 
-    std::optional<std::vector<mmep::net::MojangVersionEntry>> ready_manifest;
+    std::optional<mmep::net::ManifestFetchResult> ready_manifest;
     std::optional<std::filesystem::path> ready_client_jar;
     std::optional<std::filesystem::path> ready_programmer_art_zip;
 };
@@ -463,6 +483,11 @@ public:
 
     // GPU-драйвер (SDL_GPU) и синхронизация Swapchain (VSync)
     std::string active_gpu_driver = "unknown";
+    std::string active_gpu_driver_info;
+    std::string active_video_driver;
+    float active_display_scale = 1.0f;
+    bool safe_mode_active = false;
+    bool previous_crash_detected = false;
     std::string active_present_mode_label = "VSync";
     GpuBackendPreference gpu_pref = GpuBackendPreference::Auto;
     bool gpu_restart_hint = false;
@@ -472,7 +497,6 @@ public:
     StudioWorkspace active_workspace = StudioWorkspace::Editing;
     UiThumbnailCache thumbnails;
     bool show_about_modal = false;
-    bool show_benchmark_modal = false;
     bool show_save_confirm_modal = false;
     bool show_recovery_browser_modal = false;
     bool show_unsaved_close_tab_modal = false;
@@ -494,6 +518,13 @@ public:
     int selected_local_mod_idx = -1;
     int selected_rp_idx = -1;
     std::string mod_list_filter;
+    std::string rp_list_filter;
+    int mod_loader_filter = 0;   // 0=Все, 1=Fabric, 2=Forge, 3=NeoForge, 4=Quilt
+    int mod_status_filter = 0;   // 0=Все, 1=Вкл, 2=Выкл, 3=С моделями/текстурами
+    int left_res_subtab = 0;     // 0=Моды, 1=Паки, 2=Не хватает
+    std::string left_res_search;
+    int left_res_status_filter = 0; // 0=Все, 1=Вкл, 2=Выкл, 3=Только карта, 4=С ассетами
+    int left_res_loader_filter = 0; // 0=Все, 1=Fabric, 2=Forge, 3=NeoForge, 4=Quilt
     bool show_log_panel = false;
     bool show_left_panel = true;
     bool show_right_panel = true;
@@ -510,6 +541,10 @@ public:
     std::filesystem::path active_log_path;
     std::uint64_t cached_rss_bytes = 0;
     std::uint64_t safe_rss_budget_bytes = 0;
+    std::string last_status_dedup_msg_;
+    StatusSeverity last_status_dedup_sev_ = StatusSeverity::Info;
+    std::chrono::steady_clock::time_point last_status_dedup_time_{};
+    std::size_t last_status_dedup_count_ = 0;
 
     // Вкладки открытых карт (как в AutoCAD) + стартовый экран (-1 = Старт)
     std::vector<std::unique_ptr<WorldDocument>> open_docs;
@@ -571,7 +606,9 @@ public:
     mmep::assets::AssetProfile asset_profile;
     std::shared_ptr<mmep::assets::AssetVfs> vfs;
     std::size_t vfs_indexed_files = 0;
+    std::uint64_t vfs_generation = 0;
     std::vector<std::string> vfs_block_ids;
+    std::set<std::string> vfs_mounted_namespaces;
     ModMetadataCache mod_meta_cache;
 
     // Режим вьюпорта, 3D-камера и 2D-карта
@@ -646,6 +683,8 @@ public:
     mmep::world::BlockPos selection_max{16, 96, 16};
     float camera_speed = 24.0f;
     bool camera_walk_physics = false;
+    bool walk_physics_frozen_loading = false;
+    bool viewport_show_hud = true;
     glm::dvec3 camera_velocity{0.0, 0.0, 0.0};
     bool camera_on_ground = false;
     double camera_smooth_step_y = 0.0;
@@ -710,9 +749,10 @@ public:
     ModrinthBrowserState modrinth;
     MojangDownloaderState mojang;
 
-    // Управление логом
+    // Управление логом и баг-репортом
     void log_status(StatusSeverity severity, std::string message);
     [[nodiscard]] const StatusEntry* latest_status() const noexcept;
+    void generate_bug_report_zip();
 
     // Инстансы и миры
     void refresh_local_instances();
@@ -734,7 +774,7 @@ public:
     [[nodiscard]] std::size_t total_dirty_chunk_count() const noexcept;
     [[nodiscard]] bool has_any_unsaved_docs() const noexcept;
     void mark_session_modified() noexcept { session_modified = true; }
-    void set_studio_workspace(StudioWorkspace ws) noexcept;
+    void set_studio_workspace(StudioWorkspace ws, int preferred_resources_tab = -1) noexcept;
     [[nodiscard]] bool is_huge_world() const noexcept {
         return world_existing_chunks.size() > 2048 || world_region_files.size() > 32;
     }
@@ -745,8 +785,16 @@ public:
     void save_settings();
 
     // Управление Asset VFS
-    void set_vanilla_jar(const std::filesystem::path& jar_path);
+    void set_vanilla_jar(const std::filesystem::path& jar_path, bool make_global_default = false);
     void toggle_programmer_art(bool enabled);
+    [[nodiscard]] ImTextureID get_block_icon_ui(std::string_view block_id);
+    [[nodiscard]] const WorldAssetBinding* find_world_asset_binding(
+        const std::filesystem::path& world_dir) const;
+    void upsert_world_asset_binding(
+        const std::filesystem::path& world_dir,
+        const WorldAssetBinding& binding);
+    void remove_world_asset_binding(const std::filesystem::path& world_dir);
+    void apply_world_asset_binding_on_open(const std::filesystem::path& world_dir);
     void add_mod_source(const std::filesystem::path& path);
     void add_mod_sources_batch(const std::vector<std::filesystem::path>& paths);
     void add_mods_from_directory(const std::filesystem::path& dir_path);
@@ -770,8 +818,10 @@ public:
         bool isolate_global = true);
     void clear_session_assets();
     void add_local_mod_source(const std::filesystem::path& path);
+    void add_local_mod_sources_batch(const std::vector<std::filesystem::path>& paths);
     void add_local_mods_from_directory(const std::filesystem::path& dir_path);
     void add_local_resource_pack_source(const std::filesystem::path& path);
+    void add_local_resource_pack_sources_batch(const std::vector<std::filesystem::path>& paths);
     void set_local_mod_enabled(std::size_t idx, bool enabled);
     void move_local_mod(std::size_t idx, int delta);
     void remove_local_mod(std::size_t idx);
@@ -780,6 +830,11 @@ public:
     void move_local_resource_pack(std::size_t idx, int delta);
     void remove_local_resource_pack(std::size_t idx);
     void rebuild_vfs();
+    [[nodiscard]] std::string infer_world_mc_version_id() const;
+    [[nodiscard]] std::vector<MissingModReport> compute_missing_mods_report() const;
+    [[nodiscard]] const std::vector<MissingModReport>& cached_missing_mods_report() const;
+    void open_modrinth_for_resource_packs(bool target_session = false);
+    void open_modrinth_for_missing_mod(std::string_view mod_namespace, bool target_session = true);
 
     // Слои правок пользователя (как в Photoshop)
     void create_edit_layer(std::string name);
@@ -917,6 +972,13 @@ public:
     void start_mojang_install_version(const mmep::net::MojangVersionEntry& entry);
     void poll_background_job();
 
+    // Экспорт/импорт настроек (.json) и опциональный LRU RAM-кэш 3D-мешей чанков
+    void export_settings_file(const std::filesystem::path& path);
+    void import_settings_file(const std::filesystem::path& path);
+    void clear_ram_mesh_cache();
+    void invalidate_ram_mesh_cache_chunks(const std::vector<mmep::world::ChunkPos>& chunks);
+    [[nodiscard]] std::pair<std::size_t, std::size_t> ram_mesh_cache_stats() const;
+
 private:
     void stash_active_doc();
     void restore_doc_to_active(int doc_index);
@@ -954,10 +1016,35 @@ private:
     std::unique_ptr<mmep::render::DynamicTextureAtlas> streaming_atlas_;
     std::set<mmep::world::ChunkPos> queued_incremental_remesh_;
 
+    // Опциональный потокобезопасный LRU RAM-кэш упакованных 3D-мешей чанков (по умолчанию выкл — только VRAM)
+    struct RamMeshCacheEntry {
+        mmep::render::PackedChunkMesh mesh;
+        std::size_t bytes = 0;
+        std::list<mmep::world::ChunkPos>::iterator lru_it;
+    };
+    mutable std::mutex ram_mesh_cache_mutex_;
+    std::list<mmep::world::ChunkPos> ram_mesh_lru_;
+    std::map<mmep::world::ChunkPos, RamMeshCacheEntry> ram_mesh_map_;
+    std::size_t ram_mesh_bytes_ = 0;
+    std::string ram_mesh_sig_;
+
     std::thread worker_thread_;
     std::thread map_worker_thread_;
     std::thread modrinth_worker_thread_;
     std::thread mojang_worker_thread_;
+
+    struct MissingModsCacheKey {
+        const void* session_ptr = nullptr;
+        std::size_t interner_size = 0;
+        std::uint64_t vfs_gen = 0;
+        std::size_t declared_count = 0;
+        std::size_t missing_total = 0;
+        std::size_t missing_unique = 0;
+        bool operator==(const MissingModsCacheKey&) const noexcept = default;
+    };
+    mutable MissingModsCacheKey missing_mods_cache_key_{};
+    mutable bool missing_mods_cache_valid_ = false;
+    mutable std::vector<MissingModReport> missing_mods_cache_;
 };
 
 } // namespace mmep::desktop
