@@ -125,8 +125,12 @@ if(MSVC)
     target_sources(mmep-desktop PRIVATE "${CMAKE_SOURCE_DIR}/cmake/mmep-win-utf8.manifest")
     # В Release-сборке запускаем mmep-desktop.exe как чистое GUI-приложение без консольного окна,
     # сохраняя стандартную точку входа main(argc, argv) для CLI-флагов (--backend, --world и т.д.).
+    target_compile_options(mmep-desktop PRIVATE $<$<CONFIG:Release>:/Zi>)
     target_link_options(mmep-desktop PRIVATE
         $<$<CONFIG:Release>:/SUBSYSTEM:WINDOWS>
         $<$<CONFIG:Release>:/ENTRY:mainCRTStartup>
+        $<$<CONFIG:Release>:/DEBUG>
+        $<$<CONFIG:Release>:/OPT:REF>
+        $<$<CONFIG:Release>:/OPT:ICF>
     )
 endif()

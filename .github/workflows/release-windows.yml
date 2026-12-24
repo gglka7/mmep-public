@@ -195,7 +195,11 @@ jobs:
 
           Quick Start:
             - Double-click mmep-desktop.exe to launch the 3D World Editor & Exporter (Direct3D 12 default, Vulkan supported).
+            - Logs & crash reports:
+                Written next to mmep-desktop.exe in .\logs\mmep-desktop.log (fallback: %LOCALAPPDATA%\mmep\logs).
+                Use Help -> "Собрать баг-репорт (.zip)" (or Log panel button) to gather sanitized logs/crash dumps.
             - Optional CLI flags for mmep-desktop.exe:
+                mmep-desktop.exe --safe-mode
                 mmep-desktop.exe --world="C:\path\to\world" --read-only
                 mmep-desktop.exe --backend=d3d12 | --backend=vulkan | --backend=auto
                 mmep-desktop.exe --view=2d | --view=3d | --view=ortho | --view=indev
@@ -221,9 +225,21 @@ jobs:
           "$hash  $bundleName.zip" | Set-Content -Path $shaPath -Encoding ASCII
           Write-Host "Created archive: $zipPath ($hash)"
 
+          # Archive Release PDB symbols separately (NOT inside user-facing portable ZIP)
+          $pdbSrc = Join-Path $buildDir "apps\mmep-desktop\mmep-desktop.pdb"
+          $symbolsDir = Join-Path $distDir "symbols"
+          if (Test-Path $pdbSrc) {
+            New-Item -ItemType Directory -Force -Path $symbolsDir | Out-Null
+            Copy-Item -Path $pdbSrc -Destination (Join-Path $symbolsDir "mmep-desktop.pdb") -Force
+            Write-Host "Archived PDB symbols: $pdbSrc"
+          } else {
+            Write-Host "Warning: mmep-desktop.pdb not found at $pdbSrc"
+          }
+
           Add-Content -Path $env:GITHUB_OUTPUT -Value "zip_path=$zipPath"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "sha_path=$shaPath"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "bundle_name=$bundleName"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "symbols_dir=$symbolsDir"
 
       - name: Upload portable Windows ZIP artifact
         uses: actions/upload-artifact@v4
@@ -234,6 +250,14 @@ jobs:
             ${{ steps.stage.outputs.sha_path }}
           retention-days: 30
           if-no-files-found: error
+
+      - name: Upload Windows PDB symbols artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mmep-${{ steps.meta.outputs.label }}-windows-x64-symbols
+          path: ${{ steps.stage.outputs.symbols_dir }}\mmep-desktop.pdb
+          retention-days: 30
+          if-no-files-found: warn
 
       - name: Publish GitHub Release on v* tag
         if: startsWith(github.ref, 'refs/tags/v')
