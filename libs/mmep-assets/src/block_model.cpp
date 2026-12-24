@@ -477,7 +477,7 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
         }
     }
 
-    // 3. Parse Forge / NeoForge custom OBJ model loader if specified
+    // 3. Parse Forge / NeoForge custom model loaders: obj, composite, elements, separate_transforms
     if (j.contains("loader") && j["loader"].is_string()) {
         const std::string loader = j["loader"].get<std::string>();
         if ((loader == "neoforge:obj" || loader == "forge:obj") &&
@@ -493,6 +493,149 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
             if (auto obj_text = vfs_.read_string(obj_path)) {
                 if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
                     model->obj_triangles = std::move(tris.value());
+                }
+            }
+        } else if ((loader == "neoforge:composite" || loader == "forge:composite") &&
+                   j.contains("children") && j["children"].is_object()) {
+            // Merge each child inline JSON (resolving its own #textures before merge to avoid collisions)
+            for (auto cit = j["children"].begin(); cit != j["children"].end(); ++cit) {
+                if (!cit.value().is_object()) {
+                    continue;
+                }
+                const auto& cj = cit.value();
+                std::shared_ptr<BlockModel> child_model;
+                if (cj.contains("model") && cj["model"].is_string() && !cj.contains("elements")) {
+                    if (auto cm = load_model_locked(cj["model"].get<std::string>(), depth + 1)) {
+                        for (const auto& elem : cm.value()->elements) {
+                            model->elements.push_back(elem);
+                        }
+                        for (const auto& tri : cm.value()->obj_triangles) {
+                            model->obj_triangles.push_back(tri);
+                        }
+                    }
+                    continue;
+                }
+                child_model = std::make_shared<BlockModel>();
+                child_model->textures = model->textures;
+                child_model->force_translucent_textures = model->force_translucent_textures;
+                if (cj.contains("parent") && cj["parent"].is_string()) {
+                    const std::string pid = cj["parent"].get<std::string>();
+                    if (pid != "builtin/generated" && pid != "builtin/entity" &&
+                        pid != "minecraft:builtin/generated" && pid != "minecraft:builtin/entity") {
+                        if (auto pr = load_model_locked(pid, depth + 1)) {
+                            for (const auto& [tk, tv] : pr.value()->textures) {
+                                child_model->textures.try_emplace(tk, tv);
+                            }
+                            child_model->elements = pr.value()->elements;
+                            child_model->obj_triangles = pr.value()->obj_triangles;
+                        }
+                    }
+                }
+                if (cj.contains("textures") && cj["textures"].is_object()) {
+                    for (auto tit = cj["textures"].begin(); tit != cj["textures"].end(); ++tit) {
+                        if (tit.value().is_string()) {
+                            child_model->textures[tit.key()] = tit.value().get<std::string>();
+                        } else if (tit.value().is_object() && tit.value().contains("sprite") &&
+                                   tit.value()["sprite"].is_string()) {
+                            child_model->textures[tit.key()] = tit.value()["sprite"].get<std::string>();
+                            if (tit.value().value("force_translucent", false)) {
+                                child_model->force_translucent_textures.insert(tit.key());
+                            }
+                        }
+                    }
+                }
+                if (cj.contains("loader") && cj["loader"].is_string()) {
+                    const std::string cl = cj["loader"].get<std::string>();
+                    if ((cl == "neoforge:obj" || cl == "forge:obj") &&
+                        cj.contains("model") && cj["model"].is_string()) {
+                        const std::string obj_loc = cj["model"].get<std::string>();
+                        const bool flip_v = cj.value("flip_v", true);
+                        std::string obj_path = resource_location_to_vfs_path(obj_loc, "assets", "", "");
+                        if (!vfs_.exists(obj_path)) {
+                            obj_path = resource_location_to_vfs_path(obj_loc, "assets", "models", "");
+                        }
+                        if (auto obj_text = vfs_.read_string(obj_path)) {
+                            if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
+                                for (const auto& tri : tris.value()) {
+                                    model->obj_triangles.push_back(tri);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (cj.contains("elements") && cj["elements"].is_array()) {
+                    child_model->elements.clear();
+                    for (const auto& ej : cj["elements"]) {
+                        if (!ej.is_object()) continue;
+                        ModelElement elem;
+                        if (ej.contains("from") && ej["from"].is_array() && ej["from"].size() == 3) {
+                            elem.from = {ej["from"][0].get<float>(), ej["from"][1].get<float>(), ej["from"][2].get<float>()};
+                        }
+                        if (ej.contains("to") && ej["to"].is_array() && ej["to"].size() == 3) {
+                            elem.to = {ej["to"][0].get<float>(), ej["to"][1].get<float>(), ej["to"][2].get<float>()};
+                        }
+                        elem.shade = ej.value("shade", true);
+                        if (ej.contains("faces") && ej["faces"].is_object()) {
+                            for (auto fit = ej["faces"].begin(); fit != ej["faces"].end(); ++fit) {
+                                const auto dir = parse_direction(fit.key());
+                                if (!dir || !fit.value().is_object()) continue;
+                                const auto& fj = fit.value();
+                                ModelFace face;
+                                if (fj.contains("uv") && fj["uv"].is_array() && fj["uv"].size() == 4) {
+                                    face.uv = {fj["uv"][0].get<float>(), fj["uv"][1].get<float>(),
+                                               fj["uv"][2].get<float>(), fj["uv"][3].get<float>()};
+                                } else {
+                                    face.uv = compute_default_uv(elem.from, elem.to, *dir);
+                                }
+                                face.raw_texture = fj.value("texture", "");
+                                face.texture = face.raw_texture;
+                                if (fj.contains("cullface") && fj["cullface"].is_string()) {
+                                    face.cullface = parse_direction(fj["cullface"].get<std::string>());
+                                }
+                                face.rotation = fj.value("rotation", 0);
+                                face.tintindex = fj.value("tintindex", -1);
+                                elem.faces[static_cast<std::size_t>(*dir)] = std::move(face);
+                            }
+                        }
+                        child_model->elements.push_back(std::move(elem));
+                    }
+                }
+                for (auto& elem : child_model->elements) {
+                    for (auto& face_opt : elem.faces) {
+                        if (face_opt.has_value()) {
+                            const std::string_view src_ref =
+                                !face_opt->raw_texture.empty() ? std::string_view(face_opt->raw_texture)
+                                                               : std::string_view(face_opt->texture);
+                            auto [rt, ft] = resolve_texture_ref(
+                                src_ref, child_model->textures, child_model->force_translucent_textures);
+                            face_opt->texture = std::move(rt);
+                            face_opt->raw_texture.clear();
+                            face_opt->force_translucent = ft;
+                        }
+                    }
+                    model->elements.push_back(std::move(elem));
+                }
+                for (auto& tri : child_model->obj_triangles) {
+                    model->obj_triangles.push_back(std::move(tri));
+                }
+            }
+        } else if ((loader == "neoforge:separate_transforms" || loader == "forge:separate_transforms") &&
+                   j.contains("base") && j["base"].is_object()) {
+            const auto& bj = j["base"];
+            if (bj.contains("parent") && bj["parent"].is_string()) {
+                if (auto pr = load_model_locked(bj["parent"].get<std::string>(), depth + 1)) {
+                    for (const auto& [tk, tv] : pr.value()->textures) {
+                        model->textures.try_emplace(tk, tv);
+                    }
+                    model->elements = pr.value()->elements;
+                    model->obj_triangles = pr.value()->obj_triangles;
+                }
+            }
+            if (bj.contains("textures") && bj["textures"].is_object()) {
+                for (auto tit = bj["textures"].begin(); tit != bj["textures"].end(); ++tit) {
+                    if (tit.value().is_string()) {
+                        model->textures[tit.key()] = tit.value().get<std::string>();
+                    }
                 }
             }
         }
@@ -579,6 +722,11 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     for (auto& elem : model->elements) {
         for (auto& face_opt : elem.faces) {
             if (face_opt.has_value()) {
+                if (face_opt->raw_texture.empty() && !face_opt->texture.empty() &&
+                    face_opt->texture.front() != '#') {
+                    // Already resolved by a composite child with its own private #texture scope
+                    continue;
+                }
                 const std::string_view src_ref =
                     !face_opt->raw_texture.empty() ? std::string_view(face_opt->raw_texture)
                                                    : std::string_view(face_opt->texture);

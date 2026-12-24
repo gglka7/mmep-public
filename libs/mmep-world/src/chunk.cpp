@@ -589,7 +589,8 @@ io::Result<ChunkData> decode_legacy_level_chunk(
     std::optional<std::int32_t> dv,
     BlockStateInterner& block_interner,
     BiomeInterner& biome_interner,
-    std::uint8_t source_compression_id) {
+    std::uint8_t source_compression_id,
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids) {
     (void)root_comp;
     ChunkData chunk;
     chunk.has_data_version = dv.has_value();
@@ -630,7 +631,15 @@ io::Result<ChunkData> decode_legacy_level_chunk(
         }
     }
 
-    if (has_blocks_byte_array || (!has_palette_list && (!dv.has_value() || *dv < kMinFlatteningDataVersion))) {
+    // JEID (JustEnoughIDs) backports 1.13 Palette/BlockStates into 1.12.2 chunks (DataVersion < 1451),
+    // so ALWAYS check Palette presence before falling back to DataVersion!
+    if (has_palette_list) {
+        if (chunk.data_version >= kMinPaddedLongsDataVersion) {
+            chunk.storage_format = ChunkStorageFormat::Anvil116To117;
+        } else {
+            chunk.storage_format = ChunkStorageFormat::Anvil113To115;
+        }
+    } else if (has_blocks_byte_array || !dv.has_value() || *dv < kMinFlatteningDataVersion) {
         chunk.storage_format = ChunkStorageFormat::AnvilPreFlattening;
     } else if (chunk.data_version >= kMinPaddedLongsDataVersion) {
         chunk.storage_format = ChunkStorageFormat::Anvil116To117;
@@ -750,7 +759,20 @@ io::Result<ChunkData> decode_legacy_level_chunk(
                         const std::uint32_t packed_key = (static_cast<std::uint32_t>(bid) << 4U) | meta;
                         auto [it, inserted] = key_to_pal.emplace(packed_key, static_cast<std::uint16_t>(palette.size()));
                         if (inserted) {
-                            palette.push_back(block_interner.intern(legacy_block_to_modern(bid, meta)));
+                            BlockState mapped_state;
+                            if (fml_block_ids != nullptr && bid >= 256U) {
+                                if (auto fit = fml_block_ids->find(bid); fit != fml_block_ids->end() && !fit->second.empty()) {
+                                    mapped_state.id = fit->second;
+                                    if (meta != 0) {
+                                        mapped_state.properties["meta"] = std::to_string(meta);
+                                    }
+                                } else {
+                                    mapped_state = legacy_block_to_modern(bid, meta);
+                                }
+                            } else {
+                                mapped_state = legacy_block_to_modern(bid, meta);
+                            }
+                            palette.push_back(block_interner.intern(std::move(mapped_state)));
                         }
                         indices[i] = it->second;
                     }
@@ -1086,6 +1108,12 @@ std::vector<WorldEntity> parse_entities_nbt_list(
     auto normalize_entity_id = [](std::string_view raw) -> std::string {
         if (raw == "Painting")         return "minecraft:painting";
         if (raw == "ItemFrame")        return "minecraft:item_frame";
+        if (raw == "Item")             return "minecraft:item";
+        if (raw == "XPOrb")            return "minecraft:experience_orb";
+        if (raw == "Arrow")            return "minecraft:arrow";
+        if (raw == "FallingSand")      return "minecraft:falling_block";
+        if (raw == "PrimedTnt")        return "minecraft:tnt";
+        if (raw == "LeashKnot")        return "minecraft:leash_knot";
         if (raw == "Boat")             return "minecraft:boat";
         if (raw == "ArmorStand")       return "minecraft:armor_stand";
         if (raw == "EnderCrystal")     return "minecraft:end_crystal";
@@ -1233,7 +1261,25 @@ std::vector<WorldEntity> parse_entities_nbt_list(
             e.id != "minecraft:armor_stand" &&
             e.id != "minecraft:shulker" &&
             e.id != "minecraft:end_crystal" &&
-            e.id != "minecraft:player") {
+            e.id != "minecraft:player" &&
+            e.id != "minecraft:item" &&
+            e.id != "minecraft:experience_orb" &&
+            e.id != "minecraft:arrow" &&
+            e.id != "minecraft:spectral_arrow" &&
+            e.id != "minecraft:trident" &&
+            e.id != "minecraft:falling_block" &&
+            e.id != "minecraft:tnt" &&
+            e.id != "minecraft:painting" &&
+            e.id != "minecraft:item_frame" &&
+            e.id != "minecraft:glow_item_frame" &&
+            e.id != "minecraft:marker" &&
+            e.id != "minecraft:area_effect_cloud" &&
+            e.id != "minecraft:leash_knot" &&
+            e.id != "minecraft:interaction" &&
+            !e.id.ends_with("minecart") &&
+            !e.id.ends_with("boat") &&
+            !e.id.ends_with("_raft") &&
+            !e.id.ends_with("_display")) {
             e.is_living_mob = true;
         }
 
@@ -1246,7 +1292,8 @@ io::Result<ChunkData> decode_chunk_nbt(
     const nbt::NamedTag& root,
     BlockStateInterner& block_interner,
     BiomeInterner& biome_interner,
-    std::uint8_t source_compression_id) {
+    std::uint8_t source_compression_id,
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids) {
     const auto* comp = root.tag.as_compound();
     if (!comp) return io::make_error("Chunk NBT root is not Compound");
 
@@ -1254,7 +1301,7 @@ io::Result<ChunkData> decode_chunk_nbt(
 
     // Pre-1.18 Anvil chunks wrap payload inside root "Level" compound (1.2 - 1.17.1)
     if (const auto* level = comp->get_compound("Level"); level != nullptr && comp->get_list("sections") == nullptr) {
-        return decode_legacy_level_chunk(*comp, *level, dv, block_interner, biome_interner, source_compression_id);
+        return decode_legacy_level_chunk(*comp, *level, dv, block_interner, biome_interner, source_compression_id, fml_block_ids);
     }
 
     if (!dv || *dv < kMinTier1DataVersion) return io::make_error("Chunk DataVersion outside Tier 1 (1.18+)");

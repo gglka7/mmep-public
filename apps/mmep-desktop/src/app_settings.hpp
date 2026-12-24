@@ -23,6 +23,16 @@ struct SavedSourceEntry {
     bool enabled = true;
 };
 
+struct WorldAssetBinding {
+    std::string world_path;
+    std::string client_jar;
+    bool has_programmer_art_override = false;
+    bool use_programmer_art = false;
+    bool isolate_global_assets = false;
+    std::vector<SavedSourceEntry> mods;
+    std::vector<SavedSourceEntry> resource_packs;
+};
+
 struct KeyBindings {
     int fly_up = static_cast<int>(ImGuiKey_E);
     int fly_down = static_cast<int>(ImGuiKey_Q);
@@ -109,12 +119,21 @@ struct UserSettings {
     bool use_programmer_art = false;
     std::string programmer_art_path;
     bool remember_mods_on_startup = true;
+    bool auto_mount_instance_mods = true;       // Авто-подхватывать JAR и моды из инстанса лаунчера строго для этой вкладки
+    bool prefer_legacy_jar_for_old_worlds = false; // Для миров < 1.13 искать старый client.jar вместо нового + Programmer Art
+    bool prompt_open_options_on_world_click = false; // Показывать окно выбора режима/JAR/модов при открытии мира
 
     // 5. Назначаемые горячие клавиши
     KeyBindings keys{};
 
     // Недавние миры для стартового экрана
     std::vector<RecentWorldEntry> recent_worlds;
+
+    // Пользовательские папки лаунчеров / сборок (например D:\Games\PrismLauncher)
+    std::vector<std::string> custom_launcher_dirs;
+
+    // Индивидуальные привязки JAR и модов к конкретным мирам (не ломают остальные вкладки)
+    std::vector<WorldAssetBinding> world_asset_bindings;
 
     // Общий стек модов и ресурспаков (восстанавливается при запуске)
     std::vector<SavedSourceEntry> saved_mods;
@@ -129,8 +148,15 @@ bool save_user_settings(const UserSettings& settings);
 
 void record_recent_world(UserSettings& settings, const std::filesystem::path& world_dir);
 
-// Авто-поиск локально установленных client.jar (.minecraft, PrismLauncher, MultiMC и т.д.)
-[[nodiscard]] std::vector<std::filesystem::path> discover_local_client_jars();
+// Авто-поиск локально установленных client.jar (.minecraft, PrismLauncher, MultiMC, CurseForge, ATLauncher и т.д.)
+[[nodiscard]] std::vector<std::filesystem::path> discover_local_client_jars(
+    const std::vector<std::string>& extra_launcher_dirs = {});
+
+// Форматирует понятное имя client.jar (например, ".../versions/26w14a/client.jar" -> "26w14a (client.jar)")
+[[nodiscard]] std::string format_client_jar_label(const std::filesystem::path& jar_path);
+
+// Проверяет, лежит ли client.jar внутри кэша MMEP (vs внешний лаунчер)
+[[nodiscard]] bool is_mmep_cached_client_jar(const std::filesystem::path& jar_path);
 
 // Авто-поиск официального Mojang пака Programmer Art (из кэша MMEP или assets/indexes локальных лаунчеров)
 [[nodiscard]] std::vector<std::filesystem::path> discover_local_programmer_art_packs();

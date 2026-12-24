@@ -645,7 +645,7 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
     }
     ImGui::SameLine();
     if (draw_icon_button(UiIcon::Refresh, "Пересканировать", colors, false, ImVec2(150.0f, 28.0f))) {
-        state.discovered_client_jars = discover_local_client_jars();
+        state.discovered_client_jars = discover_local_client_jars(state.settings.custom_launcher_dirs);
         state.discovered_programmer_art_packs = discover_local_programmer_art_packs();
         if (state.programmer_art_path.empty() && !state.discovered_programmer_art_packs.empty()) {
             state.programmer_art_path = state.discovered_programmer_art_packs.front();

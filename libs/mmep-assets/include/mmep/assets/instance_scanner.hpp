@@ -20,6 +20,12 @@ enum class LauncherKind {
     PrismLauncher,
     MultiMC,
     ModrinthApp,
+    CurseForge,
+    ATLauncher,
+    GDLauncher,
+    FTBApp,
+    XMCL,
+    LegacyLauncher,
 };
 
 [[nodiscard]] std::string_view launcher_kind_name(LauncherKind kind) noexcept;
@@ -72,7 +78,8 @@ struct AssetProfile {
     const std::filesystem::path& instance_dir);
 
 // Discovers locally installed launchers & instances on the current machine (read-only, zero network).
-[[nodiscard]] std::vector<DiscoveredInstance> discover_local_instances();
+[[nodiscard]] std::vector<DiscoveredInstance> discover_local_instances(
+    const std::vector<std::filesystem::path>& extra_search_dirs = {});
 
 // Builds an AssetProfile from a scanned instance.
 [[nodiscard]] AssetProfile build_profile_from_instance(const DiscoveredInstance& inst);

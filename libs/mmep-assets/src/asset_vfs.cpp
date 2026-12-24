@@ -321,7 +321,107 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
                 parse_pack_mcmeta(text.value(), src->overlays, src->filters);
             }
         }
+
+        // Extract nested Jar-in-Jar assets (Fabric META-INF/jars + Forge/NeoForge META-INF/jarjar)
+        // with strict safety caps; skips pure-code libraries with no assets/ entries.
+        std::vector<std::shared_ptr<SourceEntry>> nested_sources;
+        if (src->desc.layer == SourceLayer::Mod) {
+            constexpr std::size_t kMaxNestedJars = 16;
+            constexpr std::size_t kMaxNestedJarBytes = 16ULL * 1024ULL * 1024ULL;
+            constexpr std::size_t kMaxTotalNestedBytes = 32ULL * 1024ULL * 1024ULL;
+            std::vector<std::string> candidate_jars;
+            auto add_unique_nested = [&](const std::string& raw) {
+                if (auto norm = normalize_vfs_path(raw)) {
+                    if (norm->ends_with(".jar") &&
+                        std::find(candidate_jars.begin(), candidate_jars.end(), *norm) == candidate_jars.end()) {
+                        candidate_jars.push_back(*norm);
+                    }
+                }
+            };
+            if (zip_res.value().contains("fabric.mod.json")) {
+                if (auto fmj = zip_res.value().read_entry_string("fabric.mod.json", 2ULL * 1024ULL * 1024ULL)) {
+                    try {
+                        const auto fj = nlohmann::json::parse(fmj.value());
+                        if (fj.contains("jars") && fj["jars"].is_array()) {
+                            for (const auto& item : fj["jars"]) {
+                                if (item.is_object() && item.contains("file") && item["file"].is_string()) {
+                                    add_unique_nested(item["file"].get<std::string>());
+                                }
+                            }
+                        }
+                    } catch (...) {}
+                }
+            }
+            if (zip_res.value().contains("META-INF/jarjar/metadata.json")) {
+                if (auto mm = zip_res.value().read_entry_string("META-INF/jarjar/metadata.json", 2ULL * 1024ULL * 1024ULL)) {
+                    try {
+                        const auto mj = nlohmann::json::parse(mm.value());
+                        if (mj.contains("jars") && mj["jars"].is_array()) {
+                            for (const auto& item : mj["jars"]) {
+                                if (item.is_object() && item.contains("path") && item["path"].is_string()) {
+                                    add_unique_nested(item["path"].get<std::string>());
+                                }
+                            }
+                        }
+                    } catch (...) {}
+                }
+            }
+            std::size_t total_nested_bytes = 0;
+            int nested_idx = 0;
+            for (const auto& npath : candidate_jars) {
+                if (nested_sources.size() >= kMaxNestedJars) break;
+                if (!zip_res.value().contains(npath)) continue;
+                auto nbytes = zip_res.value().read_entry(npath, kMaxNestedJarBytes);
+                if (!nbytes || nbytes.value().empty()) continue;
+                if (total_nested_bytes + nbytes.value().size() > kMaxTotalNestedBytes) break;
+                auto nzip = io::ZipArchive::open_memory(nbytes.value());
+                if (!nzip) continue;
+                auto nlist = nzip.value().list_entries();
+                bool has_assets = false;
+                for (const auto& e : nlist) {
+                    if (e.starts_with("assets/")) {
+                        has_assets = true;
+                        break;
+                    }
+                }
+                if (!has_assets) continue;
+                total_nested_bytes += nbytes.value().size();
+                auto nsrc = std::make_shared<SourceEntry>();
+                nsrc->desc.id = src->desc.id + "::jij:" + std::to_string(nested_idx++);
+                nsrc->desc.display_name = src->desc.display_name + " [" + npath + "]";
+                nsrc->desc.layer = SourceLayer::Mod;
+                nsrc->desc.enabled = src->desc.enabled;
+                nsrc->desc.order_in_layer = src->desc.order_in_layer;
+                nsrc->is_directory = false;
+                nsrc->entries.reserve(nlist.size());
+                for (const auto& e : nlist) {
+                    if (auto norm = normalize_vfs_path(e)) {
+                        nsrc->entries.emplace_back(std::move(*norm), e);
+                    }
+                }
+                nsrc->zip = std::move(nzip.value());
+                nested_sources.push_back(std::move(nsrc));
+            }
+        }
         src->zip = std::move(zip_res.value());
+
+        std::unique_lock lock(mutex_);
+        // Replace existing source (and any previous nested Jar-in-Jar children)
+        const std::string jij_prefix = src->desc.id + "::jij:";
+        std::erase_if(sources_, [&](const auto& existing) {
+            return existing->desc.id == src->desc.id ||
+                   existing->desc.id.starts_with(jij_prefix);
+        });
+        std::uint64_t next_seq = static_cast<std::uint64_t>(sources_.size()) + 1ULL;
+        // Mount nested jars FIRST (lower insertion_seq) so parent mod overrides child!
+        for (auto& nsrc : nested_sources) {
+            nsrc->insertion_seq = next_seq++;
+            sources_.push_back(std::move(nsrc));
+        }
+        src->insertion_seq = next_seq;
+        sources_.push_back(std::move(src));
+        rebuild_index_locked();
+        return true;
     }
 
     std::unique_lock lock(mutex_);

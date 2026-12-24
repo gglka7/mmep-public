@@ -12,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mmep::world {
@@ -151,7 +152,8 @@ struct ChunkData {
     const nbt::NamedTag& root,
     BlockStateInterner& block_interner,
     BiomeInterner& biome_interner,
-    std::uint8_t source_compression_id = 2);
+    std::uint8_t source_compression_id = 2,
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids = nullptr);
 
 [[nodiscard]] io::Result<nbt::NamedTag> encode_chunk_nbt(
     const ChunkData& chunk,

@@ -464,6 +464,54 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
         if (j.contains("remember_mods_on_startup") && j["remember_mods_on_startup"].is_boolean()) {
             s.remember_mods_on_startup = j["remember_mods_on_startup"].get<bool>();
         }
+        if (j.contains("auto_mount_instance_mods") && j["auto_mount_instance_mods"].is_boolean()) {
+            s.auto_mount_instance_mods = j["auto_mount_instance_mods"].get<bool>();
+        }
+        if (j.contains("prefer_legacy_jar_for_old_worlds") && j["prefer_legacy_jar_for_old_worlds"].is_boolean()) {
+            s.prefer_legacy_jar_for_old_worlds = j["prefer_legacy_jar_for_old_worlds"].get<bool>();
+        }
+        if (j.contains("prompt_open_options_on_world_click") && j["prompt_open_options_on_world_click"].is_boolean()) {
+            s.prompt_open_options_on_world_click = j["prompt_open_options_on_world_click"].get<bool>();
+        }
+        if (j.contains("custom_launcher_dirs") && j["custom_launcher_dirs"].is_array()) {
+            for (const auto& item : j["custom_launcher_dirs"]) {
+                if (item.is_string()) {
+                    const std::string p = item.get<std::string>();
+                    if (!p.empty()) s.custom_launcher_dirs.push_back(p);
+                }
+                if (s.custom_launcher_dirs.size() >= 32) break;
+            }
+        }
+        if (j.contains("world_asset_bindings") && j["world_asset_bindings"].is_array()) {
+            for (const auto& item : j["world_asset_bindings"]) {
+                if (!item.is_object() || !item.contains("world_path") || !item["world_path"].is_string()) {
+                    continue;
+                }
+                WorldAssetBinding b{};
+                b.world_path = item["world_path"].get<std::string>();
+                b.client_jar = item.value("client_jar", std::string{});
+                b.has_programmer_art_override = item.value("has_programmer_art_override", false);
+                b.use_programmer_art = item.value("use_programmer_art", false);
+                b.isolate_global_assets = item.value("isolate_global_assets", false);
+                auto read_list = [&](const char* k, std::vector<SavedSourceEntry>& dst, std::size_t max_n) {
+                    if (!item.contains(k) || !item[k].is_array()) return;
+                    for (const auto& se : item[k]) {
+                        if (!se.is_object() || !se.contains("path") || !se["path"].is_string()) continue;
+                        SavedSourceEntry e{};
+                        e.path = se["path"].get<std::string>();
+                        e.enabled = se.value("enabled", true);
+                        if (!e.path.empty()) dst.push_back(std::move(e));
+                        if (dst.size() >= max_n) break;
+                    }
+                };
+                read_list("mods", b.mods, 512);
+                read_list("resource_packs", b.resource_packs, 128);
+                if (!b.world_path.empty()) {
+                    s.world_asset_bindings.push_back(std::move(b));
+                }
+                if (s.world_asset_bindings.size() >= 64) break;
+            }
+        }
         if (j.contains("keybindings") && j["keybindings"].is_object()) {
             const auto& kb = j["keybindings"];
             auto read_key = [&](const char* k, int& dst) {
@@ -605,6 +653,32 @@ bool save_user_settings_to_path(const UserSettings& s, const std::filesystem::pa
     j["use_programmer_art"] = s.use_programmer_art;
     j["programmer_art_path"] = s.programmer_art_path;
     j["remember_mods_on_startup"] = s.remember_mods_on_startup;
+    j["auto_mount_instance_mods"] = s.auto_mount_instance_mods;
+    j["prefer_legacy_jar_for_old_worlds"] = s.prefer_legacy_jar_for_old_worlds;
+    j["prompt_open_options_on_world_click"] = s.prompt_open_options_on_world_click;
+    j["custom_launcher_dirs"] = s.custom_launcher_dirs;
+    nlohmann::json bindings_arr = nlohmann::json::array();
+    for (const auto& b : s.world_asset_bindings) {
+        nlohmann::json bj = {
+            {"world_path", b.world_path},
+            {"client_jar", b.client_jar},
+            {"has_programmer_art_override", b.has_programmer_art_override},
+            {"use_programmer_art", b.use_programmer_art},
+            {"isolate_global_assets", b.isolate_global_assets},
+        };
+        nlohmann::json bm = nlohmann::json::array();
+        for (const auto& m : b.mods) {
+            bm.push_back({{"path", m.path}, {"enabled", m.enabled}});
+        }
+        nlohmann::json br = nlohmann::json::array();
+        for (const auto& r : b.resource_packs) {
+            br.push_back({{"path", r.path}, {"enabled", r.enabled}});
+        }
+        bj["mods"] = std::move(bm);
+        bj["resource_packs"] = std::move(br);
+        bindings_arr.push_back(std::move(bj));
+    }
+    j["world_asset_bindings"] = std::move(bindings_arr);
 
     j["keybindings"] = {
         {"fly_up", s.keys.fly_up},
@@ -682,40 +756,111 @@ void record_recent_world(UserSettings& settings, const std::filesystem::path& wo
     (void)save_user_settings(settings);
 }
 
-std::vector<std::filesystem::path> discover_local_client_jars() {
+std::string format_client_jar_label(const std::filesystem::path& jar_path) {
+    if (jar_path.empty()) {
+        return "(не выбран)";
+    }
+    const std::string fname = mmep::io::path_to_utf8(jar_path.filename());
+    if (fname == "client.jar") {
+        const std::string parent = mmep::io::path_to_utf8(jar_path.parent_path().filename());
+        if (!parent.empty() && parent != "versions" && parent != "minecraft") {
+            return parent + " (client.jar)";
+        }
+    }
+    return fname;
+}
+
+bool is_mmep_cached_client_jar(const std::filesystem::path& jar_path) {
+    const std::string p = mmep::io::path_to_utf8(jar_path);
+    return p.find("/mmep/mc-data/versions/") != std::string::npos ||
+           p.find("\\mmep\\mc-data\\versions\\") != std::string::npos;
+}
+
+std::vector<std::filesystem::path> discover_local_client_jars(
+    const std::vector<std::string>& extra_launcher_dirs) {
     std::vector<std::filesystem::path> roots;
+    auto push_launcher_jar_roots = [&](const std::filesystem::path& base) {
+        roots.push_back(base / "versions");
+        roots.push_back(base / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(base / "meta" / "versions");
+        roots.push_back(base / "Install" / "versions");
+    };
 #ifdef _WIN32
     if (const std::string localapp = read_env_str("LOCALAPPDATA"); !localapp.empty()) {
-        roots.push_back(mmep::io::path_from_utf8(localapp) / "mmep" / "mc-data" / "versions");
+        const auto la = mmep::io::path_from_utf8(localapp);
+        roots.push_back(la / "mmep" / "mc-data" / "versions");
+        push_launcher_jar_roots(la / "FTBA" / "bin");
+        push_launcher_jar_roots(la / "xmcl");
     }
     if (const std::string appdata = read_env_str("APPDATA"); !appdata.empty()) {
         const auto ad = mmep::io::path_from_utf8(appdata);
         roots.push_back(ad / ".minecraft" / "versions");
+        roots.push_back(ad / ".tlauncher" / "legacy" / "Minecraft" / "game" / "versions");
         roots.push_back(ad / "PrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
         roots.push_back(ad / "PolyMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(ad / "PollyMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(ad / "ElyPrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(ad / "FjordLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(ad / "MultiMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(ad / "UltimMC" / "libraries" / "com" / "mojang" / "minecraft");
         roots.push_back(ad / "ModrinthApp" / "meta" / "versions");
+        roots.push_back(ad / "com.modrinth.theseus" / "meta" / "versions");
+        roots.push_back(ad / "ATLauncher" / "configs" / "versions");
+        roots.push_back(ad / "gdlauncher_carbon" / "data" / "datastore" / "minecraft" / "versions");
+        roots.push_back(ad / "xmcl" / "versions");
+    }
+    if (const std::string up = read_env_str("USERPROFILE"); !up.empty()) {
+        const auto u = mmep::io::path_from_utf8(up);
+        roots.push_back(u / "curseforge" / "minecraft" / "Install" / "versions");
+        roots.push_back(u / ".ftba" / "bin" / "versions");
     }
 #else
     if (const std::string xdg_data = read_env_str("XDG_DATA_HOME"); !xdg_data.empty()) {
-        roots.push_back(mmep::io::path_from_utf8(xdg_data) / "mmep" / "mc-data" / "versions");
+        const auto xd = mmep::io::path_from_utf8(xdg_data);
+        roots.push_back(xd / "mmep" / "mc-data" / "versions");
+        roots.push_back(xd / "PrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(xd / "PolyMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(xd / "PollyMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(xd / "ElyPrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(xd / "FjordLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(xd / "multimc" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(xd / "ModrinthApp" / "meta" / "versions");
+        roots.push_back(xd / "com.modrinth.theseus" / "meta" / "versions");
     }
     if (const std::string home = read_env_str("HOME"); !home.empty()) {
         const auto h = mmep::io::path_from_utf8(home);
         roots.push_back(h / ".local" / "share" / "mmep" / "mc-data" / "versions");
         roots.push_back(h / ".minecraft" / "versions");
+        roots.push_back(h / ".tlauncher" / "legacy" / "Minecraft" / "game" / "versions");
         roots.push_back(h / ".local" / "share" / "PrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
         roots.push_back(h / ".var" / "app" / "org.prismlauncher.PrismLauncher" / "data" / "PrismLauncher" /
                         "libraries" / "com" / "mojang" / "minecraft");
         roots.push_back(h / ".local" / "share" / "PolyMC" / "libraries" / "com" / "mojang" / "minecraft");
         roots.push_back(h / ".var" / "app" / "org.polymc.PolyMC" / "data" / "PolyMC" /
                         "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(h / ".local" / "share" / "PollyMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(h / ".local" / "share" / "ElyPrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(h / ".var" / "app" / "io.github.elyprismlauncher.ElyPrismLauncher" / "data" / "ElyPrismLauncher" /
+                        "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(h / ".local" / "share" / "FjordLauncher" / "libraries" / "com" / "mojang" / "minecraft");
         roots.push_back(h / ".local" / "share" / "multimc" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(h / ".local" / "share" / "UltimMC" / "libraries" / "com" / "mojang" / "minecraft");
         roots.push_back(h / ".config" / "ModrinthApp" / "meta" / "versions");
         roots.push_back(h / ".local" / "share" / "ModrinthApp" / "meta" / "versions");
         roots.push_back(h / ".var" / "app" / "com.modrinth.ModrinthApp" / "data" / "ModrinthApp" /
                         "meta" / "versions");
+        roots.push_back(h / "curseforge" / "minecraft" / "Install" / "versions");
+        roots.push_back(h / ".local" / "share" / "ATLauncher" / "configs" / "versions");
+        roots.push_back(h / ".var" / "app" / "com.atlauncher.ATLauncher" / "data" / "ATLauncher" / "configs" / "versions");
+        roots.push_back(h / ".local" / "share" / "xmcl" / "versions");
+        roots.push_back(h / "snap" / "mc-installer" / "current" / ".minecraft" / "versions");
     }
 #endif
+    for (const auto& extra : extra_launcher_dirs) {
+        if (!extra.empty()) {
+            push_launcher_jar_roots(mmep::io::path_from_utf8(extra));
+        }
+    }
 
     std::set<std::filesystem::path> unique;
     std::vector<std::filesystem::path> found;
