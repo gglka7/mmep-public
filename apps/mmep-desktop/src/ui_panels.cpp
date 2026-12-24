@@ -1433,8 +1433,30 @@ void draw_inspector_export(
             ImGui::EndTable();
         }
 
+        if (stats_copy.non_air_blocks > 0) {
+            const double resolved_cnt = (stats_copy.non_air_blocks > stats_copy.missing_model_blocks)
+                ? static_cast<double>(stats_copy.non_air_blocks - stats_copy.missing_model_blocks)
+                : 0.0;
+            const float cov = static_cast<float>(std::clamp(
+                resolved_cnt / static_cast<double>(stats_copy.non_air_blocks), 0.0, 1.0));
+            char cov_lbl[64];
+            std::snprintf(cov_lbl, sizeof(cov_lbl), "Покрытие моделей: %.1f%%", cov * 100.0f);
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram,
+                                  cov >= 0.98f ? colors.status_ok : (cov >= 0.85f ? colors.status_warn : colors.status_err));
+            ImGui::ProgressBar(cov, ImVec2(-1.0f, 16.0f), cov_lbl);
+            ImGui::PopStyleColor();
+        }
+
         if (!stats_copy.missing_block_counts.empty() &&
             ImGui::TreeNode("Отсутствующие модели блоков")) {
+            if (ImGui::SmallButton("Копировать список##CopyMissingBlocks")) {
+                std::string clip;
+                for (const auto& [bid, cnt] : stats_copy.missing_block_counts) {
+                    clip += bid + ": " + std::to_string(cnt) + "\n";
+                }
+                SDL_SetClipboardText(clip.c_str());
+                state.show_toast("Список отсутствующих блоков скопирован в буфер");
+            }
             std::size_t shown = 0;
             for (const auto& [block_id, cnt] : stats_copy.missing_block_counts) {
                 ImGui::TextDisabled("%s: %zu", block_id.c_str(), cnt);
@@ -1670,6 +1692,75 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             state.apply_world_border_to_disk();
                         }
                         ImGui::EndDisabled();
+                    }
+
+                    // Закладки камеры для текущего мира (сохраняются в settings.json)
+                    if (ImGui::CollapsingHeader("Закладки камеры###CamBookmarksHdr", ImGuiTreeNodeFlags_DefaultOpen)) {
+                        static std::string s_bm_name;
+                        const float save_w = 92.0f;
+                        ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - save_w - 6.0f));
+                        input_text_string("##NewBookmarkName", s_bm_name);
+                        ImGui::SameLine(0.0f, 4.0f);
+                        if (ImGui::Button("Сохранить##SaveBmBtn", ImVec2(save_w, 0.0f))) {
+                            WorldAssetBinding b{};
+                            if (const auto* ex = state.find_world_asset_binding(state.current_world_dir)) {
+                                b = *ex;
+                            } else {
+                                b.world_path = mmep::io::path_to_utf8(state.current_world_dir);
+                            }
+                            if (b.camera_bookmarks.size() < 32) {
+                                WorldCameraBookmark cm{};
+                                const glm::dvec3 rp = state.camera.reference_origin();
+                                cm.name = s_bm_name.empty()
+                                    ? ("Точка " + std::to_string(b.camera_bookmarks.size() + 1))
+                                    : s_bm_name;
+                                cm.dimension_id = state.session->dimension().id;
+                                cm.x = rp.x;
+                                cm.y = rp.y;
+                                cm.z = rp.z;
+                                cm.yaw_deg = state.camera.yaw_deg();
+                                cm.pitch_deg = state.camera.pitch_deg();
+                                cm.viewport_mode = static_cast<int>(state.viewport_mode);
+                                b.camera_bookmarks.push_back(std::move(cm));
+                                state.upsert_world_asset_binding(state.current_world_dir, b);
+                                state.save_settings();
+                                s_bm_name.clear();
+                                state.show_toast("Закладка камеры сохранена");
+                            }
+                        }
+                        if (const auto* b = state.find_world_asset_binding(state.current_world_dir);
+                            b != nullptr && !b->camera_bookmarks.empty()) {
+                            int del_idx = -1;
+                            for (std::size_t bi = 0; bi < b->camera_bookmarks.size(); ++bi) {
+                                const auto& bm = b->camera_bookmarks[bi];
+                                ImGui::PushID(static_cast<int>(bi + 9000));
+                                if (ImGui::SmallButton("×")) {
+                                    del_idx = static_cast<int>(bi);
+                                }
+                                ImGui::SameLine(0.0f, 5.0f);
+                                if (ImGui::Selectable(bm.name.c_str(), false, ImGuiSelectableFlags_None, ImVec2(0.0f, 0.0f))) {
+                                    const glm::dvec3 cur_p = state.camera.reference_origin();
+                                    state.camera.translate_world(glm::dvec3(bm.x - cur_p.x, bm.y - cur_p.y, bm.z - cur_p.z));
+                                    state.camera.set_yaw_pitch_deg(bm.yaw_deg, bm.pitch_deg);
+                                    state.viewport_mode = static_cast<ViewportMode>(std::clamp(bm.viewport_mode, 0, 3));
+                                    if (bm.dimension_id != state.session->dimension().id) {
+                                        state.show_toast("Закладка из измерения: " + bm.dimension_id);
+                                    }
+                                }
+                                if (ImGui::IsItemHovered()) {
+                                    ImGui::SetTooltip("X:%.0f Y:%.0f Z:%.0f (%s)", bm.x, bm.y, bm.z, bm.dimension_id.c_str());
+                                }
+                                ImGui::PopID();
+                            }
+                            if (del_idx >= 0) {
+                                WorldAssetBinding copy = *b;
+                                copy.camera_bookmarks.erase(copy.camera_bookmarks.begin() + del_idx);
+                                state.upsert_world_asset_binding(state.current_world_dir, copy);
+                                state.save_settings();
+                            }
+                        } else {
+                            ImGui::TextDisabled("Пока нет сохранённых точек для этого мира.");
+                        }
                     }
 
                     // Игроки одиночного и серверного мира (playerdata/*.dat + level.dat/Data/Player)

@@ -604,6 +604,17 @@ public:
 
     // Стек Asset VFS (shared_ptr для безопасного фонового чтения 2D-картой)
     mmep::assets::AssetProfile asset_profile;
+    bool dismiss_crash_banner = false;
+    bool show_3d_minimap = true;
+    std::string toast_message;
+    std::filesystem::path toast_open_dir;
+    std::chrono::steady_clock::time_point toast_expires_at{};
+    void show_toast(std::string msg, std::filesystem::path open_dir = {}) {
+        toast_message = std::move(msg);
+        toast_open_dir = std::move(open_dir);
+        toast_expires_at = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    }
+
     std::shared_ptr<mmep::assets::AssetVfs> vfs;
     std::shared_ptr<const mmep::assets::ModAdapterRegistry> mod_adapters;
     std::size_t vfs_indexed_files = 0;

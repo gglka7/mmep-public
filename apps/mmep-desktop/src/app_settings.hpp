@@ -23,6 +23,17 @@ struct SavedSourceEntry {
     bool enabled = true;
 };
 
+struct WorldCameraBookmark {
+    std::string name;
+    std::string dimension_id = "minecraft:overworld";
+    double x = 0.0;
+    double y = 64.0;
+    double z = 0.0;
+    double yaw_deg = -135.0;
+    double pitch_deg = -35.264;
+    int viewport_mode = 1;
+};
+
 struct WorldAssetBinding {
     std::string world_path;
     std::string client_jar;
@@ -31,6 +42,7 @@ struct WorldAssetBinding {
     bool isolate_global_assets = false;
     std::vector<SavedSourceEntry> mods;
     std::vector<SavedSourceEntry> resource_packs;
+    std::vector<WorldCameraBookmark> camera_bookmarks;
 };
 
 struct KeyBindings {

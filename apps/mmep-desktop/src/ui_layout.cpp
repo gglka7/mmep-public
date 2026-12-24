@@ -1491,6 +1491,43 @@ bool draw_desktop_ui(
         ImGui::EndPopup();
     }
 
+    // Авто-исчезающее уведомление (toast) в правом нижнем углу после экспорта или баг-репорта
+    if (!state.toast_message.empty()) {
+        if (std::chrono::steady_clock::now() >= state.toast_expires_at) {
+            state.toast_message.clear();
+            state.toast_open_dir.clear();
+        } else {
+            const ImGuiViewport* vp = ImGui::GetMainViewport();
+            const ImVec2 tpos(vp->WorkPos.x + vp->WorkSize.x - 16.0f, vp->WorkPos.y + vp->WorkSize.y - 34.0f);
+            ImGui::SetNextWindowPos(tpos, ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+            ImGui::SetNextWindowBgAlpha(0.94f);
+            ImGui::PushStyleColor(ImGuiCol_Border, colors.status_ok);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 5.0f);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f, 8.0f));
+            if (ImGui::Begin(
+                    "##MMEP_ToastOverlay",
+                    nullptr,
+                    ImGuiWindowFlags_NoDecoration |
+                        ImGuiWindowFlags_NoDocking |
+                        ImGuiWindowFlags_AlwaysAutoResize |
+                        ImGuiWindowFlags_NoFocusOnAppearing |
+                        ImGuiWindowFlags_NoNav |
+                        ImGuiWindowFlags_NoSavedSettings)) {
+                ImGui::TextColored(colors.status_ok, "%s", state.toast_message.c_str());
+                if (!state.toast_open_dir.empty()) {
+                    ImGui::SameLine(0.0f, 10.0f);
+                    if (ImGui::SmallButton("Открыть папку##ToastOpenDir")) {
+                        const std::string url = "file://" + mmep::io::path_to_utf8(state.toast_open_dir);
+                        (void)SDL_OpenURL(url.c_str());
+                    }
+                }
+            }
+            ImGui::End();
+            ImGui::PopStyleVar(2);
+            ImGui::PopStyleColor();
+        }
+    }
+
     return keep_running;
 }
 

@@ -685,6 +685,15 @@ void draw_export_studio_workspace(
                     ImGui::SliderInt("##StudioBiomeBlend", &state.mesh_options.biome_blend_radius, 0, 7, "Сглаживание биомов: %d");
                 } else {
                     ImGui::SeparatorText("Параметры Sponge Schematic v2 (.schem)");
+                    if (!state.world_summary.declared_mod_ids.empty() || !state.asset_profile.mods.empty() || !state.local_mods.empty()) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, colors.status_warn);
+                        ImGui::TextWrapped(
+                            "Внимание: Mine-imator не имеет загрузчика модов и при импорте .schem "
+                            "отображает только ванильные блоки (модовые блоки пропускаются). "
+                            "Для полного рендера модовых городов используйте формат .glb (Blender).");
+                        ImGui::PopStyleColor();
+                        ImGui::Spacing();
+                    }
                     ImGui::Checkbox("Только ванильные блоки (пропускать моды)", &state.schem_options.vanilla_only);
                     ImGui::Checkbox("Включать BlockEntities (сундуки/таблички)", &state.schem_options.include_block_entities);
                     ImGui::Spacing();

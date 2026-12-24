@@ -506,6 +506,24 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
                 };
                 read_list("mods", b.mods, 512);
                 read_list("resource_packs", b.resource_packs, 128);
+                if (item.contains("camera_bookmarks") && item["camera_bookmarks"].is_array()) {
+                    for (const auto& bm : item["camera_bookmarks"]) {
+                        if (!bm.is_object()) continue;
+                        WorldCameraBookmark cm{};
+                        cm.name = bm.value("name", std::string{});
+                        cm.dimension_id = bm.value("dimension_id", std::string{"minecraft:overworld"});
+                        cm.x = bm.value("x", 0.0);
+                        cm.y = bm.value("y", 64.0);
+                        cm.z = bm.value("z", 0.0);
+                        cm.yaw_deg = bm.value("yaw_deg", -135.0);
+                        cm.pitch_deg = bm.value("pitch_deg", -35.264);
+                        cm.viewport_mode = std::clamp(bm.value("viewport_mode", 1), 0, 3);
+                        if (!cm.name.empty()) {
+                            b.camera_bookmarks.push_back(std::move(cm));
+                        }
+                        if (b.camera_bookmarks.size() >= 32) break;
+                    }
+                }
                 if (!b.world_path.empty()) {
                     s.world_asset_bindings.push_back(std::move(b));
                 }
@@ -676,6 +694,20 @@ bool save_user_settings_to_path(const UserSettings& s, const std::filesystem::pa
         }
         bj["mods"] = std::move(bm);
         bj["resource_packs"] = std::move(br);
+        nlohmann::json bms = nlohmann::json::array();
+        for (const auto& cm : b.camera_bookmarks) {
+            bms.push_back({
+                {"name", cm.name},
+                {"dimension_id", cm.dimension_id},
+                {"x", cm.x},
+                {"y", cm.y},
+                {"z", cm.z},
+                {"yaw_deg", cm.yaw_deg},
+                {"pitch_deg", cm.pitch_deg},
+                {"viewport_mode", cm.viewport_mode},
+            });
+        }
+        bj["camera_bookmarks"] = std::move(bms);
         bindings_arr.push_back(std::move(bj));
     }
     j["world_asset_bindings"] = std::move(bindings_arr);

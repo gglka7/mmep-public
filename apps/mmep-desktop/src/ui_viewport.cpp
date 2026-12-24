@@ -1995,10 +1995,26 @@ void draw_center_viewport(
                     io.MousePos.x >= tpanel_min.x && io.MousePos.x <= tpanel_max.x &&
                     io.MousePos.y >= tpanel_min.y && io.MousePos.y <= tpanel_max.y;
 
+                // Интерактивная миникарта в правом нижнем углу 3D-вьюпорта (переключается клавишей M)
+                if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_M, false)) {
+                    state.show_3d_minimap = !state.show_3d_minimap;
+                }
+                const bool show_minimap = state.show_3d_minimap &&
+                    renderer.map_2d_texture() != nullptr &&
+                    state.map_2d_meta.valid &&
+                    state.map_2d_meta.width > 0 && state.map_2d_meta.height > 0 &&
+                    canvas_size.x > 520.0f && canvas_size.y > 340.0f;
+                constexpr float kMiniSz = 160.0f;
+                const ImVec2 mini_p0(canvas_end.x - kMiniSz - 12.0f, canvas_end.y - kMiniSz - 12.0f);
+                const ImVec2 mini_p1(mini_p0.x + kMiniSz, mini_p0.y + kMiniSz);
+                const bool over_minimap = show_minimap &&
+                    io.MousePos.x >= mini_p0.x && io.MousePos.x <= mini_p1.x &&
+                    io.MousePos.y >= mini_p0.y && io.MousePos.y <= mini_p1.y;
+
                 // Плавающий бейдж «Обзор • инспекция и фильтры» убран по итогам QA, чтобы не закрывать сцену
                 handle_viewport_camera_input(
                     state,
-                    canvas_hovered && !over_tpanel,
+                    canvas_hovered && !over_tpanel && !over_minimap,
                     viewport_focused,
                     canvas_size.y,
                     dt_seconds);
@@ -2008,7 +2024,7 @@ void draw_center_viewport(
                     colors,
                     canvas_pos,
                     canvas_size,
-                    canvas_hovered && !over_tpanel,
+                    canvas_hovered && !over_tpanel && !over_minimap,
                     viewport_focused);
 
                 if (show_tpanel) {
@@ -2109,21 +2125,30 @@ void draw_center_viewport(
                     if (state.fonts.mono != nullptr) {
                         ImGui::PushFont(state.fonts.mono);
                     }
+                    // Компактный компас направления камеры (С / СВ / В / ЮВ / Ю / ЮЗ / З / СЗ)
+                    const glm::dvec3 hfwd = state.camera.horizontal_forward();
+                    const double heading_deg = std::fmod(std::atan2(hfwd.x, -hfwd.z) * (180.0 / 3.14159265358979323846) + 360.0, 360.0);
+                    static constexpr const char* kDirs[8] = {"С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"};
+                    const char* cardinal = kDirs[static_cast<int>(std::floor((heading_deg + 22.5) / 45.0)) & 7];
                     if (!is_ortho && state.camera_walk_physics) {
                         ImGui::Text(
-                            "X:%.0f  Y:%.0f  Z:%.0f  |  Чанк (%d, %d)  |  %s",
+                            "X:%.0f  Y:%.0f  Z:%.0f  |  %s %.0f°  |  Чанк (%d, %d)  |  %s",
                             ref_pt.x,
                             ref_pt.y,
                             ref_pt.z,
+                            cardinal,
+                            heading_deg,
                             mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.x))),
                             mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))),
                             state.walk_physics_frozen_loading ? "[ХОДЬБА • ЗАГРУЗКА]" : "[ХОДЬБА]");
                     } else {
                         ImGui::Text(
-                            "X:%.0f  Y:%.0f  Z:%.0f  |  Чанк (%d, %d)  |  %.0f бл/с",
+                            "X:%.0f  Y:%.0f  Z:%.0f  |  %s %.0f°  |  Чанк (%d, %d)  |  %.0f бл/с",
                             ref_pt.x,
                             ref_pt.y,
                             ref_pt.z,
+                            cardinal,
+                            heading_deg,
                             mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.x))),
                             mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))),
                             state.camera_speed);
@@ -2204,6 +2229,74 @@ void draw_center_viewport(
                 ImGui::PopStyleVar();
                 ImGui::PopStyleColor();
                 } // if (state.viewport_show_hud)
+
+                // Интерактивная миникарта в правом нижнем углу (клик телепортирует камеру по XZ, M — скрыть)
+                if (show_minimap) {
+                    const double bpp = static_cast<double>(std::max(1, state.map_2d_meta.blocks_per_pixel));
+                    const double mx0 = static_cast<double>(state.map_2d_meta.origin_block_x());
+                    const double mz0 = static_cast<double>(state.map_2d_meta.origin_block_z());
+                    const double mw = static_cast<double>(state.map_2d_meta.width) * bpp;
+                    const double mh = static_cast<double>(state.map_2d_meta.height) * bpp;
+                    const double view_span = 256.0;
+                    const double half_span = view_span * 0.5;
+                    const glm::dvec3 ref_pt = state.camera.reference_origin();
+                    const double vx0 = ref_pt.x - half_span;
+                    const double vz0 = ref_pt.z - half_span;
+                    const double vx1 = ref_pt.x + half_span;
+                    const double vz1 = ref_pt.z + half_span;
+
+                    dl->AddRectFilled(ImVec2(mini_p0.x - 2.0f, mini_p0.y - 2.0f),
+                                      ImVec2(mini_p1.x + 2.0f, mini_p1.y + 2.0f),
+                                      IM_COL32(16, 18, 22, 232), 4.0f);
+                    dl->PushClipRect(mini_p0, mini_p1, true);
+                    const double dx0 = std::max(vx0, mx0);
+                    const double dz0 = std::max(vz0, mz0);
+                    const double dx1 = std::min(vx1, mx0 + mw);
+                    const double dz1 = std::min(vz1, mz0 + mh);
+                    auto mm_w2s = [&](double wx, double wz) -> ImVec2 {
+                        return ImVec2(
+                            mini_p0.x + static_cast<float>((wx - vx0) / view_span) * kMiniSz,
+                            mini_p0.y + static_cast<float>((wz - vz0) / view_span) * kMiniSz);
+                    };
+                    if (dx1 > dx0 && dz1 > dz0 && mw > 0.0 && mh > 0.0) {
+                        const ImVec2 u0(static_cast<float>((dx0 - mx0) / mw), static_cast<float>((dz0 - mz0) / mh));
+                        const ImVec2 u1(static_cast<float>((dx1 - mx0) / mw), static_cast<float>((dz1 - mz0) / mh));
+                        ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+                        if (pio.DrawCallback_SetSamplerNearest != nullptr) {
+                            dl->AddCallback(pio.DrawCallback_SetSamplerNearest, nullptr);
+                        }
+                        dl->AddImage(
+                            static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(renderer.map_2d_texture())),
+                            mm_w2s(dx0, dz0), mm_w2s(dx1, dz1), u0, u1);
+                        if (pio.DrawCallback_SetSamplerLinear != nullptr) {
+                            dl->AddCallback(pio.DrawCallback_SetSamplerLinear, nullptr);
+                        }
+                    }
+                    // Выделенная область на миникарте
+                    const auto [slo, shi] = state.normalized_selection();
+                    dl->AddRect(mm_w2s(static_cast<double>(slo.x), static_cast<double>(slo.z)),
+                                mm_w2s(static_cast<double>(shi.x + 1), static_cast<double>(shi.z + 1)),
+                                ImGui::ColorConvertFloat4ToU32(colors.accent), 0.0f, 0, 1.4f);
+                    // Маркер камеры + стрелка направления взгляда
+                    const ImVec2 cc(mini_p0.x + kMiniSz * 0.5f, mini_p0.y + kMiniSz * 0.5f);
+                    const glm::dvec3 fwd = state.camera.horizontal_forward();
+                    const ImVec2 tip(cc.x + static_cast<float>(fwd.x) * 10.0f, cc.y + static_cast<float>(fwd.z) * 10.0f);
+                    dl->AddLine(cc, tip, IM_COL32(255, 220, 90, 255), 2.0f);
+                    dl->AddCircleFilled(cc, 3.5f, IM_COL32(255, 255, 255, 255));
+                    dl->PopClipRect();
+                    dl->AddRect(ImVec2(mini_p0.x - 1.0f, mini_p0.y - 1.0f),
+                                ImVec2(mini_p1.x + 1.0f, mini_p1.y + 1.0f),
+                                ImGui::ColorConvertFloat4ToU32(colors.border), 4.0f, 0, 1.0f);
+                    dl->AddText(ImVec2(mini_p0.x + 5.0f, mini_p0.y + 3.0f), IM_COL32(255, 255, 255, 190), "Карта (M)");
+
+                    if (over_minimap && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                        const double tx = vx0 + (static_cast<double>(io.MousePos.x - mini_p0.x) / kMiniSz) * view_span;
+                        const double tz = vz0 + (static_cast<double>(io.MousePos.y - mini_p0.y) / kMiniSz) * view_span;
+                        state.camera.translate_world(glm::dvec3(tx - ref_pt.x, 0.0, tz - ref_pt.z));
+                    } else if (over_minimap) {
+                        ImGui::SetTooltip("Клик — перенести камеру (M — скрыть)");
+                    }
+                }
             }
 
             // 3b. Опциональная шпаргалка управления (с переносом строк — ничего не обрезается!)
