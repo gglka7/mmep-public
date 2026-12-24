@@ -329,12 +329,16 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
             constexpr std::size_t kMaxNestedJars = 16;
             constexpr std::size_t kMaxNestedJarBytes = 16ULL * 1024ULL * 1024ULL;
             constexpr std::size_t kMaxTotalNestedBytes = 32ULL * 1024ULL * 1024ULL;
-            std::vector<std::string> candidate_jars;
+            std::vector<std::pair<std::string, std::string>> candidate_jars; // {raw_name, norm_name}
             auto add_unique_nested = [&](const std::string& raw) {
                 if (auto norm = normalize_vfs_path(raw)) {
-                    if (norm->ends_with(".jar") &&
-                        std::find(candidate_jars.begin(), candidate_jars.end(), *norm) == candidate_jars.end()) {
-                        candidate_jars.push_back(*norm);
+                    if (norm->ends_with(".jar")) {
+                        const bool dup = std::any_of(
+                            candidate_jars.begin(), candidate_jars.end(),
+                            [&](const auto& p) { return p.second == *norm; });
+                        if (!dup) {
+                            candidate_jars.emplace_back(raw, std::move(*norm));
+                        }
                     }
                 }
             };
@@ -368,10 +372,16 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
             }
             std::size_t total_nested_bytes = 0;
             int nested_idx = 0;
-            for (const auto& npath : candidate_jars) {
+            for (const auto& [raw_npath, norm_npath] : candidate_jars) {
                 if (nested_sources.size() >= kMaxNestedJars) break;
-                if (!zip_res.value().contains(npath)) continue;
-                auto nbytes = zip_res.value().read_entry(npath, kMaxNestedJarBytes);
+                const std::string* entry_to_read = nullptr;
+                if (zip_res.value().contains(raw_npath)) {
+                    entry_to_read = &raw_npath;
+                } else if (zip_res.value().contains(norm_npath)) {
+                    entry_to_read = &norm_npath;
+                }
+                if (entry_to_read == nullptr) continue;
+                auto nbytes = zip_res.value().read_entry(*entry_to_read, kMaxNestedJarBytes);
                 if (!nbytes || nbytes.value().empty()) continue;
                 if (total_nested_bytes + nbytes.value().size() > kMaxTotalNestedBytes) break;
                 auto nzip = io::ZipArchive::open_memory(nbytes.value());
@@ -388,7 +398,7 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
                 total_nested_bytes += nbytes.value().size();
                 auto nsrc = std::make_shared<SourceEntry>();
                 nsrc->desc.id = src->desc.id + "::jij:" + std::to_string(nested_idx++);
-                nsrc->desc.display_name = src->desc.display_name + " [" + npath + "]";
+                nsrc->desc.display_name = src->desc.display_name + " [" + raw_npath + "]";
                 nsrc->desc.layer = SourceLayer::Mod;
                 nsrc->desc.enabled = src->desc.enabled;
                 nsrc->desc.order_in_layer = src->desc.order_in_layer;
