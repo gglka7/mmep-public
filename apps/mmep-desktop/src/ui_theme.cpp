@@ -390,40 +390,81 @@ void apply_desktop_theme(
 UiFonts load_desktop_fonts(ImGuiIO& io, float base_size_px) {
     UiFonts fonts{};
 
-    const std::vector<std::filesystem::path> sans_candidates = {
 #ifdef _WIN32
-        "C:/Windows/Fonts/segoeui.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-#else
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-#endif
+    const std::string windir_utf8 = mmep::io::get_env_utf8("WINDIR");
+    const std::filesystem::path win_fonts =
+        windir_utf8.empty()
+            ? std::filesystem::path("C:/Windows/Fonts")
+            : (mmep::io::path_from_utf8(windir_utf8) / "Fonts");
+
+    const std::vector<std::filesystem::path> sans_candidates = {
+        win_fonts / "segoeui.ttf",
+        win_fonts / "arial.ttf",
+        win_fonts / "tahoma.ttf",
+        win_fonts / "calibri.ttf",
+        win_fonts / "DejaVuSans.ttf",
+        win_fonts / "LiberationSans-Regular.ttf",
+        // Резервные пути Linux-хоста при запуске Windows-сборки под Wine / Proton / Steam Deck
+        "Z:/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "Z:/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "Z:/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "Z:/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "Z:/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     };
 
     const std::vector<std::filesystem::path> mono_candidates = {
-#ifdef _WIN32
-        "C:/Windows/Fonts/consola.ttf",
-        "C:/Windows/Fonts/lucon.ttf",
-#else
-        "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-#endif
+        win_fonts / "consola.ttf",
+        win_fonts / "lucon.ttf",
+        win_fonts / "cour.ttf",
+        win_fonts / "DejaVuSansMono.ttf",
+        "Z:/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "Z:/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "Z:/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
     };
 
     const std::vector<std::filesystem::path> fallback_symbol_candidates = {
-#ifdef _WIN32
-        "C:/Windows/Fonts/seguisym.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-#else
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-#endif
+        win_fonts / "seguisym.ttf",
+        win_fonts / "arial.ttf",
+        win_fonts / "tahoma.ttf",
+        "Z:/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "Z:/usr/share/fonts/TTF/DejaVuSans.ttf",
     };
+#else
+    const std::vector<std::filesystem::path> sans_candidates = {
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+        "/usr/share/fonts/inter/Inter-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/TTF/LiberationSans-Regular.ttf",
+    };
+
+    const std::vector<std::filesystem::path> mono_candidates = {
+        "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+        "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+    };
+
+    const std::vector<std::filesystem::path> fallback_symbol_candidates = {
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
+        "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    };
+#endif
 
     auto merge_symbol_fallback = [&](float size_px) {
         static const ImWchar kSymbolRanges[] = {
@@ -451,6 +492,7 @@ UiFonts load_desktop_fonts(ImGuiIO& io, float base_size_px) {
 
     fonts.regular = try_load_first_font(io, sans_candidates, base_size_px, "UI sans");
     if (fonts.regular == nullptr) {
+        spdlog::warn("No system TTF font found for UI sans; falling back to ASCII-only ImGui default font.");
         fonts.regular = io.Fonts->AddFontDefault();
     } else {
         merge_symbol_fallback(base_size_px);

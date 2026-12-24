@@ -49,7 +49,39 @@ struct LaunchOptions {
     bool read_only = false;
     bool whole_world = false;
     bool safe_mode = false;
+    bool gpu_debug = false;
 };
+
+static bool g_sdl_gpu_verbose_log = false;
+
+void SDLCALL sdl_log_to_spdlog(
+    void* userdata,
+    int category,
+    SDL_LogPriority priority,
+    const char* message) {
+    (void)userdata;
+    if (message == nullptr || message[0] == '\0') {
+        return;
+    }
+    const bool verbose_gpu = g_sdl_gpu_verbose_log;
+    const char* cat_name = "SDL";
+    switch (category) {
+        case SDL_LOG_CATEGORY_GPU:         cat_name = "SDL_GPU"; break;
+        case SDL_LOG_CATEGORY_VIDEO:       cat_name = "SDL_VIDEO"; break;
+        case SDL_LOG_CATEGORY_RENDER:      cat_name = "SDL_RENDER"; break;
+        case SDL_LOG_CATEGORY_APPLICATION: cat_name = "SDL_APP"; break;
+        case SDL_LOG_CATEGORY_ERROR:       cat_name = "SDL_ERR"; break;
+        case SDL_LOG_CATEGORY_SYSTEM:      cat_name = "SDL_SYS"; break;
+        default: break;
+    }
+    if (priority >= SDL_LOG_PRIORITY_ERROR) {
+        spdlog::error("[{}] {}", cat_name, message);
+    } else if (priority >= SDL_LOG_PRIORITY_WARN) {
+        spdlog::warn("[{}] {}", cat_name, message);
+    } else if (verbose_gpu && category == SDL_LOG_CATEGORY_GPU) {
+        spdlog::info("[{}] {}", cat_name, message);
+    }
+}
 
 LaunchOptions parse_launch_options(std::span<const std::string> args) {
     LaunchOptions opts{};
@@ -78,6 +110,8 @@ LaunchOptions parse_launch_options(std::span<const std::string> args) {
             opts.whole_world = true;
         } else if (arg == "--safe-mode") {
             opts.safe_mode = true;
+        } else if (arg == "--gpu-debug") {
+            opts.gpu_debug = true;
         } else if (arg == "--png-opaque") {
             opts.png_opaque = true;
         } else if (arg.starts_with("--world=")) {
@@ -125,12 +159,21 @@ int main(int argc, char** argv) {
 
     const std::filesystem::path active_log_path =
         mmep::desktop::init_desktop_logging(launch.log_file);
+    g_sdl_gpu_verbose_log = launch.gpu_debug;
+    SDL_SetLogOutputFunction(sdl_log_to_spdlog, nullptr);
+    SDL_SetLogPriority(
+        SDL_LOG_CATEGORY_GPU,
+        launch.gpu_debug ? SDL_LOG_PRIORITY_DEBUG : SDL_LOG_PRIORITY_WARN);
+    SDL_SetLogPriority(SDL_LOG_CATEGORY_VIDEO, SDL_LOG_PRIORITY_WARN);
     const std::filesystem::path active_log_dir =
         active_log_path.empty() ? std::filesystem::path{} : active_log_path.parent_path();
     const bool prev_crash_found = mmep::desktop::has_previous_crash_artifact(active_log_dir);
     mmep::desktop::install_crash_handlers(active_log_dir);
     if (launch.safe_mode) {
         spdlog::warn("[SAFE MODE] Запущен безопасный режим: мипмапы и RAM-кэш выключены, снижены потоки и VRAM-лимит.");
+    }
+    if (launch.gpu_debug) {
+        spdlog::warn("[GPU DEBUG] Включён режим отладки/валидации SDL_GPU.");
     }
     const bool is_headless_export = !launch.export_indev_png.empty();
 
@@ -149,25 +192,40 @@ int main(int argc, char** argv) {
     };
 
     try {
-    const float display_scale = SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+    const SDL_DisplayID primary_display = SDL_GetPrimaryDisplay();
+    const float display_scale = SDL_GetDisplayContentScale(primary_display);
     const float ui_scale = (display_scale > 0.5f) ? display_scale : 1.0f;
 
-    // Строго ASCII-дефис в заголовке, чтобы исключить X11 UTF-8 артефакты
+    int win_w = static_cast<int>(1480.0f * ui_scale);
+    int win_h = static_cast<int>(920.0f * ui_scale);
+    SDL_Rect usable_bounds{};
+    if (primary_display != 0 && SDL_GetDisplayUsableBounds(primary_display, &usable_bounds) &&
+        usable_bounds.w > 0 && usable_bounds.h > 0) {
+        const int max_w = std::max(960, static_cast<int>(static_cast<float>(usable_bounds.w) * 0.92f));
+        const int max_h = std::max(600, static_cast<int>(static_cast<float>(usable_bounds.h) * 0.92f));
+        win_w = std::clamp(win_w, 960, max_w);
+        win_h = std::clamp(win_h, 600, max_h);
+    }
+
+    // Строго ASCII-дефис в заголовке, чтобы исключить X11 UTF-8 артефакты.
+    // Создаём скрытым, центрируем и показываем до SDL_ClaimWindowForGPUDevice (как в example_sdl3_sdlgpu3).
     SDL_Window* window = SDL_CreateWindow(
         "MMEP - 3D World Editor & Exporter",
-        static_cast<int>(1480.0f * ui_scale),
-        static_cast<int>(920.0f * ui_scale),
-        SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        win_w,
+        win_h,
+        SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window == nullptr) {
         report_fatal_error(nullptr, "MMEP Startup Error", std::string("SDL_CreateWindow failed: ") + SDL_GetError());
         SDL_Quit();
         return 1;
     }
+    SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    SDL_ShowWindow(window);
 
     const SDL_GPUShaderFormat shader_formats =
         mmep::render::VoxelRenderer::embedded_shader_formats() | SDL_GPU_SHADERFORMAT_MSL;
     const SDL_PropertiesID gpu_props = SDL_CreateProperties();
-    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, false);
+    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, launch.gpu_debug);
     if (launch.requested_driver != nullptr) {
         SDL_SetStringProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, launch.requested_driver);
     }
@@ -392,9 +450,20 @@ int main(int argc, char** argv) {
     gpu_init.MSAASamples = SDL_GPU_SAMPLECOUNT_1;
     gpu_init.SwapchainComposition = SDL_GPU_SWAPCHAINCOMPOSITION_SDR;
     gpu_init.PresentMode = active_present_mode;
-    ImGui_ImplSDLGPU3_Init(&gpu_init);
+    const bool imgui_gpu_ok = ImGui_ImplSDLGPU3_Init(&gpu_init);
+    spdlog::info(
+        "ImGui_ImplSDLGPU3_Init: ok={}, swapchain_fmt={}, window={}x{}, display_scale={:.2f}",
+        imgui_gpu_ok,
+        static_cast<int>(gpu_init.ColorTargetFormat),
+        win_w,
+        win_h,
+        ui_scale);
 
     bool running = true;
+    bool first_frame_logged = false;
+    bool first_imgui_device_check_done = false;
+    int gpu_acquire_fail_logs = 0;
+    int gpu_submit_fail_logs = 0;
     int active_frames_remaining = 6; // Несколько кадров после каждого события, затем idle-сон
     const std::uint64_t perf_freq = SDL_GetPerformanceFrequency();
     std::uint64_t last_counter = SDL_GetPerformanceCounter();
@@ -743,7 +812,17 @@ int main(int argc, char** argv) {
         // чтобы color_texture() не менялся во время построения DrawData.
         voxel_renderer.resize_if_needed(state.viewport_px_w, state.viewport_px_h);
 
+        if (!first_imgui_device_check_done) {
+            SDL_ClearError();
+        }
         ImGui_ImplSDLGPU3_NewFrame();
+        if (!first_imgui_device_check_done) {
+            first_imgui_device_check_done = true;
+            const char* err = SDL_GetError();
+            if (err != nullptr && err[0] != '\0') {
+                spdlog::error("SDL error after first ImGui_ImplSDLGPU3_NewFrame (shaders/pipeline): {}", err);
+            }
+        }
         ImGui_ImplSDL3_NewFrame();
         ImGui::NewFrame();
 
@@ -780,9 +859,31 @@ int main(int argc, char** argv) {
             (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f);
 
         SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(gpu_device);
+        if (cmd == nullptr) {
+            if (gpu_acquire_fail_logs < 5) {
+                ++gpu_acquire_fail_logs;
+                spdlog::error("SDL_AcquireGPUCommandBuffer returned null: {}", SDL_GetError());
+            }
+            continue;
+        }
         SDL_GPUTexture* swapchain_tex = nullptr;
-        if (SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &swapchain_tex, nullptr, nullptr) &&
-            swapchain_tex != nullptr && !is_minimized) {
+        Uint32 swapchain_w = 0;
+        Uint32 swapchain_h = 0;
+        const bool acquired_swapchain =
+            SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &swapchain_tex, &swapchain_w, &swapchain_h);
+        if (!acquired_swapchain) {
+            if (gpu_acquire_fail_logs < 5) {
+                ++gpu_acquire_fail_logs;
+                spdlog::error("SDL_WaitAndAcquireGPUSwapchainTexture failed: {}", SDL_GetError());
+            }
+        } else if (swapchain_tex == nullptr && !is_minimized) {
+            if (gpu_acquire_fail_logs < 5) {
+                ++gpu_acquire_fail_logs;
+                spdlog::warn("SDL_WaitAndAcquireGPUSwapchainTexture returned null texture (minimized/skipped)");
+            }
+        }
+        bool rendered_main_pass = false;
+        if (acquired_swapchain && swapchain_tex != nullptr && !is_minimized) {
             // 0. Инкрементальная заливка измененных 3D-чанков на GPU в том же кадре (0-frame lag)
             if (auto chunk_updates = state.take_pending_chunk_updates(); !chunk_updates.empty()) {
                 if (auto upd_res = voxel_renderer.update_chunks(chunk_updates); !upd_res) {
@@ -890,12 +991,44 @@ int main(int argc, char** argv) {
             target_info.clear_color = SDL_FColor{0.086f, 0.094f, 0.110f, 1.0f}; // #16181C
             target_info.load_op = SDL_GPU_LOADOP_CLEAR;
             target_info.store_op = SDL_GPU_STOREOP_STORE;
+            target_info.cycle = false;
 
             SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &target_info, 1, nullptr);
-            ImGui_ImplSDLGPU3_RenderDrawData(draw_data, cmd, pass);
-            SDL_EndGPURenderPass(pass);
+            if (pass == nullptr) {
+                if (gpu_submit_fail_logs < 5) {
+                    ++gpu_submit_fail_logs;
+                    spdlog::error("SDL_BeginGPURenderPass returned null: {}", SDL_GetError());
+                }
+            } else {
+                ImGui_ImplSDLGPU3_RenderDrawData(draw_data, cmd, pass);
+                SDL_EndGPURenderPass(pass);
+                rendered_main_pass = true;
+            }
         }
-        SDL_SubmitGPUCommandBuffer(cmd);
+        const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
+        if (!submitted) {
+            if (gpu_submit_fail_logs < 5) {
+                ++gpu_submit_fail_logs;
+                spdlog::error("SDL_SubmitGPUCommandBuffer failed: {}", SDL_GetError());
+            }
+        } else if (rendered_main_pass && !first_frame_logged) {
+            first_frame_logged = true;
+            spdlog::info(
+                "Frame #1 presented: driver={}, swapchain={}x{}, display={:.0f}x{:.0f}, fb_scale={:.2f}x{:.2f}, cmd_lists={}, vtx={}, idx={}",
+                active_driver ? active_driver : "unknown",
+                swapchain_w,
+                swapchain_h,
+                draw_data->DisplaySize.x,
+                draw_data->DisplaySize.y,
+                draw_data->FramebufferScale.x,
+                draw_data->FramebufferScale.y,
+                draw_data->CmdListsCount,
+                draw_data->TotalVtxCount,
+                draw_data->TotalIdxCount);
+            if (auto lg = spdlog::default_logger(); lg != nullptr) {
+                lg->flush();
+            }
+        }
 
         // Опциональный точный ограничитель FPS (не мешает VSync / FIFO)
         if (active_present_mode != SDL_GPU_PRESENTMODE_VSYNC &&
