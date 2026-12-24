@@ -1671,6 +1671,9 @@ io::Result<MeshResult> mesh_snapshot_box(
                     (st.id.ends_with("chest") ||
                      st.id.ends_with("_bed") ||
                      st.id.ends_with("_banner") ||
+                     st.id.find("shulker_box") != std::string_view::npos ||
+                     st.id.ends_with("_sign") ||
+                     st.id == "minecraft:conduit" ||
                      st.id == "minecraft:decorated_pot" ||
                      st.id.find("copper_golem_statue") != std::string_view::npos ||
                      st.id.ends_with("_skull") ||
