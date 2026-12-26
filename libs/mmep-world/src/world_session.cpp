@@ -1654,7 +1654,8 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
         if (dit != dirty_by_region.end()) {
             for (ChunkPos cpos : dit->second) {
                 const ChunkData& chunk = *chunks_.at(cpos).chunk;
-                auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
+                auto nbt_res = encode_chunk_nbt(
+                    chunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
                 if (!nbt_res) {
                     return nbt_res.error();
                 }
@@ -1676,7 +1677,8 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
             for (const auto& nchunk : nit->second) {
                 const bool prev_flag = nchunk->light_invalidation_only;
                 nchunk->light_invalidation_only = true;
-                auto nbt_res = encode_chunk_nbt(*nchunk, block_interner_, biome_interner_);
+                auto nbt_res = encode_chunk_nbt(
+                    *nchunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
                 nchunk->light_invalidation_only = prev_flag;
                 if (!nbt_res) {
                     return nbt_res.error();
@@ -1733,16 +1735,28 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
     std::error_code ec;
     const auto src_norm = std::filesystem::weakly_canonical(world_dir_, ec);
     const auto dst_norm = std::filesystem::weakly_canonical(dest_world_dir, ec);
+    auto is_strictly_inside_or_same = [](const std::filesystem::path& child,
+                                         const std::filesystem::path& parent) -> bool {
+        if (child.empty() || parent.empty()) {
+            return false;
+        }
+        std::error_code rec;
+        const auto rel = std::filesystem::relative(child, parent, rec);
+        if (rec || rel.empty() || rel.is_absolute()) {
+            return false;
+        }
+        if (rel == ".") {
+            return true;
+        }
+        const auto first = io::path_to_utf8(*rel.begin());
+        return first != "..";
+    };
     if (!src_norm.empty() && !dst_norm.empty()) {
         if (src_norm == dst_norm) {
             return io::make_error("Destination world copy path must differ from source world directory");
         }
-        auto rel = std::filesystem::relative(dst_norm, src_norm, ec);
-        if (!ec && !rel.empty()) {
-            const std::string rel_utf8 = io::path_to_utf8(rel);
-            if (!rel_utf8.starts_with("..") && rel_utf8 != ".") {
-                return io::make_error("Destination world copy path cannot be inside the source world directory");
-            }
+        if (is_strictly_inside_or_same(dst_norm, src_norm)) {
+            return io::make_error("Destination world copy path cannot be inside the source world directory");
         }
     }
 
@@ -1754,62 +1768,130 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
     const WorldCopyMode copy_mode = mode_override.value_or(options_.world_copy_mode);
     SaveStats stats;
 
-    // Clone source world files safely (skip session.lock and backup files).
+    // Clone source tree safely (skip session.lock and backup files).
     // ReflinkOrCopy uses true CoW reflinks (FICLONE on Btrfs/XFS, 0 SSD bytes & isolated from Minecraft's
     // in-place RandomAccessFile writes) and falls back to an independent copy on ext4/NTFS.
     // HardlinkOrReflink is only used when explicitly requested for archive-only copies.
-    for (auto it = std::filesystem::recursive_directory_iterator(
-             world_dir_, std::filesystem::directory_options::skip_permission_denied, ec);
-         !ec && it != std::filesystem::recursive_directory_iterator();
-         it.increment(ec)) {
-        const auto rel_path = std::filesystem::relative(it->path(), world_dir_, ec);
-        if (ec || rel_path.empty()) {
-            continue;
+    auto clone_tree = [&](const std::filesystem::path& src_root,
+                          const std::filesystem::path& dst_root) -> io::Result<bool> {
+        std::error_code tec;
+        std::filesystem::create_directories(dst_root, tec);
+        if (tec) {
+            return io::make_error("Failed creating directory in world copy: " + tec.message());
         }
-        const std::string fname = io::path_to_utf8(it->path().filename());
-        if (fname == "session.lock" || fname.ends_with(".mmep.bak")) {
-            continue;
-        }
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 src_root, std::filesystem::directory_options::skip_permission_denied, tec);
+             !tec && it != std::filesystem::recursive_directory_iterator();
+             it.increment(tec)) {
+            const auto rel_path = std::filesystem::relative(it->path(), src_root, tec);
+            if (tec || rel_path.empty()) {
+                continue;
+            }
+            const std::string fname = io::path_to_utf8(it->path().filename());
+            if (fname == "session.lock" || fname.ends_with(".mmep.bak")) {
+                continue;
+            }
 
-        const auto dst_path = dest_world_dir / rel_path;
-        if (it->is_directory(ec)) {
-            std::filesystem::create_directories(dst_path, ec);
-            if (ec) {
-                return io::make_error("Failed creating directory in world copy: " + ec.message());
+            const auto dst_path = dst_root / rel_path;
+            if (it->is_directory(tec)) {
+                std::filesystem::create_directories(dst_path, tec);
+                if (tec) {
+                    return io::make_error("Failed creating directory in world copy: " + tec.message());
+                }
+            } else if (it->is_regular_file(tec)) {
+                if (copy_mode == WorldCopyMode::ReflinkOrCopy ||
+                    copy_mode == WorldCopyMode::HardlinkOrReflink) {
+                    const bool allow_hardlink = (copy_mode == WorldCopyMode::HardlinkOrReflink);
+                    bool zero_copy = false;
+                    auto cl = io::clone_or_link_file(it->path(), dst_path, allow_hardlink, &zero_copy);
+                    if (!cl) {
+                        return cl.error();
+                    }
+                    if (zero_copy) {
+                        ++stats.zero_copy_files_linked;
+                    }
+                } else {
+                    std::filesystem::create_directories(dst_path.parent_path(), tec);
+                    std::filesystem::copy_file(
+                        it->path(), dst_path, std::filesystem::copy_options::overwrite_existing, tec);
+                    if (tec) {
+                        return io::make_error("Failed copying file '" + fname + "': " + tec.message());
+                    }
+                    const auto fsz = std::filesystem::file_size(dst_path, tec);
+                    if (!tec) {
+                        io::add_session_bytes_written(fsz);
+                    }
+                }
             }
-        } else if (it->is_regular_file(ec)) {
-            if (copy_mode == WorldCopyMode::ReflinkOrCopy ||
-                copy_mode == WorldCopyMode::HardlinkOrReflink) {
-                const bool allow_hardlink = (copy_mode == WorldCopyMode::HardlinkOrReflink);
-                bool zero_copy = false;
-                auto cl = io::clone_or_link_file(it->path(), dst_path, allow_hardlink, &zero_copy);
-                if (!cl) {
-                    return cl.error();
+        }
+        return true;
+    };
+
+    if (auto main_copy = clone_tree(world_dir_, dest_world_dir); !main_copy) {
+        return main_copy.error();
+    }
+
+    // Compute destination dimension region & poi paths without EVER escaping dest_world_dir.
+    // Paper/Spigot/Bukkit store Nether/End in sibling folders (../<world>_nether/DIM-1),
+    // so relative(dimension_.root_dir, world_dir_) starts with ".." and MUST NOT be joined onto dest_world_dir!
+    const auto src_dim_norm = std::filesystem::weakly_canonical(dimension_.root_dir, ec);
+    const auto src_region_norm = std::filesystem::weakly_canonical(dimension_.region_dir, ec);
+    const auto dst_root_norm = std::filesystem::weakly_canonical(dest_world_dir, ec);
+
+    std::filesystem::path dest_dim_root;
+    bool copied_external_dim = false;
+    if (!src_dim_norm.empty() && !src_norm.empty() && is_strictly_inside_or_same(src_dim_norm, src_norm)) {
+        const auto rel_dim = std::filesystem::relative(src_dim_norm, src_norm, ec);
+        dest_dim_root = (!ec && !rel_dim.empty() && rel_dim != ".")
+            ? (dest_world_dir / rel_dim)
+            : dest_world_dir;
+    } else {
+        // Sibling / external dimension: fold cleanly inside dest_world_dir as a self-contained world copy.
+        if (dimension_.id == "minecraft:the_nether") {
+            dest_dim_root = dest_world_dir / "DIM-1";
+        } else if (dimension_.id == "minecraft:the_end") {
+            dest_dim_root = dest_world_dir / "DIM1";
+        } else {
+            auto sanitize_part = [](std::string_view sv) {
+                std::string out;
+                out.reserve(sv.size());
+                for (char ch : sv) {
+                    const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                                    (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+                    out.push_back(ok ? ch : '_');
                 }
-                if (zero_copy) {
-                    ++stats.zero_copy_files_linked;
-                }
-            } else {
-                std::filesystem::create_directories(dst_path.parent_path(), ec);
-                std::filesystem::copy_file(
-                    it->path(), dst_path, std::filesystem::copy_options::overwrite_existing, ec);
-                if (ec) {
-                    return io::make_error("Failed copying file '" + fname + "': " + ec.message());
-                }
-                const auto fsz = std::filesystem::file_size(dst_path, ec);
-                if (!ec) {
-                    io::add_session_bytes_written(fsz);
-                }
-            }
+                return out.empty() ? std::string("custom") : out;
+            };
+            const auto colon = dimension_.id.find(':');
+            const std::string ns = (colon != std::string::npos)
+                ? sanitize_part(std::string_view(dimension_.id).substr(0, colon))
+                : std::string("minecraft");
+            const std::string nm = (colon != std::string::npos)
+                ? sanitize_part(std::string_view(dimension_.id).substr(colon + 1))
+                : sanitize_part(dimension_.id);
+            dest_dim_root = dest_world_dir / "dimensions" / ns / nm;
+        }
+        copied_external_dim = true;
+    }
+
+    const auto dest_dim_norm = std::filesystem::weakly_canonical(dest_dim_root, ec);
+    const auto dest_region_dir = dest_dim_root / "region";
+    const auto dest_poi_dir = dest_dim_root / "poi";
+    const auto dest_region_norm = std::filesystem::weakly_canonical(dest_region_dir, ec);
+
+    if (!is_strictly_inside_or_same(dest_dim_norm, dst_root_norm) ||
+        (!src_dim_norm.empty() && dest_dim_norm == src_dim_norm) ||
+        (!src_region_norm.empty() && dest_region_norm == src_region_norm)) {
+        return io::make_error(
+            "Safety abort: world copy destination dimension path escapes copy directory or aliases source dimension");
+    }
+
+    if (copied_external_dim) {
+        if (auto dim_copy = clone_tree(dimension_.root_dir, dest_dim_root); !dim_copy) {
+            return dim_copy.error();
         }
     }
 
-    // Compute destination dimension region & poi paths
-    std::filesystem::path rel_dim = std::filesystem::relative(dimension_.root_dir, world_dir_, ec);
-    std::filesystem::path dest_dim_root =
-        (!ec && !rel_dim.empty() && rel_dim != ".") ? (dest_world_dir / rel_dim) : dest_world_dir;
-    const auto dest_region_dir = dest_dim_root / "region";
-    const auto dest_poi_dir = dest_dim_root / "poi";
     std::filesystem::create_directories(dest_region_dir, ec);
     if (ec) {
         return io::make_error("Failed creating region directory in world copy: " + ec.message());
@@ -1838,7 +1920,8 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
         if (dit != dirty_by_region.end()) {
             for (ChunkPos cpos : dit->second) {
                 const ChunkData& chunk = *chunks_.at(cpos).chunk;
-                auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
+                auto nbt_res = encode_chunk_nbt(
+                    chunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
                 if (!nbt_res) {
                     return nbt_res.error();
                 }
@@ -1860,7 +1943,8 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
             for (const auto& nchunk : nit->second) {
                 const bool prev_flag = nchunk->light_invalidation_only;
                 nchunk->light_invalidation_only = true;
-                auto nbt_res = encode_chunk_nbt(*nchunk, block_interner_, biome_interner_);
+                auto nbt_res = encode_chunk_nbt(
+                    *nchunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
                 nchunk->light_invalidation_only = prev_flag;
                 if (!nbt_res) {
                     return nbt_res.error();
@@ -2043,7 +2127,8 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
         }
 
         if (!reused) {
-            auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
+            auto nbt_res = encode_chunk_nbt(
+                chunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
             if (!nbt_res) {
                 return nbt_res.error();
             }
@@ -2131,7 +2216,8 @@ io::Result<std::size_t> WorldSession::restore_autosave_snapshot(
         if (!parsed) {
             return io::make_error("Failed reading autosave chunk: " + parsed.error().message);
         }
-        auto decoded = decode_chunk_nbt(parsed.value(), block_interner_, biome_interner_);
+        auto decoded = decode_chunk_nbt(
+            parsed.value(), block_interner_, biome_interner_, 2, &legacy_fml_block_ids_);
         if (!decoded) {
             return io::make_error("Failed decoding autosave chunk: " + decoded.error().message);
         }

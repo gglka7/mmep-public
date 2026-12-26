@@ -170,8 +170,8 @@ void AppState::run_manual_autosave_now(bool quiet) {
             std::chrono::system_clock::now().time_since_epoch())
             .count());
 
-    if (autosave_write_directly_to_world) {
-        save_world_changes(true);
+    if (autosave_write_directly_to_world && !session->is_safe_copy_mode()) {
+        save_world_changes(false);
         last_autosave_time = std::chrono::steady_clock::now();
         last_autosave_label = format_unix_time_hms(now_unix) + " (в мир)";
         return;

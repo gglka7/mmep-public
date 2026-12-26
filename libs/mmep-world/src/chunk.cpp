@@ -760,17 +760,28 @@ io::Result<ChunkData> decode_legacy_level_chunk(
                         auto [it, inserted] = key_to_pal.emplace(packed_key, static_cast<std::uint16_t>(palette.size()));
                         if (inserted) {
                             BlockState mapped_state;
+                            bool mapped_from_fml = false;
                             if (fml_block_ids != nullptr && bid >= 256U) {
                                 if (auto fit = fml_block_ids->find(bid); fit != fml_block_ids->end() && !fit->second.empty()) {
                                     mapped_state.id = fit->second;
                                     if (meta != 0) {
                                         mapped_state.properties["meta"] = std::to_string(meta);
                                     }
-                                } else {
-                                    mapped_state = legacy_block_to_modern(bid, meta);
+                                    mapped_from_fml = true;
                                 }
-                            } else {
+                            }
+                            if (!mapped_from_fml) {
                                 mapped_state = legacy_block_to_modern(bid, meta);
+                                if (fml_block_ids != nullptr && mapped_state.id.starts_with("legacy:block_")) {
+                                    if (auto fit = fml_block_ids->find(bid);
+                                        fit != fml_block_ids->end() && !fit->second.empty()) {
+                                        mapped_state.id = fit->second;
+                                        mapped_state.properties.clear();
+                                        if (meta != 0) {
+                                            mapped_state.properties["meta"] = std::to_string(meta);
+                                        }
+                                    }
+                                }
                             }
                             palette.push_back(block_interner.intern(std::move(mapped_state)));
                         }
@@ -841,12 +852,27 @@ io::Result<ChunkData> decode_legacy_level_chunk(
 io::Result<nbt::NamedTag> encode_legacy_level_chunk(
     const ChunkData& chunk,
     const BlockStateInterner& block_interner,
-    const BiomeInterner& biome_interner) {
+    const BiomeInterner& biome_interner,
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids) {
     nbt::NbtCompound level = chunk.passthrough_root;
     level.set("xPos", nbt::NbtTag(chunk.pos.x));
     level.set("zPos", nbt::NbtTag(chunk.pos.z));
 
     const bool is_pre_flattening = (chunk.storage_format == ChunkStorageFormat::AnvilPreFlattening);
+    std::unordered_map<std::string, std::uint16_t> reverse_fml_ids;
+    if (is_pre_flattening && fml_block_ids != nullptr && !fml_block_ids->empty()) {
+        reverse_fml_ids.reserve(fml_block_ids->size());
+        for (const auto& [bid, name] : *fml_block_ids) {
+            if (!name.empty() && bid <= 4095U) {
+                // Prefer modded IDs (>=256) or first mapping if duplicates exist
+                auto [it, inserted] = reverse_fml_ids.emplace(name, bid);
+                if (!inserted && it->second < 256U && bid >= 256U) {
+                    it->second = bid;
+                }
+            }
+        }
+    }
+    std::unordered_map<RuntimeStateId, LegacyBlockIdMeta> pre_flat_state_cache;
     const bool invalidate_light = chunk.dirty || chunk.light_invalidation_only;
     if (chunk.dirty && !is_pre_flattening) {
         level.entries.erase("Heightmaps");
@@ -957,9 +983,32 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
                         for (int lx = 0; lx < 16; ++lx) {
                             const std::size_t idx = static_cast<std::size_t>(ly * 256 + lz * 16 + lx);
                             const RuntimeStateId sid = sec.get_block(lx, ly, lz);
-                            const auto& st = block_interner.get(sid);
-                            const LegacyBlockIdMeta lm = modern_block_to_legacy(st)
-                                .value_or(st.is_air() ? LegacyBlockIdMeta{0, 0} : LegacyBlockIdMeta{1, 0});
+                            LegacyBlockIdMeta lm{0, 0};
+                            if (auto cit = pre_flat_state_cache.find(sid); cit != pre_flat_state_cache.end()) {
+                                lm = cit->second;
+                            } else {
+                                const auto& st = block_interner.get(sid);
+                                if (auto conv = modern_block_to_legacy(st)) {
+                                    lm = *conv;
+                                } else if (st.is_air()) {
+                                    lm = LegacyBlockIdMeta{0, 0};
+                                } else if (auto rit = reverse_fml_ids.find(st.id); rit != reverse_fml_ids.end()) {
+                                    std::uint8_t meta = 0;
+                                    if (auto mit = st.properties.find("meta"); mit != st.properties.end()) {
+                                        try {
+                                            meta = static_cast<std::uint8_t>(std::stoi(mit->second) & 0x0F);
+                                        } catch (...) {
+                                            meta = 0;
+                                        }
+                                    }
+                                    lm = LegacyBlockIdMeta{rit->second, meta};
+                                } else {
+                                    return io::make_error(
+                                        "Cannot encode pre-1.13 block '" + st.id +
+                                        "': missing legacy numeric ID or FML registry mapping (refusing silent fallback to stone)");
+                                }
+                                pre_flat_state_cache.emplace(sid, lm);
+                            }
 
                             blocks[idx] = static_cast<std::int8_t>(lm.id & 0xFFU);
                             if (lm.id >= 256U) {
@@ -982,6 +1031,8 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
                 sec_nbt.set("Data", nbt::NbtTag(std::move(data)));
                 if (any_add) {
                     sec_nbt.set("Add", nbt::NbtTag(std::move(add)));
+                } else {
+                    sec_nbt.entries.erase("Add");
                 }
             } else {
                 nbt::NbtList pal_list;
@@ -1422,9 +1473,10 @@ io::Result<ChunkData> decode_chunk_nbt(
 io::Result<nbt::NamedTag> encode_chunk_nbt(
     const ChunkData& chunk,
     const BlockStateInterner& block_interner,
-    const BiomeInterner& biome_interner) {
+    const BiomeInterner& biome_interner,
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids) {
     if (chunk.storage_format != ChunkStorageFormat::Modern118Plus) {
-        return encode_legacy_level_chunk(chunk, block_interner, biome_interner);
+        return encode_legacy_level_chunk(chunk, block_interner, biome_interner, fml_block_ids);
     }
 
     nbt::NbtCompound root = chunk.passthrough_root;

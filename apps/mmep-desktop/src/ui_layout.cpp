@@ -1342,6 +1342,7 @@ bool draw_desktop_ui(
     if (state.show_unsaved_close_tab_modal) {
         ImGui::OpenPopup("Несохранённые изменения во вкладке");
         state.show_unsaved_close_tab_modal = false;
+        state.confirm_overwrite_safe_copy_on_close = false;
     }
     if (ImGui::BeginPopupModal(
             "Несохранённые изменения во вкладке",
@@ -1352,12 +1353,18 @@ bool draw_desktop_ui(
             const auto& doc = *state.open_docs[static_cast<std::size_t>(idx)];
             const std::size_t dirty = state.doc_dirty_chunk_count(idx);
             const bool sess_mod = state.doc_has_unsaved_session(idx);
+            const bool is_safe = state.doc_is_safe_copy_mode(idx);
             if (dirty > 0) {
                 ImGui::TextColored(
                     colors.status_warn,
                     "Во вкладке «%s» есть несохранённые правки блоков (%zu ч.).",
                     doc.display_name.c_str(),
                     dirty);
+                if (is_safe) {
+                    ImGui::TextColored(
+                        colors.status_ok,
+                        "Активен режим безопасной копии: исходный мир защищён от случайной перезаписи.");
+                }
             }
             if (sess_mod) {
                 ImGui::TextColored(
@@ -1366,17 +1373,42 @@ bool draw_desktop_ui(
                     doc.display_name.c_str());
             }
             ImGui::TextDisabled("Вы можете сохранить мир, сохранить сессию проекта (.mmep) или закрыть без сохранения.");
+            if (dirty > 0 && is_safe) {
+                ImGui::Spacing();
+                ImGui::Checkbox(
+                    "Разрешить прямую перезапись исходного мира (опасно)",
+                    &state.confirm_overwrite_safe_copy_on_close);
+            }
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
 
             if (dirty > 0) {
-                if (draw_icon_button(UiIcon::Save, "Сохранить мир", colors, true, ImVec2(165.0f, 0.0f))) {
-                    state.save_doc_tab_and_close(idx);
-                    state.pending_close_doc_idx = -1;
-                    ImGui::CloseCurrentPopup();
+                if (is_safe) {
+                    if (draw_icon_button(UiIcon::ShieldCopy, "Сохранить копию...", colors, true, ImVec2(190.0f, 0.0f))) {
+                        state.activate_doc_tab(idx);
+                        state.close_tab_after_copy_save = true;
+                        open_native_dialog(window, state, DialogAction::SaveWorldCopyFolder);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(!state.confirm_overwrite_safe_copy_on_close);
+                    if (draw_icon_button(UiIcon::Save, "Перезаписать оригинал", colors, false, ImVec2(195.0f, 0.0f))) {
+                        state.save_doc_tab_and_close(idx, true);
+                        state.pending_close_doc_idx = -1;
+                        state.confirm_overwrite_safe_copy_on_close = false;
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine();
+                } else {
+                    if (draw_icon_button(UiIcon::Save, "Сохранить мир", colors, true, ImVec2(165.0f, 0.0f))) {
+                        state.save_doc_tab_and_close(idx, false);
+                        state.pending_close_doc_idx = -1;
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
                 }
-                ImGui::SameLine();
             }
             if (draw_icon_button(UiIcon::History, "Сохранить .mmep...", colors, dirty == 0, ImVec2(180.0f, 0.0f))) {
                 state.activate_doc_tab(idx);
@@ -1405,12 +1437,16 @@ bool draw_desktop_ui(
     if (state.show_unsaved_exit_modal) {
         ImGui::OpenPopup("Несохранённые изменения при выходе");
         state.show_unsaved_exit_modal = false;
+        state.confirm_overwrite_safe_copy_on_exit = false;
     }
     if (ImGui::BeginPopupModal(
             "Несохранённые изменения при выходе",
             nullptr,
             ImGuiWindowFlags_AlwaysAutoResize)) {
         const std::size_t total_dirty = state.total_dirty_chunk_count();
+        const bool any_safe = state.any_dirty_doc_is_safe_copy_mode();
+        int first_safe_dirty_idx = -1;
+        int dirty_doc_count = 0;
         ImGui::TextColored(
             colors.status_warn,
             total_dirty > 0
@@ -1420,13 +1456,34 @@ bool draw_desktop_ui(
         for (int i = 0; i < static_cast<int>(state.open_docs.size()); ++i) {
             const std::size_t d = state.doc_dirty_chunk_count(i);
             const bool sm = state.doc_has_unsaved_session(i);
+            const bool safe_doc = state.doc_is_safe_copy_mode(i);
+            if (d > 0) {
+                ++dirty_doc_count;
+                if (safe_doc && first_safe_dirty_idx < 0) {
+                    first_safe_dirty_idx = i;
+                }
+            }
             if (d > 0 || sm) {
+                std::string desc = (d > 0)
+                    ? (std::to_string(d) + " изменённых ч.")
+                    : std::string("изменена область / сессия");
+                if (d > 0 && safe_doc) {
+                    desc += " [Безопасная копия]";
+                }
                 ImGui::BulletText(
                     "%s — %s",
                     state.open_docs[static_cast<std::size_t>(i)]->display_name.c_str(),
-                    d > 0 ? (std::to_string(d) + " изменённых ч.").c_str()
-                          : "изменена область / сессия");
+                    desc.c_str());
             }
+        }
+        if (any_safe) {
+            ImGui::Spacing();
+            ImGui::TextColored(
+                colors.status_ok,
+                "Миры с пометкой [Безопасная копия] защищены от случайной перезаписи оригинала.");
+            ImGui::Checkbox(
+                "Подтверждаю перезапись исходных миров в режиме безопасной копии",
+                &state.confirm_overwrite_safe_copy_on_exit);
         }
         ImGui::Spacing();
         ImGui::TextDisabled("При выходе без сохранения изменённые блоки попадут в quit-снимок для «Файл → Восстановить».");
@@ -1435,14 +1492,37 @@ bool draw_desktop_ui(
         ImGui::Spacing();
 
         if (total_dirty > 0) {
-            if (draw_icon_button(UiIcon::Save, "Сохранить миры и выйти", colors, true, ImVec2(205.0f, 0.0f))) {
-                if (state.save_all_unsaved_docs()) {
-                    state.force_exit_confirmed = true;
-                    keep_running = false;
-                    ImGui::CloseCurrentPopup();
+            if (any_safe) {
+                if (first_safe_dirty_idx >= 0) {
+                    if (draw_icon_button(UiIcon::ShieldCopy, "Сохранить копию...", colors, true, ImVec2(190.0f, 0.0f))) {
+                        state.activate_doc_tab(first_safe_dirty_idx);
+                        state.exit_after_copy_save = (dirty_doc_count == 1);
+                        open_native_dialog(window, state, DialogAction::SaveWorldCopyFolder);
+                        ImGui::CloseCurrentPopup();
+                    }
+                    ImGui::SameLine();
                 }
+                ImGui::BeginDisabled(!state.confirm_overwrite_safe_copy_on_exit);
+                if (draw_icon_button(UiIcon::Save, "Перезаписать оригиналы и выйти", colors, false, ImVec2(245.0f, 0.0f))) {
+                    if (state.save_all_unsaved_docs(true)) {
+                        state.force_exit_confirmed = true;
+                        state.confirm_overwrite_safe_copy_on_exit = false;
+                        keep_running = false;
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+            } else {
+                if (draw_icon_button(UiIcon::Save, "Сохранить миры и выйти", colors, true, ImVec2(205.0f, 0.0f))) {
+                    if (state.save_all_unsaved_docs(false)) {
+                        state.force_exit_confirmed = true;
+                        keep_running = false;
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                ImGui::SameLine();
             }
-            ImGui::SameLine();
         }
         if (state.active_doc_idx >= 0) {
             if (draw_icon_button(UiIcon::History, "Сохранить .mmep и выйти", colors, total_dirty == 0, ImVec2(205.0f, 0.0f))) {

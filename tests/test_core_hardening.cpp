@@ -30,6 +30,12 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 namespace {
 
 struct TempHardeningDir {
@@ -121,11 +127,11 @@ TEST_CASE("SessionLock detects external session.lock takeover and blocks unsafe 
         const auto lock_file = tmp.dir / "session.lock";
         std::error_code ec;
 #ifdef _WIN32
-        // On Windows, SessionLock holds an OS-level mandatory exclusive handle (dwShareMode == 0),
+        // On Windows, SessionLock holds an OS-level mandatory LockFileEx lock without FILE_SHARE_DELETE,
         // so external removal or overwrite of session.lock is blocked directly by the kernel.
         REQUIRE_FALSE(std::filesystem::remove(lock_file, ec));
-        std::ofstream out(lock_file, std::ios::binary | std::ios::trunc);
-        REQUIRE_FALSE(out.is_open());
+        REQUIRE(SessionLock::is_locked(tmp.dir));
+        REQUIRE_FALSE(SessionLock::acquire(tmp.dir).ok());
         REQUIRE(ws.save_dirty_chunks().ok());
         return;
 #else
@@ -1039,4 +1045,214 @@ TEST_CASE("Book-ban / oversized-NBT chunks degrade safely to geometry-only read 
 
     // Normal chunk in another region still edits cleanly
     REQUIRE(ws.set_block(BlockPos{64 * 16 + 1, 64, -32 * 16 + 1}, stone).ok());
+}
+
+TEST_CASE("P0: save_as_world_copy isolates Paper/Spigot sibling Nether/End without overwriting original", "[world][hardening][p0]") {
+    using namespace mmep::world;
+    TempHardeningDir tmp("paper_sibling_copy");
+    const auto world_dir = tmp.dir / "world";
+    const auto nether_dim = tmp.dir / "world_nether" / "DIM-1";
+    const auto copy_dir = tmp.dir / "world_copy";
+    std::filesystem::create_directories(world_dir / "region");
+    std::filesystem::create_directories(nether_dim / "region");
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> ov_seed;
+    ov_seed[{0, 0}] = make_simple_chunk(0, 0);
+    REQUIRE(write_region_chunks_atomic(world_dir / "region" / "r.0.0.mca", RegionPos{0, 0}, ov_seed).ok());
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> neth_seed;
+    neth_seed[{0, 0}] = make_simple_chunk(0, 0);
+    REQUIRE(write_region_chunks_atomic(nether_dim / "region" / "r.0.0.mca", RegionPos{0, 0}, neth_seed).ok());
+
+    WorldSessionOptions opts;
+    opts.safe_copy_mode = true;
+    auto ws_res = WorldSession::open(world_dir, "minecraft:the_nether", opts);
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+
+    const auto gold = ws.block_interner().intern_simple("minecraft:gold_block");
+    REQUIRE(ws.set_block(BlockPos{2, 64, 2}, gold).ok());
+
+    // Copy world right next to original (previously dest / "../world_nether/DIM-1" overwrote original!)
+    auto copy_res = ws.save_as_world_copy(copy_dir);
+    REQUIRE(copy_res.ok());
+    REQUIRE(copy_res.value().chunks_written == 1);
+
+    // 1. Original sibling world_nether/DIM-1 MUST be untouched (still minecraft:stone)!
+    WorldSessionOptions ro;
+    ro.read_only = true;
+    auto orig_check = WorldSession::open(world_dir, "minecraft:the_nether", ro);
+    REQUIRE(orig_check.ok());
+    auto orig_blk = orig_check.value()->get_block(BlockPos{2, 64, 2});
+    REQUIRE(orig_blk.ok());
+    REQUIRE(orig_check.value()->block_interner().get(orig_blk.value()).id == "minecraft:stone");
+
+    // 2. Copied world MUST contain self-contained copy_dir/DIM-1 with the new gold_block!
+    REQUIRE(std::filesystem::is_regular_file(copy_dir / "DIM-1" / "region" / "r.0.0.mca"));
+    auto copy_check = WorldSession::open(copy_dir, "minecraft:the_nether", ro);
+    REQUIRE(copy_check.ok());
+    auto copy_blk = copy_check.value()->get_block(BlockPos{2, 64, 2});
+    REQUIRE(copy_blk.ok());
+    REQUIRE(copy_check.value()->block_interner().get(copy_blk.value()).id == "minecraft:gold_block");
+}
+
+#ifndef _WIN32
+TEST_CASE("P0: SessionLock verify_still_owned and is_locked preserve OFD lock against second process", "[world][hardening][p0]") {
+    using namespace mmep::world;
+    TempHardeningDir tmp("session_lock_ofd");
+
+    auto lock_res = SessionLock::acquire(tmp.dir);
+    REQUIRE(lock_res.ok());
+    auto& lock = lock_res.value();
+
+    // Call both verify_still_owned() and is_locked() — previously ifstream close dropped F_SETLK!
+    REQUIRE(lock.verify_still_owned().ok());
+    REQUIRE(SessionLock::is_locked(tmp.dir));
+    REQUIRE(lock.verify_still_owned().ok());
+
+    // Fork a child simulating OpenJDK DirectoryLock (fcntl F_SETLK) and verify lock is STILL held!
+    const pid_t pid = ::fork();
+    REQUIRE(pid >= 0);
+    if (pid == 0) {
+        const auto lock_path = tmp.dir / "session.lock";
+        const int fd = ::open(lock_path.c_str(), O_RDWR);
+        if (fd < 0) ::_exit(2);
+        struct flock fl{};
+        fl.l_type = F_WRLCK;
+        fl.l_whence = SEEK_SET;
+        fl.l_start = 0;
+        fl.l_len = 0;
+        const int rc = ::fcntl(fd, F_SETLK, &fl);
+        ::close(fd);
+        // Expected: rc == -1 (lock conflict with parent's F_OFD_SETLK!)
+        ::_exit(rc == -1 ? 0 : 1);
+    }
+    int status = 0;
+    REQUIRE(::waitpid(pid, &status, 0) == pid);
+    REQUIRE(WIFEXITED(status));
+    CHECK(WEXITSTATUS(status) == 0);
+}
+#endif
+
+TEST_CASE("P0: 1.12.2 Forge modded chunk round-trips FML block IDs >= 256 without turning into stone", "[world][hardening][p0]") {
+    using namespace mmep::world;
+    using namespace mmep::nbt;
+    TempHardeningDir tmp("forge_1122_roundtrip");
+    std::filesystem::create_directories(tmp.dir / "region");
+
+    // 1. Write 1.12.2 Forge level.dat with FML/Registries/minecraft:blocks/ids mapping 515 -> thermal:machine_frame
+    {
+        NbtCompound entry;
+        entry.set("K", NbtTag(std::string("thermal:machine_frame")));
+        entry.set("V", NbtTag(std::int32_t{515}));
+        NbtList ids;
+        ids.element_type = TagType::Compound;
+        ids.items.push_back(NbtTag(std::move(entry)));
+
+        NbtCompound blk_reg;
+        blk_reg.set("ids", NbtTag(std::move(ids)));
+        NbtCompound regs;
+        regs.set("minecraft:blocks", NbtTag(std::move(blk_reg)));
+        NbtCompound fml;
+        fml.set("Registries", NbtTag(std::move(regs)));
+
+        NbtCompound data;
+        data.set("DataVersion", NbtTag(std::int32_t{1343})); // MC 1.12.2
+        data.set("version", NbtTag(std::int32_t{19133}));
+
+        NbtCompound root;
+        root.set("Data", NbtTag(std::move(data)));
+        root.set("FML", NbtTag(std::move(fml)));
+
+        WriteOptions wopts{};
+        wopts.compression = CompressionKind::Gzip;
+        auto bytes = serialize_nbt(NamedTag{"", NbtTag(std::move(root))}, wopts);
+        REQUIRE(bytes.ok());
+        REQUIRE(mmep::io::write_file_atomic_durable(tmp.dir / "level.dat", bytes.value()).ok());
+    }
+
+    // 2. Write a pre-flattening chunk containing modded block ID 515 (meta=3) at (4, 64, 4)
+    {
+        ByteArray blocks(4096, 0);
+        ByteArray data(2048, 0);
+        ByteArray add(2048, 0);
+        const std::size_t idx = 0 * 256 + 4 * 16 + 4;
+        blocks[idx] = static_cast<std::int8_t>(515 & 0xFFU);
+        add[idx >> 1U] = static_cast<std::int8_t>((515 >> 8U) & 0x0FU); // even idx -> low nibble = 2
+        data[idx >> 1U] = static_cast<std::int8_t>(3);                  // even idx -> low nibble = 3
+
+        NbtCompound sec;
+        sec.set("Y", NbtTag(static_cast<std::int8_t>(4))); // Y = 64..79
+        sec.set("Blocks", NbtTag(std::move(blocks)));
+        sec.set("Data", NbtTag(std::move(data)));
+        sec.set("Add", NbtTag(std::move(add)));
+        sec.set("BlockLight", NbtTag(ByteArray(2048, 0)));
+        sec.set("SkyLight", NbtTag(ByteArray(2048, -1)));
+
+        NbtList secs;
+        secs.element_type = TagType::Compound;
+        secs.items.push_back(NbtTag(std::move(sec)));
+
+        NbtCompound level;
+        level.set("xPos", NbtTag(0));
+        level.set("zPos", NbtTag(0));
+        level.set("TerrainPopulated", NbtTag(static_cast<std::int8_t>(1)));
+        level.set("Sections", NbtTag(std::move(secs)));
+        level.set("Biomes", NbtTag(ByteArray(256, 1)));
+        level.set("HeightMap", NbtTag(IntArray(256, 65)));
+        level.set("TileEntities", NbtTag(NbtList{TagType::End, {}}));
+
+        NbtCompound root;
+        root.set("DataVersion", NbtTag(std::int32_t{1343}));
+        root.set("Level", NbtTag(std::move(level)));
+
+        auto wire = serialize_nbt(NamedTag{"", NbtTag(std::move(root))});
+        REQUIRE(wire.ok());
+        std::map<RegionChunkKey, std::optional<RawChunkPayload>> reg;
+        reg[{0, 0}] = RawChunkPayload{kChunkCompZlib, 1000, std::move(wire.value())};
+        REQUIRE(write_region_chunks_atomic(tmp.dir / "region" / "r.0.0.mca", RegionPos{0, 0}, reg).ok());
+    }
+
+    // 3. Open world, edit an unrelated block (5, 64, 5), and save
+    {
+        auto ws_res = WorldSession::open(tmp.dir, "minecraft:overworld");
+        REQUIRE(ws_res.ok());
+        auto& ws = *ws_res.value();
+
+        auto mod_blk = ws.get_block(BlockPos{4, 64, 4});
+        REQUIRE(mod_blk.ok());
+        const auto& mod_st = ws.block_interner().get(mod_blk.value());
+        REQUIRE(mod_st.id == "thermal:machine_frame");
+        REQUIRE(mod_st.properties.at("meta") == "3");
+
+        const auto gold = ws.block_interner().intern_simple("minecraft:gold_block");
+        REQUIRE(ws.set_block(BlockPos{5, 64, 5}, gold).ok());
+        REQUIRE(ws.save_dirty_chunks().ok());
+    }
+
+    // 4. Reopen and verify thermal:machine_frame[meta=3] survived intact (NOT corrupted to stone!)
+    {
+        WorldSessionOptions ro;
+        ro.read_only = true;
+        auto ws2 = WorldSession::open(tmp.dir, "minecraft:overworld", ro);
+        REQUIRE(ws2.ok());
+        auto mod_blk = ws2.value()->get_block(BlockPos{4, 64, 4});
+        REQUIRE(mod_blk.ok());
+        const auto& mod_st = ws2.value()->block_interner().get(mod_blk.value());
+        CHECK(mod_st.id == "thermal:machine_frame");
+        CHECK(mod_st.properties.at("meta") == "3");
+
+        auto gold_blk = ws2.value()->get_block(BlockPos{5, 64, 5});
+        REQUIRE(gold_blk.ok());
+        CHECK(ws2.value()->block_interner().get(gold_blk.value()).id == "minecraft:gold_block");
+
+        // Unmapped modded block MUST fail encode instead of silently becoming stone
+        auto ch_res = ws2.value()->get_chunk_shared(ChunkPos{0, 0});
+        REQUIRE(ch_res.ok());
+        ChunkData copy = *ch_res.value();
+        auto& bi = ws2.value()->block_interner();
+        copy.set_block(1, 64, 1, bi.intern_simple("unknownmod:nonexistent_block"));
+        auto bad_enc = encode_chunk_nbt(copy, bi, ws2.value()->biome_interner(), &ws2.value()->legacy_fml_block_ids());
+        CHECK_FALSE(bad_enc.ok());
+    }
 }

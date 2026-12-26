@@ -504,6 +504,10 @@ public:
     bool force_exit_confirmed = false;
     bool close_tab_after_mmep_save = false;
     bool exit_after_mmep_save = false;
+    bool close_tab_after_copy_save = false;
+    bool exit_after_copy_save = false;
+    bool confirm_overwrite_safe_copy_on_close = false;
+    bool confirm_overwrite_safe_copy_on_exit = false;
     int pending_close_doc_idx = -1;
     bool session_modified = false;
     bool map_2d_radius_mode = false;
@@ -778,10 +782,12 @@ public:
     bool switch_dimension(int dimension_index);
     void activate_doc_tab(int doc_index);
     void request_close_doc_tab(int doc_index);
-    void save_doc_tab_and_close(int doc_index);
+    void save_doc_tab_and_close(int doc_index, bool allow_overwrite_in_safe_mode = false);
     void close_doc_tab(int doc_index);
     void close_world();
     [[nodiscard]] std::size_t doc_dirty_chunk_count(int doc_index) const noexcept;
+    [[nodiscard]] bool doc_is_safe_copy_mode(int doc_index) const noexcept;
+    [[nodiscard]] bool any_dirty_doc_is_safe_copy_mode() const noexcept;
     [[nodiscard]] bool doc_has_unsaved_session(int doc_index) const noexcept;
     [[nodiscard]] std::size_t total_dirty_chunk_count() const noexcept;
     [[nodiscard]] bool has_any_unsaved_docs() const noexcept;
@@ -791,7 +797,7 @@ public:
         return world_existing_chunks.size() > 2048 || world_region_files.size() > 32;
     }
     [[nodiscard]] ExportEstimate estimate_current_export() const noexcept;
-    bool save_all_unsaved_docs();
+    bool save_all_unsaved_docs(bool allow_overwrite_in_safe_mode = false);
     [[nodiscard]] bool has_vanilla_client_loaded() const noexcept;
     void apply_settings_to_runtime();
     void save_settings();

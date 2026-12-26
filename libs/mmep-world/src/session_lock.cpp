@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MPL-2.0
 // Copyright (c) 2026 MMEP Contributors
 
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "mmep/world/session_lock.hpp"
 #include <array>
-#include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -15,37 +17,111 @@
 #include <windows.h>
 #else
 #include <cerrno>
-#include <cstring>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 namespace mmep::world {
 namespace {
 
-void encode_be64_now_ms(std::uint8_t out[8]) noexcept {
-    const auto ms = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count());
-    for (int i = 0; i < 8; ++i) out[i] = static_cast<std::uint8_t>((ms >> (56U - static_cast<unsigned>(i * 8))) & 0xFFU);
+// Minecraft Java Edition (1.16 - 26.4+) writes UTF-8 snowman U+2603 ("☃") to session.lock.
+inline constexpr std::array<std::uint8_t, 3> kSnowmanToken = {0xE2, 0x98, 0x83};
+
+#ifndef _WIN32
+int try_acquire_record_lock(int fd, bool& used_ofd) noexcept {
+    struct flock fl{};
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    fl.l_pid = 0;
+#ifdef F_OFD_SETLK
+    if (::fcntl(fd, F_OFD_SETLK, &fl) == 0) {
+        used_ofd = true;
+        return 0;
+    }
+    if (errno != EINVAL) {
+        return -1;
+    }
+#endif
+    used_ofd = false;
+    fl.l_pid = 0;
+    return ::fcntl(fd, F_SETLK, &fl);
 }
+
+bool is_record_locked_by_any(int fd) noexcept {
+    struct flock fl{};
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    fl.l_pid = 0;
+#ifdef F_OFD_GETLK
+    if (::fcntl(fd, F_OFD_GETLK, &fl) == 0) {
+        return fl.l_type != F_UNLCK;
+    }
+    if (errno != EINVAL) {
+        return true;
+    }
+#endif
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    fl.l_pid = 0;
+    if (::fcntl(fd, F_GETLK, &fl) == 0) {
+        return fl.l_type != F_UNLCK;
+    }
+    return true;
+}
+#endif
 
 } // namespace
 
 struct SessionLock::Impl {
     std::filesystem::path lock_path;
-    std::array<std::uint8_t, 8> token{};
 #ifdef _WIN32
     HANDLE handle = INVALID_HANDLE_VALUE;
 #else
     int fd = -1;
+    bool used_ofd = false;
+    dev_t dev = 0;
+    ino_t ino = 0;
 #endif
     void close_lock() noexcept {
 #ifdef _WIN32
-        if (handle != INVALID_HANDLE_VALUE) { CloseHandle(handle); handle = INVALID_HANDLE_VALUE; }
+        if (handle != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            UnlockFileEx(handle, 0, MAXDWORD, MAXDWORD, &ov);
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
 #else
-        if (fd >= 0) { ::flock(fd, LOCK_UN); ::close(fd); fd = -1; }
+        if (fd >= 0) {
+            struct flock fl{};
+            fl.l_type = F_UNLCK;
+            fl.l_whence = SEEK_SET;
+            fl.l_start = 0;
+            fl.l_len = 0;
+            fl.l_pid = 0;
+#ifdef F_OFD_SETLK
+            if (used_ofd) {
+                (void)::fcntl(fd, F_OFD_SETLK, &fl);
+            } else {
+                (void)::fcntl(fd, F_SETLK, &fl);
+            }
+#else
+            (void)::fcntl(fd, F_SETLK, &fl);
+#endif
+            (void)::flock(fd, LOCK_UN);
+            (void)::close(fd);
+            fd = -1;
+            used_ofd = false;
+            dev = 0;
+            ino = 0;
+        }
 #endif
     }
     ~Impl() { close_lock(); }
@@ -69,28 +145,46 @@ io::Result<bool> SessionLock::verify_still_owned() const {
     if (!holds_lock() || impl_->lock_path.empty()) {
         return io::make_error("Session lock is no longer held");
     }
-    std::array<std::uint8_t, 8> disk_token{};
+    std::array<std::uint8_t, 3> disk_token{};
 #ifdef _WIN32
+    LARGE_INTEGER file_size{};
+    if (!GetFileSizeEx(impl_->handle, &file_size) || file_size.QuadPart != 3) {
+        return io::make_error("session.lock was truncated or modified externally");
+    }
     LARGE_INTEGER zero{};
     if (!SetFilePointerEx(impl_->handle, zero, nullptr, FILE_BEGIN)) {
         return io::make_error("Failed seeking session.lock during ownership verification");
     }
     DWORD read_bytes = 0;
-    if (!ReadFile(impl_->handle, disk_token.data(), 8, &read_bytes, nullptr) || read_bytes != 8) {
+    if (!ReadFile(impl_->handle, disk_token.data(), 3, &read_bytes, nullptr) || read_bytes != 3) {
         return io::make_error("session.lock was truncated or modified externally");
     }
 #else
-    // Read from the path on disk (catches unlink+recreate takeover by another process!)
-    std::ifstream in(impl_->lock_path, std::ios::binary);
-    if (!in) {
+    // IMPORTANT: Never open/close a second fd to session.lock on POSIX (closing any fd to the same
+    // inode drops process-wide F_SETLK locks). Use fstat(fd) vs stat(path) to detect unlink+recreate
+    // takeover, and pread(fd) to detect in-place overwrites without opening any extra descriptor.
+    struct stat fd_st{};
+    if (::fstat(impl_->fd, &fd_st) != 0) {
+        return io::make_error("session.lock descriptor became invalid");
+    }
+    struct stat path_st{};
+    if (::stat(impl_->lock_path.c_str(), &path_st) != 0) {
         return io::make_error("session.lock disappeared from world directory (external takeover or unmount)");
     }
-    in.read(reinterpret_cast<char*>(disk_token.data()), 8);
-    if (in.gcount() != 8) {
+    if (fd_st.st_dev != path_st.st_dev || fd_st.st_ino != path_st.st_ino ||
+        fd_st.st_dev != impl_->dev || fd_st.st_ino != impl_->ino) {
+        return io::make_error(
+            "session.lock was replaced by another process (e.g. running Minecraft) — aborting save to prevent world corruption");
+    }
+    if (fd_st.st_size != static_cast<off_t>(kSnowmanToken.size())) {
         return io::make_error("session.lock was truncated or modified externally");
     }
+    const ssize_t nread = ::pread(impl_->fd, disk_token.data(), disk_token.size(), 0);
+    if (nread != static_cast<ssize_t>(kSnowmanToken.size())) {
+        return io::make_error("session.lock could not be verified");
+    }
 #endif
-    if (disk_token != impl_->token) {
+    if (disk_token != kSnowmanToken) {
         return io::make_error(
             "session.lock was overwritten by another process (e.g. running Minecraft) — aborting save to prevent world corruption");
     }
@@ -102,26 +196,71 @@ io::Result<SessionLock> SessionLock::acquire(const std::filesystem::path& world_
     SessionLock lock;
     lock.impl_->lock_path = lock_path;
 #ifdef _WIN32
-    HANDLE h = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return io::make_error("World locked (session.lock): " + lock_path.string());
-    encode_be64_now_ms(lock.impl_->token.data());
-    DWORD w = 0; SetFilePointer(h, 0, nullptr, FILE_BEGIN); WriteFile(h, lock.impl_->token.data(), 8, &w, nullptr);
-    SetEndOfFile(h); FlushFileBuffers(h);
+    // Match OpenJDK DirectoryLock (FILE_SHARE_READ | FILE_SHARE_WRITE + LockFileEx mandatory lock)
+    // so Minecraft cleanly detects the locked world instead of hitting an unexpected sharing error,
+    // and MMEP never overwrites session.lock before acquiring the exclusive lock.
+    HANDLE h = CreateFileW(
+        lock_path.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return io::make_error("World locked (session.lock): " + lock_path.string());
+    }
+    OVERLAPPED ov{};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov)) {
+        CloseHandle(h);
+        return io::make_error("World locked (session.lock held by another process): " + lock_path.string());
+    }
+    LARGE_INTEGER zero{};
+    SetFilePointerEx(h, zero, nullptr, FILE_BEGIN);
+    DWORD written = 0;
+    if (!WriteFile(h, kSnowmanToken.data(), static_cast<DWORD>(kSnowmanToken.size()), &written, nullptr) ||
+        written != kSnowmanToken.size() || !SetEndOfFile(h) || !FlushFileBuffers(h)) {
+        UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+        CloseHandle(h);
+        return io::make_error("Failed writing session.lock token");
+    }
     lock.impl_->handle = h;
     return lock;
 #else
     const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0644);
-    if (fd < 0) return io::make_error("Cannot open session.lock: " + std::string(std::strerror(errno)));
-    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) { ::close(fd); return io::make_error("World locked (flock)"); }
-    struct flock fl{}; fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET;
-    if (::fcntl(fd, F_SETLK, &fl) != 0) { ::flock(fd, LOCK_UN); ::close(fd); return io::make_error("World locked (fcntl)"); }
-    encode_be64_now_ms(lock.impl_->token.data());
-    if (::ftruncate(fd, 0) == 0) {
-        const auto w = ::pwrite(fd, lock.impl_->token.data(), lock.impl_->token.size(), 0);
-        (void)w;
-        ::fsync(fd);
+    if (fd < 0) {
+        return io::make_error("Cannot open session.lock: " + std::string(std::strerror(errno)));
+    }
+    // Acquire Linux OFD lock (F_OFD_SETLK) first — interoperates with OpenJDK FileChannel.tryLock()
+    // (F_SETLK64) AND stays attached to this fd even if another part of the process opens/closes the path.
+    bool used_ofd = false;
+    if (try_acquire_record_lock(fd, used_ofd) != 0) {
+        ::close(fd);
+        return io::make_error("World locked (session.lock held by another process)");
+    }
+    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        ::close(fd);
+        return io::make_error("World locked (flock)");
+    }
+    // Write UTF-8 "☃" ONLY after acquiring the exclusive lock so we never disturb a running MC <=1.15.
+    if (::ftruncate(fd, 0) != 0 ||
+        ::pwrite(fd, kSnowmanToken.data(), kSnowmanToken.size(), 0) !=
+            static_cast<ssize_t>(kSnowmanToken.size()) ||
+        ::fsync(fd) != 0) {
+        ::flock(fd, LOCK_UN);
+        ::close(fd);
+        return io::make_error("Failed writing session.lock token");
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        ::flock(fd, LOCK_UN);
+        ::close(fd);
+        return io::make_error("Failed stating session.lock");
     }
     lock.impl_->fd = fd;
+    lock.impl_->used_ofd = used_ofd;
+    lock.impl_->dev = st.st_dev;
+    lock.impl_->ino = st.st_ino;
     return lock;
 #endif
 }
@@ -131,20 +270,36 @@ bool SessionLock::is_locked(const std::filesystem::path& world_dir) {
     std::error_code ec;
     if (!std::filesystem::exists(lock_path, ec) || ec) return false;
 #ifdef _WIN32
-    HANDLE h = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return true;
+    HANDLE h = CreateFileW(
+        lock_path.c_str(),
+        GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return GetLastError() != ERROR_FILE_NOT_FOUND;
+    }
+    OVERLAPPED ov{};
+    const BOOL ok = LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov);
+    if (ok) {
+        UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
+    }
     CloseHandle(h);
-    return false;
+    return !ok;
 #else
     const int fd = ::open(lock_path.c_str(), O_RDWR);
-    if (fd < 0) return true;
-    bool locked = false;
-    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        locked = true;
-    } else {
-        struct flock fl{}; fl.l_type = F_WRLCK; fl.l_whence = SEEK_SET;
-        if (::fcntl(fd, F_GETLK, &fl) == 0 && fl.l_type != F_UNLCK) locked = true;
-        ::flock(fd, LOCK_UN);
+    if (fd < 0) {
+        return errno != ENOENT;
+    }
+    bool locked = is_record_locked_by_any(fd);
+    if (!locked) {
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            locked = true;
+        } else {
+            (void)::flock(fd, LOCK_UN);
+        }
     }
     ::close(fd);
     return locked;

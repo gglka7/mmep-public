@@ -1408,6 +1408,26 @@ std::size_t AppState::doc_dirty_chunk_count(int doc_index) const noexcept {
     return s->dirty_chunk_count();
 }
 
+bool AppState::doc_is_safe_copy_mode(int doc_index) const noexcept {
+    if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
+        return false;
+    }
+    const mmep::world::WorldSession* s =
+        (doc_index == active_doc_idx)
+            ? session.get()
+            : open_docs[static_cast<std::size_t>(doc_index)]->session.get();
+    return s != nullptr && s->is_safe_copy_mode();
+}
+
+bool AppState::any_dirty_doc_is_safe_copy_mode() const noexcept {
+    for (int i = 0; i < static_cast<int>(open_docs.size()); ++i) {
+        if (doc_dirty_chunk_count(i) > 0 && doc_is_safe_copy_mode(i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool AppState::doc_has_unsaved_session(int doc_index) const noexcept {
     if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
         return false;
@@ -1475,7 +1495,7 @@ void AppState::request_close_doc_tab(int doc_index) {
     close_doc_tab(doc_index);
 }
 
-void AppState::save_doc_tab_and_close(int doc_index) {
+void AppState::save_doc_tab_and_close(int doc_index, bool allow_overwrite_in_safe_mode) {
     if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
         return;
     }
@@ -1486,7 +1506,7 @@ void AppState::save_doc_tab_and_close(int doc_index) {
             log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед сохранением.");
             return;
         }
-        save_world_changes(true);
+        save_world_changes(allow_overwrite_in_safe_mode);
         if (session != nullptr && session->dirty_chunk_count() > 0) {
             return;
         }
@@ -1496,7 +1516,7 @@ void AppState::save_doc_tab_and_close(int doc_index) {
 
     auto& doc = *open_docs[static_cast<std::size_t>(doc_index)];
     if (doc.session != nullptr && !doc.session->is_read_only() && doc.session->dirty_chunk_count() > 0) {
-        auto res = doc.session->save_dirty_chunks(true);
+        auto res = doc.session->save_dirty_chunks(allow_overwrite_in_safe_mode);
         if (!res) {
             log_status(
                 StatusSeverity::Error,
@@ -1518,7 +1538,7 @@ void AppState::save_doc_tab_and_close(int doc_index) {
     close_doc_tab(doc_index);
 }
 
-bool AppState::save_all_unsaved_docs() {
+bool AppState::save_all_unsaved_docs(bool allow_overwrite_in_safe_mode) {
     if (is_streaming_3d_running()) {
         cancel_and_join_worker();
     } else if (is_job_running()) {
@@ -1531,14 +1551,14 @@ bool AppState::save_all_unsaved_docs() {
             continue;
         }
         if (i == active_doc_idx) {
-            save_world_changes(true);
+            save_world_changes(allow_overwrite_in_safe_mode);
             if (session != nullptr && session->dirty_chunk_count() > 0) {
                 all_ok = false;
             }
         } else {
             auto& doc = *open_docs[static_cast<std::size_t>(i)];
             if (doc.session != nullptr && !doc.session->is_read_only()) {
-                auto res = doc.session->save_dirty_chunks(true);
+                auto res = doc.session->save_dirty_chunks(allow_overwrite_in_safe_mode);
                 if (!res) {
                     log_status(
                         StatusSeverity::Error,
@@ -2349,14 +2369,20 @@ void AppState::save_world_changes(bool confirm_direct_overwrite) {
 
 void AppState::save_world_as_copy(const std::filesystem::path& dest_world_dir) {
     if (session == nullptr || is_job_running()) {
+        close_tab_after_copy_save = false;
+        exit_after_copy_save = false;
         return;
     }
     if (dest_world_dir.empty()) {
+        close_tab_after_copy_save = false;
+        exit_after_copy_save = false;
         return;
     }
     auto res = session->save_as_world_copy(dest_world_dir);
     if (!res) {
         log_status(StatusSeverity::Error, "Ошибка сохранения копии мира: " + res.error().message);
+        close_tab_after_copy_save = false;
+        exit_after_copy_save = false;
         return;
     }
     if (world_border_modified) {
@@ -2375,6 +2401,22 @@ void AppState::save_world_as_copy(const std::filesystem::path& dest_world_dir) {
         << "\" (регионов: " << s.regions_written << ", чанков: " << s.chunks_written
         << "). Исходный мир не изменён!";
     log_status(StatusSeverity::Success, oss.str());
+
+    if (close_tab_after_copy_save) {
+        close_tab_after_copy_save = false;
+        const int idx = (pending_close_doc_idx >= 0) ? pending_close_doc_idx : active_doc_idx;
+        pending_close_doc_idx = -1;
+        if (idx >= 0 && idx < static_cast<int>(open_docs.size())) {
+            close_doc_tab(idx);
+        }
+    }
+    if (exit_after_copy_save) {
+        exit_after_copy_save = false;
+        force_exit_confirmed = true;
+        SDL_Event qe{};
+        qe.type = SDL_EVENT_QUIT;
+        SDL_PushEvent(&qe);
+    }
 }
 
 std::optional<std::int32_t> AppState::probe_surface_y_at(std::int32_t world_x, std::int32_t world_z) {
