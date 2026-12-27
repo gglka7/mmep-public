@@ -44,10 +44,21 @@ struct MeshStats {
     std::map<std::string, std::size_t> missing_block_counts;
 };
 
+// Standalone animatable block / object exported as an individual node (e.g. Door, Chest, Lever)
+// with its vertices expressed relative to pivot_local (which itself is relative to MeshResult::origin).
+struct SeparatedMeshObject {
+    std::string name;
+    std::string category;
+    world::BlockPos block_pos{0, 0, 0};
+    std::array<float, 3> pivot_local = {0.0f, 0.0f, 0.0f};
+    std::vector<MeshBatch> batches;
+};
+
 struct MeshResult {
     world::BlockPos origin{0, 0, 0};          // World block coordinate mapped to local (0, 0, 0)
     std::vector<std::string> texture_ids;     // Unique resolved texture IDs referenced by batches
     std::vector<MeshBatch> batches;
+    std::vector<SeparatedMeshObject> separated_objects;
     MeshStats stats;
 };
 

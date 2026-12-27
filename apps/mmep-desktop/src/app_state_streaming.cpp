@@ -348,6 +348,7 @@ void AppState::remesh_chunks_incremental(
     const bool is_nether = (session->dimension().id == "minecraft:the_nether");
     mmep::mesher::MeshOptions v_opts = mesh_options;
     v_opts.world_min_y = session->min_valid_y();
+    v_opts.animatable_split.enabled = false;
     v_opts.surface_only = active_scene_surface_only;
     v_opts.surface_skip_nether_ceiling = (is_nether && v_opts.surface_only && !v_opts.custom_y_cut_enabled);
     if (is_nether && v_opts.surface_only) {
@@ -1040,6 +1041,7 @@ void AppState::start_streaming_3d_chunks(
     const bool is_nether = (session->dimension().id == "minecraft:the_nether");
     mmep::mesher::MeshOptions m_opts = mesh_options;
     m_opts.world_min_y = session->min_valid_y();
+    m_opts.animatable_split.enabled = false;
     const bool auto_surface =
         (settings.auto_surface_threshold_chunks > 0 &&
          total_targets > static_cast<std::size_t>(settings.auto_surface_threshold_chunks));

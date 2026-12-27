@@ -118,10 +118,24 @@ io::Result<ObjExportStats> export_mesh_to_obj(
     const auto textures_dir = out_dir / "textures";
 
     std::size_t v_base = 1; // Wavefront OBJ uses 1-based vertex indices
+    const int rot_turns = ((options.rotate_y_turns % 4) + 4) % 4;
+    auto transform_vec = [&](float x, float y, float z) noexcept -> std::array<float, 3> {
+        float rx = x, ry = y, rz = z;
+        for (int t = 0; t < rot_turns; ++t) {
+            const float nx = -rz;
+            const float nz = rx;
+            rx = nx;
+            rz = nz;
+        }
+        if (options.up_axis_z) {
+            return {rx, -rz, ry};
+        }
+        return {rx, ry, rz};
+    };
 
-    for (const auto& batch : mesh.batches) {
+    auto emit_obj_batch = [&](const mesher::MeshBatch& batch, const std::array<float, 3>& pos_offset) {
         if (batch.vertices.empty() || batch.indices.empty()) {
-            continue;
+            return;
         }
 
         const std::string tex_id = (batch.texture_index < mesh.texture_ids.size())
@@ -257,23 +271,11 @@ io::Result<ObjExportStats> export_mesh_to_obj(
         }
         obj_out << "usemtl " << mat_name << "\n";
 
-        const int rot_turns = ((options.rotate_y_turns % 4) + 4) % 4;
-        auto transform_vec = [&](float x, float y, float z) noexcept -> std::array<float, 3> {
-            float rx = x, ry = y, rz = z;
-            for (int t = 0; t < rot_turns; ++t) {
-                const float nx = -rz;
-                const float nz = rx;
-                rx = nx;
-                rz = nz;
-            }
-            if (options.up_axis_z) {
-                return {rx, -rz, ry};
-            }
-            return {rx, ry, rz};
-        };
-
         for (const auto& v : batch.vertices) {
-            const auto tp = transform_vec(v.pos[0] * options.scale, v.pos[1] * options.scale, v.pos[2] * options.scale);
+            const auto tp = transform_vec(
+                (v.pos[0] + pos_offset[0]) * options.scale,
+                (v.pos[1] + pos_offset[1]) * options.scale,
+                (v.pos[2] + pos_offset[2]) * options.scale);
             obj_out << "v " << tp[0] << " " << tp[1] << " " << tp[2] << "\n";
         }
         for (const auto& v : batch.vertices) {
@@ -318,6 +320,22 @@ io::Result<ObjExportStats> export_mesh_to_obj(
 
         v_base += batch.vertices.size();
         stats.vertices_written += batch.vertices.size();
+    };
+
+    if (!mesh.batches.empty()) {
+        if (!mesh.separated_objects.empty()) {
+            obj_out << "o MMEP_World\n";
+        }
+        for (const auto& batch : mesh.batches) {
+            emit_obj_batch(batch, {0.0f, 0.0f, 0.0f});
+        }
+    }
+    for (const auto& sep : mesh.separated_objects) {
+        if (sep.batches.empty()) continue;
+        obj_out << "o " << sep.name << "\n";
+        for (const auto& batch : sep.batches) {
+            emit_obj_batch(batch, sep.pivot_local);
+        }
     }
 
     if (!obj_out || !mtl_out) {

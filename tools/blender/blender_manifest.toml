@@ -2,7 +2,7 @@
 schema_version = "1.0.0"
 
 id = "mmep_world_importer"
-version = "0.5.0"
+version = "0.7.0"
 name = "MMEP World Importer (Minecraft GLB / OBJ)"
 tagline = "Import MMEP .glb/.obj Minecraft world exports with Closest filtering and voxel PBR"
 maintainer = "MMEP Contributors"

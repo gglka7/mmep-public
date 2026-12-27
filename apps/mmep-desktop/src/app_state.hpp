@@ -783,6 +783,8 @@ public:
     int export_tile_chunks = 16; // 4, 8, 16 или 32 чанка на тайл
     int export_preview_mode = 0; // 0 = 2D Карта, 1 = 3D Вид, 2 = 2.5D Изометрия
     mmep::mesher::MeshOptions mesh_options{};
+    std::map<mmep::mesher::AnimatableCategory, std::size_t> export_animatable_counts;
+    bool export_animatable_counts_valid = false;
     mmep::exporter::GlbExportOptions glb_options{};
     mmep::exporter::ObjExportOptions obj_options{};
     mmep::exporter::SchemExportOptions schem_options{};
