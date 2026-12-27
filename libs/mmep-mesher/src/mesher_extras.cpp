@@ -87,22 +87,39 @@ std::vector<std::filesystem::path> discover_local_skin_dirs() {
         const auto ad = io::path_from_utf8(appdata);
         push_if_exists(ad / ".minecraft" / "assets" / "skins");
         push_if_exists(ad / "PrismLauncher" / "assets" / "skins");
+        push_if_exists(ad / "PolyMC" / "assets" / "skins");
         push_if_exists(ad / "MultiMC" / "assets" / "skins");
+        push_if_exists(ad / "ATLauncher" / "assets" / "skins");
         push_if_exists(ad / "ModrinthApp" / "meta" / "assets" / "skins");
+        push_if_exists(ad / "com.modrinth.theseus" / "meta" / "assets" / "skins");
+    }
+    if (const std::string userprof = io::get_env_utf8("USERPROFILE"); !userprof.empty()) {
+        const auto up = io::path_from_utf8(userprof);
+        push_if_exists(up / "curseforge" / "minecraft" / "Install" / "assets" / "skins");
+        push_if_exists(up / "AppData" / "Roaming" / ".tlauncher" / "legacy" / "Minecraft" / "game" / "assets" / "skins");
     }
 #else
     if (const std::string home = io::get_env_utf8("HOME"); !home.empty()) {
         const auto h = io::path_from_utf8(home);
         push_if_exists(h / ".minecraft" / "assets" / "skins");
         push_if_exists(h / ".local" / "share" / "PrismLauncher" / "assets" / "skins");
+        push_if_exists(h / ".local" / "share" / "PolyMC" / "assets" / "skins");
         push_if_exists(h / ".local" / "share" / "MultiMC" / "assets" / "skins");
+        push_if_exists(h / ".local" / "share" / "ATLauncher" / "assets" / "skins");
         push_if_exists(h / ".local" / "share" / "ModrinthApp" / "meta" / "assets" / "skins");
+        push_if_exists(h / ".local" / "share" / "com.modrinth.theseus" / "meta" / "assets" / "skins");
+        push_if_exists(h / ".config" / "ModrinthApp" / "meta" / "assets" / "skins");
         push_if_exists(h / ".var" / "app" / "org.prismlauncher.PrismLauncher" / "data" / "PrismLauncher" / "assets" / "skins");
+        push_if_exists(h / ".var" / "app" / "org.polymc.PolyMC" / "data" / "PolyMC" / "assets" / "skins");
+        push_if_exists(h / ".var" / "app" / "com.modrinth.ModrinthApp" / "data" / "ModrinthApp" / "meta" / "assets" / "skins");
+        push_if_exists(h / ".var" / "app" / "com.modrinth.ModrinthApp" / "data" / "com.modrinth.theseus" / "meta" / "assets" / "skins");
     }
     if (const std::string xdg = io::get_env_utf8("XDG_DATA_HOME"); !xdg.empty()) {
         const auto xd = io::path_from_utf8(xdg);
         push_if_exists(xd / "PrismLauncher" / "assets" / "skins");
+        push_if_exists(xd / "PolyMC" / "assets" / "skins");
         push_if_exists(xd / "ModrinthApp" / "meta" / "assets" / "skins");
+        push_if_exists(xd / "com.modrinth.theseus" / "meta" / "assets" / "skins");
     }
 #endif
     return dirs;

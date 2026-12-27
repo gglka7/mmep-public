@@ -18,8 +18,78 @@
 
 namespace mmep::mesher {
 
+enum class AnimatableCategory : std::uint8_t {
+    None = 0,
+    Door,
+    Trapdoor,
+    FenceGate,
+    Chest,
+    Piston,
+    Lever,
+    Button,
+    PressurePlate,
+    Sign,
+    Banner,
+    Head,
+    Bell,
+    Count,
+};
+
+// Clean-room options for splitting animatable Minecraft blocks into separate Blender nodes
+// with natural hinge/base pivots and optional spatial XYZ mask + ID filter.
+struct AnimatableSplitOptions {
+    bool enabled = false;
+    bool doors = true;
+    bool trapdoors = true;
+    bool fence_gates = true;
+    bool chests = true;
+    bool pistons = false;
+    bool levers = true;
+    bool buttons = false;
+    bool pressure_plates = false;
+    bool signs = false;
+    bool banners = false;
+    bool heads = false;
+    bool bells = false;
+
+    // 0 = entire export box, 1 = only inside [mask_min..mask_max], 2 = exclude [mask_min..mask_max]
+    int spatial_mask_mode = 0;
+    world::BlockPos mask_min{0, 0, 0};
+    world::BlockPos mask_max{0, 0, 0};
+    std::string id_substring;
+    std::size_t max_separated_objects = 4096;
+
+    [[nodiscard]] bool is_category_enabled(AnimatableCategory cat) const noexcept {
+        if (!enabled) return false;
+        switch (cat) {
+            case AnimatableCategory::Door:          return doors;
+            case AnimatableCategory::Trapdoor:      return trapdoors;
+            case AnimatableCategory::FenceGate:     return fence_gates;
+            case AnimatableCategory::Chest:         return chests;
+            case AnimatableCategory::Piston:        return pistons;
+            case AnimatableCategory::Lever:         return levers;
+            case AnimatableCategory::Button:        return buttons;
+            case AnimatableCategory::PressurePlate: return pressure_plates;
+            case AnimatableCategory::Sign:          return signs;
+            case AnimatableCategory::Banner:        return banners;
+            case AnimatableCategory::Head:          return heads;
+            case AnimatableCategory::Bell:          return bells;
+            case AnimatableCategory::None:
+            case AnimatableCategory::Count:         return false;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool any_category_enabled() const noexcept {
+        return enabled && (doors || trapdoors || fence_gates || chests || pistons ||
+                           levers || buttons || pressure_plates || signs || banners || heads || bells);
+    }
+};
+
 struct MeshOptions {
     bool face_culling = true;
+    bool cull_void_bottom = false;       // Cull downward faces on the lowest world layer (e.g. bedrock at Y=-64/0 facing void)
+    std::int32_t world_min_y = -64;      // Lowest valid block Y of the world/dimension (used when cull_void_bottom is true)
     bool cull_caves = false;             // BFS from sky/open air to strip isolated underground caves
     bool surface_only = false;           // Fast large-area mode: meshes only visible top surface & cliffs (skips deep underground)
     bool surface_skip_nether_ceiling = false; // In Nether Surface-Only mode, skip bedrock ceiling down to first air before tracking surface
@@ -43,6 +113,7 @@ struct MeshOptions {
     std::set<std::string> excluded_block_ids; // Точные ID блоков, исключённых из меша
     std::string only_block_substring;    // Если не пусто — строить только блоки, содержащие подстроку (без учёта регистра)
     const assets::ModAdapterRegistry* adapters = nullptr; // Опциональный реестр декларативных JSON-адаптеров модов
+    AnimatableSplitOptions animatable_split{}; // Разделение анимируемых блоков на отдельные объекты (Blender GLB/OBJ)
 };
 
 // Thread-safe read-only snapshot of preloaded chunks for lock-free multithreaded meshing.
@@ -85,5 +156,13 @@ struct ChunkGridSnapshot {
     world::BlockPos min_pos,
     world::BlockPos max_pos,
     const MeshOptions& options = {});
+
+[[nodiscard]] AnimatableCategory classify_animatable_block(std::string_view block_id) noexcept;
+[[nodiscard]] std::string_view animatable_category_name(AnimatableCategory cat) noexcept;
+[[nodiscard]] std::map<AnimatableCategory, std::size_t> count_animatable_blocks_in_box(
+    world::WorldSession& session,
+    world::BlockPos min_pos,
+    world::BlockPos max_pos,
+    const AnimatableSplitOptions& split_opts);
 
 } // namespace mmep::mesher

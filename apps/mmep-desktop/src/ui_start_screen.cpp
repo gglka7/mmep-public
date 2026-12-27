@@ -276,11 +276,18 @@ void draw_start_home_workspace(
 
             ImGui::Spacing();
 
-            if (draw_icon_button(UiIcon::Folder, "Открыть мир...", colors, true, ImVec2(168.0f, 32.0f))) {
+            if (draw_icon_button(UiIcon::Folder, "Открыть мир...", colors, true, ImVec2(158.0f, 32.0f))) {
                 open_native_dialog(window, state, DialogAction::OpenWorldFolder);
             }
             ImGui::SameLine(0.0f, 6.0f);
-            if (draw_icon_button(UiIcon::History, "Проект .mmep...", colors, false, ImVec2(158.0f, 32.0f))) {
+            if (draw_icon_button(UiIcon::Cube3D, "Структура...", colors, false, ImVec2(138.0f, 32.0f))) {
+                open_native_dialog(window, state, DialogAction::OpenStructureAsWorld);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Открыть файл .litematic / .schem / .nbt в отдельной вкладке (3D просмотр, правка и экспорт в Blender)");
+            }
+            ImGui::SameLine(0.0f, 6.0f);
+            if (draw_icon_button(UiIcon::History, "Проект .mmep...", colors, false, ImVec2(148.0f, 32.0f))) {
                 open_native_dialog(window, state, DialogAction::LoadMmepProjectFile);
             }
             ImGui::SameLine(0.0f, 6.0f);

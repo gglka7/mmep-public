@@ -681,8 +681,116 @@ void draw_export_studio_workspace(
                     ImGui::Checkbox("Скрыть растения и траву", &state.mesh_options.hide_plants);
                     ImGui::Checkbox("X-Ray: скрыть камень и сланец", &state.mesh_options.hide_stone_and_deepslate);
                     ImGui::Checkbox("Прокси-кубы для неизвестных блоков", &state.mesh_options.emit_missing_cubes);
+                    ImGui::Checkbox("Скрывать дно мира (грани в пустоту)", &state.mesh_options.cull_void_bottom);
                     ImGui::SetNextItemWidth(-1.0f);
                     ImGui::SliderInt("##StudioBiomeBlend", &state.mesh_options.biome_blend_radius, 0, 7, "Сглаживание биомов: %d");
+
+                    // Разделение анимируемых блоков на отдельные узлы Blender с пивотами + пространственная маска
+                    ImGui::Spacing();
+                    if (ImGui::CollapsingHeader("Анимируемые объекты для Blender###AnimSplitHdr")) {
+                        auto& sp = state.mesh_options.animatable_split;
+                        ImGui::Checkbox("Выносить в отдельные объекты с пивотами##AnimEn", &sp.enabled);
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip(
+                                "Двери, люки, сундуки, калитки, рычаги и т.д. вырезаются из статичного мира\n"
+                                "и экспортируются отдельными узлами Blender с правильным пивотом (петля/центр).");
+                        }
+                        if (sp.enabled) {
+                            const auto [sel_lo, sel_hi] = state.normalized_selection();
+                            if (ImGui::SmallButton("Подсчитать в выделении##CountAnim")) {
+                                if (state.session != nullptr) {
+                                    state.export_animatable_counts = mmep::mesher::count_animatable_blocks_in_box(
+                                        *state.session, sel_lo, sel_hi, sp);
+                                    state.export_animatable_counts_valid = true;
+                                }
+                            }
+                            ImGui::SameLine(0.0f, 4.0f);
+                            if (ImGui::SmallButton("Все##AnimAll")) {
+                                sp.doors = sp.trapdoors = sp.fence_gates = sp.chests = sp.pistons =
+                                    sp.levers = sp.buttons = sp.pressure_plates = sp.signs =
+                                    sp.banners = sp.heads = sp.bells = true;
+                            }
+                            ImGui::SameLine(0.0f, 4.0f);
+                            if (ImGui::SmallButton("Сброс##AnimNone")) {
+                                sp.doors = sp.trapdoors = sp.fence_gates = sp.chests = sp.pistons =
+                                    sp.levers = sp.buttons = sp.pressure_plates = sp.signs =
+                                    sp.banners = sp.heads = sp.bells = false;
+                            }
+
+                            auto anim_chk = [&](const char* ru_lbl, mmep::mesher::AnimatableCategory cat, bool& flag) {
+                                char buf[64];
+                                if (state.export_animatable_counts_valid) {
+                                    const auto it = state.export_animatable_counts.find(cat);
+                                    const std::size_t cnt = (it != state.export_animatable_counts.end()) ? it->second : 0;
+                                    std::snprintf(buf, sizeof(buf), "%s (%zu)##AnimC_%d", ru_lbl, cnt, static_cast<int>(cat));
+                                } else {
+                                    std::snprintf(buf, sizeof(buf), "%s##AnimC_%d", ru_lbl, static_cast<int>(cat));
+                                }
+                                ImGui::Checkbox(buf, &flag);
+                            };
+
+                            if (ImGui::BeginTable("##AnimCatGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
+                                ImGui::TableNextRow();
+                                ImGui::TableSetColumnIndex(0); anim_chk("Двери", mmep::mesher::AnimatableCategory::Door, sp.doors);
+                                ImGui::TableSetColumnIndex(1); anim_chk("Люки", mmep::mesher::AnimatableCategory::Trapdoor, sp.trapdoors);
+                                ImGui::TableNextRow();
+                                ImGui::TableSetColumnIndex(0); anim_chk("Калитки", mmep::mesher::AnimatableCategory::FenceGate, sp.fence_gates);
+                                ImGui::TableSetColumnIndex(1); anim_chk("Сундуки", mmep::mesher::AnimatableCategory::Chest, sp.chests);
+                                ImGui::TableNextRow();
+                                ImGui::TableSetColumnIndex(0); anim_chk("Рычаги", mmep::mesher::AnimatableCategory::Lever, sp.levers);
+                                ImGui::TableSetColumnIndex(1); anim_chk("Поршни", mmep::mesher::AnimatableCategory::Piston, sp.pistons);
+                                ImGui::TableNextRow();
+                                ImGui::TableSetColumnIndex(0); anim_chk("Кнопки", mmep::mesher::AnimatableCategory::Button, sp.buttons);
+                                ImGui::TableSetColumnIndex(1); anim_chk("Плиты", mmep::mesher::AnimatableCategory::PressurePlate, sp.pressure_plates);
+                                ImGui::TableNextRow();
+                                ImGui::TableSetColumnIndex(0); anim_chk("Таблички", mmep::mesher::AnimatableCategory::Sign, sp.signs);
+                                ImGui::TableSetColumnIndex(1); anim_chk("Флаги", mmep::mesher::AnimatableCategory::Banner, sp.banners);
+                                ImGui::TableNextRow();
+                                ImGui::TableSetColumnIndex(0); anim_chk("Головы", mmep::mesher::AnimatableCategory::Head, sp.heads);
+                                ImGui::TableSetColumnIndex(1); anim_chk("Колокола", mmep::mesher::AnimatableCategory::Bell, sp.bells);
+                                ImGui::EndTable();
+                            }
+
+                            ImGui::Spacing();
+                            static constexpr const char* kMaskModes[] = {
+                                "Маска: вся область экспорта",
+                                "Маска: только внутри XYZ",
+                                "Маска: исключить область XYZ",
+                            };
+                            ImGui::SetNextItemWidth(-1.0f);
+                            ImGui::Combo("##AnimSpatialMaskMode", &sp.spatial_mask_mode, kMaskModes, 3);
+                            if (sp.spatial_mask_mode != 0) {
+                                int m_lo[3] = {sp.mask_min.x, sp.mask_min.y, sp.mask_min.z};
+                                int m_hi[3] = {sp.mask_max.x, sp.mask_max.y, sp.mask_max.z};
+                                ImGui::SetNextItemWidth(-1.0f);
+                                if (ImGui::DragInt3("Min XYZ##AnimMaskMin", m_lo, 1.0f)) {
+                                    sp.mask_min = {m_lo[0], m_lo[1], m_lo[2]};
+                                }
+                                ImGui::SetNextItemWidth(-1.0f);
+                                if (ImGui::DragInt3("Max XYZ##AnimMaskMax", m_hi, 1.0f)) {
+                                    sp.mask_max = {m_hi[0], m_hi[1], m_hi[2]};
+                                }
+                                if (ImGui::SmallButton("Взять XYZ из выделения##AnimMaskFromSel")) {
+                                    sp.mask_min = sel_lo;
+                                    sp.mask_max = sel_hi;
+                                }
+                            }
+                            ImGui::SetNextItemWidth(-1.0f);
+                            input_text_exp("##AnimIdFilter", sp.id_substring);
+                            if (sp.id_substring.empty() && !ImGui::IsItemActive()) {
+                                const ImVec2 r0 = ImGui::GetItemRectMin();
+                                ImGui::GetWindowDrawList()->AddText(
+                                    ImVec2(r0.x + 8.0f, r0.y + 4.0f),
+                                    ImGui::ColorConvertFloat4ToU32(colors.text_muted),
+                                    "Фильтр по ID (напр. oak_, iron_, copper_)...");
+                            }
+                            int max_objs = static_cast<int>(sp.max_separated_objects);
+                            ImGui::SetNextItemWidth(-1.0f);
+                            if (ImGui::SliderInt("##AnimMaxObjs", &max_objs, 64, 16384, "Лимит объектов: %d")) {
+                                sp.max_separated_objects = static_cast<std::size_t>(std::clamp(max_objs, 64, 16384));
+                            }
+                        }
+                    }
                 } else {
                     ImGui::SeparatorText("Параметры Sponge Schematic v2 (.schem)");
                     if (!state.world_summary.declared_mod_ids.empty() || !state.asset_profile.mods.empty() || !state.local_mods.empty()) {

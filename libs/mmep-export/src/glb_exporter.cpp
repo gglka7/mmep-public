@@ -516,6 +516,119 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         stats.triangles_written += icount / 3;
     }
 
+    // Emit separated animatable block objects (each with its own local hinge/base pivot translation)
+    if (!mesh.separated_objects.empty()) {
+        nlohmann::json anim_children = nlohmann::json::array();
+        for (const auto& sep : mesh.separated_objects) {
+            std::array<SplitBucket, 6> obj_buckets = {
+                make_bucket("Opaque",             assets::AlphaClass::Opaque,      false),
+                make_bucket("Opaque_Tinted",      assets::AlphaClass::Opaque,      true),
+                make_bucket("Cutout",             assets::AlphaClass::Cutout,      false),
+                make_bucket("Cutout_Tinted",      assets::AlphaClass::Cutout,      true),
+                make_bucket("Translucent",        assets::AlphaClass::Translucent, false),
+                make_bucket("Translucent_Tinted", assets::AlphaClass::Translucent, true),
+            };
+            for (const auto& batch : sep.batches) {
+                if (batch.vertices.empty() || batch.indices.empty()) continue;
+                const bool is_tinted = batch_has_vertex_tint(batch);
+                const std::size_t slot = static_cast<std::size_t>(batch.bucket) * 2 + (is_tinted ? 1U : 0U);
+                auto& dst = obj_buckets[slot];
+                const auto base_v = static_cast<std::uint32_t>(dst.positions.size() / 3);
+                const AtlasTile tile = (batch.texture_index < atlas.tiles_by_tex_index.size())
+                    ? atlas.tiles_by_tex_index[batch.texture_index]
+                    : AtlasTile{};
+                for (const auto& v : batch.vertices) {
+                    const auto tp = transform_vec(v.pos[0] * sc, v.pos[1] * sc, v.pos[2] * sc);
+                    const auto tn = transform_vec(v.normal[0], v.normal[1], v.normal[2]);
+                    dst.positions.push_back(tp[0]);
+                    dst.positions.push_back(tp[1]);
+                    dst.positions.push_back(tp[2]);
+                    dst.pos_min[0] = std::min(dst.pos_min[0], tp[0]);
+                    dst.pos_min[1] = std::min(dst.pos_min[1], tp[1]);
+                    dst.pos_min[2] = std::min(dst.pos_min[2], tp[2]);
+                    dst.pos_max[0] = std::max(dst.pos_max[0], tp[0]);
+                    dst.pos_max[1] = std::max(dst.pos_max[1], tp[1]);
+                    dst.pos_max[2] = std::max(dst.pos_max[2], tp[2]);
+                    dst.normals.push_back(tn[0]);
+                    dst.normals.push_back(tn[1]);
+                    dst.normals.push_back(tn[2]);
+                    const float clamped_u = std::clamp(v.uv[0], 0.0f, 1.0f);
+                    const float clamped_v = std::clamp(v.uv[1], 0.0f, 1.0f);
+                    dst.uvs.push_back((static_cast<float>(tile.atlas_x) + clamped_u * static_cast<float>(tile.width)) * inv_aw);
+                    dst.uvs.push_back((static_cast<float>(tile.atlas_y) + clamped_v * static_cast<float>(tile.height)) * inv_ah);
+                    if (is_tinted) {
+                        dst.colors.push_back(srgb_u8_to_linear_u16(v.color[0]));
+                        dst.colors.push_back(srgb_u8_to_linear_u16(v.color[1]));
+                        dst.colors.push_back(srgb_u8_to_linear_u16(v.color[2]));
+                        dst.colors.push_back(static_cast<std::uint16_t>(static_cast<std::uint32_t>(v.color[3]) * 257U));
+                    }
+                }
+                for (std::uint32_t idx : batch.indices) {
+                    dst.indices.push_back(base_v + idx);
+                }
+            }
+
+            nlohmann::json primitives = nlohmann::json::array();
+            for (const auto& b : obj_buckets) {
+                if (b.indices.empty()) continue;
+                const std::size_t vcount = b.positions.size() / 3;
+                const std::size_t icount = b.indices.size();
+                const auto pos_bv = append_bin_view(bin, buffer_views, b.positions.data(), b.positions.size() * sizeof(float), 34962);
+                const auto nrm_bv = append_bin_view(bin, buffer_views, b.normals.data(), b.normals.size() * sizeof(float), 34962);
+                const auto uv_bv  = append_bin_view(bin, buffer_views, b.uvs.data(), b.uvs.size() * sizeof(float), 34962);
+                const std::size_t pos_acc = accessors.size();
+                accessors.push_back({
+                    {"bufferView", pos_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC3"},
+                    {"min", {b.pos_min[0], b.pos_min[1], b.pos_min[2]}},
+                    {"max", {b.pos_max[0], b.pos_max[1], b.pos_max[2]}}
+                });
+                const std::size_t nrm_acc = accessors.size();
+                accessors.push_back({{"bufferView", nrm_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC3"}});
+                const std::size_t uv_acc = accessors.size();
+                accessors.push_back({{"bufferView", uv_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC2"}});
+                nlohmann::json attrs = {{"POSITION", pos_acc}, {"NORMAL", nrm_acc}, {"TEXCOORD_0", uv_acc}};
+                if (b.tinted && !b.colors.empty()) {
+                    const auto col_bv = append_bin_view(bin, buffer_views, b.colors.data(), b.colors.size() * sizeof(std::uint16_t), 34962);
+                    const std::size_t col_acc = accessors.size();
+                    accessors.push_back({{"bufferView", col_bv}, {"componentType", 5123}, {"count", vcount}, {"type", "VEC4"}, {"normalized", true}});
+                    attrs["COLOR_0"] = col_acc;
+                }
+                const auto idx_bv = append_bin_view(bin, buffer_views, b.indices.data(), b.indices.size() * sizeof(std::uint32_t), 34963);
+                const std::size_t idx_acc = accessors.size();
+                accessors.push_back({{"bufferView", idx_bv}, {"componentType", 5125}, {"count", icount}, {"type", "SCALAR"}});
+                primitives.push_back({
+                    {"attributes", std::move(attrs)},
+                    {"indices", idx_acc},
+                    {"material", get_or_create_material(b.alpha)}
+                });
+                stats.vertices_written += vcount;
+                stats.triangles_written += icount / 3;
+            }
+            if (primitives.empty()) continue;
+
+            const std::size_t mesh_idx = meshes.size();
+            meshes.push_back({{"name", sep.name}, {"primitives", std::move(primitives)}});
+            const auto piv = transform_vec(sep.pivot_local[0] * sc, sep.pivot_local[1] * sc, sep.pivot_local[2] * sc);
+            const std::size_t node_idx = nodes.size();
+            nodes.push_back({
+                {"name", sep.name},
+                {"mesh", mesh_idx},
+                {"translation", {piv[0], piv[1], piv[2]}},
+                {"extras", {
+                    {"mmep_animatable", true},
+                    {"mmep_category", sep.category},
+                    {"block_pos", {sep.block_pos.x, sep.block_pos.y, sep.block_pos.z}}
+                }}
+            });
+            anim_children.push_back(node_idx);
+        }
+        if (!anim_children.empty()) {
+            const std::size_t anim_root_idx = nodes.size();
+            nodes.push_back({{"name", "MMEP_Animatable"}, {"children", std::move(anim_children)}});
+            child_node_indices.push_back(anim_root_idx);
+        }
+    }
+
     if (!child_node_indices.empty()) {
         nodes[0]["children"] = std::move(child_node_indices);
     }

@@ -1585,6 +1585,20 @@ void draw_center_viewport(
                     if (ImGui::Checkbox("Показывать барьеры (minecraft:barrier)", &state.mesh_options.show_barrier_blocks)) {
                         state.settings.show_barrier_blocks = state.mesh_options.show_barrier_blocks;
                     }
+                    if (ImGui::Checkbox("Скрывать дно мира (грани в пустоту)", &state.mesh_options.cull_void_bottom)) {
+                        if (state.session) {
+                            if (state.active_scene_whole_world) {
+                                state.start_viewport_mesh_whole_world_surface();
+                            } else if (state.active_scene_clip_xz) {
+                                state.start_viewport_mesh_job();
+                            } else {
+                                state.start_viewport_mesh_around_camera(false);
+                            }
+                        }
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Не строить невидимую нижнюю грань коренной породы на Y=min_y.\nСнижает число треугольников и VRAM почти в 2 раза на плоских мирах.");
+                    }
                     if (ImGui::Checkbox("Выделять жидкости лучом (вода/лава)", &state.settings.raycast_select_fluids)) {
                         state.save_settings();
                     }
@@ -2285,6 +2299,29 @@ void draw_center_viewport(
                             act_layer->locked ? ", ЗАБЛОК." : (act_layer->visible ? "" : ", СКРЫТ"));
                     }
 
+                    if (state.hover_hit_3d.has_value() && !state.hover_block_label.empty()) {
+                        const auto& hb = state.hover_hit_3d->block;
+                        std::string biome_fmt;
+                        if (!state.hover_biome_label.empty()) {
+                            std::string_view bv(state.hover_biome_label);
+                            if (bv.starts_with("minecraft:")) {
+                                bv.remove_prefix(10);
+                            }
+                            if (bv == "the_void") {
+                                biome_fmt = " | Биом: пустота (the_void)";
+                            } else {
+                                biome_fmt = " | Биом: " + std::string(bv);
+                            }
+                        }
+                        ImGui::TextColored(
+                            colors.accent,
+                            "%s (%d, %d, %d)%s",
+                            state.hover_block_label.c_str(),
+                            hb.x,
+                            hb.y,
+                            hb.z,
+                            biome_fmt.c_str());
+                    }
                     if (state.dragging_selection_face >= 0 || state.hovered_selection_face >= 0) {
                         const int f = (state.dragging_selection_face >= 0)
                             ? state.dragging_selection_face
@@ -2293,17 +2330,6 @@ void draw_center_viewport(
                             colors.status_ok,
                             "%s — тяните ЛКМ для изменения размера области",
                             selection_face_label(f));
-                    } else if (state.hover_hit_3d.has_value() && !state.hover_block_label.empty()) {
-                        const auto& hb = state.hover_hit_3d->block;
-                        ImGui::TextColored(
-                            colors.accent,
-                            "%s (%d, %d, %d)%s%s",
-                            state.hover_block_label.c_str(),
-                            hb.x,
-                            hb.y,
-                            hb.z,
-                            state.hover_biome_label.empty() ? "" : " | ",
-                            state.hover_biome_label.c_str());
                     }
                     if (state.fonts.mono != nullptr) {
                         ImGui::PopFont();

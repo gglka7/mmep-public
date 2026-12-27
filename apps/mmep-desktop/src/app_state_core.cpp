@@ -8,6 +8,7 @@
 #include "mmep/assets/biome_colors.hpp"
 #include "mmep/assets/block_model.hpp"
 #include "mmep/assets/texture_registry.hpp"
+#include "mmep/export/structure_importer.hpp"
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
@@ -907,6 +908,7 @@ void AppState::apply_settings_to_runtime() {
     stream_cull_caves_auto = settings.auto_cull_caves;
     mesh_options.colorize_missing_blocks = settings.colorize_without_client_jar;
     mesh_options.show_barrier_blocks = settings.show_barrier_blocks;
+    mesh_options.cull_void_bottom = true;
     viewport_enable_fog = settings.enable_fog;
 
     // Адаптивный или полностью свободный ручной лимит ОЗУ в МиБ (как в Prism Launcher)
@@ -1054,6 +1056,16 @@ AppState::~AppState() {
     }
     if (mojang_worker_thread_.joinable()) {
         mojang_worker_thread_.join();
+    }
+    session.reset();
+    for (auto& d : open_docs) {
+        if (d) {
+            d->session.reset();
+            if (!d->temp_workspace_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(d->temp_workspace_dir, ec);
+            }
+        }
     }
 }
 
@@ -1617,15 +1629,48 @@ void AppState::close_doc_tab(int doc_index) {
     }
 
     auto& doc = *open_docs[static_cast<std::size_t>(doc_index)];
-    if (doc.session != nullptr && !doc.session->is_read_only()) {
+    if (doc.session != nullptr) {
         const auto root = autosave_world_root_for(doc.world_dir, doc.session->dimension().id);
-        if (!root.empty() && autosave_enabled && !autosave_write_directly_to_world &&
-            doc.session->dirty_chunk_count() > 0 && !doc.pending_autosave_recovery.has_value()) {
-            (void)doc.session->write_autosave_snapshot(root / "quit");
+        if (!root.empty() && autosave_enabled && !doc.pending_autosave_recovery.has_value()) {
+            const auto quit_dir = root / "quit";
+            std::size_t saved_chunks = 0;
+            if (!doc.session->is_read_only() && !autosave_write_directly_to_world &&
+                doc.session->dirty_chunk_count() > 0) {
+                if (auto r = doc.session->write_autosave_snapshot(quit_dir)) {
+                    saved_chunks = r.value();
+                }
+            }
+            if (saved_chunks > 0 || doc.session_modified || doc.world_border_modified) {
+                mmep::world::MmepProjectMetadata snap = doc.mmep_metadata;
+                const std::int64_t now_unix = static_cast<std::int64_t>(
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count());
+                if (snap.created_unix == 0) snap.created_unix = now_unix;
+                snap.updated_unix = now_unix;
+                snap.format_version = 2;
+                snap.world_path = mmep::io::path_to_utf8(doc.world_dir);
+                snap.dimension_id = doc.session->dimension().id;
+                snap.data_version = doc.session->world_data_version();
+                snap.safe_copy_mode = doc.session->is_safe_copy_mode();
+                snap.has_session_state = true;
+                snap.session_camera.viewport_mode = static_cast<int>(doc.viewport_mode);
+                const glm::dvec3 p = doc.camera.position();
+                snap.session_camera.pos[0] = p.x;
+                snap.session_camera.pos[1] = p.y;
+                snap.session_camera.pos[2] = p.z;
+                snap.session_camera.yaw_deg = doc.camera.yaw_deg();
+                snap.session_camera.pitch_deg = doc.camera.pitch_deg();
+                snap.session_camera.ortho_height = doc.camera.ortho_height();
+                snap.session_viewport.selection_min = doc.selection_min;
+                snap.session_viewport.selection_max = doc.selection_max;
+                (void)mmep::world::save_mmep_project_file(quit_dir / "session.mmepbak", snap);
+            }
         }
     }
 
     const std::string closed_title = doc.display_name;
+    const std::filesystem::path temp_to_remove = doc.temp_workspace_dir;
     doc.session.reset();
     open_docs.erase(open_docs.begin() + static_cast<std::ptrdiff_t>(doc_index));
 
@@ -1640,8 +1685,90 @@ void AppState::close_doc_tab(int doc_index) {
         --active_doc_idx;
     }
 
+    if (!temp_to_remove.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(temp_to_remove, ec);
+    }
+
     release_unused_heap_memory();
     log_status(StatusSeverity::Info, "Вкладка закрыта: " + closed_title);
+}
+
+void AppState::open_structure_as_workspace(const std::filesystem::path& file_path) {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед открытием структуры.");
+        return;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto imp = mmep::exporter::import_any_structure_file(file_path);
+    if (!imp) {
+        log_status(StatusSeverity::Error, "Не удалось открыть структуру: " + imp.error().message);
+        return;
+    }
+    auto& clip = imp.value().clipboard;
+    clip.trim_empty_bounds();
+    if (clip.empty()) {
+        log_status(StatusSeverity::Warning, "Структура не содержит невоздушных блоков.");
+        return;
+    }
+
+    std::error_code ec;
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path(ec) /
+        ("mmep-struct-" + std::to_string(now_ms) + "-" + std::to_string(next_doc_id));
+    if (ec) {
+        log_status(StatusSeverity::Error, "Не удалось получить временную папку для структуры: " + ec.message());
+        return;
+    }
+
+    const mmep::world::BlockPos anchor{0, 0, 0};
+    auto wr = mmep::world::write_clipboard_as_temp_world(clip, tmp_dir, anchor);
+    if (!wr) {
+        std::filesystem::remove_all(tmp_dir, ec);
+        log_status(StatusSeverity::Error, "Ошибка подготовки рабочего мира структуры: " + wr.error().message);
+        return;
+    }
+
+    const std::int32_t w = clip.width;
+    const std::int32_t h = clip.height;
+    const std::int32_t l = clip.length;
+    const std::int32_t y0 = (h > 320) ? std::max<std::int32_t>(-64, 319 - h + 1) : 0;
+    const std::size_t be_cnt = clip.block_entities.size();
+    const std::size_t chunks_written = wr.value();
+    // Освобождаем временный VoxelClipboard до рендера 3D, чтобы сразу вернуть ОЗУ
+    clip = mmep::world::VoxelClipboard{};
+
+    if (!open_world(tmp_dir, "minecraft:overworld", false)) {
+        std::filesystem::remove_all(tmp_dir, ec);
+        return;
+    }
+
+    if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size())) {
+        auto& doc = *open_docs[static_cast<std::size_t>(active_doc_idx)];
+        doc.display_name = "[Структура] " + mmep::io::path_to_utf8(file_path.filename());
+        doc.temp_workspace_dir = tmp_dir;
+    }
+
+    selection_min = {0, y0, 0};
+    selection_max = {w - 1, std::min<std::int32_t>(319, y0 + h - 1), l - 1};
+    viewport_mode = ViewportMode::Perspective3D;
+    camera.set_mode(mmep::render::CameraMode::Perspective);
+    camera.focus_box(selection_min, selection_max);
+    start_viewport_mesh_job();
+
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    log_status(
+        StatusSeverity::Success,
+        "Открыта структура " + mmep::io::path_to_utf8(file_path.filename()) +
+            " (" + std::to_string(w) + "x" + std::to_string(h) + "x" + std::to_string(l) +
+            ", чанков: " + std::to_string(chunks_written) +
+            ", BE: " + std::to_string(be_cnt) + ", " + std::to_string(ms) + " мс).");
 }
 
 bool AppState::open_world(
@@ -2038,19 +2165,25 @@ bool AppState::open_world(
         "Открытие мира",
         "Измерение " + dim_id + " (" + std::to_string(world_existing_chunks.size()) + " чанков)");
 
-    // 4. Проверяем наличие снимков автосохранения (неблокирующий баннер — без принудительного модала!)
-    if (!session->is_read_only()) {
+    // 4. Проверяем наличие снимков автосохранения (.mmepbak + чанки, в т.ч. для Read-Only сессий!)
+    {
         const auto versions = scan_autosave_versions_for_active();
         if (!versions.empty()) {
-            pending_autosave_recovery = versions.front();
-            log_status(
-                StatusSeverity::Warning,
-                "Найдено автосохранение от " +
-                    format_unix_datetime(versions.front().info.saved_at_unix) + " (" +
-                    std::to_string(versions.front().info.chunks.size()) +
-                    " чанков). Восстановите через панель над картой или «Файл → Восстановить».");
+            const auto& latest = versions.front();
+            if (!session->is_read_only() || latest.has_session_snapshot) {
+                pending_autosave_recovery = latest;
+                log_status(
+                    StatusSeverity::Warning,
+                    "Найдено автосохранение от " +
+                        format_unix_datetime(latest.info.saved_at_unix) + " (" +
+                        std::to_string(latest.info.chunks.size()) +
+                        " чанков" + (latest.has_session_snapshot ? " + .mmepbak" : "") +
+                        "). Восстановите через панель над картой или «Файл → Восстановить».");
+            }
         }
     }
+    last_autosave_view_hash_ = 0;
+    last_autosave_time = std::chrono::steady_clock::now();
 
     // 5. Не запускаем холостой рендер 2D/3D при открытии мира (если автозагрузка не включена пользователем).
     if (settings.auto_load_view_on_open && !world_existing_chunks.empty()) {
@@ -2898,6 +3031,19 @@ void AppState::refresh_world_players() {
         return;
     }
     world_players = mmep::world::scan_world_players(current_world_dir);
+
+    if (settings.auto_lookup_online_player_names && !is_modrinth_job_running()) {
+        bool has_unresolved_v4 = false;
+        for (const auto& p : world_players) {
+            if (!p.name_resolved && p.uuid_version == 4) {
+                has_unresolved_v4 = true;
+                break;
+            }
+        }
+        if (has_unresolved_v4) {
+            start_resolve_player_names_online();
+        }
+    }
 }
 
 void AppState::apply_world_border_to_disk() {

@@ -2,10 +2,15 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/world/clipboard.hpp"
+#include "mmep/io/atomic_file.hpp"
+#include "mmep/io/compression.hpp"
 #include "mmep/nbt/nbt_io.hpp"
+#include "mmep/world/region_file.hpp"
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
+#include <filesystem>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -13,7 +18,7 @@
 namespace mmep::world {
 namespace {
 
-constexpr std::int64_t kMaxClipboardVolume = 64LL * 1024LL * 1024LL; // 64M voxels safety cap
+constexpr std::int64_t kMaxClipboardVolume = 256LL * 1024LL * 1024LL; // 256M voxels safety cap
 
 std::string_view trim_ws(std::string_view sv) noexcept {
     while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
@@ -894,6 +899,195 @@ io::Result<PasteStats> paste_clipboard_into_session(
     stats.chunks_touched = touched_chunks.size();
     stats.chunks_skipped = skipped_chunks.size();
     return stats;
+}
+
+io::Result<std::size_t> write_clipboard_as_temp_world(
+    const VoxelClipboard& clip,
+    const std::filesystem::path& world_dir,
+    BlockPos anchor) {
+    if (clip.empty()) {
+        return io::make_error("Structure clipboard is empty");
+    }
+    const std::int64_t vol =
+        static_cast<std::int64_t>(clip.width) *
+        static_cast<std::int64_t>(clip.height) *
+        static_cast<std::int64_t>(clip.length);
+    if (vol <= 0 || vol > kMaxClipboardVolume || clip.blocks.size() < static_cast<std::size_t>(vol)) {
+        return io::make_error("Structure clipboard dimensions exceed safety limit");
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(world_dir / "region", ec);
+    if (ec) {
+        return io::make_error("Failed to create temp structure world dir: " + ec.message());
+    }
+
+    // Ensure structure sits safely inside modern Overworld [-64 .. 319]
+    const std::int32_t min_y = -64;
+    const std::int32_t max_y = 319;
+    std::int32_t eff_y0 = anchor.y;
+    if (eff_y0 + clip.height - 1 > max_y) {
+        eff_y0 = std::max(min_y, max_y - clip.height + 1);
+    }
+    const std::int32_t x0 = anchor.x;
+    const std::int32_t y0 = eff_y0;
+    const std::int32_t z0 = anchor.z;
+    const std::int32_t x1 = x0 + clip.width - 1;
+    const std::int32_t z1 = z0 + clip.length - 1;
+
+    BlockStateInterner b_int;
+    BiomeInterner bm_int;
+    const BiomeId default_biome = bm_int.intern("minecraft:plains");
+
+    std::vector<RuntimeStateId> resolved_states(clip.palette.size(), kAirStateId);
+    std::vector<bool> is_air(clip.palette.size(), true);
+    for (std::size_t i = 0; i < clip.palette.size(); ++i) {
+        if (!clip.palette[i].is_air() && clip.palette[i].id != "minecraft:structure_void") {
+            resolved_states[i] = b_int.intern(clip.palette[i]);
+            is_air[i] = false;
+        }
+    }
+
+    std::vector<BiomeId> resolved_biomes(clip.biome_palette.size(), default_biome);
+    const bool has_biomes = (!clip.biomes.empty() && clip.biomes.size() >= static_cast<std::size_t>(vol));
+    if (has_biomes) {
+        for (std::size_t i = 0; i < clip.biome_palette.size(); ++i) {
+            if (!clip.biome_palette[i].empty()) {
+                resolved_biomes[i] = bm_int.intern(clip.biome_palette[i]);
+            }
+        }
+    }
+
+    // Index block entities by ChunkPos for O(1) attachment per chunk
+    std::map<ChunkPos, std::vector<const ClipboardBlockEntity*>> be_by_chunk;
+    for (const auto& cbe : clip.block_entities) {
+        if (cbe.local_pos.x < 0 || cbe.local_pos.x >= clip.width ||
+            cbe.local_pos.y < 0 || cbe.local_pos.y >= clip.height ||
+            cbe.local_pos.z < 0 || cbe.local_pos.z >= clip.length) {
+            continue;
+        }
+        const std::int32_t wy = y0 + cbe.local_pos.y;
+        if (wy < min_y || wy > max_y) continue;
+        const ChunkPos cp{block_to_chunk(x0 + cbe.local_pos.x), block_to_chunk(z0 + cbe.local_pos.z)};
+        be_by_chunk[cp].push_back(&cbe);
+    }
+
+    const std::int32_t data_ver = std::max<std::int32_t>(3465, clip.data_version);
+    const std::int32_t cx0 = block_to_chunk(x0);
+    const std::int32_t cx1 = block_to_chunk(x1);
+    const std::int32_t cz0 = block_to_chunk(z0);
+    const std::int32_t cz1 = block_to_chunk(z1);
+
+    std::map<RegionPos, std::map<RegionChunkKey, std::optional<RawChunkPayload>>> region_batches;
+    std::size_t total_chunks = 0;
+
+    for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+        const std::int32_t wz_lo = std::max(z0, cz * 16);
+        const std::int32_t wz_hi = std::min(z1, cz * 16 + 15);
+        for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+            const std::int32_t wx_lo = std::max(x0, cx * 16);
+            const std::int32_t wx_hi = std::min(x1, cx * 16 + 15);
+
+            ChunkData c;
+            c.pos = {cx, cz};
+            c.data_version = data_ver;
+            c.y_pos = -4;
+            c.storage_format = ChunkStorageFormat::Modern118Plus;
+            c.status = "minecraft:full";
+
+            bool any_block = false;
+            for (std::int32_t ly = 0; ly < clip.height; ++ly) {
+                const std::int32_t wy = y0 + ly;
+                if (wy < min_y || wy > max_y) continue;
+                for (std::int32_t wz = wz_lo; wz <= wz_hi; ++wz) {
+                    const std::int32_t lz = wz - z0;
+                    const int clz = block_local_in_section(wz);
+                    for (std::int32_t wx = wx_lo; wx <= wx_hi; ++wx) {
+                        const std::int32_t lx = wx - x0;
+                        const std::size_t idx = clip.index(lx, ly, lz);
+                        const std::uint32_t pid = clip.blocks[idx];
+                        if (pid < resolved_states.size() && !is_air[pid]) {
+                            const int clx = block_local_in_section(wx);
+                            c.set_block(clx, wy, clz, resolved_states[pid]);
+                            if (has_biomes) {
+                                const std::uint32_t bpid = clip.biomes[idx];
+                                if (bpid < resolved_biomes.size()) {
+                                    c.set_biome(clx, wy, clz, resolved_biomes[bpid]);
+                                }
+                            }
+                            any_block = true;
+                        }
+                    }
+                }
+            }
+
+            if (!any_block) {
+                continue;
+            }
+
+            if (auto bit = be_by_chunk.find(ChunkPos{cx, cz}); bit != be_by_chunk.end()) {
+                for (const auto* cbe : bit->second) {
+                    const BlockPos wp{
+                        x0 + cbe->local_pos.x,
+                        y0 + cbe->local_pos.y,
+                        z0 + cbe->local_pos.z
+                    };
+                    nbt::NbtCompound be_nbt = cbe->data;
+                    be_nbt.set("id", nbt::NbtTag(cbe->id));
+                    be_nbt.set("x", nbt::NbtTag(wp.x));
+                    be_nbt.set("y", nbt::NbtTag(wp.y));
+                    be_nbt.set("z", nbt::NbtTag(wp.z));
+                    if (auto wire = nbt::serialize_nbt(nbt::NamedTag{"", nbt::NbtTag(std::move(be_nbt))})) {
+                        c.block_entities.push_back(RawBlockEntity{wp, cbe->id, std::move(wire.value())});
+                    }
+                }
+            }
+
+            auto encoded = encode_chunk_nbt(c, b_int, bm_int);
+            if (!encoded) return encoded.error();
+            auto wire = nbt::serialize_nbt(encoded.value());
+            if (!wire) return wire.error();
+            const RegionPos rpos{chunk_to_region(cx), chunk_to_region(cz)};
+            region_batches[rpos][RegionChunkKey{cx, cz}] =
+                RawChunkPayload{kChunkCompZlib, 1700000000U, std::move(wire.value())};
+            ++total_chunks;
+        }
+    }
+
+    if (total_chunks == 0) {
+        return io::make_error("Structure contains no non-air blocks within valid Y range [-64..319]");
+    }
+
+    for (auto& [rpos, chunk_map] : region_batches) {
+        const auto mca_path = world_dir / "region" /
+            ("r." + std::to_string(rpos.x) + "." + std::to_string(rpos.z) + ".mca");
+        auto wr = write_region_chunks_atomic(mca_path, rpos, chunk_map);
+        if (!wr) return wr.error();
+    }
+
+    // Minimal valid level.dat
+    nbt::NbtCompound data;
+    data.set("version", nbt::NbtTag(std::int32_t{19133}));
+    data.set("DataVersion", nbt::NbtTag(data_ver));
+    data.set("LevelName", nbt::NbtTag(clip.name.empty() ? std::string("Structure") : clip.name));
+    data.set("SpawnX", nbt::NbtTag(x0 + clip.width / 2));
+    data.set("SpawnY", nbt::NbtTag(y0 + clip.height / 2));
+    data.set("SpawnZ", nbt::NbtTag(z0 + clip.length / 2));
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    data.set("LastPlayed", nbt::NbtTag(static_cast<std::int64_t>(now_ms)));
+
+    nbt::NbtCompound root;
+    root.set("Data", nbt::NbtTag(std::move(data)));
+    auto raw = nbt::serialize_nbt(nbt::NamedTag{"", nbt::NbtTag(std::move(root))});
+    if (!raw) return raw.error();
+    auto gz = io::gzip_compress(raw.value());
+    if (!gz) return gz.error();
+    if (auto lr = io::write_file_atomic_durable(world_dir / "level.dat", gz.value()); !lr) {
+        return lr.error();
+    }
+
+    return total_chunks;
 }
 
 } // namespace mmep::world

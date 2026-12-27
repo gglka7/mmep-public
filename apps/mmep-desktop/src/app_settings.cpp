@@ -485,6 +485,9 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
         if (j.contains("auto_mount_instance_mods") && j["auto_mount_instance_mods"].is_boolean()) {
             s.auto_mount_instance_mods = j["auto_mount_instance_mods"].get<bool>();
         }
+        if (j.contains("auto_lookup_online_player_names") && j["auto_lookup_online_player_names"].is_boolean()) {
+            s.auto_lookup_online_player_names = j["auto_lookup_online_player_names"].get<bool>();
+        }
         if (j.contains("prefer_legacy_jar_for_old_worlds") && j["prefer_legacy_jar_for_old_worlds"].is_boolean()) {
             s.prefer_legacy_jar_for_old_worlds = j["prefer_legacy_jar_for_old_worlds"].get<bool>();
         }
@@ -698,6 +701,7 @@ bool save_user_settings_to_path(const UserSettings& s, const std::filesystem::pa
     j["programmer_art_path"] = s.programmer_art_path;
     j["remember_mods_on_startup"] = s.remember_mods_on_startup;
     j["auto_mount_instance_mods"] = s.auto_mount_instance_mods;
+    j["auto_lookup_online_player_names"] = s.auto_lookup_online_player_names;
     j["prefer_legacy_jar_for_old_worlds"] = s.prefer_legacy_jar_for_old_worlds;
     j["prompt_open_options_on_world_click"] = s.prompt_open_options_on_world_click;
     j["custom_launcher_dirs"] = s.custom_launcher_dirs;

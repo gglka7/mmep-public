@@ -18,7 +18,7 @@
 namespace mmep::exporter {
 namespace {
 
-constexpr std::int64_t kMaxStructureVolume = 64LL * 1024LL * 1024LL; // 64M blocks cap
+constexpr std::int64_t kMaxStructureVolume = 256LL * 1024LL * 1024LL; // 256M blocks cap (handles large cities)
 
 std::optional<std::int32_t> read_int_like(const nbt::NbtCompound& comp, std::string_view key) noexcept {
     const auto* tag = comp.get(key);
@@ -158,7 +158,7 @@ io::Result<StructureImportResult> decode_litematic_nbt(
     if (total_w <= 0 || total_h <= 0 || total_l <= 0 ||
         total_w > 65536 || total_h > 4096 || total_l > 65536 ||
         total_w * total_h * total_l > kMaxStructureVolume) {
-        return io::make_error("Litematic enclosing volume exceeds 64M block safety limit");
+        return io::make_error("Litematic enclosing volume exceeds 256M block safety limit");
     }
 
     res.region_count = parsed_regions.size();
@@ -290,7 +290,7 @@ io::Result<StructureImportResult> decode_vanilla_nbt_structure(
     const std::int64_t vol64 =
         static_cast<std::int64_t>(*ow) * static_cast<std::int64_t>(*oh) * static_cast<std::int64_t>(*ol);
     if (vol64 > kMaxStructureVolume) {
-        return io::make_error("Vanilla structure .nbt exceeds 64M block safety limit");
+        return io::make_error("Vanilla structure .nbt exceeds 256M block safety limit");
     }
 
     const nbt::NbtList* pal_list = root.get_list("palette");

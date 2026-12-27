@@ -9,13 +9,13 @@
 bl_info = {
     "name": "MMEP World Importer (Minecraft GLB / OBJ)",
     "author": "MMEP Contributors",
-    "version": (0, 6, 0),
+    "version": (0, 7, 0),
     "blender": (3, 6, 0),
     "location": "File > Import > MMEP World (.glb / .obj) & 3D View > N-Panel > MMEP",
     "description": (
         "Imports MMEP .glb/.obj Minecraft world exports with crisp Closest pixel filtering, "
         "linear biome vertex tinting, opaque backface culling, EEVEE shadow pool tuning, "
-        "alpha-clipped foliage, and matte/water PBR shading."
+        "alpha-clipped foliage, matte/water PBR shading, and auto-organized animatable collections."
     ),
     "category": "Import-Export",
 }
@@ -207,10 +207,55 @@ def tune_mmep_objects(
 
             else:
                 mat.use_backface_culling = True
+                if hasattr(mat, "blend_method"):
+                    mat.blend_method = "OPAQUE"
                 _set_input_if_exists(bsdf, ("Roughness",), matte_roughness)
                 _set_input_if_exists(bsdf, ("Specular IOR Level", "Specular"), specular_level)
+                _set_input_if_exists(bsdf, ("Transmission Weight", "Transmission"), 0.0)
+                alpha_in = bsdf.inputs.get("Alpha")
+                if alpha_in is not None:
+                    if alpha_in.is_linked:
+                        for lnk in list(alpha_in.links):
+                            nt.links.remove(lnk)
+                    alpha_in.default_value = 1.0
 
     return len(tuned_materials), len(tuned_images)
+
+
+def organize_animatable_collections(context, objects):
+    """Group MMEP_Anim_<Category>_* objects into MMEP_Animatable/<Category> collections."""
+    anim_objs = [o for o in objects if o.type == "MESH" and o.name.startswith("MMEP_Anim_")]
+    if not anim_objs:
+        return 0
+
+    root_scene_col = context.scene.collection
+    root_anim_col = bpy.data.collections.get("MMEP_Animatable")
+    if root_anim_col is None:
+        root_anim_col = bpy.data.collections.new("MMEP_Animatable")
+        root_scene_col.children.link(root_anim_col)
+
+    cat_cols = {}
+    moved = 0
+    for obj in anim_objs:
+        cat = obj.get("mmep_category", "")
+        if not cat:
+            parts = obj.name.split("_")
+            cat = parts[2] if len(parts) >= 3 else "Other"
+        col_name = f"MMEP_{cat}"
+        sub_col = cat_cols.get(col_name)
+        if sub_col is None:
+            sub_col = bpy.data.collections.get(col_name)
+            if sub_col is None:
+                sub_col = bpy.data.collections.new(col_name)
+                root_anim_col.children.link(sub_col)
+            cat_cols[col_name] = sub_col
+        if obj.name not in sub_col.objects:
+            sub_col.objects.link(obj)
+        for old_col in list(obj.users_collection):
+            if old_col != sub_col:
+                old_col.objects.unlink(obj)
+        moved += 1
+    return moved
 
 
 def configure_eevee_shadow_pool(context, target_mb_str):
@@ -325,6 +370,11 @@ class MMEP_OT_import_world(bpy.types.Operator, ImportHelper):
         description="Ensure COLOR_0 biome tint multiplies Base Color when present",
         default=True,
     )
+    organize_animatable: BoolProperty(
+        name="Organize Animatable Collections",
+        description="Sort separated animatable blocks (MMEP_Anim_*) into MMEP_Animatable/<Category> collections",
+        default=True,
+    )
     setup_sky: BoolProperty(
         name="Setup Daylight Sky",
         description="Configure a clean procedural daylight sky world shader",
@@ -366,15 +416,18 @@ class MMEP_OT_import_world(bpy.types.Operator, ImportHelper):
             wire_vertex_colors=self.wire_vertex_colors,
         )
 
+        anim_count = organize_animatable_collections(context, imported) if self.organize_animatable else 0
+
         if self.setup_sky:
             setup_mmep_daylight_sky(context)
 
         pool_applied = configure_eevee_shadow_pool(context, self.eevee_shadow_pool)
         pool_note = f", EEVEE shadow pool={pool_applied}" if pool_applied else ""
+        anim_note = f", {anim_count} animatable object(s)" if anim_count > 0 else ""
 
         self.report(
             {"INFO"},
-            f"MMEP imported {len(imported)} object(s): tuned {mat_count} material(s), {img_count} pixel texture(s){pool_note}.",
+            f"MMEP imported {len(imported)} object(s): tuned {mat_count} material(s), {img_count} pixel texture(s){anim_note}{pool_note}.",
         )
         return {"FINISHED"}
 

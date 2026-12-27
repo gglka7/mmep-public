@@ -217,6 +217,21 @@ void AppState::remesh_chunks_incremental(
         return;
     }
 
+    // Всегда инвалидируем RAM-кэш для изменённых чанков + 1-кольца соседей (иначе Undo/Redo
+    // и слои правок могут повторно отдать старый меш из кэша в виде «фантомных блоков»!).
+    {
+        std::vector<mmep::world::ChunkPos> inv_ring;
+        inv_ring.reserve(dirty_chunks.size() * 9ULL);
+        for (const auto& c : dirty_chunks) {
+            for (int dz = -1; dz <= 1; ++dz) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    inv_ring.push_back(mmep::world::ChunkPos{c.x + dx, c.z + dz});
+                }
+            }
+        }
+        invalidate_ram_mesh_cache_chunks(inv_ring);
+    }
+
     // Coalescing при зажатой кисти: если 3D-воркер ещё обрабатывает предыдущий мазок,
     // накапливаем грязные чанки в очереди и отдадим их одним батчем без прерывания потока!
     if (is_streaming_3d_running()) {
@@ -332,6 +347,8 @@ void AppState::remesh_chunks_incremental(
 
     const bool is_nether = (session->dimension().id == "minecraft:the_nether");
     mmep::mesher::MeshOptions v_opts = mesh_options;
+    v_opts.world_min_y = session->min_valid_y();
+    v_opts.animatable_split.enabled = false;
     v_opts.surface_only = active_scene_surface_only;
     v_opts.surface_skip_nether_ceiling = (is_nether && v_opts.surface_only && !v_opts.custom_y_cut_enabled);
     if (is_nether && v_opts.surface_only) {
@@ -1023,6 +1040,8 @@ void AppState::start_streaming_3d_chunks(
     const std::size_t total_targets = sorted_targets.size() + rebuild_lod_targets.size();
     const bool is_nether = (session->dimension().id == "minecraft:the_nether");
     mmep::mesher::MeshOptions m_opts = mesh_options;
+    m_opts.world_min_y = session->min_valid_y();
+    m_opts.animatable_split.enabled = false;
     const bool auto_surface =
         (settings.auto_surface_threshold_chunks > 0 &&
          total_targets > static_cast<std::size_t>(settings.auto_surface_threshold_chunks));
@@ -1065,11 +1084,13 @@ void AppState::start_streaming_3d_chunks(
         std::ostringstream sig;
         sig << reinterpret_cast<std::uintptr_t>(session.get()) << '|'
             << vfs_generation << '|'
+            << streaming_atlas_generation_ << '|'
             << (m_opts.surface_only ? 1 : 0) << '|'
             << (m_opts.surface_skip_nether_ceiling ? 1 : 0) << '|'
             << (m_opts.custom_y_cut_enabled ? 1 : 0) << '|' << m_opts.custom_y_cut_max << '|'
             << m_opts.surface_margin_below << '|'
             << (m_opts.cull_caves ? 1 : 0) << '|'
+            << (m_opts.cull_void_bottom ? 1 : 0) << '|' << m_opts.world_min_y << '|'
             << (m_opts.include_fluids ? 1 : 0) << '|'
             << (m_opts.include_entities ? 1 : 0) << '|'
             << (m_opts.include_generic_mob_markers ? 1 : 0) << '|'
@@ -1101,12 +1122,42 @@ void AppState::start_streaming_3d_chunks(
     if (reset_scene) {
         if (!use_ram_cache || !sig_matched) {
             streaming_atlas_->reset();
-            if (use_ram_cache) {
+            ++streaming_atlas_generation_;
+            // КРИТИЧНО: после сброса DynamicTextureAtlas все старые UV-координаты в RAM-кэше
+            // становятся невалидными! Очищаем кэш БЕЗУСЛОВНО (даже если use_ram_cache == false,
+            // например при переключении «Весь мир» -> «Выдел.» -> «Вокруг»!).
+            {
                 std::lock_guard lock(ram_mesh_cache_mutex_);
                 ram_mesh_map_.clear();
                 ram_mesh_lru_.clear();
                 ram_mesh_bytes_ = 0;
-                ram_mesh_sig_ = cur_ram_sig;
+                ram_mesh_sig_.clear();
+            }
+            if (use_ram_cache) {
+                std::ostringstream sig2;
+                sig2 << reinterpret_cast<std::uintptr_t>(session.get()) << '|'
+                     << vfs_generation << '|'
+                     << streaming_atlas_generation_ << '|'
+                     << (m_opts.surface_only ? 1 : 0) << '|'
+                     << (m_opts.surface_skip_nether_ceiling ? 1 : 0) << '|'
+                     << (m_opts.custom_y_cut_enabled ? 1 : 0) << '|' << m_opts.custom_y_cut_max << '|'
+                     << m_opts.surface_margin_below << '|'
+                     << (m_opts.cull_caves ? 1 : 0) << '|'
+                     << (m_opts.cull_void_bottom ? 1 : 0) << '|' << m_opts.world_min_y << '|'
+                     << (m_opts.include_fluids ? 1 : 0) << '|'
+                     << (m_opts.include_entities ? 1 : 0) << '|'
+                     << (m_opts.include_generic_mob_markers ? 1 : 0) << '|'
+                     << (m_opts.solid_leaves ? 1 : 0) << '|'
+                     << (m_opts.show_barrier_blocks ? 1 : 0) << '|'
+                     << (m_opts.hide_plants ? 1 : 0) << '|'
+                     << (m_opts.hide_stone_and_deepslate ? 1 : 0) << '|'
+                     << m_opts.only_block_substring << '|'
+                     << m_opts.excluded_block_ids.size();
+                for (const auto& ex : m_opts.excluded_block_ids) {
+                    sig2 << ',' << ex;
+                }
+                std::lock_guard lock(ram_mesh_cache_mutex_);
+                ram_mesh_sig_ = sig2.str();
             }
         }
         loaded_3d_chunks.clear();
@@ -1121,9 +1172,11 @@ void AppState::start_streaming_3d_chunks(
         request_clear_gpu_scene = false;
     }
 
+    // Дальний LOD работает независимо от режима «Пещеры: ВКЛ / Поверхн.»:
+    // ближние чанки (<= lod_dist_chunks) рендерятся с полной геометрией/пещерами,
+    // а дальние (> lod_dist_chunks) группируются в быстрые 4x4 LOD супер-чанки!
     const bool use_distant_lod =
         reset_scene && !clip_xz_to_box && settings.enable_distant_lod &&
-        (surface_render_mode != SurfaceRenderMode::ForceFullCaves) &&
         (sorted_targets.size() > 64);
     const int lod_dist_chunks = std::clamp(settings.lod_distance_chunks, 8, 64);
 

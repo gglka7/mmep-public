@@ -673,10 +673,73 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
         if (state.discovered_client_jars.empty()) {
             ImGui::TextDisabled("Локальные client.jar не найдены в стандартных папках (.minecraft, PrismLauncher, Modrinth, кэш MMEP).");
         } else {
-            const float list_h = std::min(220.0f, std::max(84.0f, static_cast<float>(state.discovered_client_jars.size()) * 27.0f + 10.0f));
+            auto looks_like_snapshot_jar = [](std::string_view lbl) -> bool {
+                std::string low;
+                low.reserve(lbl.size());
+                for (unsigned char c : lbl) low.push_back(static_cast<char>(std::tolower(c)));
+                if (low.find("snapshot") != std::string::npos ||
+                    low.find("-pre") != std::string::npos ||
+                    low.find("-rc") != std::string::npos ||
+                    low.find("combat") != std::string::npos ||
+                    low.find("experimental") != std::string::npos) {
+                    return true;
+                }
+                for (std::size_t k = 2; k + 2 < low.size(); ++k) {
+                    if (low[k] == 'w' &&
+                        std::isdigit(static_cast<unsigned char>(low[k - 1])) &&
+                        std::isdigit(static_cast<unsigned char>(low[k - 2])) &&
+                        std::isdigit(static_cast<unsigned char>(low[k + 1])) &&
+                        std::isdigit(static_cast<unsigned char>(low[k + 2]))) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            // Компактный фильтр локальных версий (поиск + Снапшоты + Без дублей)
+            const float chk_w = 215.0f;
+            ImGui::SetNextItemWidth(std::max(120.0f, ImGui::GetContentRegionAvail().x - chk_w - 8.0f));
+            input_text_mod("##LocalJarFilter", state.local_jars_filter);
+            if (state.local_jars_filter.empty() && !ImGui::IsItemActive()) {
+                const ImVec2 r0 = ImGui::GetItemRectMin();
+                ImGui::GetWindowDrawList()->AddText(
+                    ImVec2(r0.x + 8.0f, r0.y + 4.0f),
+                    ImGui::ColorConvertFloat4ToU32(colors.text_muted),
+                    "Фильтр локальных версий (1.20.1, 1.21.4)...");
+            }
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::Checkbox("Снапшоты##LocJarSnap", &state.local_jars_show_snapshots);
+            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::Checkbox("Без дублей##LocJarDedup", &state.local_jars_dedup);
+
+            const auto& active_jar = state.effective_vanilla_jar();
+            std::vector<std::pair<std::size_t, std::string>> filtered_jars;
+            std::set<std::string> seen_labels;
+            for (std::size_t i = 0; i < state.discovered_client_jars.size(); ++i) {
+                const auto& jar = state.discovered_client_jars[i];
+                const bool is_cur = (!active_jar.empty() && jar == active_jar);
+                const std::string lbl = format_client_jar_label(jar);
+                if (!is_cur && !state.local_jars_show_snapshots && looks_like_snapshot_jar(lbl)) {
+                    continue;
+                }
+                if (!state.local_jars_filter.empty() &&
+                    !icontains(lbl, state.local_jars_filter) &&
+                    !icontains(mmep::io::path_to_utf8(jar), state.local_jars_filter)) {
+                    continue;
+                }
+                if (!is_cur && state.local_jars_dedup && !seen_labels.insert(lbl).second) {
+                    continue;
+                }
+                seen_labels.insert(lbl);
+                filtered_jars.emplace_back(i, lbl);
+            }
+
+            const float list_h = std::min(260.0f, std::max(84.0f, static_cast<float>(filtered_jars.size()) * 27.0f + 12.0f));
             if (ImGui::BeginChild("##LocalJarsList", ImVec2(0.0f, list_h), ImGuiChildFlags_Borders)) {
-                const auto& active_jar = state.effective_vanilla_jar();
-                for (std::size_t i = 0; i < state.discovered_client_jars.size(); ++i) {
+                if (filtered_jars.empty()) {
+                    ImGui::TextDisabled("По текущему фильтру локальных версий не найдено.");
+                }
+                for (const auto& [i, lbl] : filtered_jars) {
                     const auto& jar = state.discovered_client_jars[i];
                     const bool is_cur = (!active_jar.empty() && jar == active_jar);
                     const bool is_cached_mmep = is_mmep_cached_client_jar(jar);
@@ -693,7 +756,6 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
                         ImGui::TextColored(colors.status_ok, "[Лаунчер]");
                     }
                     ImGui::SameLine(0.0f, 6.0f);
-                    const std::string lbl = format_client_jar_label(jar);
                     ImGui::TextUnformatted(lbl.c_str());
                     if (ImGui::IsItemHovered()) {
                         ImGui::SetTooltip("%s", mmep::io::path_to_utf8(jar).c_str());

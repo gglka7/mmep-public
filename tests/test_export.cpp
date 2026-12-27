@@ -414,3 +414,113 @@ TEST_CASE("GLB exporter encodes COLOR_0 biome tint in linear RGB per glTF 2.0 sp
     CHECK(b_lin <= 6630);
     CHECK(a_lin == 65535);
 }
+
+TEST_CASE("Batch 10: Clean-room separated animatable blocks with hinge pivots and spatial mask export to GLB & OBJ", "[export][batch10]") {
+    using namespace mmep::assets;
+    using namespace mmep::world;
+    using namespace mmep::mesher;
+    using namespace mmep::exporter;
+
+    BlockStateInterner bi;
+    BiomeInterner bmi;
+    auto chunk = std::make_shared<ChunkData>();
+    chunk->pos = {0, 0};
+    // Static stone floor + 2-block oak_door at (2,10,2..3) + lever at (4,10,2) + trapdoor at (6,10,2)
+    chunk->set_block(1, 10, 2, bi.intern_simple("minecraft:stone"));
+    chunk->set_block(2, 10, 2, bi.intern(BlockState{"minecraft:oak_door", {{"facing", "north"}, {"half", "lower"}, {"hinge", "left"}, {"open", "false"}}, std::nullopt, false}));
+    chunk->set_block(2, 11, 2, bi.intern(BlockState{"minecraft:oak_door", {{"facing", "north"}, {"half", "upper"}, {"hinge", "left"}, {"open", "false"}}, std::nullopt, false}));
+    chunk->set_block(4, 10, 2, bi.intern(BlockState{"minecraft:lever", {{"facing", "north"}, {"face", "floor"}, {"powered", "false"}}, std::nullopt, false}));
+    chunk->set_block(6, 10, 2, bi.intern(BlockState{"minecraft:oak_trapdoor", {{"facing", "north"}, {"half", "bottom"}, {"open", "false"}}, std::nullopt, false}));
+
+    ChunkGridSnapshot snap;
+    snap.block_interner = &bi;
+    snap.biome_interner = &bmi;
+    snap.chunks.emplace(ChunkPos{0, 0}, chunk);
+
+    AssetVfs vfs;
+    ModelResolver models(vfs);
+    TextureRegistry textures(vfs);
+    BiomeColorRegistry biomes(vfs);
+
+    // 1. Split doors + levers, keep trapdoors in static mesh
+    MeshOptions opts{};
+    opts.animatable_split.enabled = true;
+    opts.animatable_split.doors = true;
+    opts.animatable_split.levers = true;
+    opts.animatable_split.trapdoors = false;
+
+    auto res = mesh_snapshot_box(snap, models, textures, biomes, {0, 10, 0}, {7, 12, 5}, opts);
+    REQUIRE(res.ok());
+    const auto& mesh = res.value();
+    // 2-block door merges into 1 separated object + 1 lever = 2 separated objects total!
+    REQUIRE(mesh.separated_objects.size() == 2);
+    CHECK(mesh.separated_objects[0].category == "Door");
+    CHECK(mesh.separated_objects[0].block_pos == BlockPos{2, 10, 2});
+    CHECK(mesh.separated_objects[0].name == "MMEP_Anim_Door_oak_door_2_10_2");
+    CHECK(std::fabs(mesh.separated_objects[0].pivot_local[0] - (2.0f + 1.5f / 16.0f)) < 1e-4f);
+    CHECK(std::fabs(mesh.separated_objects[0].pivot_local[1] - 0.0f) < 1e-4f);
+    CHECK(std::fabs(mesh.separated_objects[0].pivot_local[2] - (2.0f + 14.5f / 16.0f)) < 1e-4f);
+    CHECK(mesh.separated_objects[1].category == "Lever");
+
+    // 2. Spatial mask (inside [0..3, 10..12, 0..5] splits ONLY the door, leaving lever static!)
+    MeshOptions masked_opts = opts;
+    masked_opts.animatable_split.spatial_mask_mode = 1;
+    masked_opts.animatable_split.mask_min = {0, 10, 0};
+    masked_opts.animatable_split.mask_max = {3, 12, 5};
+    auto masked_res = mesh_snapshot_box(snap, models, textures, biomes, {0, 10, 0}, {7, 12, 5}, masked_opts);
+    REQUIRE(masked_res.ok());
+    REQUIRE(masked_res.value().separated_objects.size() == 1);
+    CHECK(masked_res.value().separated_objects[0].category == "Door");
+
+    // 3. Export GLB & verify MMEP_Animatable hierarchy + node translations + extras
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "mmep_test_anim_export";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    const auto tmp_glb = tmp_dir / "anim.glb";
+    const auto tmp_obj = tmp_dir / "anim.obj";
+
+    auto glb_r = export_mesh_to_glb(mesh, textures, tmp_glb);
+    REQUIRE(glb_r.ok());
+    auto glb_bytes = mmep::io::read_file_bytes(tmp_glb);
+    REQUIRE(glb_bytes.ok());
+    auto read_le32 = [&](std::size_t off) -> std::uint32_t {
+        const auto& b = glb_bytes.value();
+        return static_cast<std::uint32_t>(b[off]) |
+               (static_cast<std::uint32_t>(b[off + 1]) << 8U) |
+               (static_cast<std::uint32_t>(b[off + 2]) << 16U) |
+               (static_cast<std::uint32_t>(b[off + 3]) << 24U);
+    };
+    const std::uint32_t jlen = read_le32(12);
+    const auto gltf = nlohmann::json::parse(
+        std::string(reinterpret_cast<const char*>(glb_bytes.value().data() + 20), jlen));
+
+    bool found_anim_root = false;
+    bool found_door_node = false;
+    for (const auto& n : gltf["nodes"]) {
+        if (n.value("name", "") == "MMEP_Animatable") {
+            found_anim_root = true;
+            CHECK(n["children"].size() == 2);
+        }
+        if (n.value("name", "") == "MMEP_Anim_Door_oak_door_2_10_2") {
+            found_door_node = true;
+            REQUIRE(n.contains("translation"));
+            CHECK(std::fabs(n["translation"][0].get<float>() - (2.0f + 1.5f / 16.0f)) < 1e-4f);
+            CHECK(n["extras"]["mmep_animatable"].get<bool>() == true);
+            CHECK(n["extras"]["mmep_category"].get<std::string>() == "Door");
+        }
+    }
+    CHECK(found_anim_root);
+    CHECK(found_door_node);
+
+    // 4. Export OBJ & verify individual o MMEP_World + o MMEP_Anim_Door_* objects
+    auto obj_r = export_mesh_to_obj(mesh, textures, tmp_obj);
+    REQUIRE(obj_r.ok());
+    auto obj_bytes = mmep::io::read_file_bytes(tmp_obj);
+    REQUIRE(obj_bytes.ok());
+    const std::string obj_txt(obj_bytes.value().begin(), obj_bytes.value().end());
+    CHECK(obj_txt.find("o MMEP_World\n") != std::string::npos);
+    CHECK(obj_txt.find("o MMEP_Anim_Door_oak_door_2_10_2\n") != std::string::npos);
+    CHECK(obj_txt.find("o MMEP_Anim_Lever_lever_4_10_2\n") != std::string::npos);
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}

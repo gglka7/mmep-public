@@ -617,7 +617,7 @@ std::optional<PackedChunkMesh> remap_chunk_mesh_with_atlas(
 DynamicTextureAtlas::DynamicTextureAtlas(int width, int height, int gutter_px)
     : width_(std::clamp(width, 256, 8192)),
       height_(std::clamp(height, 256, 8192)),
-      gutter_px_(std::clamp(gutter_px, 0, 4)),
+      gutter_px_(std::clamp(gutter_px, 0, 8)),
       fallback_checker_(make_fallback_checkerboard_16x16()),
       solid_fallback_tile_(make_solid_fallback_tile_16x16()),
       barrier_fallback_tile_(make_barrier_fallback_tile_16x16()) {
@@ -636,12 +636,11 @@ void DynamicTextureAtlas::reset() {
     fallback_uv_ = allocate_and_blit(16, 16, fallback_checker_.data());
     solid_fallback_uv_ = allocate_and_blit(16, 16, solid_fallback_tile_.data());
     barrier_fallback_uv_ = allocate_and_blit(16, 16, barrier_fallback_tile_.data());
-    // Изолируем полку 0 с ярким красным barrier_fallback, чтобы мипмапы/анизотропия
-    // соседних блоков (bedrock, end_stone и т.д.) никогда не подтягивали красный градиент.
+    // Изолируем полку 0 с маджентовым fallback и красным барьером от обычных блоков на всех 5 мип-уровнях (0..4).
     if (!shelves_.empty()) {
         shelves_[0].cursor_x = width_;
     }
-    next_shelf_y_ = std::max(next_shelf_y_, 32);
+    next_shelf_y_ = std::max(next_shelf_y_, (gutter_px_ >= 8) ? 64 : 32);
 }
 
 void DynamicTextureAtlas::mark_dirty_rows(int y0, int y1) noexcept {
@@ -663,8 +662,9 @@ AtlasUvRect DynamicTextureAtlas::allocate_and_blit(
     int tile_w,
     int tile_h,
     const std::uint8_t* tile_rgba) {
-    // Выравнивание ячеек по 8 px при gutter >= 4 гарантирует 0% просачивания между тайлами на 4 мип-уровнях (0..3)!
-    const int align_mask = (gutter_px_ >= 4) ? 7 : 0;
+    // Выравнивание ячеек: при gutter >= 8 кратно 16 px (ячейка 32x32 для 16x16 тайла -> 0% просачивания на всех 5 мипах 0..4!),
+    // при gutter >= 4 кратно 8 px (0% просачивания на 4 мипах 0..3).
+    const int align_mask = (gutter_px_ >= 8) ? 15 : ((gutter_px_ >= 4) ? 7 : 0);
     const int cell_w = (tile_w + gutter_px_ * 2 + align_mask) & ~align_mask;
     const int cell_h = (tile_h + gutter_px_ * 2 + align_mask) & ~align_mask;
     if (cell_w > width_ || cell_h > height_) {
@@ -806,9 +806,10 @@ DynamicTextureAtlas::DirtyRows DynamicTextureAtlas::take_dirty_rows() noexcept {
     if (dirty_y_max_ <= dirty_y_min_) {
         return DirtyRows{0, 0};
     }
-    // Выравниваем грязную полосу по 8 строкам для корректного инкрементального обновления мипов 0..3
-    const int aligned_y0 = dirty_y_min_ & ~7;
-    const int aligned_y1 = std::min(height_, (dirty_y_max_ + 7) & ~7);
+    // Выравниваем грязную полосу по 16 строкам (gutter >= 8, мипы 0..4) или по 8 строкам (мипы 0..3)
+    const int row_mask = (gutter_px_ >= 8) ? 15 : 7;
+    const int aligned_y0 = dirty_y_min_ & ~row_mask;
+    const int aligned_y1 = std::min(height_, (dirty_y_max_ + row_mask) & ~row_mask);
     DirtyRows res{aligned_y0, std::max(0, aligned_y1 - aligned_y0)};
     dirty_y_min_ = height_;
     dirty_y_max_ = 0;
@@ -836,7 +837,8 @@ float compute_alpha_coverage(
 std::vector<std::uint8_t> downsample_atlas_mip_rgba(
     const std::uint8_t* src_rgba,
     int src_w,
-    int src_h) {
+    int src_h,
+    int max_block_size) {
     const int dst_w = std::max(1, src_w / 2);
     const int dst_h = std::max(1, src_h / 2);
     std::vector<std::uint8_t> dst(
@@ -908,8 +910,9 @@ std::vector<std::uint8_t> downsample_atlas_mip_rgba(
     // Выравнивание ячеек DynamicTextureAtlas кратно 8 px (в dst кратно 4 px на mip1),
     // поэтому обрабатываем выровненные блоки (8x8 в dst, или весь тайл если меньше),
     // подбирая бисекцией множитель альфы так, чтобы доля пикселей >= 0.5 совпадала с исходным мипом!
-    const int blk_w = (dst_w <= 16) ? dst_w : 4;
-    const int blk_h = (dst_h <= 16) ? dst_h : 4;
+    const int safe_blk = std::clamp(max_block_size, 1, 16);
+    const int blk_w = (dst_w <= 16) ? dst_w : safe_blk;
+    const int blk_h = (dst_h <= 16) ? dst_h : safe_blk;
     for (int by = 0; by < dst_h; by += blk_h) {
         const int dy1 = std::min(dst_h, by + blk_h);
         const int sy0 = by * 2;

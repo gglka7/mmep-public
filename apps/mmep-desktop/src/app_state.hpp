@@ -151,6 +151,7 @@ enum class DialogAction {
     ExportIndevPng,
     ImportMrpackFile,
     ImportSchemFile,
+    OpenStructureAsWorld,
     SaveWorldCopyFolder,
     SaveMmepProjectFile,
     LoadMmepProjectFile,
@@ -404,6 +405,7 @@ struct WorldDocument {
     std::uint64_t id = 0;
     std::string display_name;
     std::filesystem::path world_dir;
+    std::filesystem::path temp_workspace_dir; // Непустой только для временных миров открытых структур (.litematic/.schem/.nbt)
     bool read_only = false;
     std::unique_ptr<mmep::world::WorldSession> session;
     std::vector<mmep::world::DimensionInfo> dimensions;
@@ -439,6 +441,7 @@ struct WorldDocument {
     std::uint64_t last_autosaved_revision = 0;
     std::uint64_t session_state_revision = 0;
     std::uint64_t last_autosaved_session_revision = 0;
+    std::uint64_t last_autosave_view_hash_ = 0;
     std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
     bool autosave_had_dirty_chunks = false;
     std::string last_autosave_label;
@@ -591,6 +594,7 @@ public:
     std::uint64_t last_autosaved_revision = 0;
     std::uint64_t session_state_revision = 0;
     std::uint64_t last_autosaved_session_revision = 0;
+    std::uint64_t last_autosave_view_hash_ = 0;
     std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
     bool autosave_had_dirty_chunks = false;
     std::string last_autosave_label;
@@ -758,6 +762,10 @@ public:
     BlockCategory palette_category = BlockCategory::All;
     BlockCategory filter_picker_category = BlockCategory::All;
     std::string filter_picker_query;
+    int filter_picker_scope = 0; // 0 = Все VFS, 1 = В карте, 2 = Модовые/Кастом, 3 = Без мода
+    std::string local_jars_filter;
+    bool local_jars_show_snapshots = false;
+    bool local_jars_dedup = true;
     std::string scene_filter_exclude_input;
 
     // Буфер обмена (Copy/Cut/Paste) и импортированная схематика (.schem v1/v2/v3)
@@ -775,6 +783,8 @@ public:
     int export_tile_chunks = 16; // 4, 8, 16 или 32 чанка на тайл
     int export_preview_mode = 0; // 0 = 2D Карта, 1 = 3D Вид, 2 = 2.5D Изометрия
     mmep::mesher::MeshOptions mesh_options{};
+    std::map<mmep::mesher::AnimatableCategory, std::size_t> export_animatable_counts;
+    bool export_animatable_counts_valid = false;
     mmep::exporter::GlbExportOptions glb_options{};
     mmep::exporter::ObjExportOptions obj_options{};
     mmep::exporter::SchemExportOptions schem_options{};
@@ -959,6 +969,7 @@ public:
     void copy_selection_to_clipboard();
     void cut_selection_to_clipboard();
     void import_schem_to_clipboard(const std::filesystem::path& path);
+    void open_structure_as_workspace(const std::filesystem::path& path);
     void rotate_clipboard_90(int quarter_turns_cw);
     void flip_clipboard(bool flip_x, bool flip_z);
     [[nodiscard]] mmep::world::BlockPos resolve_clipboard_paste_anchor(
@@ -1070,6 +1081,7 @@ private:
     std::unique_ptr<mmep::assets::TextureRegistry> editor_textures_;
     std::unique_ptr<mmep::assets::BiomeColorRegistry> editor_biomes_;
     std::unique_ptr<mmep::render::DynamicTextureAtlas> streaming_atlas_;
+    std::uint64_t streaming_atlas_generation_ = 0;
     std::set<mmep::world::ChunkPos> queued_incremental_remesh_;
 
     // Опциональный потокобезопасный LRU RAM-кэш упакованных 3D-мешей чанков (по умолчанию выкл — только VRAM)

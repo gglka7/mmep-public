@@ -1005,6 +1005,19 @@ public:
     }
 
     MeshBatch& get_batch(std::uint32_t tex_idx, assets::AlphaClass bucket) {
+        if (in_separated_) {
+            auto& sep_batches = out_.separated_objects[active_sep_idx_].batches;
+            for (auto& b : sep_batches) {
+                if (b.texture_index == tex_idx && b.bucket == bucket) {
+                    return b;
+                }
+            }
+            MeshBatch batch;
+            batch.texture_index = tex_idx;
+            batch.bucket = bucket;
+            sep_batches.push_back(std::move(batch));
+            return sep_batches.back();
+        }
         const BatchKey key{tex_idx, bucket};
         if (auto it = batch_map_.find(key); it != batch_map_.end()) {
             return out_.batches[it->second];
@@ -1016,6 +1029,40 @@ public:
         out_.batches.push_back(std::move(batch));
         batch_map_.emplace(key, idx);
         return out_.batches[idx];
+    }
+
+    bool begin_separated(
+        world::BlockPos group_key,
+        const std::string& name,
+        std::string_view category,
+        Vec3 pivot_local,
+        std::size_t max_objects) {
+        if (auto it = sep_index_by_key_.find(group_key); it != sep_index_by_key_.end()) {
+            active_sep_idx_ = it->second;
+            active_pivot_ = out_.separated_objects[active_sep_idx_].pivot_local;
+            in_separated_ = true;
+            return true;
+        }
+        if (out_.separated_objects.size() >= max_objects) {
+            return false;
+        }
+        const std::size_t idx = out_.separated_objects.size();
+        SeparatedMeshObject obj;
+        obj.name = name;
+        obj.category = std::string(category);
+        obj.block_pos = group_key;
+        obj.pivot_local = pivot_local;
+        out_.separated_objects.push_back(std::move(obj));
+        sep_index_by_key_.emplace(group_key, idx);
+        active_sep_idx_ = idx;
+        active_pivot_ = pivot_local;
+        in_separated_ = true;
+        return true;
+    }
+
+    void end_separated() noexcept {
+        in_separated_ = false;
+        active_pivot_ = {0.0f, 0.0f, 0.0f};
     }
 
     void emit_quad(
@@ -1035,7 +1082,13 @@ public:
         MeshBatch& batch = get_batch(tex_idx, bucket);
         const auto base = static_cast<std::uint32_t>(batch.vertices.size());
         for (std::size_t i = 0; i < 4; ++i) {
-            batch.vertices.push_back(MeshVertex{positions[i], normal, uvs[i], color, emissive});
+            Vec3 p = positions[i];
+            if (in_separated_) {
+                p[0] -= active_pivot_[0];
+                p[1] -= active_pivot_[1];
+                p[2] -= active_pivot_[2];
+            }
+            batch.vertices.push_back(MeshVertex{p, normal, uvs[i], color, emissive});
         }
         batch.indices.push_back(base + 0);
         batch.indices.push_back(base + 1);
@@ -1059,7 +1112,13 @@ public:
         MeshBatch& batch = get_batch(tex_idx, bucket);
         const auto base = static_cast<std::uint32_t>(batch.vertices.size());
         for (std::size_t i = 0; i < 3; ++i) {
-            batch.vertices.push_back(MeshVertex{positions[i], normals[i], uvs[i], color});
+            Vec3 p = positions[i];
+            if (in_separated_) {
+                p[0] -= active_pivot_[0];
+                p[1] -= active_pivot_[1];
+                p[2] -= active_pivot_[2];
+            }
+            batch.vertices.push_back(MeshVertex{p, normals[i], uvs[i], color});
             batch.indices.push_back(base + static_cast<std::uint32_t>(i));
         }
         ++out_.stats.faces_emitted;
@@ -1072,9 +1131,214 @@ private:
     std::unordered_map<std::string, std::uint32_t> tex_to_index_;
     std::vector<assets::AlphaClass> tex_buckets_;
     std::map<BatchKey, std::size_t> batch_map_;
+    std::map<world::BlockPos, std::size_t> sep_index_by_key_;
+    bool in_separated_ = false;
+    std::size_t active_sep_idx_ = 0;
+    Vec3 active_pivot_{0.0f, 0.0f, 0.0f};
 };
 
+struct ScopedSeparatedGuard {
+    BatchCollector& collector;
+    ~ScopedSeparatedGuard() { collector.end_separated(); }
+};
+
+bool passes_animatable_spatial_mask(
+    std::int32_t wx, std::int32_t wy, std::int32_t wz,
+    const AnimatableSplitOptions& split_opts) noexcept {
+    if (split_opts.spatial_mask_mode == 0) {
+        return true;
+    }
+    const std::int32_t lo_x = std::min(split_opts.mask_min.x, split_opts.mask_max.x);
+    const std::int32_t hi_x = std::max(split_opts.mask_min.x, split_opts.mask_max.x);
+    const std::int32_t lo_y = std::min(split_opts.mask_min.y, split_opts.mask_max.y);
+    const std::int32_t hi_y = std::max(split_opts.mask_min.y, split_opts.mask_max.y);
+    const std::int32_t lo_z = std::min(split_opts.mask_min.z, split_opts.mask_max.z);
+    const std::int32_t hi_z = std::max(split_opts.mask_min.z, split_opts.mask_max.z);
+    const bool inside = (wx >= lo_x && wx <= hi_x && wy >= lo_y && wy <= hi_y && wz >= lo_z && wz <= hi_z);
+    return (split_opts.spatial_mask_mode == 1) ? inside : !inside;
+}
+
+std::string make_separated_object_name(
+    AnimatableCategory cat,
+    std::string_view block_id,
+    world::BlockPos pos) {
+    std::string_view short_id = block_id;
+    if (const auto colon = short_id.find(':'); colon != std::string_view::npos) {
+        short_id.remove_prefix(colon + 1);
+    }
+    std::string out = "MMEP_Anim_";
+    out.append(animatable_category_name(cat));
+    out.push_back('_');
+    for (char ch : short_id) {
+        const unsigned char uch = static_cast<unsigned char>(ch);
+        out.push_back((std::isalnum(uch) || ch == '_') ? ch : '_');
+    }
+    out.push_back('_');
+    out.append(std::to_string(pos.x));
+    out.push_back('_');
+    out.append(std::to_string(pos.y));
+    out.push_back('_');
+    out.append(std::to_string(pos.z));
+    return out;
+}
+
+Vec3 compute_animatable_pivot_local(
+    AnimatableCategory cat,
+    const world::BlockState& st,
+    float bx,
+    float by,
+    float bz) noexcept {
+    constexpr float kHingeInset = 1.5f / 16.0f;
+    auto prop_or = [&](std::string_view key, std::string_view def) -> std::string_view {
+        auto it = st.properties.find(std::string(key));
+        return (it != st.properties.end()) ? std::string_view(it->second) : def;
+    };
+    const std::string_view facing = prop_or("facing", "north");
+
+    if (cat == AnimatableCategory::Door) {
+        const bool is_right = (prop_or("hinge", "left") == "right");
+        float px = bx + 0.5f;
+        float pz = bz + 0.5f;
+        if (facing == "north") {
+            pz = bz + (1.0f - kHingeInset);
+            px = bx + (is_right ? (1.0f - kHingeInset) : kHingeInset);
+        } else if (facing == "south") {
+            pz = bz + kHingeInset;
+            px = bx + (is_right ? kHingeInset : (1.0f - kHingeInset));
+        } else if (facing == "east") {
+            px = bx + kHingeInset;
+            pz = bz + (is_right ? (1.0f - kHingeInset) : kHingeInset);
+        } else if (facing == "west") {
+            px = bx + (1.0f - kHingeInset);
+            pz = bz + (is_right ? kHingeInset : (1.0f - kHingeInset));
+        }
+        return {px, by, pz};
+    }
+    if (cat == AnimatableCategory::Trapdoor) {
+        const bool is_top = (prop_or("half", "bottom") == "top");
+        const float py = by + (is_top ? (1.0f - kHingeInset) : kHingeInset);
+        float px = bx + 0.5f;
+        float pz = bz + 0.5f;
+        if (facing == "north")      pz = bz + (1.0f - kHingeInset);
+        else if (facing == "south") pz = bz + kHingeInset;
+        else if (facing == "east")  px = bx + kHingeInset;
+        else if (facing == "west")  px = bx + (1.0f - kHingeInset);
+        return {px, py, pz};
+    }
+    if (cat == AnimatableCategory::Chest) {
+        return {bx + 0.5f, by + (9.0f / 16.0f), bz + 0.5f};
+    }
+    if (cat == AnimatableCategory::FenceGate ||
+        cat == AnimatableCategory::Sign ||
+        cat == AnimatableCategory::Banner ||
+        cat == AnimatableCategory::Head ||
+        cat == AnimatableCategory::PressurePlate) {
+        return {bx + 0.5f, by, bz + 0.5f};
+    }
+    return {bx + 0.5f, by + 0.5f, bz + 0.5f};
+}
+
 } // namespace
+
+AnimatableCategory classify_animatable_block(std::string_view block_id) noexcept {
+    std::string_view id = block_id;
+    if (const auto colon = id.find(':'); colon != std::string_view::npos) {
+        id.remove_prefix(colon + 1);
+    }
+    if (id.empty()) return AnimatableCategory::None;
+    if (id.ends_with("_trapdoor") || id == "trapdoor") return AnimatableCategory::Trapdoor;
+    if (id.ends_with("_door") || id == "door") return AnimatableCategory::Door;
+    if (id.ends_with("_fence_gate") || id == "fence_gate") return AnimatableCategory::FenceGate;
+    if (id == "chest" || id == "trapped_chest" || id == "ender_chest" || id.ends_with("_chest")) {
+        return AnimatableCategory::Chest;
+    }
+    if (id == "piston" || id == "sticky_piston" || id == "piston_head" || id == "moving_piston") {
+        return AnimatableCategory::Piston;
+    }
+    if (id == "lever") return AnimatableCategory::Lever;
+    if (id.ends_with("_button")) return AnimatableCategory::Button;
+    if (id.ends_with("_pressure_plate")) return AnimatableCategory::PressurePlate;
+    if (id.ends_with("_sign") || id.ends_with("_hanging_sign")) return AnimatableCategory::Sign;
+    if (id.ends_with("_banner")) return AnimatableCategory::Banner;
+    if (id.ends_with("_head") || id.ends_with("_skull")) return AnimatableCategory::Head;
+    if (id == "bell") return AnimatableCategory::Bell;
+    return AnimatableCategory::None;
+}
+
+std::string_view animatable_category_name(AnimatableCategory cat) noexcept {
+    switch (cat) {
+        case AnimatableCategory::Door:          return "Door";
+        case AnimatableCategory::Trapdoor:      return "Trapdoor";
+        case AnimatableCategory::FenceGate:     return "FenceGate";
+        case AnimatableCategory::Chest:         return "Chest";
+        case AnimatableCategory::Piston:        return "Piston";
+        case AnimatableCategory::Lever:         return "Lever";
+        case AnimatableCategory::Button:        return "Button";
+        case AnimatableCategory::PressurePlate: return "PressurePlate";
+        case AnimatableCategory::Sign:          return "Sign";
+        case AnimatableCategory::Banner:        return "Banner";
+        case AnimatableCategory::Head:          return "Head";
+        case AnimatableCategory::Bell:          return "Bell";
+        case AnimatableCategory::None:
+        case AnimatableCategory::Count:         return "Other";
+    }
+    return "Other";
+}
+
+std::map<AnimatableCategory, std::size_t> count_animatable_blocks_in_box(
+    world::WorldSession& session,
+    world::BlockPos min_pos,
+    world::BlockPos max_pos,
+    const AnimatableSplitOptions& split_opts) {
+    std::map<AnimatableCategory, std::size_t> counts;
+    const std::int32_t x0 = std::min(min_pos.x, max_pos.x);
+    const std::int32_t x1 = std::max(min_pos.x, max_pos.x);
+    const std::int32_t y0 = std::max(session.min_valid_y(), std::min(min_pos.y, max_pos.y));
+    const std::int32_t y1 = std::min(session.max_valid_y(), std::max(min_pos.y, max_pos.y));
+    const std::int32_t z0 = std::min(min_pos.z, max_pos.z);
+    const std::int32_t z1 = std::max(min_pos.z, max_pos.z);
+    if (y1 < y0) return counts;
+
+    const auto& interner = session.block_interner();
+    const std::int32_t cx0 = world::block_to_chunk(x0);
+    const std::int32_t cx1 = world::block_to_chunk(x1);
+    const std::int32_t cz0 = world::block_to_chunk(z0);
+    const std::int32_t cz1 = world::block_to_chunk(z1);
+
+    for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+        const std::int32_t wz0 = std::max(z0, cz * 16);
+        const std::int32_t wz1 = std::min(z1, cz * 16 + 15);
+        for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+            auto c_res = session.get_chunk_shared({cx, cz});
+            if (!c_res || c_res.value() == nullptr) continue;
+            const auto& chunk = *c_res.value();
+            const std::int32_t wx0 = std::max(x0, cx * 16);
+            const std::int32_t wx1 = std::min(x1, cx * 16 + 15);
+            for (std::int32_t wy = y0; wy <= y1; ++wy) {
+                for (std::int32_t wz = wz0; wz <= wz1; ++wz) {
+                    const int lz = world::block_local_in_section(wz);
+                    for (std::int32_t wx = wx0; wx <= wx1; ++wx) {
+                        const auto sid = chunk.get_block(world::block_local_in_section(wx), wy, lz);
+                        if (sid == world::kAirStateId) continue;
+                        const auto& st = interner.get(sid);
+                        const auto cat = classify_animatable_block(st.id);
+                        if (cat == AnimatableCategory::None) continue;
+                        // Count 2-block doors once (by lower half)
+                        if (cat == AnimatableCategory::Door) {
+                            if (auto hit = st.properties.find("half"); hit != st.properties.end() && hit->second == "upper") {
+                                continue;
+                            }
+                        }
+                        if (!passes_animatable_spatial_mask(wx, wy, wz, split_opts)) continue;
+                        if (!split_opts.id_substring.empty() && !contains_ci_ascii(st.id, split_opts.id_substring)) continue;
+                        ++counts[cat];
+                    }
+                }
+            }
+        }
+    }
+    return counts;
+}
 
 io::Result<MeshResult> mesh_snapshot_box(
     const ChunkGridSnapshot& snapshot,
@@ -1171,7 +1435,9 @@ io::Result<MeshResult> mesh_snapshot_box(
         const auto& st = block_interner.get(sid);
         if (st.is_air() ||
             detect_fluid_kind(st) != FluidKind::None ||
-            is_block_hidden_by_filter(st, options)) {
+            is_block_hidden_by_filter(st, options) ||
+            (options.animatable_split.any_category_enabled() &&
+             options.animatable_split.is_category_enabled(classify_animatable_block(st.id)))) {
             full_opaque_cache.emplace(sid, false);
             return false;
         }
@@ -1934,6 +2200,33 @@ io::Result<MeshResult> mesh_snapshot_box(
                     }
                     effective_props = &dynamic_props;
                 }
+                ScopedSeparatedGuard sep_guard{collector};
+                if (options.animatable_split.any_category_enabled()) {
+                    const auto anim_cat = classify_animatable_block(st.id);
+                    if (options.animatable_split.is_category_enabled(anim_cat) &&
+                        passes_animatable_spatial_mask(wx, wy, wz, options.animatable_split) &&
+                        (options.animatable_split.id_substring.empty() ||
+                         contains_ci_ascii(st.id, options.animatable_split.id_substring))) {
+                        world::BlockPos group_pos{wx, wy, wz};
+                        float piv_by = by;
+                        if (anim_cat == AnimatableCategory::Door) {
+                            if (auto hit = st.properties.find("half");
+                                hit != st.properties.end() && hit->second == "upper") {
+                                group_pos.y = wy - 1;
+                                piv_by = by - 1.0f;
+                            }
+                        }
+                        const Vec3 pivot_local = compute_animatable_pivot_local(anim_cat, st, bx, piv_by, bz);
+                        const std::string obj_name = make_separated_object_name(anim_cat, st.id, group_pos);
+                        collector.begin_separated(
+                            group_pos,
+                            obj_name,
+                            animatable_category_name(anim_cat),
+                            pivot_local,
+                            options.animatable_split.max_separated_objects);
+                    }
+                }
+
                 const auto pos_hash = assets::hash_block_position(wx, wy, wz);
                 std::string resolve_block_id = st.id;
                 const assets::AdapterTintSpec* adapter_tint_override = nullptr;
@@ -2002,6 +2295,11 @@ io::Result<MeshResult> mesh_snapshot_box(
                     const std::array<Vec2, 4> full_uv = {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
                     for (int di = 0; di < 6; ++di) {
                         const auto dir = static_cast<assets::Direction>(di);
+                        if (options.face_culling && options.cull_void_bottom &&
+                            dir == assets::Direction::Down && wy <= options.world_min_y) {
+                            ++result.stats.faces_culled;
+                            continue;
+                        }
                         const auto off = direction_offset(dir);
                         const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
                         if (options.face_culling && n_sid != world::kAirStateId) {
@@ -2032,7 +2330,8 @@ io::Result<MeshResult> mesh_snapshot_box(
                 bool emitted_any_model_geo = false;
                 std::string builtin_particle_tex;
 
-                for (const auto& part : app.parts) {
+                for (std::size_t part_idx = 0; part_idx < app.parts.size(); ++part_idx) {
+                    const auto& part = app.parts[part_idx];
                     if (!part.model) {
                         continue;
                     }
@@ -2160,10 +2459,16 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 }
                             }
 
-                            // Face culling against rotated neighbor direction
+                            // Face culling against rotated neighbor direction (and optional void-bottom culling)
                             if (options.face_culling && eff_cull_dir.has_value()) {
                                 const auto world_cull_dir = rotate_direction(
                                     *eff_cull_dir, part.rot_x, part.rot_y, part.rot_z);
+                                if (options.cull_void_bottom &&
+                                    world_cull_dir == assets::Direction::Down &&
+                                    wy <= options.world_min_y) {
+                                    ++result.stats.faces_culled;
+                                    continue;
+                                }
                                 const auto off = direction_offset(world_cull_dir);
                                 const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
                                 if (n_sid != world::kAirStateId) {
@@ -2208,13 +2513,43 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 p = rotate_point_variant(p, part.rot_x, part.rot_y, part.rot_z);
                             }
 
-                            // 256-bit (16x16) boundary face culling for partial opaque blocks (slabs, carpets, stairs)
-                            // even when the vanilla JSON model omits explicit `cullface` on touching edges!
+                            // Detect coplanar overlay faces (e.g. grass_block side overlay, redstone_dust_overlay)
+                            // so they receive a micro-offset along the outward normal, eliminating pitch-black
+                            // coplanar self-intersections in path tracers like Blender Cycles.
+                            std::size_t coplanar_layer_index = 0;
+                            if (elem_idx > 0) {
+                                for (std::size_t prev_idx = 0; prev_idx < elem_idx; ++prev_idx) {
+                                    const auto& pe = model.elements[prev_idx];
+                                    if (pe.from == elem.from && pe.to == elem.to &&
+                                        pe.rotation.has_value() == elem.rotation.has_value() &&
+                                        pe.faces[static_cast<std::size_t>(di)].has_value()) {
+                                        bool rot_eq = true;
+                                        if (pe.rotation.has_value()) {
+                                            rot_eq = (pe.rotation->axis == elem.rotation->axis &&
+                                                      pe.rotation->origin == elem.rotation->origin &&
+                                                      std::fabs(pe.rotation->angle - elem.rotation->angle) < 1e-4f);
+                                        }
+                                        if (rot_eq) {
+                                            ++coplanar_layer_index;
+                                        }
+                                    }
+                                }
+                            }
+                            const bool is_multipart_planar_overlay =
+                                (app.parts.size() > 1 && part_idx > 0 &&
+                                 is_zero_thick_plane && std::fabs(hi[1] - lo[1]) < 1e-4f);
                             const bool is_overlay =
+                                (coplanar_layer_index > 0) ||
                                 (!is_zero_thick_plane && elem_idx > 0 && face.tintindex >= 0 && tint_kind != TintKind::None);
                             if (options.face_culling && !is_overlay && !elem.rotation.has_value() && !self_is_pane) {
                                 FaceMask256 quad_mask{};
                                 if (compute_quad_boundary_mask(corners, world_face_dir, false, quad_mask)) {
+                                    if (options.cull_void_bottom &&
+                                        world_face_dir == assets::Direction::Down &&
+                                        wy <= options.world_min_y) {
+                                        ++result.stats.faces_culled;
+                                        continue;
+                                    }
                                     const auto off = direction_offset(world_face_dir);
                                     const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
                                     if (n_sid != world::kAirStateId) {
@@ -2248,9 +2583,17 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 }
                             }
 
-                            // Micro-offset coplanar overlay faces (e.g. grass side overlay) ONLY.
-                            // Never offset zero-thickness cross plants (prevents Cycles back-plane shadow dots).
-                            const float push = is_overlay ? kOverlayEpsilon : 0.0f;
+                            // Micro-offset coplanar overlay faces (grass side overlay, redstone_dust_overlay, multipart wire)
+                            // ONLY. Never offset zero-thickness cross plants (prevents Cycles back-plane shadow dots).
+                            float push = 0.0f;
+                            if (coplanar_layer_index > 0) {
+                                push += static_cast<float>(coplanar_layer_index) * kOverlayEpsilon;
+                            } else if (is_overlay) {
+                                push += kOverlayEpsilon;
+                            }
+                            if (is_multipart_planar_overlay) {
+                                push += static_cast<float>(std::min<std::size_t>(part_idx, 6)) * 0.00025f;
+                            }
                             for (auto& p : corners) {
                                 p[0] += bx + normal[0] * push;
                                 p[1] += by + normal[1] * push;
@@ -3258,20 +3601,55 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                             const float y0 = is_wall ? 4.0f : 0.0f;
                             const float z0 = is_wall ? 8.0f : 4.0f;
+                            bool head_powered = false;
+                            if (auto pit = st.properties.find("powered"); pit != st.properties.end()) {
+                                head_powered = (pit->second == "true");
+                            }
                             if (is_dragon) {
-                                emit_entity_uv_box({2.0f, y0, z0 - 2.0f}, {14.0f, y0 + 11.0f, z0 + 8.0f}, head_tex,
+                                // Authentic DragonHeadModel (0.75x scale of 16x16x16 mob head):
+                                // cranium + upper snout + hinged lower jaw (opens on powered=true) + 2 top horns + 2 nostrils
+                                const float z_back = is_wall ? 16.0f : 14.0f;
+                                const float z_front = z_back - 12.0f;
+                                const float jaw_deg = head_powered ? -18.0f : -2.0f;
+                                // Cranium (12x12x12)
+                                emit_entity_uv_box({2.0f, y0, z_front}, {14.0f, y0 + 12.0f, z_back}, head_tex,
                                                    112.0f, 30.0f, 16.0f, 16.0f, 16.0f, base_tw, base_th, head_yaw);
-                                emit_entity_uv_box({4.0f, y0 + 2.0f, z0 - 9.0f}, {12.0f, y0 + 8.0f, z0 - 2.0f}, head_tex,
+                                // Upper snout (9x3.75x10.5)
+                                emit_entity_uv_box({3.5f, y0 + 3.5f, z_front - 10.5f}, {12.5f, y0 + 7.25f, z_front}, head_tex,
                                                    176.0f, 44.0f, 12.0f, 5.0f, 16.0f, base_tw, base_th, head_yaw);
+                                // Hinged lower jaw (9x3.0x10.5, rotates downward around rear hinge when powered)
+                                emit_entity_uv_box({3.5f, y0 + 0.5f, z_front - 10.5f}, {12.5f, y0 + 3.5f, z_front}, head_tex,
+                                                   176.0f, 65.0f, 12.0f, 4.0f, 16.0f, base_tw, base_th, head_yaw,
+                                                   false, 0U, {8.0f, y0 + 3.5f, z_front}, {jaw_deg, 0.0f, 0.0f});
+                                // Two top scale horns / ears (1.5x3.0x4.5)
+                                emit_entity_uv_box({3.5f, y0 + 12.0f, z_front + 3.0f}, {5.0f, y0 + 15.0f, z_front + 7.5f}, head_tex,
+                                                   0.0f, 0.0f, 2.0f, 4.0f, 6.0f, base_tw, base_th, head_yaw);
+                                emit_entity_uv_box({11.0f, y0 + 12.0f, z_front + 3.0f}, {12.5f, y0 + 15.0f, z_front + 7.5f}, head_tex,
+                                                   0.0f, 0.0f, 2.0f, 4.0f, 6.0f, base_tw, base_th, head_yaw);
+                                // Two snout nostrils (1.5x1.5x3.0)
+                                emit_entity_uv_box({4.25f, y0 + 7.25f, z_front - 9.75f}, {5.75f, y0 + 8.75f, z_front - 6.75f}, head_tex,
+                                                   112.0f, 0.0f, 2.0f, 2.0f, 4.0f, base_tw, base_th, head_yaw);
+                                emit_entity_uv_box({10.25f, y0 + 7.25f, z_front - 9.75f}, {11.75f, y0 + 8.75f, z_front - 6.75f}, head_tex,
+                                                   112.0f, 0.0f, 2.0f, 2.0f, 4.0f, base_tw, base_th, head_yaw);
                             } else if (is_piglin) {
+                                // Authentic PiglinHeadModel: cranium + flush snout + 2 white tusks + hinged outward floppy ears
+                                const float ear_deg = head_powered ? 44.0f : 30.0f;
                                 emit_entity_uv_box({3.0f, y0, z0}, {13.0f, y0 + 8.0f, z0 + 8.0f}, head_tex,
                                                    0.0f, 0.0f, 10.0f, 8.0f, 8.0f, base_tw, base_th, head_yaw);
-                                emit_entity_uv_box({6.0f, y0 + 1.0f, z0 - 1.0f}, {10.0f, y0 + 5.0f, z0}, head_tex,
+                                emit_entity_uv_box({6.0f, y0, z0 - 1.0f}, {10.0f, y0 + 4.0f, z0}, head_tex,
                                                    31.0f, 1.0f, 4.0f, 4.0f, 1.0f, base_tw, base_th, head_yaw);
-                                emit_entity_uv_box({13.0f, y0 + 1.5f, z0 + 2.0f}, {14.0f, y0 + 6.5f, z0 + 6.0f}, head_tex,
-                                                   39.0f, 6.0f, 1.0f, 5.0f, 4.0f, base_tw, base_th, head_yaw);
-                                emit_entity_uv_box({2.0f, y0 + 1.5f, z0 + 2.0f}, {3.0f, y0 + 6.5f, z0 + 6.0f}, head_tex,
-                                                   51.0f, 6.0f, 1.0f, 5.0f, 4.0f, base_tw, base_th, head_yaw);
+                                // Two protruding white 3D tusks on either side of snout
+                                emit_entity_uv_box({10.0f, y0, z0 - 1.0f}, {11.0f, y0 + 2.0f, z0}, head_tex,
+                                                   2.0f, 0.0f, 1.0f, 2.0f, 1.0f, base_tw, base_th, head_yaw);
+                                emit_entity_uv_box({5.0f, y0, z0 - 1.0f}, {6.0f, y0 + 2.0f, z0}, head_tex,
+                                                   2.0f, 4.0f, 1.0f, 2.0f, 1.0f, base_tw, base_th, head_yaw);
+                                // Two floppy ears hinged at the top edge and flared outward (±30 deg resting, ±44 deg powered)
+                                emit_entity_uv_box({13.0f, y0 + 1.0f, z0 + 2.0f}, {14.0f, y0 + 6.0f, z0 + 6.0f}, head_tex,
+                                                   39.0f, 6.0f, 1.0f, 5.0f, 4.0f, base_tw, base_th, head_yaw,
+                                                   false, 0U, {13.0f, y0 + 6.0f, z0 + 4.0f}, {0.0f, 0.0f, ear_deg});
+                                emit_entity_uv_box({2.0f, y0 + 1.0f, z0 + 2.0f}, {3.0f, y0 + 6.0f, z0 + 6.0f}, head_tex,
+                                                   51.0f, 6.0f, 1.0f, 5.0f, 4.0f, base_tw, base_th, head_yaw,
+                                                   false, 0U, {3.0f, y0 + 6.0f, z0 + 4.0f}, {0.0f, 0.0f, -ear_deg});
                             } else {
                                 emit_entity_uv_box({4.0f, y0, z0}, {12.0f, y0 + 8.0f, z0 + 8.0f}, head_tex,
                                                    0.0f, 0.0f, 8.0f, 8.0f, 8.0f, base_tw, base_th, head_yaw);

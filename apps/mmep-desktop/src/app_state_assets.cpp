@@ -321,7 +321,7 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
                 return;
             }
             mmep::assets::SourceDescriptor desc{};
-            desc.id = make_unique_source_id(local_resource_packs, "world_rp", display_label);
+            desc.id = make_unique_source_id(local_resource_packs, "embedded_rp", display_label);
             desc.display_name = std::move(display_label);
             desc.layer = mmep::assets::SourceLayer::ResourcePack;
             desc.path = rp_path;
@@ -944,9 +944,9 @@ void AppState::ensure_streaming_atlas() {
         const bool has_packs_or_many_mods =
             !local_resource_packs.empty() ||
             (!session_isolate_global_assets && !asset_profile.resource_packs.empty()) ||
-            (local_mods.size() + (session_isolate_global_assets ? 0 : asset_profile.mods.size()) > 20);
+            (local_mods.size() + (session_isolate_global_assets ? 0 : asset_profile.mods.size()) > 4);
         const int dim = has_packs_or_many_mods ? 4096 : 2048;
-        streaming_atlas_ = std::make_unique<mmep::render::DynamicTextureAtlas>(dim, dim, 4);
+        streaming_atlas_ = std::make_unique<mmep::render::DynamicTextureAtlas>(dim, dim, 8);
     }
 }
 

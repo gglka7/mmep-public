@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -128,5 +129,13 @@ struct PasteStats {
     const VoxelClipboard& clip,
     BlockPos anchor,
     const PasteOptions& opts = {});
+
+// Materializes a VoxelClipboard (e.g., imported .litematic / .schem / .nbt) as a clean standalone
+// Minecraft Java void world (level.dat + region/*.mca) so it can be opened, viewed, edited, and
+// exported directly without requiring an existing Minecraft save. Returns non-empty chunk count.
+[[nodiscard]] io::Result<std::size_t> write_clipboard_as_temp_world(
+    const VoxelClipboard& clip,
+    const std::filesystem::path& world_dir,
+    BlockPos anchor = {0, 0, 0});
 
 } // namespace mmep::world
