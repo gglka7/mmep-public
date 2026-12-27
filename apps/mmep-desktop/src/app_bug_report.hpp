@@ -20,6 +20,8 @@ struct BugReportInput {
     std::string gpu_driver_info;
     std::string gpu_device_name;
     std::uint64_t gpu_vram_bytes = 0;
+    std::string cpu_model;
+    std::string storage_type;
     std::string video_driver;
     float display_scale = 1.0f;
     std::uint64_t rss_bytes = 0;

@@ -65,8 +65,18 @@ bool is_floodgate_bedrock_uuid(std::string_view norm_uuid32) noexcept {
     if (!is_strict_hex_uuid32(norm_uuid32) || !norm_uuid32.starts_with("0000000000000000")) {
         return false;
     }
-    // Reject all-zero null UUID (e.g. legacy pre-1.13 worlds without real Floodgate XUID)
-    return norm_uuid32.substr(16) != "0000000000000000";
+    // Geyser/Floodgate encodes the 64-bit Xbox Live XUID in the lower 64 bits.
+    // Real Xbox Live XUIDs are >= 0x0009000000000000 (2533274790395904+), whereas legacy
+    // pre-1.13/synthetic zero-prefixed UUIDs have small low values (0000..0001 etc.).
+    std::uint64_t xuid = 0;
+    for (std::size_t i = 16; i < 32; ++i) {
+        const char c = norm_uuid32[i];
+        const std::uint64_t nib = (c >= '0' && c <= '9')
+            ? static_cast<std::uint64_t>(c - '0')
+            : static_cast<std::uint64_t>(10 + (c - 'a'));
+        xuid = (xuid << 4U) | nib;
+    }
+    return xuid >= 0x0009000000000000ULL;
 }
 
 PlayerAccountKind classify_player_account(std::string_view norm_uuid32, int uuid_ver, bool is_sp) noexcept {

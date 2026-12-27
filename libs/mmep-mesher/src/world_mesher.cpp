@@ -2488,7 +2488,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                         col[2] = static_cast<std::uint8_t>((static_cast<unsigned>(col[2]) * tint[2]) / 255U);
                     }
                     const std::string fallback_tex = use_highlight
-                        ? "mmep:missing"
+                        ? "mmep:solid_fallback"
                         : (use_colorized ? "mmep:solid_fallback" : "mmep:missing");
                     const assets::AlphaClass fallback_bucket =
                         (col[3] < 250) ? assets::AlphaClass::Translucent : assets::AlphaClass::Opaque;

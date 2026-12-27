@@ -167,6 +167,8 @@ public:
     [[nodiscard]] io::Result<std::shared_ptr<ChunkData>> get_chunk_shared(ChunkPos pos);
     // Lock/I/O-free lookup of already loaded chunks (never reads .mca from disk or mutates LRU)
     [[nodiscard]] std::shared_ptr<const ChunkData> find_loaded_chunk_shared(ChunkPos pos) const noexcept;
+    // Snapshots all currently dirty in-memory chunks (for fast 2D map overlay without thrashing LRU)
+    [[nodiscard]] std::map<ChunkPos, std::shared_ptr<const ChunkData>> snapshot_dirty_chunks() const;
     [[nodiscard]] std::shared_ptr<const ChunkSection> get_section_snapshot(
         ChunkPos pos,
         std::int8_t section_y);

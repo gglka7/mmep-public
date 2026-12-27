@@ -1169,6 +1169,10 @@ void AppState::generate_bug_report_zip() {
         inp.world_data_version = session->world_data_version();
         inp.world_dimension_id = session->dimension().id;
     }
+    // Check storage media of the active world directory if open (falls back to log_dir inside create_bug_report_zip)
+    if (!current_world_dir.empty() && inp.log_dir.empty()) {
+        inp.log_dir = current_world_dir;
+    }
     const auto eff_jar = effective_vanilla_jar();
     if (!eff_jar.empty()) {
         const auto parent = eff_jar.parent_path().filename();

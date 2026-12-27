@@ -984,17 +984,28 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         state.mesh_options.missing_block_mode = state.mesh_options.emit_missing_cubes
             ? mmep::mesher::MissingBlockMode::Include
             : mmep::mesher::MissingBlockMode::Exclude;
+        if (state.session != nullptr && state.viewport_mode != ViewportMode::Map2D && !non_stream_busy) {
+            state.start_viewport_mesh_around_camera(false);
+        }
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Если снять галочку, все блоки неустановленных модов будут скрыты (не мешают обзору и экспорту).");
     }
     if (state.mesh_options.emit_missing_cubes) {
-        ImGui::Checkbox("Подсветить неизвестные блоки (яркая маджента)##FiltHlMissing", &state.mesh_options.highlight_missing_blocks);
+        if (ImGui::Checkbox("Подсветить неизвестные блоки (яркая маджента)##FiltHlMissing", &state.mesh_options.highlight_missing_blocks)) {
+            if (state.session != nullptr && state.viewport_mode != ViewportMode::Map2D && !non_stream_busy) {
+                state.start_viewport_mesh_around_camera(false);
+            }
+        }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Выделяет блоки без загруженной модели ярким пурпурным цветом для быстрой проверки карты.");
+            ImGui::SetTooltip("Выделяет блоки без загруженной модели ярким светящимся пурпурным цветом для быстрой проверки карты.");
         }
     }
-    ImGui::Checkbox("Display Entities (block_display / item_display)##FiltDispEnt", &state.mesh_options.include_display_entities);
+    if (ImGui::Checkbox("Display Entities (block_display / item_display)##FiltDispEnt", &state.mesh_options.include_display_entities)) {
+        if (state.session != nullptr && state.viewport_mode != ViewportMode::Map2D && !non_stream_busy) {
+            state.start_viewport_mesh_around_camera(false);
+        }
+    }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Отображать 3D-декорации и модели, построенные через ванильные сущности block_display / item_display.");
     }

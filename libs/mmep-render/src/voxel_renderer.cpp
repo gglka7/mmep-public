@@ -324,12 +324,19 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     sampler_info.min_lod = 0.0f;
     sampler_info.max_lod = 0.0f;
+    sampler_info.enable_anisotropy = false;
+    sampler_info.max_anisotropy = 1.0f;
     nearest_sampler_ = SDL_CreateGPUSampler(device_, &sampler_info);
 
-    // Чёткие пиксели вблизи (mag = NEAREST) + 4-уровневые trilinear-мипмапы (0..3) с 2x анизотропией.
-    // При gutter=8 (ячейки 32x32) на mip 3 остаётся >=1.0 px клемпнутого поля со всех 4 сторон,
-    // а 2x анизотропия берёт +-0.5 px вдоль скользящего угла -> 0% bleed соседних тайлов,
-    // без мыла на дорогах/траве под острым углом и без просачивания mip 4!
+    // Чёткие пиксели вблизи (mag = NEAREST) + 4-уровневые trilinear-мипмапы (0..3).
+    // КРИТИЧНО для Direct3D 12: D3D12_FILTER запрещает комбинацию MAG_POINT + ANISOTROPIC (SDL3 выдаёт
+    // невалидный код 0x51 -> NVIDIA D3D12 снимает устройство с DXGI_ERROR_INVALID_CALL 0x887A0001!).
+    // Поэтому 2x анизотропию включаем только на Vulkan/Metal; на D3D12 используем валидный 0x11
+    // (MIN_LINEAR_MAG_POINT_MIP_LINEAR) без анизотропии.
+    const char* active_gpu_driver = SDL_GetGPUDeviceDriver(device_);
+    const bool is_d3d12 =
+        (active_gpu_driver != nullptr && std::string_view(active_gpu_driver) == "direct3d12");
+
     SDL_GPUSamplerCreateInfo mip_sampler_info{};
     mip_sampler_info.min_filter = SDL_GPU_FILTER_LINEAR;
     mip_sampler_info.mag_filter = SDL_GPU_FILTER_NEAREST;
@@ -339,8 +346,8 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     mip_sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     mip_sampler_info.min_lod = 0.0f;
     mip_sampler_info.max_lod = 3.0f;
-    mip_sampler_info.enable_anisotropy = true;
-    mip_sampler_info.max_anisotropy = 2.0f;
+    mip_sampler_info.enable_anisotropy = !is_d3d12;
+    mip_sampler_info.max_anisotropy = is_d3d12 ? 1.0f : 2.0f;
     mipmapped_sampler_ = SDL_CreateGPUSampler(device_, &mip_sampler_info);
 
     if (pipeline_opaque_ == nullptr ||
@@ -2251,13 +2258,13 @@ void VoxelRenderer::render_into_targets(
                 ? mipmapped_sampler_
                 : nearest_sampler_;
         SDL_GPUTextureSamplerBinding tex_binding{atlas_texture_, active_sampler};
-        SDL_BindGPUFragmentSamplers(pass, 0, &tex_binding, 1);
 
         const float fog_enabled =
             (params.enable_fog && cam.mode() == CameraMode::Perspective) ? 1.0f : 0.0f;
 
         auto bind_pass_state = [&](SDL_GPUGraphicsPipeline* pipe, float alpha_cutoff, float force_opaque, float a2c_sharpen = 0.0f) {
             SDL_BindGPUGraphicsPipeline(pass, pipe);
+            SDL_BindGPUFragmentSamplers(pass, 0, &tex_binding, 1);
             VoxelFragUniforms fu{};
             fu.sun_dir = glm::vec4(0.45f, 0.82f, 0.35f, alpha_cutoff);
             fu.fog_color = glm::vec4(
@@ -2341,14 +2348,15 @@ void VoxelRenderer::render_into_targets(
         SDL_PushGPUVertexUniformData(cmd, 0, &lu, sizeof(lu));
 
         SDL_GPUBufferBinding vb_bind{lines_vb_, 0};
-        SDL_BindGPUVertexBuffers(pass, 0, &vb_bind, 1);
 
         if (depth_count > 0) {
             SDL_BindGPUGraphicsPipeline(pass, use_msaa ? pipeline_lines_msaa_ : pipeline_lines_);
+            SDL_BindGPUVertexBuffers(pass, 0, &vb_bind, 1);
             SDL_DrawGPUPrimitives(pass, static_cast<std::uint32_t>(depth_count), 1, 0, 0);
         }
         if (xray_count > 0) {
             SDL_BindGPUGraphicsPipeline(pass, use_msaa ? pipeline_lines_xray_msaa_ : pipeline_lines_xray_);
+            SDL_BindGPUVertexBuffers(pass, 0, &vb_bind, 1);
             SDL_DrawGPUPrimitives(
                 pass,
                 static_cast<std::uint32_t>(xray_count),

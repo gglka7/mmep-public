@@ -383,11 +383,10 @@ int main(int argc, char** argv) {
         SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
                                (shader_formats & SDL_GPU_SHADERFORMAT_MSL) != 0);
 #ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN
-        // Disable unused Vulkan optional features so older/mobile GPUs are not rejected needlessly
+        // Disable unused Vulkan optional features so older/mobile GPUs are not rejected needlessly.
+        // Note: keep FEATURE_DEPTH_CLAMPING at SDL3's default (true) because Dear ImGui's
+        // imgui_impl_sdlgpu3 backend sets rasterizer_state.enable_depth_clip = false.
         SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
-#endif
-#ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN
-        SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
 #endif
 #ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN
         SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);

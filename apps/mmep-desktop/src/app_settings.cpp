@@ -241,7 +241,13 @@ int compute_recommended_vram_budget_mb() noexcept {
     const auto& gpu = query_gpu_hardware_info();
     if (gpu.detected && gpu.dedicated_vram_bytes > 0) {
         const std::uint64_t total_mb = gpu.dedicated_vram_bytes / (1024ULL * 1024ULL);
-        const std::uint64_t target = (total_mb * 70ULL) / 100ULL;
+        // Leave >=2.0 GiB (on >=6 GiB GPUs) / 40% headroom for OS compositor, swapchain,
+        // 4K mipmapped atlas, MSAA targets, and transient transfer buffers so Vulkan/D3D12
+        // never hit Out-of-device-local-memory before the streaming cap triggers.
+        std::uint64_t target = (total_mb * 60ULL) / 100ULL;
+        if (total_mb >= 6144ULL) {
+            target = std::min<std::uint64_t>(target, total_mb - 2048ULL);
+        }
         const std::uint64_t rounded = ((target + 128ULL) / 256ULL) * 256ULL;
         return static_cast<int>(std::clamp<std::uint64_t>(rounded, 512ULL, std::max<std::uint64_t>(512ULL, total_mb)));
     }

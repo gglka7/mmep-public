@@ -657,6 +657,17 @@ std::shared_ptr<const ChunkData> WorldSession::find_loaded_chunk_shared(ChunkPos
     return nullptr;
 }
 
+std::map<ChunkPos, std::shared_ptr<const ChunkData>> WorldSession::snapshot_dirty_chunks() const {
+    std::map<ChunkPos, std::shared_ptr<const ChunkData>> out;
+    std::shared_lock lock(cache_mutex_);
+    for (const auto& [cpos, entry] : chunks_) {
+        if (entry.chunk && entry.chunk->dirty) {
+            out.emplace(cpos, entry.chunk);
+        }
+    }
+    return out;
+}
+
 std::shared_ptr<const ChunkSection> WorldSession::get_section_snapshot(
     ChunkPos pos,
     std::int8_t section_y) {

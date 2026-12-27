@@ -21,6 +21,20 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#elif defined(__linux__)
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#endif
+
 #include "mmep_version_gen.hpp"
 #ifndef MMEP_GIT_COMMIT_HASH
 #define MMEP_GIT_COMMIT_HASH "unknown"
@@ -115,6 +129,125 @@ std::string timestamp_slug() {
     char out[32]{};
     std::strftime(out, sizeof(out), "%Y%m%d-%H%M%S", &tm_buf);
     return std::string(out);
+}
+
+std::string detect_cpu_model_name() {
+#ifdef _WIN32
+    wchar_t buf[256]{};
+    DWORD sz = sizeof(buf);
+    if (RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0",
+            L"ProcessorNameString",
+            RRF_RT_REG_SZ,
+            nullptr,
+            buf,
+            &sz) == ERROR_SUCCESS) {
+        std::string utf8 = mmep::io::path_to_utf8(std::filesystem::path(buf));
+        while (!utf8.empty() && std::isspace(static_cast<unsigned char>(utf8.front()))) utf8.erase(utf8.begin());
+        while (!utf8.empty() && std::isspace(static_cast<unsigned char>(utf8.back()))) utf8.pop_back();
+        if (!utf8.empty()) return utf8;
+    }
+    return "Unknown";
+#elif defined(__linux__)
+    std::ifstream in("/proc/cpuinfo");
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.starts_with("model name") || line.starts_with("Model") || line.starts_with("Hardware")) {
+            if (const auto colon = line.find(':'); colon != std::string::npos) {
+                std::string val = line.substr(colon + 1);
+                while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) val.erase(val.begin());
+                while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) val.pop_back();
+                if (!val.empty()) return val;
+            }
+        }
+    }
+    return "Unknown";
+#else
+    return "Unknown";
+#endif
+}
+
+std::string detect_storage_media_type(const std::filesystem::path& probe_path) {
+    if (probe_path.empty()) {
+        return "Unknown";
+    }
+#ifdef _WIN32
+    wchar_t root_path[MAX_PATH]{};
+    if (!GetVolumePathNameW(probe_path.c_str(), root_path, MAX_PATH)) {
+        return "Unknown";
+    }
+    const UINT drive_type = GetDriveTypeW(root_path);
+    if (drive_type == DRIVE_REMOTE) return "Network";
+    if (drive_type == DRIVE_RAMDISK) return "RAMDisk";
+    if (root_path[0] == L'\0' || root_path[1] != L':') {
+        return "Unknown";
+    }
+    wchar_t vol_dev[16]{L'\\', L'\\', L'.', L'\\', root_path[0], L':', L'\0'};
+    HANDLE h = CreateFileW(
+        vol_dev,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_EXISTING,
+        0,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return "Unknown";
+    }
+    STORAGE_PROPERTY_QUERY q{};
+    q.PropertyId = StorageDeviceSeekPenaltyProperty;
+    q.QueryType = PropertyStandardQuery;
+    DEVICE_SEEK_PENALTY_DESCRIPTOR desc{};
+    DWORD returned = 0;
+    const BOOL ok = DeviceIoControl(
+        h,
+        IOCTL_STORAGE_QUERY_PROPERTY,
+        &q,
+        sizeof(q),
+        &desc,
+        sizeof(desc),
+        &returned,
+        nullptr);
+    CloseHandle(h);
+    if (ok && returned >= sizeof(desc)) {
+        return desc.IncursSeekPenalty ? "HDD (rotational)" : "SSD/NVMe";
+    }
+    return "Unknown";
+#elif defined(__linux__)
+    struct stat st{};
+    if (::stat(probe_path.c_str(), &st) != 0) {
+        return "Unknown";
+    }
+    const unsigned int maj = major(st.st_dev);
+    const unsigned int min = minor(st.st_dev);
+    const std::filesystem::path dev_sys =
+        "/sys/dev/block/" + std::to_string(maj) + ":" + std::to_string(min);
+    std::error_code ec;
+    const auto resolved = std::filesystem::canonical(dev_sys, ec);
+    if (ec) {
+        return "Unknown";
+    }
+    const std::string resolved_str = resolved.string();
+    std::filesystem::path cur = resolved;
+    for (int depth = 0; depth < 4 && !cur.empty(); ++depth) {
+        const auto rot_file = cur / "queue" / "rotational";
+        if (std::filesystem::is_regular_file(rot_file, ec) && !ec) {
+            std::ifstream rf(rot_file);
+            int rot = -1;
+            if (rf >> rot) {
+                if (rot == 1) return "HDD (rotational)";
+                if (resolved_str.find("/nvme") != std::string::npos) return "NVMe SSD";
+                return "SSD";
+            }
+            break;
+        }
+        cur = cur.parent_path();
+    }
+    return "Unknown";
+#else
+    return "Unknown";
+#endif
 }
 
 std::string platform_name() {
@@ -265,12 +398,19 @@ mmep::io::Result<std::filesystem::path> create_bug_report_zip(
             std::filesystem::file_size(dmp_p, ec) > 0 && !ec;
     }
 
+    const std::string cpu_name = input.cpu_model.empty() ? detect_cpu_model_name() : input.cpu_model;
+    const std::string storage_kind = input.storage_type.empty()
+        ? detect_storage_media_type(log_dir.empty() ? input.active_log_path : log_dir)
+        : input.storage_type;
+
     std::ostringstream oss;
     oss << "MMEP Bug Report Diagnostics\n"
         << "===========================\n"
         << "Version: 0.0.1\n"
         << "Commit: " << MMEP_GIT_COMMIT_HASH << "\n"
         << "Platform: " << platform_name() << "\n"
+        << "CPU: " << cpu_name << "\n"
+        << "Storage: " << storage_kind << "\n"
         << "Video driver: " << input.video_driver << "\n"
         << "Display scale: " << input.display_scale << "\n"
         << "GPU backend: " << input.gpu_driver << "\n"

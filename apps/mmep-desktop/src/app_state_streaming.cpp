@@ -1234,12 +1234,14 @@ void AppState::start_streaming_3d_chunks(
     m_opts.animatable_split.enabled = false;
     // При просмотре «Выдел.» (clip_xz_to_box) считаем блоки снаружи рамки воздухом, чтобы срез стен был сплошным (фикс полых стен)!
     m_opts.treat_outside_bounds_as_air = clip_xz_to_box;
-    // Дальний LOD отключаем в режиме X-Ray или фильтра «Только блок», иначе подземные руды за порогом LOD скрываются макро-колоннами!
+    // Дальний LOD включаем ТОЛЬКО в динамическом режиме (Динамика / auto-follow) —
+    // в режиме «Статика» сохраняем чистые детальные чанки без принудительного даунгрейда в LOD.
+    // Также отключаем LOD в X-Ray и фильтре «Только блок», чтобы не скрывать подземные руды.
     const bool xray_or_only_filter =
         m_opts.hide_stone_and_deepslate || !m_opts.only_block_substring.empty();
     const bool use_distant_lod =
         reset_scene && !clip_xz_to_box && !xray_or_only_filter &&
-        settings.enable_distant_lod && (sorted_targets.size() > 64);
+        stream_auto_follow_camera && settings.enable_distant_lod && (sorted_targets.size() > 64);
     const int lod_dist_chunks = std::clamp(settings.lod_distance_chunks, 8, 64);
 
     // Если включён дальний LOD, ближних детальных чанков немного (~pi*lod_dist^2), поэтому
