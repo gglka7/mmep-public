@@ -9,13 +9,13 @@
 bl_info = {
     "name": "MMEP World Importer (Minecraft GLB / OBJ)",
     "author": "MMEP Contributors",
-    "version": (0, 7, 0),
+    "version": (0, 8, 0),
     "blender": (3, 6, 0),
     "location": "File > Import > MMEP World (.glb / .obj) & 3D View > N-Panel > MMEP",
     "description": (
         "Imports MMEP .glb/.obj Minecraft world exports with crisp Closest pixel filtering, "
         "linear biome vertex tinting, opaque backface culling, EEVEE shadow pool tuning, "
-        "alpha-clipped foliage, matte/water PBR shading, and auto-organized animatable collections."
+        "alpha-clipped foliage, matte/water PBR shading, and auto-organized animatable/missing/display collections."
     ),
     "category": "Import-Export",
 }
@@ -120,15 +120,43 @@ def tune_mmep_objects(
     tuned_materials = set()
     tuned_images = set()
 
+    # Pass 1: discover COLOR_0 across ALL meshes sharing a material AND track materials
+    # used by any mesh WITHOUT COLOR_0. Wiring ShaderNodeVertexColor onto a material shared
+    # with an untinted mesh makes Blender Cycles evaluate COLOR_0 as [0,0,0,1] (pitch black)!
+    mat_color_attr = {}
+    mat_used_without_color = set()
+    if wire_vertex_colors:
+        for obj in objects:
+            if obj.type != "MESH" or obj.data is None:
+                continue
+            ca = _mesh_color_attribute_name(obj)
+            for slot in obj.material_slots:
+                if slot.material is None:
+                    continue
+                if ca:
+                    if slot.material.name not in mat_color_attr:
+                        mat_color_attr[slot.material.name] = ca
+                else:
+                    mat_used_without_color.add(slot.material.name)
+
     for obj in objects:
         if obj.type != "MESH" or obj.data is None:
             continue
 
-        color_attr = _mesh_color_attribute_name(obj) if wire_vertex_colors else None
-
+        obj_ca = _mesh_color_attribute_name(obj) if wire_vertex_colors else None
         for slot in obj.material_slots:
             mat = slot.material
-            if mat is None or mat.name in tuned_materials:
+            if mat is None:
+                continue
+            # If this tinted mesh shares a material also used by untinted meshes, duplicate
+            # the material on this slot so untinted meshes never receive a black COLOR_0 multiply!
+            if obj_ca and mat.name in mat_used_without_color and not _has_vertex_color_node(mat.node_tree):
+                cloned = mat.copy()
+                cloned.name = f"{mat.name}_Tinted"
+                slot.material = cloned
+                mat = cloned
+                mat_color_attr[mat.name] = obj_ca
+            if mat.name in tuned_materials:
                 continue
             tuned_materials.add(mat.name)
 
@@ -148,7 +176,8 @@ def tune_mmep_objects(
             if bsdf is None:
                 continue
 
-            # 2. Ensure biome vertex tint (COLOR_0) multiplies Base Color when present
+            # 2. Ensure biome vertex tint (COLOR_0) multiplies Base Color ONLY when no untinted mesh shares this material
+            color_attr = mat_color_attr.get(mat.name) if mat.name not in mat_used_without_color else None
             if color_attr:
                 _ensure_vertex_color_multiply(mat, color_attr)
 
@@ -222,39 +251,70 @@ def tune_mmep_objects(
     return len(tuned_materials), len(tuned_images)
 
 
+def _ensure_child_collection(parent_col, name):
+    col = bpy.data.collections.get(name)
+    if col is None:
+        col = bpy.data.collections.new(name)
+    if name not in parent_col.children:
+        parent_col.children.link(col)
+    return col
+
+
+def _move_object_to_collection(obj, target_col):
+    if obj.name not in target_col.objects:
+        target_col.objects.link(obj)
+    for old_col in list(obj.users_collection):
+        if old_col != target_col:
+            old_col.objects.unlink(obj)
+
+
 def organize_animatable_collections(context, objects):
-    """Group MMEP_Anim_<Category>_* objects into MMEP_Animatable/<Category> collections."""
-    anim_objs = [o for o in objects if o.type == "MESH" and o.name.startswith("MMEP_Anim_")]
-    if not anim_objs:
-        return 0
-
+    """Group MMEP animatable, missing-block, and display-entity objects into clean Blender collections."""
     root_scene_col = context.scene.collection
-    root_anim_col = bpy.data.collections.get("MMEP_Animatable")
-    if root_anim_col is None:
-        root_anim_col = bpy.data.collections.new("MMEP_Animatable")
-        root_scene_col.children.link(root_anim_col)
-
-    cat_cols = {}
     moved = 0
-    for obj in anim_objs:
-        cat = obj.get("mmep_category", "")
-        if not cat:
-            parts = obj.name.split("_")
-            cat = parts[2] if len(parts) >= 3 else "Other"
-        col_name = f"MMEP_{cat}"
-        sub_col = cat_cols.get(col_name)
-        if sub_col is None:
-            sub_col = bpy.data.collections.get(col_name)
+
+    anim_objs = []
+    missing_objs = []
+    display_objs = []
+    for o in objects:
+        if o.type != "MESH":
+            continue
+        cat = str(o.get("mmep_category", ""))
+        if o.get("mmep_missing_blocks") or cat == "MissingBlocks" or o.name.startswith("MMEP_Missing"):
+            missing_objs.append(o)
+        elif o.get("mmep_display_entities") or cat == "DisplayEntities" or o.name.startswith("MMEP_DisplayEntities"):
+            display_objs.append(o)
+        elif o.get("mmep_animatable") or o.name.startswith("MMEP_Anim_"):
+            anim_objs.append(o)
+
+    if missing_objs:
+        miss_col = _ensure_child_collection(root_scene_col, "MMEP_Missing_Blocks")
+        for obj in missing_objs:
+            _move_object_to_collection(obj, miss_col)
+            moved += 1
+
+    if display_objs:
+        disp_col = _ensure_child_collection(root_scene_col, "MMEP_DisplayEntities")
+        for obj in display_objs:
+            _move_object_to_collection(obj, disp_col)
+            moved += 1
+
+    if anim_objs:
+        root_anim_col = _ensure_child_collection(root_scene_col, "MMEP_Animatable")
+        cat_cols = {}
+        for obj in anim_objs:
+            cat = str(obj.get("mmep_category", ""))
+            if not cat:
+                parts = obj.name.split("_")
+                cat = parts[2] if len(parts) >= 3 else "Other"
+            col_name = f"MMEP_{cat}"
+            sub_col = cat_cols.get(col_name)
             if sub_col is None:
-                sub_col = bpy.data.collections.new(col_name)
-                root_anim_col.children.link(sub_col)
-            cat_cols[col_name] = sub_col
-        if obj.name not in sub_col.objects:
-            sub_col.objects.link(obj)
-        for old_col in list(obj.users_collection):
-            if old_col != sub_col:
-                old_col.objects.unlink(obj)
-        moved += 1
+                sub_col = _ensure_child_collection(root_anim_col, col_name)
+                cat_cols[col_name] = sub_col
+            _move_object_to_collection(obj, sub_col)
+            moved += 1
+
     return moved
 
 

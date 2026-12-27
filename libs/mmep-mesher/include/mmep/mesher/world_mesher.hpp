@@ -86,8 +86,15 @@ struct AnimatableSplitOptions {
     }
 };
 
+enum class MissingBlockMode : std::uint8_t {
+    Include      = 0, // Включать прокси-кубы неизвестных блоков в основной меш
+    SeparateNode = 1, // Отделить неизвестные блоки в отдельный узел MMEP_Missing_Blocks (без дыр в соседях)
+    Exclude      = 2, // Полностью убрать неизвестные блоки из меша/экспорта (без дыр в соседях)
+};
+
 struct MeshOptions {
     bool face_culling = true;
+    bool treat_outside_bounds_as_air = false; // Для среза выделения: рисовать сплошные внешние стенки по границам [min_pos..max_pos]
     bool cull_void_bottom = false;       // Cull downward faces on the lowest world layer (e.g. bedrock at Y=-64/0 facing void)
     std::int32_t world_min_y = -64;      // Lowest valid block Y of the world/dimension (used when cull_void_bottom is true)
     bool cull_caves = false;             // BFS from sky/open air to strip isolated underground caves
@@ -100,10 +107,14 @@ struct MeshOptions {
     int biome_blend_radius = 2;          // 0 = sharp biome borders, 2 = 5x5 smooth biome blend
     bool include_fluids = true;          // Emit geometry for water, lava, waterlogged=true, seagrass/kelp
     bool include_entities = true;        // Emit geometry for authentic 3D entities (paintings, item frames, boats, armor stands, minecarts, end crystals, shulkers)
+    bool include_display_entities = true;   // Рендерить minecraft:block_display / minecraft:item_display (кастомки датапаков 1.19.4+)
+    bool separate_display_entities = false; // Отделить block_display/item_display в отдельный узел MMEP_DisplayEntities при экспорте в Blender
     bool include_generic_mob_markers = false; // Stylized placeholder markers for generic living mobs (hidden by default)
     bool solid_leaves = false;           // Render leaves as solid opaque cubes with internal face culling (huge triangle reduction)
     bool show_barrier_blocks = true;     // Render minecraft:barrier using crisp 3D prohibition cube (Cutout)
     bool emit_missing_cubes = true;      // Emit fallback proxy cube for missing/unloaded block models
+    MissingBlockMode missing_block_mode = MissingBlockMode::Include; // Include / SeparateNode / Exclude
+    bool highlight_missing_blocks = false; // Яркая контрастная подсветка неизвестных/недокачанных блоков (во вьюпорте и экспорте)
     bool colorize_missing_blocks = true; // Use procedural block colors instead of magenta checkerboards when models are missing
     bool deduplicate_double_sided_faces = false; // For Blender/OBJ/GLB raytracers: emit single sheet for cross plants & internal leaf seams (zero Z-fighting/shadow acne)
 
