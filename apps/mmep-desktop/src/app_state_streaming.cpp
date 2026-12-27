@@ -1418,10 +1418,22 @@ void AppState::start_streaming_3d_chunks(
 
     {
         std::lock_guard lock(job.mutex);
+        // Preserve any un-uploaded dirty atlas rows from pending fast-path batches before clearing
+        // so streaming_atlas_ re-uploads them and newly interned textures never stay permanently black.
+        if (!reset_scene && streaming_atlas_ != nullptr) {
+            for (const auto& pending_batch : job.stream_batches) {
+                if (pending_batch.dirty_y_height > 0) {
+                    streaming_atlas_->mark_dirty_rows(
+                        pending_batch.dirty_y_start,
+                        pending_batch.dirty_y_start + pending_batch.dirty_y_height);
+                }
+            }
+        }
         job.running = true;
         job.worker_finished = false;
         job.is_streaming_3d = true;
         job.is_bulk_edit = false;
+        job.is_map_2d_on_worker = false;
         job.cancel_requested.store(false, std::memory_order_relaxed);
         job.stream_batches.clear();
         job.progress_done = 0;
@@ -2483,6 +2495,10 @@ void AppState::start_map_2d_job() {
             std::lock_guard lock(job.mutex);
             job.running = true;
             job.worker_finished = false;
+            job.is_streaming_3d = false;
+            job.is_bulk_edit = false;
+            job.is_map_2d_on_worker = true;
+            job.cancel_requested.store(false, std::memory_order_relaxed);
             job.stage = "Обновление 2D-карты (с учетом несохраненных правок)...";
         }
 
@@ -2502,7 +2518,7 @@ void AppState::start_map_2d_job() {
                 textures,
                 biomes,
                 opts,
-                nullptr,
+                &job.cancel_requested,
                 [this](std::size_t done, std::size_t total) {
                     std::lock_guard lock(job.mutex);
                     job.stage = "Построение 2D-карты: " + std::to_string(done) + " / " + std::to_string(total) + " чанков...";
@@ -2512,7 +2528,8 @@ void AppState::start_map_2d_job() {
                                 std::chrono::steady_clock::now() - t0)
                                 .count();
 
-            if (res) {
+            const bool cancelled = job.cancel_requested.load(std::memory_order_relaxed);
+            if (!cancelled && res) {
                 const auto& img = res.value();
                 const std::string notice =
                     "2D-карта обновлена за " + std::to_string(ms) + " мс: " +
@@ -2527,16 +2544,20 @@ void AppState::start_map_2d_job() {
                 job.completion_message = notice;
                 job.running = false;
                 job.worker_finished = true;
+                job.is_map_2d_on_worker = false;
                 job.stage.clear();
                 job.has_completion_notice = true;
             } else {
                 std::lock_guard lock(job.mutex);
-                job.completion_severity = StatusSeverity::Error;
-                job.completion_message = "Ошибка построения 2D-карты: " + res.error().message;
+                if (!cancelled && !res) {
+                    job.completion_severity = StatusSeverity::Error;
+                    job.completion_message = "Ошибка построения 2D-карты: " + res.error().message;
+                    job.has_completion_notice = true;
+                }
                 job.running = false;
                 job.worker_finished = true;
+                job.is_map_2d_on_worker = false;
                 job.stage.clear();
-                job.has_completion_notice = true;
             }
             wake_ui_loop();
         });

@@ -467,10 +467,13 @@ void AppState::run_manual_autosave_now(bool quiet) {
 }
 
 void AppState::flush_emergency_autosave_on_exit() {
-    if (is_streaming_3d_running()) {
+    cancel_and_join_map_worker();
+    if (is_streaming_3d_running() || is_map_2d_on_worker_running()) {
+        cancel_and_join_worker();
+    } else if (is_bulk_edit_running()) {
+        // Cancel in-flight bulk edit cleanly (rolls back its active transaction) so prior edits can still flush!
         cancel_and_join_worker();
     }
-    cancel_and_join_map_worker();
     if (is_job_running()) {
         return;
     }

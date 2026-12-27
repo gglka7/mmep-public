@@ -250,8 +250,12 @@ int main(int argc, char** argv) {
         SDL_LOG_CATEGORY_GPU,
         launch.gpu_debug ? SDL_LOG_PRIORITY_DEBUG : SDL_LOG_PRIORITY_WARN);
     SDL_SetLogPriority(SDL_LOG_CATEGORY_VIDEO, SDL_LOG_PRIORITY_WARN);
-    const std::filesystem::path active_log_dir =
+    std::filesystem::path active_log_dir =
         active_log_path.empty() ? std::filesystem::path{} : active_log_path.parent_path();
+    if (!active_log_path.empty() && active_log_dir.empty()) {
+        std::error_code cwd_ec;
+        active_log_dir = std::filesystem::current_path(cwd_ec);
+    }
     const bool prev_crash_found = mmep::desktop::has_previous_crash_artifact(active_log_dir);
     mmep::desktop::install_crash_handlers(active_log_dir);
     if (launch.safe_mode) {

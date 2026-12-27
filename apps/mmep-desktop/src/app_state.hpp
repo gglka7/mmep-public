@@ -194,6 +194,7 @@ struct DialogEvent {
     DialogAction action = DialogAction::None;
     std::filesystem::path path;
     std::vector<std::filesystem::path> paths;
+    bool cancelled = false;
 };
 
 struct DialogQueue {
@@ -202,6 +203,7 @@ struct DialogQueue {
 
     void push(DialogAction action, std::filesystem::path path);
     void push_many(DialogAction action, std::vector<std::filesystem::path> paths);
+    void push_cancelled(DialogAction action);
     [[nodiscard]] std::vector<DialogEvent> drain();
 };
 
@@ -245,6 +247,7 @@ struct BackgroundJobState {
     bool worker_finished = false;
     bool is_streaming_3d = false;
     bool is_bulk_edit = false;
+    bool is_map_2d_on_worker = false;
     std::atomic<bool> cancel_requested{false};
     std::string stage;
     std::size_t progress_done = 0;
@@ -434,6 +437,7 @@ struct WorldDocument {
     std::filesystem::path world_dir;
     std::filesystem::path temp_workspace_dir; // Непустой только для временных миров открытых структур (.litematic/.schem/.nbt)
     bool read_only = false;
+    int open_mode_override = 0; // 0=global setting, 1=read-only, 2=safe-copy, 3=direct write
     std::unique_ptr<mmep::world::WorldSession> session;
     std::vector<mmep::world::DimensionInfo> dimensions;
     int selected_dimension_idx = 0;
@@ -556,6 +560,9 @@ public:
     bool confirm_overwrite_safe_copy_on_close = false;
     bool confirm_overwrite_safe_copy_on_exit = false;
     int pending_close_doc_idx = -1;
+    std::uint64_t pending_close_doc_id = 0;
+    int active_open_mode_override = 0; // Per-doc safe-copy / open mode override (never downgraded by global settings)
+    std::string mounted_vfs_session_sig_;
     bool session_modified = false;
     bool map_2d_radius_mode = false;
     int map_2d_radius_chunks = 32;
@@ -1040,7 +1047,10 @@ public:
     void apply_export_preset(ExportPreset preset);
     [[nodiscard]] unsigned int resolved_worker_thread_count() const noexcept;
     [[nodiscard]] bool is_job_running() const;
+    [[nodiscard]] std::string compute_active_session_vfs_sig() const;
+    [[nodiscard]] int find_doc_index_by_id(std::uint64_t doc_id) const noexcept;
     [[nodiscard]] bool is_streaming_3d_running() const;
+    [[nodiscard]] bool is_map_2d_on_worker_running() const;
     [[nodiscard]] bool is_bulk_edit_running() const;
     [[nodiscard]] bool is_map_job_running() const;
     void cancel_background_job();

@@ -366,6 +366,9 @@ void AppState::execute_fill_selection() {
         job.stage = "Заполнение (" + display_key + ") в " + std::to_string(threads) + " потоков...";
     }
 
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
     worker_thread_ = std::thread([this, session_ptr, lo, hi, state_id, display_key, threads, existing_copy]() {
         const auto t0 = std::chrono::steady_clock::now();
         mmep::world::BulkEditOptions b_opts{};
@@ -479,6 +482,9 @@ void AppState::execute_clear_selection() {
         job.stage = "Очистка области (Воздух) в " + std::to_string(threads) + " потоков...";
     }
 
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
     worker_thread_ = std::thread([this, session_ptr, lo, hi, threads, existing_copy]() {
         const auto t0 = std::chrono::steady_clock::now();
         mmep::world::BulkEditOptions b_opts{};
@@ -589,6 +595,9 @@ void AppState::execute_replace_selection() {
         job.stage = "Замена " + from_id_str + " -> " + to_key + " (" + std::to_string(threads) + " пот.)...";
     }
 
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
     worker_thread_ = std::thread(
         [this, session_ptr, lo, hi, from_id_str, exact_from_id, to_key, to_id, match_any_props, threads, existing_copy]() {
             const auto t0 = std::chrono::steady_clock::now();
@@ -695,6 +704,9 @@ void AppState::execute_set_biome_selection() {
         job.stage = "Назначение биома " + biome_str + " (" + std::to_string(threads) + " пот.)...";
     }
 
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
     worker_thread_ = std::thread([this, session_ptr, lo, hi, biome_id, biome_str, threads, existing_copy]() {
         const auto t0 = std::chrono::steady_clock::now();
         mmep::world::BulkEditOptions b_opts{};
@@ -807,6 +819,9 @@ void AppState::execute_quick_clean_selection(int preset) {
         job.stage = label + " в " + std::to_string(threads) + " потоков...";
     }
 
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
     worker_thread_ = std::thread([this, session_ptr, lo, hi, preset, label, threads, existing_copy]() {
         const auto t0 = std::chrono::steady_clock::now();
         mmep::world::BulkEditOptions b_opts{};

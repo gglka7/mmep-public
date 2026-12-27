@@ -1020,6 +1020,7 @@ void AppState::rebuild_vfs() {
     mesh_options.adapters = mod_adapters.get();
 
     vfs = std::move(fresh_vfs);
+    mounted_vfs_session_sig_ = compute_active_session_vfs_sig();
     vfs_indexed_files = vfs->indexed_file_count();
     reset_editor_asset_caches();
     rebuild_vfs_block_index();

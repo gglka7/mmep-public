@@ -45,6 +45,7 @@ void SDLCALL on_sdl_dialog_completed(void* userdata, const char* const* filelist
         return;
     }
     if (filelist == nullptr || filelist[0] == nullptr) {
+        ctx->queue->push_cancelled(ctx->action);
         return;
     }
     std::vector<std::filesystem::path> all;
@@ -944,6 +945,20 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
 void process_pending_dialogs(AppState& state) {
     const auto events = state.dialog_queue.drain();
     for (const auto& ev : events) {
+        if (ev.cancelled) {
+            if (ev.action == DialogAction::SaveWorldCopyFolder) {
+                state.close_tab_after_copy_save = false;
+                state.exit_after_copy_save = false;
+                state.pending_close_doc_idx = -1;
+                state.pending_close_doc_id = 0;
+            } else if (ev.action == DialogAction::SaveMmepProjectFile) {
+                state.close_tab_after_mmep_save = false;
+                state.exit_after_mmep_save = false;
+                state.pending_close_doc_idx = -1;
+                state.pending_close_doc_id = 0;
+            }
+            continue;
+        }
         if (ev.path.empty()) {
             continue;
         }
@@ -1451,6 +1466,7 @@ bool draw_desktop_ui(
                     if (draw_icon_button(UiIcon::Save, "Перезаписать оригинал", colors, false, ImVec2(195.0f, 0.0f))) {
                         state.save_doc_tab_and_close(idx, true);
                         state.pending_close_doc_idx = -1;
+                        state.pending_close_doc_id = 0;
                         state.confirm_overwrite_safe_copy_on_close = false;
                         ImGui::CloseCurrentPopup();
                     }
@@ -1460,6 +1476,7 @@ bool draw_desktop_ui(
                     if (draw_icon_button(UiIcon::Save, "Сохранить мир", colors, true, ImVec2(165.0f, 0.0f))) {
                         state.save_doc_tab_and_close(idx, false);
                         state.pending_close_doc_idx = -1;
+                        state.pending_close_doc_id = 0;
                         ImGui::CloseCurrentPopup();
                     }
                     ImGui::SameLine();
@@ -1475,15 +1492,18 @@ bool draw_desktop_ui(
             if (ImGui::Button("Не сохранять", ImVec2(130.0f, 0.0f))) {
                 state.close_doc_tab(idx);
                 state.pending_close_doc_idx = -1;
+                state.pending_close_doc_id = 0;
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
             if (ImGui::Button("Отмена", ImVec2(95.0f, 0.0f))) {
                 state.pending_close_doc_idx = -1;
+                state.pending_close_doc_id = 0;
                 ImGui::CloseCurrentPopup();
             }
         } else {
             state.pending_close_doc_idx = -1;
+            state.pending_close_doc_id = 0;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
