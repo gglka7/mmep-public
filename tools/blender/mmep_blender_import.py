@@ -22,7 +22,7 @@ bl_info = {
 
 import os
 import bpy
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
+from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 
 
@@ -50,6 +50,8 @@ def _mesh_color_attribute_name(obj):
 
 
 def _has_vertex_color_node(node_tree):
+    if node_tree is None:
+        return False
     for node in node_tree.nodes:
         if node.type in ("VERTEX_COLOR", "ATTRIBUTE"):
             return True
@@ -98,9 +100,28 @@ def _ensure_vertex_color_multiply(mat, color_attr_name):
 
 
 def _classify_material(mat_name_lower):
-    if any(k in mat_name_lower for k in ("translucent", "_blend", "water", "glass", "ice", "slime", "honey", "portal")):
+    # 1. Explicit MMEP bucket tags ALWAYS win over block-name heuristics
+    if any(k in mat_name_lower for k in ("_cutout", "mmep_cutout")):
+        return "cutout"
+    if any(k in mat_name_lower for k in ("_blend", "mmep_translucent", "translucent")):
         return "translucent"
-    if any(k in mat_name_lower for k in ("cutout", "leaves", "grass", "flower", "vine", "sapling", "fern", "crop", "rail", "torch", "ladder", "bars")):
+    if "mmep_opaque" in mat_name_lower:
+        return "opaque"
+
+    # 2. Explicit opaque exceptions whose names contain translucent/cutout substrings
+    if any(k in mat_name_lower for k in (
+        "packed_ice", "blue_ice", "honeycomb", "end_portal_frame", "grass_block", "glass_cutout",
+        "tinted_glass_cutout", "glazed_terracotta", "slime_block_opaque"
+    )):
+        return "opaque"
+
+    # 3. Fallback block-name heuristics for third-party / legacy OBJ exports
+    if any(k in mat_name_lower for k in ("water", "stained_glass", "tinted_glass", "ice", "slime", "honey_block", "nether_portal", "end_portal")):
+        return "translucent"
+    if any(k in mat_name_lower for k in (
+        "cutout", "leaves", "short_grass", "tall_grass", "seagrass", "flower", "vine",
+        "sapling", "fern", "crop", "rail", "torch", "ladder", "bars", "glass"
+    )):
         return "cutout"
     return "opaque"
 
@@ -148,6 +169,7 @@ def tune_mmep_objects(
             mat = slot.material
             if mat is None:
                 continue
+            _ensure_use_nodes(mat)
             # If this tinted mesh shares a material also used by untinted meshes, duplicate
             # the material on this slot so untinted meshes never receive a black COLOR_0 multiply!
             if obj_ca and mat.name in mat_used_without_color and not _has_vertex_color_node(mat.node_tree):
@@ -177,22 +199,34 @@ def tune_mmep_objects(
                 continue
 
             # 2. Ensure biome vertex tint (COLOR_0) multiplies Base Color ONLY when no untinted mesh shares this material
-            color_attr = mat_color_attr.get(mat.name) if mat.name not in mat_used_without_color else None
+            #    and (for GLB multi-primitive meshes) ONLY on materials marked tinted or exclusively tinted.
+            is_mmep_untinted_slot = (
+                mat.name.lower() in ("mmep_opaque", "mmep_cutout", "mmep_translucent")
+                or (mat.name.lower().startswith(("mmep_opaque.", "mmep_cutout.", "mmep_translucent.")))
+            )
+            color_attr = (
+                mat_color_attr.get(mat.name)
+                if (mat.name not in mat_used_without_color and not is_mmep_untinted_slot)
+                else None
+            )
             if color_attr:
                 _ensure_vertex_color_multiply(mat, color_attr)
 
             # 3. Configure alpha & roughness per voxel material bucket
             kind = _classify_material(mat.name.lower())
+            is_blender_42_plus = bpy.app.version >= (4, 2, 0)
             if kind == "cutout":
                 _set_input_if_exists(bsdf, ("Roughness",), matte_roughness)
                 _set_input_if_exists(bsdf, ("Specular IOR Level", "Specular"), specular_level)
                 mat.use_backface_culling = False
-                if hasattr(mat, "blend_method"):
-                    mat.blend_method = "CLIP"
-                if hasattr(mat, "shadow_method"):
-                    mat.shadow_method = "CLIP"
-                if hasattr(mat, "surface_render_method"):
-                    mat.surface_render_method = "DITHERED"
+                if is_blender_42_plus:
+                    if hasattr(mat, "surface_render_method"):
+                        mat.surface_render_method = "DITHERED"
+                else:
+                    if hasattr(mat, "blend_method"):
+                        mat.blend_method = "CLIP"
+                    if hasattr(mat, "shadow_method"):
+                        mat.shadow_method = "CLIP"
                 if hasattr(mat, "alpha_threshold"):
                     mat.alpha_threshold = 0.5
                 alpha_in = bsdf.inputs.get("Alpha")
@@ -225,18 +259,20 @@ def tune_mmep_objects(
                     _set_input_if_exists(bsdf, ("IOR",), 1.333)
                 else:
                     _set_input_if_exists(bsdf, ("Roughness",), 0.25)
-                if hasattr(mat, "blend_method"):
-                    mat.blend_method = "BLEND"
-                if hasattr(mat, "shadow_method"):
-                    mat.shadow_method = "HASHED"
-                if hasattr(mat, "surface_render_method"):
-                    mat.surface_render_method = "BLENDED"
+                if is_blender_42_plus:
+                    if hasattr(mat, "surface_render_method"):
+                        mat.surface_render_method = "BLENDED"
+                else:
+                    if hasattr(mat, "blend_method"):
+                        mat.blend_method = "BLEND"
+                    if hasattr(mat, "shadow_method"):
+                        mat.shadow_method = "HASHED"
                 if tex_nodes and bsdf.inputs.get("Alpha") is not None and not bsdf.inputs["Alpha"].is_linked:
                     nt.links.new(tex_nodes[0].outputs["Alpha"], bsdf.inputs["Alpha"])
 
             else:
                 mat.use_backface_culling = True
-                if hasattr(mat, "blend_method"):
+                if not is_blender_42_plus and hasattr(mat, "blend_method"):
                     mat.blend_method = "OPAQUE"
                 _set_input_if_exists(bsdf, ("Roughness",), matte_roughness)
                 _set_input_if_exists(bsdf, ("Specular IOR Level", "Specular"), specular_level)
@@ -252,10 +288,10 @@ def tune_mmep_objects(
 
 
 def _ensure_child_collection(parent_col, name):
-    col = bpy.data.collections.get(name)
+    # Look up strictly inside parent_col (current scene) to avoid pulling collections from unrelated scenes!
+    col = parent_col.children.get(name)
     if col is None:
         col = bpy.data.collections.new(name)
-    if name not in parent_col.children:
         parent_col.children.link(col)
     return col
 
@@ -406,6 +442,15 @@ class MMEP_OT_import_world(bpy.types.Operator, ImportHelper):
         default="*.glb;*.gltf;*.obj",
         options={"HIDDEN"},
     )
+    directory: StringProperty(
+        subtype="DIR_PATH",
+        options={"HIDDEN"},
+    )
+    files: CollectionProperty(
+        name="Files",
+        type=bpy.types.OperatorFileListElement,
+        options={"HIDDEN", "SKIP_SAVE"},
+    )
     matte_roughness: FloatProperty(
         name="Voxel Roughness",
         description="Roughness for solid and cutout Minecraft blocks",
@@ -453,18 +498,35 @@ class MMEP_OT_import_world(bpy.types.Operator, ImportHelper):
     )
 
     def execute(self, context):
-        ext = os.path.splitext(self.filepath)[1].lower()
-        before = set(bpy.data.objects)
+        paths = []
+        if self.files and self.directory:
+            for f in self.files:
+                if f.name:
+                    paths.append(os.path.join(self.directory, f.name))
+        if not paths and self.filepath:
+            paths.append(self.filepath)
+        if not paths:
+            self.report({"ERROR"}, "No files selected for MMEP import.")
+            return {"CANCELLED"}
 
-        if ext in (".glb", ".gltf"):
-            bpy.ops.import_scene.gltf(filepath=self.filepath)
-        elif ext == ".obj":
-            if hasattr(bpy.ops.wm, "obj_import"):
-                bpy.ops.wm.obj_import(filepath=self.filepath)
+        before = set(bpy.data.objects)
+        imported_files = 0
+        for path in paths:
+            ext = os.path.splitext(path)[1].lower()
+            if ext in (".glb", ".gltf"):
+                bpy.ops.import_scene.gltf(filepath=path)
+                imported_files += 1
+            elif ext == ".obj":
+                if hasattr(bpy.ops.wm, "obj_import"):
+                    bpy.ops.wm.obj_import(filepath=path)
+                else:
+                    bpy.ops.import_scene.obj(filepath=path)
+                imported_files += 1
             else:
-                bpy.ops.import_scene.obj(filepath=self.filepath)
-        else:
-            self.report({"ERROR"}, f"Unsupported file format: {ext}. Expected .glb, .gltf, or .obj.")
+                self.report({"WARNING"}, f"Skipped unsupported file: {os.path.basename(path)}")
+
+        if imported_files == 0:
+            self.report({"ERROR"}, "No supported .glb/.gltf/.obj files were imported.")
             return {"CANCELLED"}
 
         imported = [obj for obj in bpy.data.objects if obj not in before]
@@ -484,10 +546,11 @@ class MMEP_OT_import_world(bpy.types.Operator, ImportHelper):
         pool_applied = configure_eevee_shadow_pool(context, self.eevee_shadow_pool)
         pool_note = f", EEVEE shadow pool={pool_applied}" if pool_applied else ""
         anim_note = f", {anim_count} animatable object(s)" if anim_count > 0 else ""
+        tile_note = f" from {imported_files} tile(s)" if imported_files > 1 else ""
 
         self.report(
             {"INFO"},
-            f"MMEP imported {len(imported)} object(s): tuned {mat_count} material(s), {img_count} pixel texture(s){anim_note}{pool_note}.",
+            f"MMEP imported {len(imported)} object(s){tile_note}: tuned {mat_count} material(s), {img_count} pixel texture(s){anim_note}{pool_note}.",
         )
         return {"FINISHED"}
 

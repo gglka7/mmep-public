@@ -26,9 +26,6 @@ namespace {
 constexpr std::size_t kMaxProceduralHeads = 256;
 constexpr std::size_t kMaxProceduralSigns = 512;
 
-std::atomic<std::size_t> g_procedural_head_count{0};
-std::atomic<std::size_t> g_procedural_sign_count{0};
-
 std::uint64_t fnv1a_64(std::string_view sv) noexcept {
     std::uint64_t h = 14695981039346656037ULL;
     for (unsigned char c : sv) {
@@ -709,7 +706,7 @@ ResolvedPlayerHeadSkin resolve_player_head_skin(
             const float h = (cached->frame_height * 2 == cached->frame_width) ? 32.0f : 64.0f;
             return {key, 64.0f, h};
         }
-        if (g_procedural_head_count.load(std::memory_order_relaxed) < kMaxProceduralHeads) {
+        if (textures.procedural_head_count() < kMaxProceduralHeads) {
             const std::string prefix = skin_hash.substr(0, 2);
             const auto skin_dirs = discover_local_skin_dirs();
             for (const auto& dir : skin_dirs) {
@@ -734,7 +731,7 @@ ResolvedPlayerHeadSkin resolve_player_head_skin(
                 auto ptr = textures.register_procedural_texture(
                     key, tw, th, std::move(rgba), assets::AlphaClass::Opaque);
                 if (ptr != nullptr) {
-                    g_procedural_head_count.fetch_add(1, std::memory_order_relaxed);
+                    textures.increment_procedural_head_count();
                     return {key, 64.0f, logical_h};
                 }
             }
@@ -822,7 +819,7 @@ std::string bake_sign_text_overlay_texture(
     if (textures.find_cached_texture(key) != nullptr) {
         return key;
     }
-    if (g_procedural_sign_count.load(std::memory_order_relaxed) >= kMaxProceduralSigns) {
+    if (textures.procedural_sign_count() >= kMaxProceduralSigns) {
         return {};
     }
 
@@ -994,7 +991,7 @@ std::string bake_sign_text_overlay_texture(
     auto ptr = textures.register_procedural_texture(
         key, canvas_w, canvas_h, std::move(rgba), assets::AlphaClass::Cutout);
     if (ptr != nullptr) {
-        g_procedural_sign_count.fetch_add(1, std::memory_order_relaxed);
+        textures.increment_procedural_sign_count();
         return key;
     }
     return {};

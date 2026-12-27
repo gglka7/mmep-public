@@ -443,8 +443,24 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         if (!wr) {
             return wr.error();
         }
+        // RFC 3986 percent-encoding for glTF 2.0 image.uri (spaces, #, %, Cyrillic, etc.)
+        std::string encoded_uri;
+        encoded_uri.reserve(atlas_name.size() * 2);
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        for (unsigned char c : atlas_name) {
+            const bool unreserved =
+                (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+            if (unreserved) {
+                encoded_uri.push_back(static_cast<char>(c));
+            } else {
+                encoded_uri.push_back('%');
+                encoded_uri.push_back(kHex[(c >> 4U) & 0x0FU]);
+                encoded_uri.push_back(kHex[c & 0x0FU]);
+            }
+        }
         images.push_back({
-            {"uri", atlas_name},
+            {"uri", encoded_uri},
             {"name", "MMEP_Atlas"}
         });
     }
@@ -453,10 +469,12 @@ io::Result<GlbExportStats> export_mesh_to_glb(
     nodes.push_back({{"name", "MMEP_World"}});
     nlohmann::json child_node_indices = nlohmann::json::array();
 
-    // Shared material per AlphaClass (at most 3 materials total!)
-    std::array<int, 3> alpha_mat_index = {-1, -1, -1};
-    auto get_or_create_material = [&](assets::AlphaClass alpha) -> int {
-        const std::size_t idx = static_cast<std::size_t>(alpha);
+    // Shared material per (AlphaClass, tinted) pair (at most 6 materials total!)
+    // Separating tinted vs untinted prevents Blender multi-primitive meshes from sharing a
+    // ShaderNodeVertexColor material with untinted primitives (which would render black!).
+    std::array<int, 6> alpha_mat_index = {-1, -1, -1, -1, -1, -1};
+    auto get_or_create_material = [&](assets::AlphaClass alpha, bool tinted) -> int {
+        const std::size_t idx = static_cast<std::size_t>(alpha) * 2U + (tinted ? 1U : 0U);
         if (alpha_mat_index[idx] >= 0) {
             return alpha_mat_index[idx];
         }
@@ -469,16 +487,16 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             }}
         };
         if (alpha == assets::AlphaClass::Opaque) {
-            mat["name"] = "MMEP_Opaque";
+            mat["name"] = tinted ? "MMEP_Opaque_Tinted" : "MMEP_Opaque";
             mat["alphaMode"] = "OPAQUE";
             mat["doubleSided"] = false;
         } else if (alpha == assets::AlphaClass::Cutout) {
-            mat["name"] = "MMEP_Cutout";
+            mat["name"] = tinted ? "MMEP_Cutout_Tinted" : "MMEP_Cutout";
             mat["alphaMode"] = "MASK";
             mat["alphaCutoff"] = 0.5;
             mat["doubleSided"] = options.double_sided_transparent;
         } else {
-            mat["name"] = "MMEP_Translucent";
+            mat["name"] = tinted ? "MMEP_Translucent_Tinted" : "MMEP_Translucent";
             mat["alphaMode"] = "BLEND";
             mat["doubleSided"] = options.double_sided_transparent;
         }
@@ -538,7 +556,7 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         const std::size_t idx_acc = accessors.size();
         accessors.push_back({{"bufferView", idx_bv}, {"componentType", 5125}, {"count", icount}, {"type", "SCALAR"}});
 
-        const int mat_idx = get_or_create_material(b.alpha);
+        const int mat_idx = get_or_create_material(b.alpha, b.tinted && !b.colors.empty());
         const std::size_t mesh_idx = meshes.size();
         meshes.push_back({
             {"name", b.name},
@@ -640,7 +658,7 @@ io::Result<GlbExportStats> export_mesh_to_glb(
                 primitives.push_back({
                     {"attributes", std::move(attrs)},
                     {"indices", idx_acc},
-                    {"material", get_or_create_material(b.alpha)}
+                    {"material", get_or_create_material(b.alpha, b.tinted && !b.colors.empty())}
                 });
                 stats.vertices_written += vcount;
                 stats.triangles_written += icount / 3;
@@ -718,11 +736,17 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             {"wrapT", 33071}
         }})},
         {"images", std::move(images)},
-        {"textures", nlohmann::json::array({{{"sampler", 0}, {"source", 0}}})},
-        {"buffers", nlohmann::json::array({{{"byteLength", bin.size()}}})},
-        {"bufferViews", std::move(buffer_views)},
-        {"accessors", std::move(accessors)}
+        {"textures", nlohmann::json::array({{{"sampler", 0}, {"source", 0}}})}
     };
+    if (!bin.empty()) {
+        gltf["buffers"] = nlohmann::json::array({{{"byteLength", bin.size()}}});
+        if (!buffer_views.empty()) {
+            gltf["bufferViews"] = std::move(buffer_views);
+        }
+        if (!accessors.empty()) {
+            gltf["accessors"] = std::move(accessors);
+        }
+    }
 
     const std::string json_str = gltf.dump();
     std::vector<std::uint8_t> json_bytes(json_str.begin(), json_str.end());

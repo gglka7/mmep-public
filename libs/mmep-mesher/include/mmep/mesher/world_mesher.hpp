@@ -94,7 +94,10 @@ enum class MissingBlockMode : std::uint8_t {
 
 struct MeshOptions {
     bool face_culling = true;
-    bool treat_outside_bounds_as_air = false; // Для среза выделения: рисовать сплошные внешние стенки по границам [min_pos..max_pos]
+    bool treat_outside_bounds_as_air = false; // Для среза выделения: рисовать сплошные внешние стенки по границам среза
+    bool has_cutaway_bounds = false;          // Если true, внешние стенки среза строятся по [cutaway_min..cutaway_max] (для бесшовных тайлов!)
+    world::BlockPos cutaway_min{0, 0, 0};
+    world::BlockPos cutaway_max{0, 0, 0};
     bool cull_void_bottom = false;       // Cull downward faces on the lowest world layer (e.g. bedrock at Y=-64/0 facing void)
     std::int32_t world_min_y = -64;      // Lowest valid block Y of the world/dimension (used when cull_void_bottom is true)
     bool cull_caves = false;             // BFS from sky/open air to strip isolated underground caves

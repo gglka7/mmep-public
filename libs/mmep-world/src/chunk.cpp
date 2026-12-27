@@ -1486,12 +1486,12 @@ std::vector<WorldEntity> parse_entities_nbt_list(
         WorldEntity e{};
         e.id = normalize_entity_id(*id_str);
         if (host_parent != nullptr) {
+            // Minecraft Passengers inherit their vehicle's live world position; their stored NBT `Pos`
+            // is stale (often [0,0,0] from spawn time in BDStudio/Axiom display assemblies) and must NOT override host_parent!
             e.x = host_parent->x;
             e.y = host_parent->y;
             e.z = host_parent->z;
-        }
-
-        if (const auto* pos = c->get_list("Pos"); pos != nullptr && pos->size() >= 3) {
+        } else if (const auto* pos = c->get_list("Pos"); pos != nullptr && pos->size() >= 3) {
             if (auto px = read_num(pos->items[0]); px && std::isfinite(*px)) e.x = *px;
             if (auto py = read_num(pos->items[1]); py && std::isfinite(*py)) e.y = *py;
             if (auto pz = read_num(pos->items[2]); pz && std::isfinite(*pz)) e.z = *pz;

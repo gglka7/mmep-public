@@ -7,6 +7,7 @@
 #include "mmep/io/result.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -80,10 +81,26 @@ public:
 
     [[nodiscard]] std::size_t cached_count() const;
 
+    // Per-registry procedural texture counters (reset on clear_cache / new export session)
+    [[nodiscard]] std::size_t procedural_sign_count() const noexcept {
+        return procedural_sign_count_.load(std::memory_order_relaxed);
+    }
+    void increment_procedural_sign_count() noexcept {
+        procedural_sign_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::size_t procedural_head_count() const noexcept {
+        return procedural_head_count_.load(std::memory_order_relaxed);
+    }
+    void increment_procedural_head_count() noexcept {
+        procedural_head_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+
 private:
     const AssetVfs& vfs_;
     mutable std::mutex mutex_;
     std::unordered_map<std::string, std::shared_ptr<const DecodedTexture>> cache_;
+    std::atomic<std::size_t> procedural_sign_count_{0};
+    std::atomic<std::size_t> procedural_head_count_{0};
 };
 
 } // namespace mmep::assets

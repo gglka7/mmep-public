@@ -7,6 +7,7 @@
 #include "mmep/io/path_utf8.hpp"
 
 #include <cctype>
+#include <cstdio>
 #include <fstream>
 #include <iomanip>
 #include <set>
@@ -143,7 +144,16 @@ io::Result<ObjExportStats> export_mesh_to_obj(
             : std::string{};
         const auto kd = average_batch_tint(batch);
         const bool is_tinted = (kd[0] < 0.995f || kd[1] < 0.995f || kd[2] < 0.995f);
-        const std::string mat_name = sanitize_material_name(tex_id, batch.bucket);
+        const std::uint8_t kr = static_cast<std::uint8_t>(std::clamp(kd[0] * 255.0f + 0.5f, 0.0f, 255.0f));
+        const std::uint8_t kg = static_cast<std::uint8_t>(std::clamp(kd[1] * 255.0f + 0.5f, 0.0f, 255.0f));
+        const std::uint8_t kb = static_cast<std::uint8_t>(std::clamp(kd[2] * 255.0f + 0.5f, 0.0f, 255.0f));
+        std::string tint_suffix;
+        if (is_tinted) {
+            char hexbuf[16];
+            std::snprintf(hexbuf, sizeof(hexbuf), "_t%02x%02x%02x", kr, kg, kb);
+            tint_suffix = hexbuf;
+        }
+        const std::string mat_name = sanitize_material_name(tex_id, batch.bucket) + tint_suffix;
         const std::string tex_file = is_tinted
             ? (mat_name + "_tinted.png")
             : sanitize_texture_filename(tex_id);
@@ -153,7 +163,13 @@ io::Result<ObjExportStats> export_mesh_to_obj(
             ++stats.materials_written;
             mtl_out << "newmtl " << mat_name << "\n";
             mtl_out << "Ka 0.0000 0.0000 0.0000\n";
-            mtl_out << "Kd " << kd[0] << " " << kd[1] << " " << kd[2] << "\n";
+            // When exporting tinted textures, tint is already baked into map_Kd pixels:
+            // emit neutral Kd 1 1 1 so OBJ readers (Blender) do NOT apply double-tint (Kd * map_Kd)!
+            if (options.export_textures && is_tinted) {
+                mtl_out << "Kd 1.0000 1.0000 1.0000\n";
+            } else {
+                mtl_out << "Kd " << kd[0] << " " << kd[1] << " " << kd[2] << "\n";
+            }
             mtl_out << "Ks 0.0000 0.0000 0.0000\n";
             mtl_out << "Ns 0.0000\n";
             mtl_out << "Pm 0.0000\n";
@@ -215,16 +231,11 @@ io::Result<ObjExportStats> export_mesh_to_obj(
                 }
                 mtl_out << "map_Kd textures/" << tex_file << "\n";
                 if (batch.bucket != assets::AlphaClass::Opaque) {
-                    // Wavefront .mtl `map_d` evaluates RGB luminance, NOT the PNG alpha channel!
-                    // Pointing map_d at the colored diffuse texture makes dark leaves semi-transparent
-                    // in Blender 5.x Material Preview/EEVEE. Emit a dedicated grayscale alpha mask PNG.
-                    std::string alpha_stem = tex_file;
-                    if (alpha_stem.ends_with(".png")) {
-                        alpha_stem.resize(alpha_stem.size() - 4);
-                    }
-                    const std::string alpha_file = alpha_stem + "_alpha.png";
-                    if (!written_textures.contains(alpha_file)) {
-                        written_textures.insert(alpha_file);
+                    // Use mat_name (includes _cutout/_blend + tint suffix) so Cutout & Translucent
+                    // alpha masks of the same base texture NEVER collide or overwrite each other.
+                    const std::string alpha_file = mat_name + "_alpha.png";
+                    bool alpha_ready = written_textures.contains(alpha_file);
+                    if (!alpha_ready) {
                         const auto dst_alpha = textures_dir / io::path_from_utf8(alpha_file);
                         std::vector<std::uint8_t> mask_rgba;
                         int mw = 0;
@@ -252,13 +263,14 @@ io::Result<ObjExportStats> export_mesh_to_obj(
                             const std::uint8_t m = (batch.bucket == assets::AlphaClass::Translucent) ? 175U : 255U;
                             mask_rgba.assign(16ULL * 16ULL * 4ULL, m);
                         }
-                        if (mw > 0 && mh > 0 && !mask_rgba.empty()) {
-                            if (write_rgba_png_file(dst_alpha, mw, mh, mask_rgba).ok()) {
-                                ++stats.textures_exported;
-                                mtl_out << "map_d textures/" << alpha_file << "\n";
-                            }
+                        if (mw > 0 && mh > 0 && !mask_rgba.empty() &&
+                            write_rgba_png_file(dst_alpha, mw, mh, mask_rgba).ok()) {
+                            written_textures.insert(alpha_file);
+                            ++stats.textures_exported;
+                            alpha_ready = true;
                         }
-                    } else {
+                    }
+                    if (alpha_ready) {
                         mtl_out << "map_d textures/" << alpha_file << "\n";
                     }
                 }

@@ -388,6 +388,10 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                         }
                         mmep::mesher::MeshOptions tile_mopts = m_opts;
                         tile_mopts.center_xz_origin = false; // Сохраняем мировое стыкование тайлов!
+                        // Cutaway walls ONLY on the outer selection bounds [lo..hi], NEVER on internal tile seams!
+                        tile_mopts.has_cutaway_bounds = true;
+                        tile_mopts.cutaway_min = lo;
+                        tile_mopts.cutaway_max = hi;
 
                         auto mesh_res = mmep::mesher::mesh_world_box(
                             *session_ptr, models, textures, biomes, t_lo, t_hi, tile_mopts);
