@@ -526,13 +526,20 @@ void handle_viewport_camera_input(
 
     if (can_use_keys) {
         const auto& kb = state.settings.keys;
+        auto is_bound_pressed = [](int key_code, bool repeat = false) noexcept -> bool {
+            return key_code != static_cast<int>(ImGuiKey_None) &&
+                   ImGui::IsKeyPressed(static_cast<ImGuiKey>(key_code), repeat);
+        };
+        auto is_bound_down = [](ImGuiKey key_code) noexcept -> bool {
+            return key_code != ImGuiKey_None && ImGui::IsKeyDown(key_code);
+        };
         if (ImGui::IsKeyPressed(ImGuiKey_Tab, false) ||
-            ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.cycle_viewport_mode), false)) {
+            is_bound_pressed(kb.cycle_viewport_mode, false)) {
             state.cycle_viewport_mode();
             state.camera_interaction_active = true;
             return;
         }
-        if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.open_command_bar), false) ||
+        if (is_bound_pressed(kb.open_command_bar, false) ||
             ImGui::IsKeyPressed(ImGuiKey_GraveAccent, false)) {
             state.show_command_bar = !state.show_command_bar;
             if (state.show_command_bar) {
@@ -548,7 +555,7 @@ void handle_viewport_camera_input(
             state.settings.show_viewport_hud = state.viewport_show_hud;
             state.save_settings();
         }
-        if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.toggle_hd_frame), false)) {
+        if (is_bound_pressed(kb.toggle_hd_frame, false)) {
             state.hd_screenshot.show_frame_overlay = !state.hd_screenshot.show_frame_overlay;
             state.camera_interaction_active = true;
         }
@@ -561,7 +568,7 @@ void handle_viewport_camera_input(
                 state.camera.rotate_iso_90(+1);
                 state.camera_interaction_active = true;
             }
-        } else if (!io.KeyAlt && ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.toggle_walk_physics), false)) {
+        } else if (!io.KeyAlt && is_bound_pressed(kb.toggle_walk_physics, false)) {
             state.camera_walk_physics = !state.camera_walk_physics;
             state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
             state.camera_on_ground = false;
@@ -573,8 +580,7 @@ void handle_viewport_camera_input(
                     ? "Интерактивная физика ходьбы включена (WASD + Space прыжок, Shift бег)."
                     : "Свободный полёт камеры включён.");
         }
-        if (kb.focus_selection != static_cast<int>(ImGuiKey_None) &&
-            ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.focus_selection), false)) {
+        if (is_bound_pressed(kb.focus_selection, false)) {
             if (io.KeyShift || state.editor_tool == EditorTool::SelectBox) {
                 state.focus_camera_on_selection();
                 const auto [flo, fhi] = state.normalized_selection();
@@ -600,7 +606,7 @@ void handle_viewport_camera_input(
                         std::string(key_display_name(kb.focus_selection)) + " для перехода к выделению.");
             }
         }
-        if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.tool_select), false)) {
+        if (is_bound_pressed(kb.tool_select, false)) {
             state.editor_tool = EditorTool::SelectBox;
         }
 
@@ -625,11 +631,11 @@ void handle_viewport_camera_input(
                 key_up = ImGuiKey_Q;
                 key_dn = ImGuiKey_E;
             }
-            if (ImGui::IsKeyDown(key_up) || ImGui::IsKeyDown(ImGuiKey_Space)) {
+            if (is_bound_down(key_up) || ImGui::IsKeyDown(ImGuiKey_Space)) {
                 move_up += 1.0;
                 jump_or_up = true;
             }
-            if (ImGui::IsKeyDown(key_dn) || ImGui::IsKeyDown(ImGuiKey_C)) {
+            if (is_bound_down(key_dn) || ImGui::IsKeyDown(ImGuiKey_C)) {
                 move_up -= 1.0;
                 crouch_or_down = true;
             }
@@ -864,11 +870,13 @@ void handle_viewport_3d_editing(
     // Горячие клавиши радиуса кисти (настраиваемые)
     if (!io.WantTextInput && !io.KeyCtrl && (viewport_focused || canvas_hovered)) {
         const auto& kb = state.settings.keys;
-        if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.brush_smaller), true)) {
+        if (kb.brush_smaller != static_cast<int>(ImGuiKey_None) &&
+            ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.brush_smaller), true)) {
             state.brush_radius = std::clamp(state.brush_radius - 1, 1, 64);
             state.camera_interaction_active = true;
         }
-        if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.brush_larger), true)) {
+        if (kb.brush_larger != static_cast<int>(ImGuiKey_None) &&
+            ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.brush_larger), true)) {
             state.brush_radius = std::clamp(state.brush_radius + 1, 1, 64);
             state.camera_interaction_active = true;
         }
@@ -1154,12 +1162,14 @@ void handle_viewport_3d_editing(
             return;
         }
         const auto& kb = state.settings.keys;
-        if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.tool_eyedropper), false)) {
+        if (kb.tool_eyedropper != static_cast<int>(ImGuiKey_None) &&
+            ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.tool_eyedropper), false)) {
             state.pick_eyedropper_at(hit->block);
             state.camera_interaction_active = true;
             return;
         }
-        if (ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.delete_selection), false) ||
+        if ((kb.delete_selection != static_cast<int>(ImGuiKey_None) &&
+             ImGui::IsKeyPressed(static_cast<ImGuiKey>(kb.delete_selection), false)) ||
             ImGui::IsKeyPressed(ImGuiKey_X, false)) {
             state.break_single_block_at(hit->block);
             state.camera_interaction_active = true;
@@ -2790,9 +2800,30 @@ void draw_center_viewport(
                         ImGuiWindowFlags_NoScrollbar |
                             ImGuiWindowFlags_NoScrollWithMouse |
                             ImGuiWindowFlags_NoInputs)) {
+                    const auto& hkb = state.settings.keys;
+                    const char* k_focus = key_display_name(hkb.focus_selection);
+                    const char* k_mode  = key_display_name(hkb.cycle_viewport_mode);
+                    const char* k_eye   = key_display_name(hkb.tool_eyedropper);
+                    const char* k_del   = key_display_name(hkb.delete_selection);
+                    const char* k_walk  = key_display_name(hkb.toggle_walk_physics);
+                    const char* k_bsm   = key_display_name(hkb.brush_smaller);
+                    const char* k_blg   = key_display_name(hkb.brush_larger);
+                    int k_up_code = hkb.fly_up;
+                    int k_dn_code = hkb.fly_down;
+                    if (state.settings.swap_qe_vertical &&
+                        k_up_code == static_cast<int>(ImGuiKey_E) &&
+                        k_dn_code == static_cast<int>(ImGuiKey_Q)) {
+                        k_up_code = static_cast<int>(ImGuiKey_Q);
+                        k_dn_code = static_cast<int>(ImGuiKey_E);
+                    }
+                    const char* k_up = key_display_name(k_up_code);
+                    const char* k_dn = key_display_name(k_dn_code);
+
                     if (state.viewport_mode == ViewportMode::Map2D) {
                         ImGui::TextDisabled(
-                            "ЛКМ: выделить область (+Shift: по чанкам) | ПКМ/СКМ: панорама | Колесо: зум к курсору | F: фокус | Tab: режим | %s",
+                            "ЛКМ: выделить область (+Shift: по чанкам) | ПКМ/СКМ: панорама | Колесо: зум к курсору | %s: фокус | %s: режим | %s",
+                            k_focus,
+                            k_mode,
                             state.active_gpu_driver.c_str());
                     } else if (state.editor_tool == EditorTool::PasteStamp) {
                         ImGui::TextDisabled(
@@ -2805,26 +2836,32 @@ void draw_center_viewport(
                                state.editor_tool == EditorTool::BrushSmooth ||
                                state.editor_tool == EditorTool::BrushBiome) {
                         ImGui::TextDisabled(
-                            "ЛКМ: кисть (+Shift: стереть) | [ / ]: радиус (%d) | I / Shift+СКМ: пипетка | ПКМ: камера | Tab: режим | %s (%ux%u)",
+                            "ЛКМ: кисть (+Shift: стереть) | %s / %s: радиус (%d) | %s / Shift+СКМ: пипетка | ПКМ: камера | %s: режим | %s (%ux%u)",
+                            k_bsm,
+                            k_blg,
                             state.brush_radius,
+                            k_eye,
+                            k_mode,
                             state.active_gpu_driver.c_str(),
                             renderer.target_width(),
                             renderer.target_height());
-                    } else if (state.viewport_mode == ViewportMode::TopDownOrtho3D) {
+                    } else if (state.viewport_mode == ViewportMode::TopDownOrtho3D ||
+                               state.viewport_mode == ViewportMode::IsometricIndev) {
                         ImGui::TextDisabled(
-                            "ЛКМ: курсор | Alt+ЛКМ: блок | Del/X: сломать | I: пипетка | ПКМ/СКМ: панорама | Q/E: 90° | Tab: режим | %s (%ux%u)",
-                            state.active_gpu_driver.c_str(),
-                            renderer.target_width(),
-                            renderer.target_height());
-                    } else if (state.viewport_mode == ViewportMode::IsometricIndev) {
-                        ImGui::TextDisabled(
-                            "ЛКМ: курсор | Alt+ЛКМ: блок | Del/X: сломать | I: пипетка | ПКМ/СКМ: панорама | Q/E: 90° | Tab: режим | %s (%ux%u)",
+                            "ЛКМ: курсор | Alt+ЛКМ: блок | %s/X: сломать | %s: пипетка | ПКМ/СКМ: панорама | Q/E: 90° | %s: режим | %s (%ux%u)",
+                            k_del,
+                            k_eye,
+                            k_mode,
                             state.active_gpu_driver.c_str(),
                             renderer.target_width(),
                             renderer.target_height());
                     } else {
                         ImGui::TextDisabled(
-                            "WASD + E(вверх)/Q(вниз) + Shift(x3) | G: ходьба | ЛКМ по грани рамки: размер | Alt+ЛКМ: блок | Ctrl+,: настройки | %s (%ux%u)",
+                            "WASD + %s(вверх)/%s(вниз) + Shift(x3) | %s: ходьба | %s: фокус | Alt+ЛКМ: блок | Ctrl+,: настройки | %s (%ux%u)",
+                            k_up,
+                            k_dn,
+                            k_walk,
+                            k_focus,
                             state.active_gpu_driver.c_str(),
                             renderer.target_width(),
                             renderer.target_height());

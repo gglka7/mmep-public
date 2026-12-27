@@ -11,6 +11,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -48,13 +49,22 @@ std::string read_env_utf8(const char* name) {
     return mmep::io::get_env_utf8(name);
 }
 
+std::atomic<std::uint64_t> g_probe_seq{1};
+
 bool is_directory_writable_for_logs(const std::filesystem::path& dir) noexcept {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec || !std::filesystem::is_directory(dir, ec) || ec) {
         return false;
     }
-    const std::filesystem::path probe = dir / ".mmep_write_probe";
+#ifdef _WIN32
+    const auto pid = static_cast<std::uint64_t>(GetCurrentProcessId());
+#else
+    const auto pid = static_cast<std::uint64_t>(::getpid());
+#endif
+    const auto seq = g_probe_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::filesystem::path probe =
+        dir / (".mmep_write_probe." + std::to_string(pid) + "." + std::to_string(seq) + ".tmp");
     {
         std::ofstream ofs(probe, std::ios::out | std::ios::trunc | std::ios::binary);
         if (!ofs.is_open()) {
@@ -63,6 +73,14 @@ bool is_directory_writable_for_logs(const std::filesystem::path& dir) noexcept {
     }
     std::filesystem::remove(probe, ec);
     return true;
+}
+
+spdlog::filename_t to_spdlog_filename(const std::filesystem::path& p) {
+#if defined(_WIN32) && defined(SPDLOG_WCHAR_FILENAMES)
+    return p.wstring();
+#else
+    return mmep::io::path_to_utf8(p);
+#endif
 }
 
 std::filesystem::path resolve_default_log_path() {
@@ -123,7 +141,7 @@ std::filesystem::path init_desktop_logging(const std::filesystem::path& explicit
         constexpr std::size_t kMaxFileSize = 5ULL * 1024ULL * 1024ULL;
         constexpr std::size_t kMaxFiles = 3;
         auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-            mmep::io::path_to_utf8(log_path),
+            to_spdlog_filename(log_path),
             kMaxFileSize,
             kMaxFiles);
         sinks.push_back(std::move(file_sink));
@@ -134,7 +152,7 @@ std::filesystem::path init_desktop_logging(const std::filesystem::path& explicit
             const std::filesystem::path fallback =
                 std::filesystem::temp_directory_path() / "mmep-desktop.log";
             auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-                mmep::io::path_to_utf8(fallback),
+                to_spdlog_filename(fallback),
                 5ULL * 1024ULL * 1024ULL,
                 2);
             sinks.push_back(std::move(file_sink));

@@ -210,8 +210,11 @@ ExportEstimate AppState::estimate_current_export() const noexcept {
 
     const int tile_c = std::clamp(export_tile_chunks, 4, 64);
     if (export_split_tiles && export_format != ExportFormat::SchemV2) {
-        est.tiles_x = static_cast<int>((span_cx + tile_c - 1) / tile_c);
-        est.tiles_z = static_cast<int>((span_cz + tile_c - 1) / tile_c);
+        const std::int64_t tile_blocks = static_cast<std::int64_t>(tile_c) * 16LL;
+        est.tiles_x = static_cast<int>(std::max<std::int64_t>(
+            1, ((static_cast<std::int64_t>(hi.x) - lo.x) / tile_blocks) + 1));
+        est.tiles_z = static_cast<int>(std::max<std::int64_t>(
+            1, ((static_cast<std::int64_t>(hi.z) - lo.z) / tile_blocks) + 1));
         est.total_tiles = std::max(1, est.tiles_x * est.tiles_z);
     } else {
         est.tiles_x = 1;
@@ -285,9 +288,10 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
     // чтобы в Blender не было полых стен или открытого дна!
     m_opts.cull_void_bottom = false;
     m_opts.treat_outside_bounds_as_air = true;
-    // Для Blender / Cycles (OBJ и GLB) убираем дублирующиеся копланарные грани крестов (сталактиты/цветы)
-    // и общих граней листвы, чтобы полностью исключить рябь (Z-fighting) и чёрные пиксели теней!
-    m_opts.deduplicate_double_sided_faces = (fmt == ExportFormat::Obj || fmt == ExportFormat::Glb);
+    // Для .schem дедупликация не применяется; для OBJ/GLB уважаем явный выбор пользователя в Export Studio.
+    if (fmt == ExportFormat::SchemV2) {
+        m_opts.deduplicate_double_sided_faces = false;
+    }
     const mmep::exporter::GlbExportOptions g_opts = glb_options;
     const mmep::exporter::ObjExportOptions o_opts = obj_options;
     const mmep::exporter::SchemExportOptions s_opts = schem_options;

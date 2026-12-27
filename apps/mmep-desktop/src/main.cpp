@@ -290,6 +290,16 @@ int main(int argc, char** argv) {
         }
     };
 
+    auto shutdown_logging_and_sdl = []() noexcept {
+        // Reset SDL log callback BEFORE SDL_Quit() and stop spdlog::flush_every background thread cleanly!
+        SDL_SetLogOutputFunction(SDL_GetDefaultLogOutputFunction(), nullptr);
+        if (auto lg = spdlog::default_logger(); lg != nullptr) {
+            lg->flush();
+        }
+        spdlog::shutdown();
+        SDL_Quit();
+    };
+
     try {
     const SDL_DisplayID primary_display = SDL_GetPrimaryDisplay();
     const float display_scale = SDL_GetDisplayContentScale(primary_display);
@@ -316,7 +326,7 @@ int main(int argc, char** argv) {
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window == nullptr) {
         report_fatal_error(nullptr, "MMEP Startup Error", std::string("SDL_CreateWindow failed: ") + SDL_GetError());
-        SDL_Quit();
+        shutdown_logging_and_sdl();
         return 1;
     }
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
@@ -527,7 +537,7 @@ int main(int argc, char** argv) {
                 if (window != nullptr) {
                     SDL_DestroyWindow(window);
                 }
-                SDL_Quit();
+                shutdown_logging_and_sdl();
                 return 1;
             }
         }
@@ -777,7 +787,7 @@ int main(int argc, char** argv) {
         SDL_ReleaseWindowFromGPUDevice(gpu_device, window);
         SDL_DestroyGPUDevice(gpu_device);
         SDL_DestroyWindow(window);
-        SDL_Quit();
+        shutdown_logging_and_sdl();
         return 1;
     }
 
@@ -1483,15 +1493,15 @@ int main(int argc, char** argv) {
     SDL_ReleaseWindowFromGPUDevice(gpu_device, window);
     SDL_DestroyGPUDevice(gpu_device);
     SDL_DestroyWindow(window);
-    SDL_Quit();
+    shutdown_logging_and_sdl();
     return 0;
     } catch (const std::exception& ex) {
         report_fatal_error(nullptr, "MMEP Unexpected Crash", std::string("Unhandled exception: ") + ex.what());
-        SDL_Quit();
+        shutdown_logging_and_sdl();
         return 1;
     } catch (...) {
         report_fatal_error(nullptr, "MMEP Unexpected Crash", "Unknown unhandled C++ exception.");
-        SDL_Quit();
+        shutdown_logging_and_sdl();
         return 1;
     }
 }

@@ -1021,59 +1021,103 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
             "Поиск блока (напр. трава, stone, сундук, create:)...");
     }
 
-    std::map<std::string, std::size_t> missing_counts_copy;
+    // Кешируем список кандидатов блоков, чтобы не перестраивать std::set<std::string> каждый кадр (60-180 FPS)
+    struct FilterPickerCache {
+        int scope = -1;
+        std::uint64_t vfs_gen = 0;
+        const void* session_ptr = nullptr;
+        std::size_t interner_size = 0;
+        std::size_t missing_count_size = 0;
+        std::uint64_t missing_total = 0;
+        std::map<std::string, std::size_t> missing_counts;
+        std::vector<std::string> blocks;
+    };
+    static FilterPickerCache s_picker_cache;
+
+    std::size_t missing_size = 0;
+    std::uint64_t missing_total = 0;
     {
         std::lock_guard lock(state.job.mutex);
-        missing_counts_copy = state.job.last_mesh_stats.missing_block_counts;
+        missing_size = state.job.last_mesh_stats.missing_block_counts.size();
+        for (const auto& [mid, cnt] : state.job.last_mesh_stats.missing_block_counts) {
+            (void)mid;
+            missing_total += cnt;
+        }
     }
+    const void* cur_session_ptr = static_cast<const void*>(state.session.get());
+    const std::size_t cur_interner_size =
+        (state.session != nullptr) ? state.session->block_interner().size() : 0;
 
-    std::vector<std::string> candidate_blocks;
-    if (state.filter_picker_scope == 0) {
-        candidate_blocks = state.vfs_block_ids;
-        if (!missing_counts_copy.empty()) {
-            std::set<std::string> existing(candidate_blocks.begin(), candidate_blocks.end());
-            for (const auto& [mid, cnt] : missing_counts_copy) {
-                (void)cnt;
-                if (existing.insert(mid).second) candidate_blocks.push_back(mid);
-            }
+    if (s_picker_cache.scope != state.filter_picker_scope ||
+        s_picker_cache.vfs_gen != state.vfs_generation ||
+        s_picker_cache.session_ptr != cur_session_ptr ||
+        s_picker_cache.interner_size != cur_interner_size ||
+        s_picker_cache.missing_count_size != missing_size ||
+        s_picker_cache.missing_total != missing_total) {
+        std::map<std::string, std::size_t> fresh_missing_counts;
+        {
+            std::lock_guard lock(state.job.mutex);
+            fresh_missing_counts = state.job.last_mesh_stats.missing_block_counts;
         }
-    } else if (state.filter_picker_scope == 1) {
-        std::set<std::string> uniq;
-        if (state.session != nullptr) {
-            const auto& bi = state.session->block_interner();
-            const std::size_t n = bi.size();
-            for (std::size_t i = 0; i < n; ++i) {
-                const auto& st = bi.get(static_cast<mmep::world::RuntimeStateId>(i));
-                if (!st.is_air() && !st.id.empty()) uniq.insert(st.id);
-            }
-        }
-        candidate_blocks.assign(uniq.begin(), uniq.end());
-    } else if (state.filter_picker_scope == 2) {
-        std::set<std::string> uniq;
-        if (state.session != nullptr) {
-            const auto& bi = state.session->block_interner();
-            const std::size_t n = bi.size();
-            for (std::size_t i = 0; i < n; ++i) {
-                const auto& st = bi.get(static_cast<mmep::world::RuntimeStateId>(i));
-                if (!st.is_air() && !st.id.empty() && !st.id.starts_with("minecraft:")) {
-                    uniq.insert(st.id);
+        std::vector<std::string> rebuilt;
+        if (state.filter_picker_scope == 0) {
+            rebuilt = state.vfs_block_ids;
+            if (!fresh_missing_counts.empty()) {
+                std::set<std::string> existing(rebuilt.begin(), rebuilt.end());
+                for (const auto& [mid, cnt] : fresh_missing_counts) {
+                    (void)cnt;
+                    if (existing.insert(mid).second) rebuilt.push_back(mid);
                 }
             }
+        } else if (state.filter_picker_scope == 1) {
+            std::set<std::string> uniq;
+            if (state.session != nullptr) {
+                const auto& bi = state.session->block_interner();
+                const std::size_t n = bi.size();
+                for (std::size_t i = 0; i < n; ++i) {
+                    const auto& st = bi.get(static_cast<mmep::world::RuntimeStateId>(i));
+                    if (!st.is_air() && !st.id.empty()) uniq.insert(st.id);
+                }
+            }
+            rebuilt.assign(uniq.begin(), uniq.end());
+        } else if (state.filter_picker_scope == 2) {
+            std::set<std::string> uniq;
+            if (state.session != nullptr) {
+                const auto& bi = state.session->block_interner();
+                const std::size_t n = bi.size();
+                for (std::size_t i = 0; i < n; ++i) {
+                    const auto& st = bi.get(static_cast<mmep::world::RuntimeStateId>(i));
+                    if (!st.is_air() && !st.id.empty() && !st.id.starts_with("minecraft:")) {
+                        uniq.insert(st.id);
+                    }
+                }
+            }
+            for (const auto& vid : state.vfs_block_ids) {
+                if (!vid.starts_with("minecraft:")) uniq.insert(vid);
+            }
+            for (const auto& [mid, cnt] : fresh_missing_counts) {
+                (void)cnt;
+                if (!mid.starts_with("minecraft:")) uniq.insert(mid);
+            }
+            rebuilt.assign(uniq.begin(), uniq.end());
+        } else {
+            rebuilt.reserve(fresh_missing_counts.size());
+            for (const auto& [mid, cnt] : fresh_missing_counts) {
+                (void)cnt;
+                rebuilt.push_back(mid);
+            }
         }
-        for (const auto& vid : state.vfs_block_ids) {
-            if (!vid.starts_with("minecraft:")) uniq.insert(vid);
-        }
-        for (const auto& [mid, cnt] : missing_counts_copy) {
-            (void)cnt;
-            if (!mid.starts_with("minecraft:")) uniq.insert(mid);
-        }
-        candidate_blocks.assign(uniq.begin(), uniq.end());
-    } else {
-        for (const auto& [mid, cnt] : missing_counts_copy) {
-            (void)cnt;
-            candidate_blocks.push_back(mid);
-        }
+        s_picker_cache.scope = state.filter_picker_scope;
+        s_picker_cache.vfs_gen = state.vfs_generation;
+        s_picker_cache.session_ptr = cur_session_ptr;
+        s_picker_cache.interner_size = cur_interner_size;
+        s_picker_cache.missing_count_size = missing_size;
+        s_picker_cache.missing_total = missing_total;
+        s_picker_cache.missing_counts = std::move(fresh_missing_counts);
+        s_picker_cache.blocks = std::move(rebuilt);
     }
+    const auto& missing_counts_copy = s_picker_cache.missing_counts;
+    const auto& candidate_blocks = s_picker_cache.blocks;
 
     // Оставляем гарантированное место снизу (70 px) для кнопок «Применить фильтр к 3D» и «Сбросить все фильтры»,
     // чтобы появление блока скрытых чипов НИКОГДА не выталкивало кнопки за край панели!
@@ -1909,24 +1953,62 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             state.refresh_world_players();
                         }
 
-                        std::size_t cnt_online = 0;
-                        std::size_t cnt_offline = 0;
-                        std::size_t cnt_bedrock = 0;
-                        std::size_t unresolved_online_cnt = 0;
-                        for (const auto& p : state.world_players) {
-                            if (p.is_bedrock_floodgate()) {
-                                ++cnt_bedrock;
-                            } else if (p.is_offline_pirate()) {
-                                ++cnt_offline;
-                            } else if (p.is_online_license()) {
-                                ++cnt_online;
-                                if (!p.name_resolved) {
-                                    ++unresolved_online_cnt;
-                                }
-                            }
-                        }
+                        // Кешируем счётчики и отфильтрованный список игроков (избегаем O(N) прохода 2000+ игроков каждый кадр)
+                        struct PlayersUiCache {
+                            const void* session_ptr = nullptr;
+                            const void* data_ptr = nullptr;
+                            std::size_t count = 0;
+                            int account_filter = -1;
+                            std::string query;
+                            bool was_busy = false;
+                            double last_refresh_time = -10.0;
+                            std::size_t cnt_online = 0;
+                            std::size_t cnt_offline = 0;
+                            std::size_t cnt_bedrock = 0;
+                            std::size_t unresolved_online_cnt = 0;
+                            std::vector<std::size_t> visible_indices;
+                        };
+                        static PlayersUiCache s_pl_cache;
 
                         const bool pl_busy = state.is_player_lookup_running();
+                        const double now_pl_t = ImGui::GetTime();
+                        const void* pl_sess = static_cast<const void*>(state.session.get());
+                        const void* pl_data = static_cast<const void*>(state.world_players.data());
+                        const bool need_counts_rebuild =
+                            (s_pl_cache.session_ptr != pl_sess) ||
+                            (s_pl_cache.data_ptr != pl_data) ||
+                            (s_pl_cache.count != state.world_players.size()) ||
+                            (s_pl_cache.was_busy != pl_busy) ||
+                            ((now_pl_t - s_pl_cache.last_refresh_time) >= 0.5);
+                        if (need_counts_rebuild) {
+                            s_pl_cache.cnt_online = 0;
+                            s_pl_cache.cnt_offline = 0;
+                            s_pl_cache.cnt_bedrock = 0;
+                            s_pl_cache.unresolved_online_cnt = 0;
+                            for (const auto& p : state.world_players) {
+                                if (p.is_bedrock_floodgate()) {
+                                    ++s_pl_cache.cnt_bedrock;
+                                } else if (p.is_offline_pirate()) {
+                                    ++s_pl_cache.cnt_offline;
+                                } else if (p.is_online_license()) {
+                                    ++s_pl_cache.cnt_online;
+                                    if (!p.name_resolved) {
+                                        ++s_pl_cache.unresolved_online_cnt;
+                                    }
+                                }
+                            }
+                            s_pl_cache.account_filter = -1; // force visible_indices refresh below
+                            s_pl_cache.session_ptr = pl_sess;
+                            s_pl_cache.data_ptr = pl_data;
+                            s_pl_cache.count = state.world_players.size();
+                            s_pl_cache.was_busy = pl_busy;
+                            s_pl_cache.last_refresh_time = now_pl_t;
+                        }
+                        const std::size_t cnt_online = s_pl_cache.cnt_online;
+                        const std::size_t cnt_offline = s_pl_cache.cnt_offline;
+                        const std::size_t cnt_bedrock = s_pl_cache.cnt_bedrock;
+                        const std::size_t unresolved_online_cnt = s_pl_cache.unresolved_online_cnt;
+
                         if (pl_busy) {
                             std::string pl_stage;
                             {
@@ -1995,21 +2077,27 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                 }
                             }
 
-                            std::vector<std::size_t> visible_indices;
-                            visible_indices.reserve(state.world_players.size());
-                            for (std::size_t pi = 0; pi < state.world_players.size(); ++pi) {
-                                const auto& p = state.world_players[pi];
-                                if (state.player_account_filter == 1 && !p.is_online_license()) continue;
-                                if (state.player_account_filter == 2 && !p.is_offline_pirate()) continue;
-                                if (state.player_account_filter == 3 && !p.is_bedrock_floodgate()) continue;
-                                if (!state.player_search_query.empty() &&
-                                    !contains_case_insensitive(p.display_name(), state.player_search_query) &&
-                                    !contains_case_insensitive(p.original_name, state.player_search_query) &&
-                                    !contains_case_insensitive(p.uuid, state.player_search_query)) {
-                                    continue;
+                            if (s_pl_cache.account_filter != state.player_account_filter ||
+                                s_pl_cache.query != state.player_search_query) {
+                                s_pl_cache.visible_indices.clear();
+                                s_pl_cache.visible_indices.reserve(state.world_players.size());
+                                for (std::size_t pi = 0; pi < state.world_players.size(); ++pi) {
+                                    const auto& p = state.world_players[pi];
+                                    if (state.player_account_filter == 1 && !p.is_online_license()) continue;
+                                    if (state.player_account_filter == 2 && !p.is_offline_pirate()) continue;
+                                    if (state.player_account_filter == 3 && !p.is_bedrock_floodgate()) continue;
+                                    if (!state.player_search_query.empty() &&
+                                        !contains_case_insensitive(p.display_name(), state.player_search_query) &&
+                                        !contains_case_insensitive(p.original_name, state.player_search_query) &&
+                                        !contains_case_insensitive(p.uuid, state.player_search_query)) {
+                                        continue;
+                                    }
+                                    s_pl_cache.visible_indices.push_back(pi);
                                 }
-                                visible_indices.push_back(pi);
+                                s_pl_cache.account_filter = state.player_account_filter;
+                                s_pl_cache.query = state.player_search_query;
                             }
+                            const auto& visible_indices = s_pl_cache.visible_indices;
 
                             // Высота адаптируется под DPI-масштаб; ImGuiListClipper гарантирует 180 FPS на 5000+ игроках!
                             const float row_h = ImGui::GetFrameHeightWithSpacing();

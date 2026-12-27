@@ -950,31 +950,75 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
         ImGui::TableSetupColumn("Статус", ImGuiTableColumnFlags_WidthFixed, 118.0f);
         ImGui::TableHeadersRow();
 
-        auto find_launcher_jar_for_version = [&](std::string_view ver_id) -> std::filesystem::path {
-            const std::string needle_slash = "/" + std::string(ver_id) + "/";
-            const std::string needle_jar = std::string(ver_id) + ".jar";
+        // Кешируем наличие локальных/кэшированных client.jar (~1 Гц и после скачиваний),
+        // чтобы не делать до 150 stat() + сканов лаунчеров на каждом кадре 60-180 FPS!
+        struct MojangJarScanCache {
+            std::filesystem::path versions_root;
+            double last_scan_time = -10.0;
+            bool was_busy = false;
+            std::size_t discovered_count = 0;
+            std::unordered_set<std::string> cached_ver_ids;
+            std::unordered_map<std::string, std::filesystem::path> launcher_jar_by_ver;
+        };
+        static MojangJarScanCache s_mj_cache;
+        const double now_mj_t = ImGui::GetTime();
+        const bool need_mj_rescan =
+            (s_mj_cache.versions_root != versions_root) ||
+            (s_mj_cache.was_busy && !mj_busy) ||
+            (s_mj_cache.discovered_count != state.discovered_client_jars.size()) ||
+            ((now_mj_t - s_mj_cache.last_scan_time) >= 1.0);
+        if (need_mj_rescan) {
+            s_mj_cache.versions_root = versions_root;
+            s_mj_cache.last_scan_time = now_mj_t;
+            s_mj_cache.discovered_count = state.discovered_client_jars.size();
+            s_mj_cache.cached_ver_ids.clear();
+            s_mj_cache.launcher_jar_by_ver.clear();
+
+            std::error_code scan_ec;
+            if (std::filesystem::is_directory(versions_root, scan_ec) && !scan_ec) {
+                auto dit = std::filesystem::directory_iterator(
+                    versions_root, std::filesystem::directory_options::skip_permission_denied, scan_ec);
+                const auto dend = std::filesystem::directory_iterator();
+                for (; !scan_ec && dit != dend; dit.increment(scan_ec)) {
+                    std::error_code fec;
+                    if (!dit->is_directory(fec) || fec) continue;
+                    const std::filesystem::path cjar = dit->path() / "client.jar";
+                    if (std::filesystem::is_regular_file(cjar, fec) && !fec) {
+                        s_mj_cache.cached_ver_ids.insert(mmep::io::path_to_utf8(dit->path().filename()));
+                    }
+                }
+            }
+
             for (const auto& j : state.discovered_client_jars) {
-                if (is_mmep_cached_client_jar(j)) {
-                    continue;
+                if (is_mmep_cached_client_jar(j)) continue;
+                const std::string stem = mmep::io::path_to_utf8(j.stem());
+                if (!stem.empty() && !s_mj_cache.launcher_jar_by_ver.contains(stem)) {
+                    s_mj_cache.launcher_jar_by_ver.emplace(stem, j);
                 }
-                const std::string s = mmep::io::path_to_utf8(j);
-                const std::string fname = mmep::io::path_to_utf8(j.filename());
-                if (fname == needle_jar ||
-                    s.find(needle_slash) != std::string::npos ||
-                    s.find("\\" + std::string(ver_id) + "\\") != std::string::npos) {
-                    return j;
+                if (j.has_parent_path()) {
+                    const std::string pdir = mmep::io::path_to_utf8(j.parent_path().filename());
+                    if (!pdir.empty() && !s_mj_cache.launcher_jar_by_ver.contains(pdir)) {
+                        s_mj_cache.launcher_jar_by_ver.emplace(pdir, j);
+                    }
                 }
+            }
+        }
+        s_mj_cache.was_busy = mj_busy;
+
+        auto find_launcher_jar_for_version = [&](const std::string& ver_id) -> std::filesystem::path {
+            if (auto it = s_mj_cache.launcher_jar_by_ver.find(ver_id);
+                it != s_mj_cache.launcher_jar_by_ver.end()) {
+                return it->second;
             }
             return {};
         };
         const auto& active_eff_jar = state.effective_vanilla_jar();
         const std::size_t max_rows = std::min<std::size_t>(filtered.size(), 150);
-        std::error_code ec;
         for (std::size_t i = 0; i < max_rows; ++i) {
             const auto& v = filtered[i];
             const bool is_sel = (v.id == state.mojang.selected_version_id);
             const std::filesystem::path cached_jar = versions_root / v.id / "client.jar";
-            const bool is_cached = std::filesystem::is_regular_file(cached_jar, ec) && !ec;
+            const bool is_cached = s_mj_cache.cached_ver_ids.contains(v.id);
             const std::filesystem::path launcher_jar = find_launcher_jar_for_version(v.id);
             const bool is_active = (!active_eff_jar.empty() &&
                                     ((is_cached && active_eff_jar == cached_jar) ||

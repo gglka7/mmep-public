@@ -869,11 +869,15 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
         const auto kept_jar = state.settings.default_vanilla_client_jar;
         const auto kept_mods = state.settings.saved_mods;
         const auto kept_rps = state.settings.saved_resource_packs;
+        const auto kept_bindings = state.settings.world_asset_bindings;
+        const auto kept_launchers = state.settings.custom_launcher_dirs;
         state.settings = UserSettings{};
         state.settings.recent_worlds = kept_recents;
         state.settings.default_vanilla_client_jar = kept_jar;
         state.settings.saved_mods = kept_mods;
         state.settings.saved_resource_packs = kept_rps;
+        state.settings.world_asset_bindings = kept_bindings;
+        state.settings.custom_launcher_dirs = kept_launchers;
         state.rebinding_key_action = -1;
         state.apply_settings_to_runtime();
         apply_desktop_theme(state.theme, state.accent, state.ui_rounding);
