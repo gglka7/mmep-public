@@ -28,6 +28,7 @@ add_executable(mmep-tests
     test_step_z_adapters_ux.cpp
     test_batch11_regressions.cpp
     test_egm_audit_p0.cpp
+    test_egm_audit_p1.cpp
 )
 
 target_include_directories(mmep-tests
