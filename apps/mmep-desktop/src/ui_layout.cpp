@@ -453,8 +453,8 @@ void draw_bottom_status_bar(
                 ? state.session->dirty_chunk_count()
                 : 0;
 
-        char ssd_part[40] = {};
-        if (ssd_mb >= 0.05) {
+        char ssd_part[48] = {};
+        if (state.settings.show_ssd_write_indicator) {
             std::snprintf(ssd_part, sizeof(ssd_part), " | SSD:%.1f МиБ", ssd_mb);
         }
 
@@ -822,6 +822,38 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
         {"Все файлы", "*"},
     };
 
+    auto resolve_default_save_path = [&](const char* filename) -> std::string {
+        std::error_code ec;
+        std::filesystem::path base_dir;
+        if (!state.last_export_path.empty() && state.last_export_path.has_parent_path() &&
+            std::filesystem::is_directory(state.last_export_path.parent_path(), ec) && !ec) {
+            base_dir = state.last_export_path.parent_path();
+        } else if (action == DialogAction::ExportIndevPng) {
+            if (const char* pics = SDL_GetUserFolder(SDL_FOLDER_PICTURES); pics != nullptr && pics[0] != '\0') {
+                base_dir = mmep::io::path_from_utf8(pics);
+            }
+        }
+        if (base_dir.empty() && !state.current_world_dir.empty() && state.current_world_dir.has_parent_path() &&
+            std::filesystem::is_directory(state.current_world_dir.parent_path(), ec) && !ec) {
+            base_dir = state.current_world_dir.parent_path();
+        }
+        if (base_dir.empty()) {
+            if (const char* docs = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS); docs != nullptr && docs[0] != '\0') {
+                base_dir = mmep::io::path_from_utf8(docs);
+            }
+        }
+        if (base_dir.empty()) {
+            const std::string home = mmep::io::get_env_utf8("HOME");
+            if (!home.empty()) {
+                base_dir = mmep::io::path_from_utf8(home);
+            }
+        }
+        if (base_dir.empty()) {
+            base_dir = std::filesystem::current_path(ec);
+        }
+        return mmep::io::path_to_utf8(base_dir / filename);
+    };
+
     switch (action) {
         case DialogAction::OpenWorldFolder:
         case DialogAction::ScanInstanceFolder:
@@ -849,21 +881,27 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
             SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, nullptr, false);
             break;
 
-        case DialogAction::SaveProfileJson:
-            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, "mmep_profile.json");
+        case DialogAction::SaveProfileJson: {
+            const std::string p = resolve_default_save_path("mmep_profile.json");
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, p.c_str());
             break;
+        }
 
-        case DialogAction::ExportSettingsJson:
-            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, "mmep_settings.json");
+        case DialogAction::ExportSettingsJson: {
+            const std::string p = resolve_default_save_path("mmep_settings.json");
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, p.c_str());
             break;
+        }
 
         case DialogAction::ImportSettingsJson:
             SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, nullptr, false);
             break;
 
-        case DialogAction::SaveMmepProjectFile:
-            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kMmepFilters, 2, "world.mmep");
+        case DialogAction::SaveMmepProjectFile: {
+            const std::string p = resolve_default_save_path("world.mmep");
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kMmepFilters, 2, p.c_str());
             break;
+        }
 
         case DialogAction::LoadMmepProjectFile:
             SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kMmepFilters, 2, nullptr, false);
@@ -871,17 +909,22 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
 
         case DialogAction::ExportOutputFile:
             if (state.export_format == ExportFormat::Glb) {
-                SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kGlbFilters, 1, "mmep_export.glb");
+                const std::string p = resolve_default_save_path("mmep_export.glb");
+                SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kGlbFilters, 1, p.c_str());
             } else if (state.export_format == ExportFormat::Obj) {
-                SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kObjFilters, 1, "mmep_export.obj");
+                const std::string p = resolve_default_save_path("mmep_export.obj");
+                SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kObjFilters, 1, p.c_str());
             } else {
-                SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kSchemFilters, 1, "mmep_export.schem");
+                const std::string p = resolve_default_save_path("mmep_export.schem");
+                SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kSchemFilters, 1, p.c_str());
             }
             break;
 
-        case DialogAction::ExportIndevPng:
-            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kPngFilters, 1, "mmep_indev_hd.png");
+        case DialogAction::ExportIndevPng: {
+            const std::string p = resolve_default_save_path("mmep_indev_hd.png");
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kPngFilters, 1, p.c_str());
             break;
+        }
 
         case DialogAction::ImportMrpackFile:
             SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kMrpackFilters, 2, nullptr, false);

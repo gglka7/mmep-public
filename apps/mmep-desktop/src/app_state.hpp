@@ -182,6 +182,8 @@ struct HdScreenshotConfig {
     int ind_quarter_turn = 0; // 0..3 (поворот Indev на 90°)
     bool transparent_bg = true;
     bool include_grid = false;
+    bool clip_to_selection = true; // Обрезать 3D-рендер строго по рамке SelectionBox
+    bool auto_fit_y = true;        // Автоматически поджимать Y по невоздушным блокам выделения
     bool show_frame_overlay = false; // Паспарту-рамка точного соотношения сторон HD PNG во вьюпорте
     std::filesystem::path pending_output_path;
     bool exit_after_export = false;
@@ -446,6 +448,8 @@ struct WorldDocument {
     bool map_2d_radius_mode = false;
     int map_2d_radius_chunks = 32;
     bool huge_world_banner_dismissed = false;
+    int ui_goto_xz[2] = {0, 0};
+    std::string ui_bookmark_name_draft;
 };
 
 struct ActiveMap2DMetadata {
@@ -526,6 +530,16 @@ public:
     bool show_preferences_modal = false;
     int preferences_tab = 0;
     int rebinding_key_action = -1; // -1 = не ждём клавишу; 0..11 = индекс привязки в KeyBindings
+    std::string pref_new_launcher_dir_draft;
+    std::filesystem::path world_opts_target_dir;
+    bool world_opts_open_req = false;
+    bool start_recent_expanded = true;
+    std::unordered_map<std::string, bool> start_instances_expanded;
+    int ui_goto_xz[2] = {0, 0};
+    std::string ui_bookmark_name_draft;
+    double hover_reload_last_time = 0.0;
+    float hover_reload_last_mouse_x = -1e6f;
+    float hover_reload_last_mouse_y = -1e6f;
     bool show_mods_manager_modal = false;
     int mods_manager_tab = 0; // 0=Общие моды, 1=Локальные для мира, 2=Ресурспаки, 3=Клиент JAR, 4=Modrinth, 5=Сборки
     int selected_mod_idx = -1;
@@ -712,6 +726,7 @@ public:
     float camera_speed = 24.0f;
     bool camera_walk_physics = false;
     bool walk_physics_frozen_loading = false;
+    bool walk_physics_over_void = false;
     bool viewport_show_hud = true;
     glm::dvec3 camera_velocity{0.0, 0.0, 0.0};
     bool camera_on_ground = false;

@@ -8,17 +8,28 @@ cbuffer VoxelFragUniforms : register(b0, space3) {
     float4 u_sun_dir;
     float4 u_fog_color;
     float4 u_fog_params;
+    float4 u_clip_min;
+    float4 u_clip_max;
 };
 
 struct PSInput {
-    float4 sv_pos : SV_Position;
-    float3 normal : TEXCOORD0;
-    float2 uv     : TEXCOORD1;
-    float4 color  : TEXCOORD2;
-    float  dist   : TEXCOORD3;
+    float4 sv_pos  : SV_Position;
+    float3 normal  : TEXCOORD0;
+    float2 uv      : TEXCOORD1;
+    float4 color   : TEXCOORD2;
+    float  dist    : TEXCOORD3;
+    float3 rel_pos : TEXCOORD4;
 };
 
 float4 main(PSInput input) : SV_Target0 {
+    if (u_clip_min.w > 0.5) {
+        if (input.rel_pos.x < u_clip_min.x || input.rel_pos.x > u_clip_max.x ||
+            input.rel_pos.y < u_clip_min.y || input.rel_pos.y > u_clip_max.y ||
+            input.rel_pos.z < u_clip_min.z || input.rel_pos.z > u_clip_max.z) {
+            discard;
+        }
+    }
+
     float4 texel = u_atlas.Sample(u_sampler, input.uv);
     if (u_sun_dir.w > 0.0 && texel.a < u_sun_dir.w) {
         discard;

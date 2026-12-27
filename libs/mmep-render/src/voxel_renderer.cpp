@@ -1897,9 +1897,27 @@ void VoxelRenderer::render_into_targets(
         vis_cutout_.clear();
         vis_translucent_.clear();
 
+        const world::BlockPos clip_lo{
+            std::min(params.clip_min.x, params.clip_max.x),
+            std::min(params.clip_min.y, params.clip_max.y),
+            std::min(params.clip_min.z, params.clip_max.z),
+        };
+        const world::BlockPos clip_hi{
+            std::max(params.clip_min.x, params.clip_max.x),
+            std::max(params.clip_min.y, params.clip_max.y),
+            std::max(params.clip_min.z, params.clip_max.z),
+        };
+
         auto collect_visible = [&](const std::map<world::ChunkPos, ChunkGpuBuckets>& map_ref) {
             for (const auto& [cpos, chunk] : map_ref) {
                 (void)cpos;
+                if (params.clip_to_box && chunk.has_bounds) {
+                    if (chunk.bounds_max.x < clip_lo.x || chunk.bounds_min.x > clip_hi.x ||
+                        chunk.bounds_max.y < clip_lo.y || chunk.bounds_min.y > clip_hi.y ||
+                        chunk.bounds_max.z < clip_lo.z || chunk.bounds_min.z > clip_hi.z) {
+                        continue;
+                    }
+                }
                 if (!is_chunk_in_frustum(chunk)) {
                     continue;
                 }
@@ -1962,6 +1980,21 @@ void VoxelRenderer::render_into_targets(
                 std::max(params.fog_start + 32.0f, params.fog_end),
                 force_opaque,
                 0.0f);
+            if (params.clip_to_box) {
+                fu.clip_min = glm::vec4(
+                    static_cast<float>(static_cast<double>(clip_lo.x) - ref_origin.x) - 0.002f,
+                    static_cast<float>(static_cast<double>(clip_lo.y) - ref_origin.y) - 0.002f,
+                    static_cast<float>(static_cast<double>(clip_lo.z) - ref_origin.z) - 0.002f,
+                    1.0f);
+                fu.clip_max = glm::vec4(
+                    static_cast<float>(static_cast<double>(clip_hi.x + 1) - ref_origin.x) + 0.002f,
+                    static_cast<float>(static_cast<double>(clip_hi.y + 1) - ref_origin.y) + 0.002f,
+                    static_cast<float>(static_cast<double>(clip_hi.z + 1) - ref_origin.z) + 0.002f,
+                    0.0f);
+            } else {
+                fu.clip_min = glm::vec4(0.0f);
+                fu.clip_max = glm::vec4(0.0f);
+            }
             SDL_PushGPUFragmentUniformData(cmd, 0, &fu, sizeof(fu));
         };
 

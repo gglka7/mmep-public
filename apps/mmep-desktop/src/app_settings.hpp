@@ -40,6 +40,7 @@ struct WorldAssetBinding {
     bool has_programmer_art_override = false;
     bool use_programmer_art = false;
     bool isolate_global_assets = false;
+    int open_mode_override = 0; // 0 = По умолчанию, 1 = Read-Only, 2 = Safe Copy, 3 = Прямая запись
     std::vector<SavedSourceEntry> mods;
     std::vector<SavedSourceEntry> resource_packs;
     std::vector<WorldCameraBookmark> camera_bookmarks;
@@ -90,6 +91,7 @@ struct UserSettings {
     bool swap_qe_vertical = false;
     bool infinite_mouse_drag = true;          // Убирать курсор в бесконечное пространство при вращении/перемещении камеры
     float walk_speed = 5.6f;
+    bool walk_through_doors = false;          // Проходить сквозь двери, калитки и люки в режиме ходьбы (G)
 
     // 3. 3D, Дисплей и Производительность (адаптивно по железу + свободный ручной ввод в МиБ как в Prism)
     int vsync_mode = 1;                       // 0 = выкл (Immediate), 1 = VSync/FIFO (без разрывов), 2 = Mailbox (низкая задержка)
@@ -121,6 +123,7 @@ struct UserSettings {
     bool world_copy_zero_write = true;        // CoW Reflink для нетронутых файлов при копировании (Btrfs/XFS; на ext4/NTFS независимая копия)
     bool incremental_autosave = true;         // Писать в автосейв только изменившиеся чанки (экономия SSD)
     bool reuse_existing_region_backup = true; // Создавать .mmep.bak один раз, не перезаписывать повторно
+    bool show_ssd_write_indicator = true;     // Показывать индикатор записи на SSD в нижней строке статуса
     bool verbose_debug_logs = false;          // Подробные диагностические логи (в релизе выкл по умолчанию)
     bool autosave_enabled = true;
     int autosave_interval_min = 2;            // 1..60 мин

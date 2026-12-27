@@ -160,7 +160,8 @@ void draw_selection_bounds_editor(AppState& state) {
         }
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Навести камеру на выделенную область (F)");
+        ImGui::SetTooltip("Навести камеру на выделенную область (%s)",
+                          key_display_name(state.settings.keys.focus_selection));
     }
     ImGui::EndDisabled();
 }
@@ -1584,18 +1585,17 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                     // Быстрая навигация: К спавну / Перейти к координатам X Z / Консоль
                     ImGui::Spacing();
                     if (ImGui::CollapsingHeader("Навигация и Телепорт", ImGuiTreeNodeFlags_DefaultOpen)) {
-                        static int goto_xz[2] = {0, 0};
                         ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - 84.0f));
-                        ImGui::InputInt2("##GotoXZ", goto_xz);
+                        ImGui::InputInt2("##GotoXZ", state.ui_goto_xz);
                         ImGui::SameLine();
                         if (ImGui::Button("Перейти##GotoBtn", ImVec2(-1.0f, 0.0f))) {
                             state.execute_console_command(
-                                "/tp " + std::to_string(goto_xz[0]) + " " + std::to_string(goto_xz[1]));
+                                "/tp " + std::to_string(state.ui_goto_xz[0]) + " " + std::to_string(state.ui_goto_xz[1]));
                         }
                         if (state.world_spawn.has_value()) {
                             if (draw_icon_small_button(UiIcon::Home, "К спавну", colors)) {
-                                goto_xz[0] = state.world_spawn->x;
-                                goto_xz[1] = state.world_spawn->z;
+                                state.ui_goto_xz[0] = state.world_spawn->x;
+                                state.ui_goto_xz[1] = state.world_spawn->z;
                                 state.execute_console_command("/tp spawn");
                             }
                             ImGui::SameLine(0.0f, 4.0f);
@@ -1696,10 +1696,9 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
 
                     // Закладки камеры для текущего мира (сохраняются в settings.json)
                     if (ImGui::CollapsingHeader("Закладки камеры###CamBookmarksHdr", ImGuiTreeNodeFlags_DefaultOpen)) {
-                        static std::string s_bm_name;
                         const float save_w = 92.0f;
                         ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - save_w - 6.0f));
-                        input_text_string("##NewBookmarkName", s_bm_name);
+                        input_text_string("##NewBookmarkName", state.ui_bookmark_name_draft);
                         ImGui::SameLine(0.0f, 4.0f);
                         if (ImGui::Button("Сохранить##SaveBmBtn", ImVec2(save_w, 0.0f))) {
                             WorldAssetBinding b{};
@@ -1711,9 +1710,9 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             if (b.camera_bookmarks.size() < 32) {
                                 WorldCameraBookmark cm{};
                                 const glm::dvec3 rp = state.camera.reference_origin();
-                                cm.name = s_bm_name.empty()
+                                cm.name = state.ui_bookmark_name_draft.empty()
                                     ? ("Точка " + std::to_string(b.camera_bookmarks.size() + 1))
-                                    : s_bm_name;
+                                    : state.ui_bookmark_name_draft;
                                 cm.dimension_id = state.session->dimension().id;
                                 cm.x = rp.x;
                                 cm.y = rp.y;
@@ -1724,7 +1723,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                 b.camera_bookmarks.push_back(std::move(cm));
                                 state.upsert_world_asset_binding(state.current_world_dir, b);
                                 state.save_settings();
-                                s_bm_name.clear();
+                                state.ui_bookmark_name_draft.clear();
                                 state.show_toast("Закладка камеры сохранена");
                             }
                         }

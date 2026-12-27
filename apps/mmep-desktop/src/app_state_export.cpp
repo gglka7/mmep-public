@@ -35,7 +35,70 @@ using namespace mmep::desktop::detail;
 std::pair<mmep::world::BlockPos, mmep::world::BlockPos> AppState::resolve_hd_screenshot_bounds(
     const mmep::render::VoxelRenderer& renderer) const noexcept {
     if (hd_screenshot.target_bounds == HdScreenshotTargetBounds::SelectionBox) {
-        return normalized_selection();
+        auto [lo, hi] = normalized_selection();
+        if (hd_screenshot.auto_fit_y) {
+            bool tightened = false;
+            std::int32_t found_min_y = std::numeric_limits<std::int32_t>::max();
+            std::int32_t found_max_y = std::numeric_limits<std::int32_t>::min();
+            if (session != nullptr && !is_bulk_edit_running()) {
+                const std::int32_t cx0 = mmep::world::block_to_chunk(lo.x);
+                const std::int32_t cx1 = mmep::world::block_to_chunk(hi.x);
+                const std::int32_t cz0 = mmep::world::block_to_chunk(lo.z);
+                const std::int32_t cz1 = mmep::world::block_to_chunk(hi.z);
+                const std::int64_t chunk_span =
+                    static_cast<std::int64_t>(cx1 - cx0 + 1) * static_cast<std::int64_t>(cz1 - cz0 + 1);
+                if (chunk_span > 0 && chunk_span <= 256) {
+                    const auto& interner = session->block_interner();
+                    for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+                        for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+                            auto ch = session->find_loaded_chunk_shared(mmep::world::ChunkPos{cx, cz});
+                            if (!ch) continue;
+                            const int lx0 = std::max(0, lo.x - cx * 16);
+                            const int lx1 = std::min(15, hi.x - cx * 16);
+                            const int lz0 = std::max(0, lo.z - cz * 16);
+                            const int lz1 = std::min(15, hi.z - cz * 16);
+                            for (const auto& [sy, sec] : ch->sections) {
+                                if (!sec) continue;
+                                const std::int32_t sec_y0 = static_cast<std::int32_t>(sy) * 16;
+                                const std::int32_t sec_y1 = sec_y0 + 15;
+                                if (sec_y1 < lo.y || sec_y0 > hi.y) continue;
+                                const int ly0 = std::max(0, lo.y - sec_y0);
+                                const int ly1 = std::min(15, hi.y - sec_y0);
+                                for (int ly = ly0; ly <= ly1; ++ly) {
+                                    const std::int32_t wy = sec_y0 + ly;
+                                    bool row_non_air = false;
+                                    for (int lz = lz0; lz <= lz1 && !row_non_air; ++lz) {
+                                        for (int lx = lx0; lx <= lx1; ++lx) {
+                                            const auto sid = sec->get_block(lx, ly, lz);
+                                            if (sid != mmep::world::kAirStateId && !interner.get(sid).is_air()) {
+                                                row_non_air = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (row_non_air) {
+                                        found_min_y = std::min(found_min_y, wy);
+                                        found_max_y = std::max(found_max_y, wy);
+                                        tightened = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (tightened && found_min_y <= found_max_y) {
+                lo.y = found_min_y;
+                hi.y = found_max_y;
+            } else if (auto surf_range = map_2d_meta.surface_y_range_in_box(lo.x, lo.z, hi.x, hi.z)) {
+                lo.y = std::max(lo.y, surf_range->first - 8);
+                hi.y = std::min(hi.y, surf_range->second + 4);
+                if (lo.y > hi.y) {
+                    std::tie(lo, hi) = normalized_selection();
+                }
+            }
+        }
+        return {lo, hi};
     }
     const auto stats = renderer.scene_stats();
     if (stats.has_geometry_bounds) {
@@ -59,17 +122,18 @@ void AppState::preview_hd_screenshot_camera(const mmep::render::VoxelRenderer& r
     const std::uint32_t w = std::clamp<std::uint32_t>(hd_screenshot.width, 64U, 8192U);
     const std::uint32_t h = std::clamp<std::uint32_t>(hd_screenshot.height, 64U, 8192U);
     const float aspect = static_cast<float>(w) / static_cast<float>(h);
+    const int turn = ((hd_screenshot.ind_quarter_turn % 4) + 4) % 4;
 
     if (hd_screenshot.camera_mode == HdScreenshotCameraMode::IndevAutoFit) {
         set_viewport_mode(ViewportMode::IsometricIndev);
-        camera.snap_to_indev_isometric();
-        if (hd_screenshot.ind_quarter_turn != 0) {
-            camera.rotate_iso_90(hd_screenshot.ind_quarter_turn);
-        }
+        // Детерминированный базовый ракурс (исключает двойной поворот после превью!)
+        camera.set_yaw_pitch_deg(
+            -135.0 + static_cast<double>(turn) * 90.0,
+            mmep::render::Camera::kTrueIsometricPitchDeg);
         camera.fit_box_ortho(lo, hi, aspect, 1.04);
     } else if (hd_screenshot.camera_mode == HdScreenshotCameraMode::TopDownOrtho) {
         set_viewport_mode(ViewportMode::TopDownOrtho3D);
-        camera.set_top_down_yaw_deg(static_cast<double>(hd_screenshot.ind_quarter_turn) * 90.0);
+        camera.set_top_down_yaw_deg(static_cast<double>(turn) * 90.0);
         camera.fit_box_ortho(lo, hi, aspect, 1.03);
     }
 }

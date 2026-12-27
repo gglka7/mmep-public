@@ -1228,6 +1228,14 @@ void AppState::clear_active_world_fields() {
     camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
     camera_on_ground = false;
     camera_smooth_step_y = 0.0;
+    walk_physics_frozen_loading = false;
+    walk_physics_over_void = false;
+    ui_goto_xz[0] = 0;
+    ui_goto_xz[1] = 0;
+    ui_bookmark_name_draft.clear();
+    hover_reload_last_time = 0.0;
+    hover_reload_last_mouse_x = -1e6f;
+    hover_reload_last_mouse_y = -1e6f;
     hovered_selection_face = -1;
     dragging_selection_face = -1;
     viewport_brush_dragging = false;
@@ -1307,6 +1315,9 @@ void AppState::stash_active_doc() {
     doc.map_2d_radius_mode = map_2d_radius_mode;
     doc.map_2d_radius_chunks = map_2d_radius_chunks;
     doc.huge_world_banner_dismissed = huge_world_banner_dismissed;
+    doc.ui_goto_xz[0] = ui_goto_xz[0];
+    doc.ui_goto_xz[1] = ui_goto_xz[1];
+    doc.ui_bookmark_name_draft = ui_bookmark_name_draft;
 }
 
 void AppState::restore_doc_to_active(int doc_index) {
@@ -1364,6 +1375,9 @@ void AppState::restore_doc_to_active(int doc_index) {
     map_2d_radius_mode = doc.map_2d_radius_mode;
     map_2d_radius_chunks = doc.map_2d_radius_chunks;
     huge_world_banner_dismissed = doc.huge_world_banner_dismissed;
+    ui_goto_xz[0] = doc.ui_goto_xz[0];
+    ui_goto_xz[1] = doc.ui_goto_xz[1];
+    ui_bookmark_name_draft = doc.ui_bookmark_name_draft;
 
     const bool has_session_assets =
         !local_mods.empty() || !local_resource_packs.empty() ||
@@ -1720,6 +1734,18 @@ bool AppState::open_world(
     mmep::world::WorldSessionOptions opts{};
     opts.read_only = open_read_only;
     opts.safe_copy_mode = settings.safe_world_copy_mode && !open_read_only;
+    if (const auto* wbind = find_world_asset_binding(world_dir); wbind != nullptr) {
+        if (wbind->open_mode_override == 1) {
+            opts.read_only = true;
+            opts.safe_copy_mode = false;
+        } else if (wbind->open_mode_override == 2) {
+            opts.read_only = false;
+            opts.safe_copy_mode = true;
+        } else if (wbind->open_mode_override == 3) {
+            opts.read_only = false;
+            opts.safe_copy_mode = false;
+        }
+    }
     opts.create_region_backup_on_save = true;
     opts.reuse_existing_region_backup = settings.reuse_existing_region_backup;
     opts.incremental_autosave = settings.incremental_autosave;
@@ -1807,6 +1833,14 @@ bool AppState::open_world(
     camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
     camera_on_ground = false;
     camera_smooth_step_y = 0.0;
+    walk_physics_frozen_loading = false;
+    walk_physics_over_void = false;
+    ui_goto_xz[0] = 0;
+    ui_goto_xz[1] = 0;
+    ui_bookmark_name_draft.clear();
+    hover_reload_last_time = 0.0;
+    hover_reload_last_mouse_x = -1e6f;
+    hover_reload_last_mouse_y = -1e6f;
     hovered_selection_face = -1;
     dragging_selection_face = -1;
     viewport_brush_dragging = false;

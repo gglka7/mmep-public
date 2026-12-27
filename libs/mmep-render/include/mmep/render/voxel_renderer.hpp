@@ -57,6 +57,11 @@ struct RenderFrameParams {
     float fog_start = 280.0f;
     float fog_end = 1280.0f;
 
+    // Опциональная обрезка 3D-рендера строго по боксу [clip_min..clip_max] (для HD PNG SelectionBox)
+    bool clip_to_box = false;
+    world::BlockPos clip_min{0, 0, 0};
+    world::BlockPos clip_max{0, 0, 0};
+
     GhostPreviewParams ghost_preview{};
 
     // Оверлей границы мира (World Border) в 3D (отсекается вокруг камеры для точной double-precision отрисовки даже на ±30M)
@@ -204,6 +209,8 @@ private:
         glm::vec4 sun_dir;
         glm::vec4 fog_color;
         glm::vec4 fog_params;
+        glm::vec4 clip_min;
+        glm::vec4 clip_max;
     };
 
     struct LinesVertUniforms {

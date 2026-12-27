@@ -898,16 +898,17 @@ int main(int argc, char** argv) {
 
             const auto [shot_lo, shot_hi] = state.resolve_hd_screenshot_bounds(voxel_renderer);
             mmep::render::Camera shot_cam = state.camera;
+            const int shot_turn = ((state.hd_screenshot.ind_quarter_turn % 4) + 4) % 4;
             if (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::IndevAutoFit) {
                 shot_cam.set_mode(mmep::render::CameraMode::IsometricOrtho);
-                shot_cam.snap_to_indev_isometric();
-                if (state.hd_screenshot.ind_quarter_turn != 0) {
-                    shot_cam.rotate_iso_90(state.hd_screenshot.ind_quarter_turn);
-                }
+                // Детерминированный базовый ракурс (никогда не зависит от текущего yaw и не двоится после превью)
+                shot_cam.set_yaw_pitch_deg(
+                    -135.0 + static_cast<double>(shot_turn) * 90.0,
+                    mmep::render::Camera::kTrueIsometricPitchDeg);
                 shot_cam.fit_box_ortho(shot_lo, shot_hi, aspect, 1.04);
             } else if (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::TopDownOrtho) {
                 shot_cam.set_mode(mmep::render::CameraMode::TopDownOrtho);
-                shot_cam.set_top_down_yaw_deg(static_cast<double>(state.hd_screenshot.ind_quarter_turn) * 90.0);
+                shot_cam.set_top_down_yaw_deg(static_cast<double>(shot_turn) * 90.0);
                 shot_cam.fit_box_ortho(shot_lo, shot_hi, aspect, 1.03);
             }
 
@@ -939,6 +940,12 @@ int main(int argc, char** argv) {
                 (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::CurrentView) &&
                 state.viewport_enable_fog;
             shot_params.use_mipmaps = state.settings.use_atlas_mipmaps;
+            if (state.hd_screenshot.target_bounds == mmep::desktop::HdScreenshotTargetBounds::SelectionBox &&
+                state.hd_screenshot.clip_to_selection) {
+                shot_params.clip_to_box = true;
+                shot_params.clip_min = shot_lo;
+                shot_params.clip_max = shot_hi;
+            }
             shot_params.clear_color = state.hd_screenshot.transparent_bg
                 ? std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}
                 : std::array<float, 4>{
