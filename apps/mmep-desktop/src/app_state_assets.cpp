@@ -944,9 +944,9 @@ void AppState::ensure_streaming_atlas() {
         const bool has_packs_or_many_mods =
             !local_resource_packs.empty() ||
             (!session_isolate_global_assets && !asset_profile.resource_packs.empty()) ||
-            (local_mods.size() + (session_isolate_global_assets ? 0 : asset_profile.mods.size()) > 20);
+            (local_mods.size() + (session_isolate_global_assets ? 0 : asset_profile.mods.size()) > 4);
         const int dim = has_packs_or_many_mods ? 4096 : 2048;
-        streaming_atlas_ = std::make_unique<mmep::render::DynamicTextureAtlas>(dim, dim, 4);
+        streaming_atlas_ = std::make_unique<mmep::render::DynamicTextureAtlas>(dim, dim, 8);
     }
 }
 

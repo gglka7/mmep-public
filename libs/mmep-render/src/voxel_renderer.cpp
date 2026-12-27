@@ -324,7 +324,10 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     sampler_info.max_lod = 0.0f;
     nearest_sampler_ = SDL_CreateGPUSampler(device_, &sampler_info);
 
-    // Чёткие пиксели вблизи (mag = NEAREST) + гладкие мипмапы и анизотропия вдали (min/mip = LINEAR)
+    // Чёткие пиксели вблизи (mag = NEAREST) + гладкие 5-уровневые trilinear-мипмапы вдали (min/mip = LINEAR).
+    // Анизотропная фильтрация отключена намеренно: в атласе без шейдерного клампа UV анизотропные выборки
+    // вдоль dFdx/dFdy на скользящих углах и сильном зуме 2.5D выходят за gutter в соседние тайлы (красный/маджентовый bleed).
+    // При 32x32 выровненных ячейках (gutter=8) и 5 мип-уровнях (0..4) чистый trilinear даёт 0% bleed и убирает муар!
     SDL_GPUSamplerCreateInfo mip_sampler_info{};
     mip_sampler_info.min_filter = SDL_GPU_FILTER_LINEAR;
     mip_sampler_info.mag_filter = SDL_GPU_FILTER_NEAREST;
@@ -333,15 +336,10 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     mip_sampler_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     mip_sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     mip_sampler_info.min_lod = 0.0f;
-    mip_sampler_info.max_lod = 2.0f;
-    mip_sampler_info.enable_anisotropy = true;
-    mip_sampler_info.max_anisotropy = 4.0f;
+    mip_sampler_info.max_lod = 4.0f;
+    mip_sampler_info.enable_anisotropy = false;
+    mip_sampler_info.max_anisotropy = 1.0f;
     mipmapped_sampler_ = SDL_CreateGPUSampler(device_, &mip_sampler_info);
-    if (mipmapped_sampler_ == nullptr) {
-        mip_sampler_info.enable_anisotropy = false;
-        mip_sampler_info.max_anisotropy = 1.0f;
-        mipmapped_sampler_ = SDL_CreateGPUSampler(device_, &mip_sampler_info);
-    }
 
     if (pipeline_opaque_ == nullptr ||
         pipeline_cutout_ == nullptr ||
@@ -719,7 +717,8 @@ io::Result<bool> VoxelRenderer::init_streaming_scene(
     }
 
     const std::uint32_t mip_levels =
-        (atlas_w >= 8 && atlas_h >= 8 && (atlas_w % 8) == 0 && (atlas_h % 8) == 0) ? 4U : 1U;
+        (atlas_w >= 16 && atlas_h >= 16 && (atlas_w % 16) == 0 && (atlas_h % 16) == 0) ? 5U
+        : ((atlas_w >= 8 && atlas_h >= 8 && (atlas_w % 8) == 0 && (atlas_h % 8) == 0) ? 4U : 1U);
 
     SDL_GPUTextureCreateInfo tex_info{};
     tex_info.type = SDL_GPU_TEXTURETYPE_2D;
@@ -754,7 +753,7 @@ io::Result<bool> VoxelRenderer::init_streaming_scene(
     int prev_w = atlas_w;
     int prev_h = atlas_h;
     for (std::uint32_t lvl = 1; lvl < mip_levels; ++lvl) {
-        auto down = downsample_atlas_mip_rgba(prev_ptr, prev_w, prev_h);
+        auto down = downsample_atlas_mip_rgba(prev_ptr, prev_w, prev_h, (lvl >= 4U) ? 2 : 4);
         const int mw = std::max(1, prev_w / 2);
         const int mh = std::max(1, prev_h / 2);
         const std::size_t off = total_tb_bytes;
@@ -851,17 +850,18 @@ io::Result<bool> VoxelRenderer::update_atlas_rows(
     std::size_t total_tb_bytes = expected;
     mips.push_back(MipRowUpload{0U, scene_stats_.atlas_width, y_start, y_height, 0ULL, {}});
 
+    const int req_align = (atlas_mip_levels_ >= 5U) ? 16 : 8;
     const bool can_mip_slice =
         (atlas_mip_levels_ > 1U &&
-         (y_start % 8) == 0 && (y_height % 8) == 0 &&
-         (scene_stats_.atlas_width % 8) == 0);
+         (y_start % req_align) == 0 && (y_height % req_align) == 0 &&
+         (scene_stats_.atlas_width % req_align) == 0);
     if (can_mip_slice) {
         const std::uint8_t* prev_ptr = rgba_rows.data();
         int prev_w = scene_stats_.atlas_width;
         int prev_y = y_start;
         int prev_h = y_height;
         for (std::uint32_t lvl = 1; lvl < atlas_mip_levels_; ++lvl) {
-            auto down = downsample_atlas_mip_rgba(prev_ptr, prev_w, prev_h);
+            auto down = downsample_atlas_mip_rgba(prev_ptr, prev_w, prev_h, (lvl >= 4U) ? 2 : 4);
             const int mw = std::max(1, prev_w / 2);
             const int my = prev_y / 2;
             const int mh = std::max(1, prev_h / 2);

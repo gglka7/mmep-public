@@ -125,7 +125,7 @@ public:
         [[nodiscard]] bool valid() const noexcept { return y_height > 0; }
     };
 
-    explicit DynamicTextureAtlas(int width = 2048, int height = 2048, int gutter_px = 4);
+    explicit DynamicTextureAtlas(int width = 2048, int height = 2048, int gutter_px = 8);
 
     void reset();
 
@@ -189,6 +189,7 @@ private:
 [[nodiscard]] std::vector<std::uint8_t> downsample_atlas_mip_rgba(
     const std::uint8_t* src_rgba,
     int src_w,
-    int src_h);
+    int src_h,
+    int max_block_size = 4);
 
 } // namespace mmep::render
