@@ -5,6 +5,7 @@
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/path_utf8.hpp"
+#include "mmep/net/modrinth_client.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -45,9 +46,52 @@ bool matches_type_filter(std::string_view type, const VersionFilterOptions& opt)
     return opt.show_others;
 }
 
+bool is_valid_sha1_hex(std::string_view sv) noexcept {
+    if (sv.size() != 40) {
+        return false;
+    }
+    for (unsigned char c : sv) {
+        const bool hex = (c >= '0' && c <= '9') ||
+                         (c >= 'a' && c <= 'f') ||
+                         (c >= 'A' && c <= 'F');
+        if (!hex) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_safe_version_id(std::string_view id) noexcept {
+    if (id.empty() || id.size() > 128 || id == "." || id == "..") {
+        return false;
+    }
+    if (id.find("..") != std::string_view::npos) {
+        return false;
+    }
+    for (unsigned char c : id) {
+        if (c < 0x20U || c == 0x7FU || c == '/' || c == '\\' || c == ':') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_allowed_mojang_url(std::string_view url) noexcept {
+    static constexpr std::string_view kAllowedHosts[] = {
+        "piston-meta.mojang.com",
+        "piston-data.mojang.com",
+        "launchermeta.mojang.com",
+        "launcher.mojang.com",
+        "libraries.minecraft.net",
+        "resources.download.minecraft.net",
+        "meta.prismlauncher.org",
+    };
+    return is_url_host_allowed(url, kAllowedHosts);
+}
+
 bool verify_file_sha1(const std::filesystem::path& path, std::string_view expected_sha1) {
-    if (expected_sha1.empty()) {
-        return true;
+    if (!is_valid_sha1_hex(expected_sha1)) {
+        return false;
     }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) {
@@ -124,7 +168,7 @@ io::Result<std::vector<MojangVersionEntry>> parse_mojang_manifest(std::string_vi
             e.sha1 = item.value("sha1", "");
             e.direct_client_url = item.value("directClientUrl", "");
             e.direct_client_sha1 = item.value("directClientSha1", "");
-            if (!e.id.empty() && (!e.url.empty() || !e.direct_client_url.empty())) {
+            if (is_safe_version_id(e.id) && (!e.url.empty() || !e.direct_client_url.empty())) {
                 out.push_back(std::move(e));
             }
         }
@@ -150,8 +194,8 @@ io::Result<std::vector<MojangVersionEntry>> parse_prism_meta_index(std::string_v
             e.id = item.value("version", "");
             e.type = item.value("type", "");
             e.release_time = item.value("releaseTime", "");
-            if (!e.id.empty()) {
-                e.url = std::string(kPrismMetaMinecraftBaseUrl) + e.id + ".json";
+            if (is_safe_version_id(e.id)) {
+                e.url = std::string(kPrismMetaMinecraftBaseUrl) + url_encode(e.id) + ".json";
                 out.push_back(std::move(e));
             }
         }
@@ -498,6 +542,10 @@ io::Result<InstalledVersionResult> install_mojang_version(
     const StatusCallback& on_status,
     const ProgressCallback& on_progress,
     const HttpOptions& http_options) {
+    if (!is_safe_version_id(entry.id)) {
+        return io::make_error("Rejected unsafe Minecraft version ID: " + entry.id);
+    }
+
     auto notify = [&](std::string_view msg) {
         if (on_status) {
             on_status(msg);
@@ -509,12 +557,30 @@ io::Result<InstalledVersionResult> install_mojang_version(
     std::string asset_index_url;
     std::string last_meta_err;
 
-    auto try_fetch_detail = [&](std::string_view url) -> bool {
+    auto try_fetch_detail = [&](std::string_view url, std::string_view expected_meta_sha1) -> bool {
         if (url.empty()) return false;
+        if (!is_allowed_mojang_url(url)) {
+            last_meta_err = "Rejected untrusted metadata URL: " + std::string(url);
+            return false;
+        }
         auto body = http_get_string(url, http_options);
         if (!body) {
             last_meta_err = body.error().message;
             return false;
+        }
+        if (!expected_meta_sha1.empty()) {
+            if (!is_valid_sha1_hex(expected_meta_sha1)) {
+                last_meta_err = "Malformed expected SHA-1 for version metadata JSON";
+                return false;
+            }
+            const std::span<const std::uint8_t> raw_bytes(
+                reinterpret_cast<const std::uint8_t*>(body.value().data()),
+                body.value().size());
+            const std::string actual_sha1 = io::sha1_hex(raw_bytes);
+            if (to_lower_ascii(actual_sha1) != to_lower_ascii(expected_meta_sha1)) {
+                last_meta_err = "SHA-1 mismatch for version metadata JSON (" + entry.id + ")";
+                return false;
+            }
         }
         try {
             const auto detail = nlohmann::json::parse(body.value());
@@ -526,14 +592,15 @@ io::Result<InstalledVersionResult> install_mojang_version(
     };
 
     notify("Fetching version metadata for " + entry.id + "...");
-    bool resolved = try_fetch_detail(entry.url);
+    bool resolved = try_fetch_detail(entry.url, entry.sha1);
 
     // Reserve mirror fallback for version metadata (Prism Meta)
     if (!resolved) {
-        const std::string prism_ver_url = std::string(kPrismMetaMinecraftBaseUrl) + entry.id + ".json";
+        const std::string prism_ver_url =
+            std::string(kPrismMetaMinecraftBaseUrl) + url_encode(entry.id) + ".json";
         if (entry.url != prism_ver_url) {
             notify("Primary metadata unavailable, trying Prism Meta mirror for " + entry.id + "...");
-            resolved = try_fetch_detail(prism_ver_url);
+            resolved = try_fetch_detail(prism_ver_url, {});
         }
     }
 
@@ -558,15 +625,30 @@ io::Result<InstalledVersionResult> install_mojang_version(
             "Cannot resolve client.jar download metadata for " + entry.id +
             (last_meta_err.empty() ? "" : (": " + last_meta_err)));
     }
+    if (!is_allowed_mojang_url(client_url)) {
+        return io::make_error("Rejected untrusted client.jar download URL: " + client_url);
+    }
+    if (!is_valid_sha1_hex(client_sha1)) {
+        return io::make_error("Missing or invalid SHA-1 hash for client.jar (" + entry.id + ")");
+    }
 
     InstalledVersionResult res;
     res.version_id = entry.id;
-    res.version_dir = mc_data_dir / "versions" / io::path_from_utf8(entry.id);
+    const std::filesystem::path versions_root = mc_data_dir / "versions";
+    res.version_dir = versions_root / io::path_from_utf8(entry.id);
+    std::error_code ec;
+    const auto root_canon = std::filesystem::weakly_canonical(versions_root, ec);
+    const auto ver_canon = std::filesystem::weakly_canonical(res.version_dir, ec);
+    const auto rel_check = std::filesystem::relative(ver_canon, root_canon, ec);
+    if (ec || rel_check.empty() || rel_check.is_absolute() || rel_check == "." ||
+        io::path_to_utf8(*rel_check.begin()) == "..") {
+        return io::make_error("Version directory escapes versions root: " + entry.id);
+    }
+
     res.client_jar = res.version_dir / "client.jar";
     res.ru_lang_json = res.version_dir / "ru_ru.json";
     res.programmer_art_zip = res.version_dir / "programmer_art.zip";
 
-    std::error_code ec;
     std::filesystem::create_directories(res.version_dir, ec);
     if (ec) {
         return io::make_error("Cannot create version directory: " + ec.message());
@@ -577,18 +659,18 @@ io::Result<InstalledVersionResult> install_mojang_version(
         notify("Cached client.jar SHA-1 verified.");
     } else {
         notify("Downloading client.jar for " + entry.id + "...");
-        auto dl = http_download_file(client_url, res.client_jar, on_progress, http_options);
+        HttpOptions jar_opts = http_options;
+        jar_opts.verify_before_commit = [&client_sha1](const std::filesystem::path& tmp_path) {
+            return verify_file_sha1(tmp_path, client_sha1);
+        };
+        auto dl = http_download_file(client_url, res.client_jar, on_progress, jar_opts);
         if (!dl) {
             return dl.error();
-        }
-        if (!verify_file_sha1(res.client_jar, client_sha1)) {
-            std::filesystem::remove(res.client_jar, ec);
-            return io::make_error("SHA-1 verification failed for downloaded client.jar (" + entry.id + ")");
         }
     }
 
     // Best-effort download of Russian localization (minecraft/lang/ru_ru.json) + Programmer Art via assetIndex
-    if (!asset_index_url.empty()) {
+    if (!asset_index_url.empty() && is_allowed_mojang_url(asset_index_url)) {
         notify("Checking assetIndex for ru_ru.json...");
         if (auto idx_body = http_get_string(asset_index_url, http_options)) {
             try {
@@ -598,16 +680,20 @@ io::Result<InstalledVersionResult> install_mojang_version(
                     const std::string key = objs.contains("minecraft/lang/ru_ru.json")
                         ? "minecraft/lang/ru_ru.json"
                         : (objs.contains("minecraft/lang/ru_ru.lang") ? "minecraft/lang/ru_ru.lang" : "");
-                    if (!key.empty() && objs[key].contains("hash") && objs[key]["hash"].is_string()) {
+                    if (!key.empty() && objs[key].is_object() &&
+                        objs[key].contains("hash") && objs[key]["hash"].is_string()) {
                         const std::string hash = objs[key]["hash"].get<std::string>();
-                        if (hash.size() >= 2) {
+                        if (is_valid_sha1_hex(hash)) {
                             if (verify_file_sha1(res.ru_lang_json, hash)) {
                                 res.ru_lang_installed = true;
                             } else {
                                 const std::string lang_url =
                                     "https://resources.download.minecraft.net/" + hash.substr(0, 2) + "/" + hash;
-                                if (http_download_file(lang_url, res.ru_lang_json, {}, http_options).ok() &&
-                                    verify_file_sha1(res.ru_lang_json, hash)) {
+                                HttpOptions lang_opts = http_options;
+                                lang_opts.verify_before_commit = [&hash](const std::filesystem::path& tmp_path) {
+                                    return verify_file_sha1(tmp_path, hash);
+                                };
+                                if (http_download_file(lang_url, res.ru_lang_json, {}, lang_opts).ok()) {
                                     res.ru_lang_installed = true;
                                 }
                             }
@@ -616,18 +702,21 @@ io::Result<InstalledVersionResult> install_mojang_version(
 
                     // Official Mojang built-in Programmer Art resource pack (classic Minecraft textures)
                     constexpr const char* kProgArtKey = "minecraft/resourcepacks/programmer_art.zip";
-                    if (objs.contains(kProgArtKey) && objs[kProgArtKey].contains("hash") &&
-                        objs[kProgArtKey]["hash"].is_string()) {
+                    if (objs.contains(kProgArtKey) && objs[kProgArtKey].is_object() &&
+                        objs[kProgArtKey].contains("hash") && objs[kProgArtKey]["hash"].is_string()) {
                         const std::string hash = objs[kProgArtKey]["hash"].get<std::string>();
-                        if (hash.size() >= 2) {
+                        if (is_valid_sha1_hex(hash)) {
                             if (verify_file_sha1(res.programmer_art_zip, hash)) {
                                 res.programmer_art_installed = true;
                             } else {
                                 notify("Downloading official Programmer Art pack...");
                                 const std::string pa_url =
                                     "https://resources.download.minecraft.net/" + hash.substr(0, 2) + "/" + hash;
-                                if (http_download_file(pa_url, res.programmer_art_zip, {}, http_options).ok() &&
-                                    verify_file_sha1(res.programmer_art_zip, hash)) {
+                                HttpOptions pa_opts = http_options;
+                                pa_opts.verify_before_commit = [&hash](const std::filesystem::path& tmp_path) {
+                                    return verify_file_sha1(tmp_path, hash);
+                                };
+                                if (http_download_file(pa_url, res.programmer_art_zip, {}, pa_opts).ok()) {
                                     res.programmer_art_installed = true;
                                 }
                             }

@@ -61,7 +61,11 @@ bool is_strict_hex_uuid32(std::string_view s) noexcept {
 }
 
 bool is_floodgate_bedrock_uuid(std::string_view norm_uuid32) noexcept {
-    return norm_uuid32.size() == 32 && norm_uuid32.starts_with("0000000000000000");
+    if (!is_strict_hex_uuid32(norm_uuid32) || !norm_uuid32.starts_with("0000000000000000")) {
+        return false;
+    }
+    // Reject all-zero null UUID (e.g. legacy pre-1.13 worlds without real Floodgate XUID)
+    return norm_uuid32.substr(16) != "0000000000000000";
 }
 
 PlayerAccountKind classify_player_account(std::string_view norm_uuid32, int uuid_ver, bool is_sp) noexcept {
@@ -481,7 +485,11 @@ bool parse_player_compound(
             if (const auto* arr = uuid_tag->as_int_array()) {
                 out.uuid = format_uuid_from_int_array(*arr);
             } else if (const auto* str = uuid_tag->as_string()) {
-                out.uuid = *str;
+                const std::string cand = normalize_uuid_key(*str);
+                if (is_strict_hex_uuid32(cand)) {
+                    out.uuid = cand.substr(0, 8) + "-" + cand.substr(8, 4) + "-" +
+                               cand.substr(12, 4) + "-" + cand.substr(16, 4) + "-" + cand.substr(20, 12);
+                }
             }
         }
     }

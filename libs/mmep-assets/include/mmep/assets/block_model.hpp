@@ -150,6 +150,7 @@ private:
 
     const AssetVfs& vfs_;
     mutable std::mutex mutex_;
+    std::unordered_set<std::string> active_model_stack_;
     std::unordered_map<std::string, std::shared_ptr<const BlockModel>> model_cache_;
     std::unordered_map<std::string, std::shared_ptr<const ParsedBlockState>> blockstate_cache_;
     std::unordered_map<std::string, ResolvedBlockAppearance> appearance_cache_;

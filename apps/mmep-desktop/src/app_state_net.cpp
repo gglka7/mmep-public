@@ -308,8 +308,43 @@ void AppState::start_modrinth_download_and_mount(int version_index) {
         }
 
         if (is_mrpack) {
-            const std::filesystem::path pack_dir =
-                cache_root / "packs" / mmep::io::path_from_utf8(proj_slug + "-" + ver_label);
+            auto sanitize_dir_token = [](std::string_view raw, std::string_view fallback) -> std::string {
+                std::string out;
+                out.reserve(std::min<std::size_t>(raw.size(), 64));
+                for (unsigned char c : raw) {
+                    if (out.size() >= 64) break;
+                    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+                    out.push_back(ok ? static_cast<char>(c) : '_');
+                }
+                while (!out.empty() && (out.front() == '.' || out.front() == '-')) {
+                    out.erase(out.begin());
+                }
+                while (out.find("..") != std::string::npos) {
+                    out.replace(out.find(".."), 2, "_");
+                }
+                return out.empty() ? std::string(fallback) : out;
+            };
+            const std::filesystem::path packs_root = cache_root / "packs";
+            const std::string safe_pack_folder =
+                sanitize_dir_token(proj_slug, "modpack") + "-" + sanitize_dir_token(ver_label, "ver");
+            const std::filesystem::path pack_dir = packs_root / mmep::io::path_from_utf8(safe_pack_folder);
+            std::error_code p_ec;
+            const auto packs_canon = std::filesystem::weakly_canonical(packs_root, p_ec);
+            const auto dir_canon = std::filesystem::weakly_canonical(pack_dir, p_ec);
+            const auto rel_p = std::filesystem::relative(dir_canon, packs_canon, p_ec);
+            if (p_ec || rel_p.empty() || rel_p.is_absolute() || rel_p == "." ||
+                mmep::io::path_to_utf8(*rel_p.begin()) == "..") {
+                std::lock_guard lock(modrinth.mutex);
+                modrinth.completion_severity = StatusSeverity::Error;
+                modrinth.completion_message = "Отклонён небезопасный каталог установки .mrpack.";
+                modrinth.has_completion_notice = true;
+                modrinth.running = false;
+                modrinth.worker_finished = true;
+                modrinth.stage.clear();
+                wake_ui_loop();
+                return;
+            }
             auto on_status = [this](std::string_view st) {
                 std::lock_guard lock(modrinth.mutex);
                 modrinth.stage = std::string(st);
@@ -675,10 +710,18 @@ void AppState::queue_modrinth_icon_downloads(const std::vector<std::string>& url
     join_modrinth_icon_worker_if_needed();
     bool added = false;
     bool need_spawn = false;
+    static constexpr std::string_view kAllowedIconHosts[] = {
+        "cdn.modrinth.com",
+        "cdn-raw.modrinth.com",
+        "api.modrinth.com",
+        "raw.githubusercontent.com",
+        "avatars.githubusercontent.com",
+        "github.com",
+    };
     {
         std::lock_guard lock(modrinth.icon_mutex);
         for (const auto& url : urls) {
-            if (url.empty() || !mmep::net::is_safe_http_url(url)) {
+            if (url.empty() || !mmep::net::is_url_host_allowed(url, kAllowedIconHosts)) {
                 continue;
             }
             if (thumbnails.has_remote_icon_entry(url) || modrinth.icon_requested.contains(url)) {
@@ -691,7 +734,9 @@ void AppState::queue_modrinth_icon_downloads(const std::vector<std::string>& url
             modrinth.icon_queue.push_back(url);
             added = true;
         }
-        if (added && !modrinth.icon_worker_running) {
+        // Only spawn a new worker when the previous worker thread has already been joined
+        // (avoids blocking the UI thread in join() when a previous worker is still finishing).
+        if (added && !modrinth.icon_worker_running && !modrinth_icon_worker_thread_.joinable()) {
             modrinth.icon_worker_running = true;
             modrinth.icon_worker_finished = false;
             modrinth.icon_cancel_requested.store(false, std::memory_order_relaxed);
@@ -700,9 +745,6 @@ void AppState::queue_modrinth_icon_downloads(const std::vector<std::string>& url
     }
     if (!need_spawn) {
         return;
-    }
-    if (modrinth_icon_worker_thread_.joinable()) {
-        modrinth_icon_worker_thread_.join();
     }
     modrinth_icon_worker_thread_ = std::thread([this]() {
         mmep::net::HttpOptions opts{};
@@ -784,6 +826,7 @@ void AppState::start_resolve_player_names_online() {
         player_lookup_worker_thread_.join();
     }
     player_lookup_worker_thread_ = std::thread([this, uuids = std::move(uuids_online), cache_file, gen]() {
+        try {
         auto norm_uuid = [](std::string_view s) {
             std::string out;
             out.reserve(32);
@@ -791,6 +834,14 @@ void AppState::start_resolve_player_names_online() {
                 if (c != '-' && c != ' ') out.push_back(static_cast<char>(std::tolower(c)));
             }
             return out;
+        };
+        auto is_strict_hex_uuid32 = [](std::string_view s) noexcept {
+            if (s.size() != 32) return false;
+            for (unsigned char c : s) {
+                const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                if (!hex) return false;
+            }
+            return true;
         };
 
         const std::int64_t now_unix = static_cast<std::int64_t>(
@@ -832,12 +883,14 @@ void AppState::start_resolve_player_names_online() {
                 break;
             }
             const std::string key = norm_uuid(uuids[i]);
-            if (key.size() != 32) continue;
+            if (!is_strict_hex_uuid32(key)) continue;
 
             if (disk_cache.contains(key) && disk_cache[key].is_object()) {
                 const auto& ce = disk_cache[key];
-                const std::int64_t ts = ce.value("ts", std::int64_t{0});
-                const std::string nm = ce.value("name", std::string{});
+                const std::int64_t ts =
+                    (ce.contains("ts") && ce["ts"].is_number_integer()) ? ce["ts"].get<std::int64_t>() : 0;
+                const std::string nm =
+                    (ce.contains("name") && ce["name"].is_string()) ? ce["name"].get<std::string>() : std::string{};
                 const std::int64_t ttl = nm.empty() ? kNegTtlSec : kPosTtlSec;
                 if (now_unix - ts < ttl) {
                     if (!nm.empty()) {
@@ -869,8 +922,8 @@ void AppState::start_resolve_player_names_online() {
                     const long code = r.value().status_code;
                     if (code == 200) {
                         auto j = nlohmann::json::parse(r.value().body, nullptr, false);
-                        if (j.is_object()) {
-                            found_name = j.value("name", std::string{});
+                        if (j.is_object() && j.contains("name") && j["name"].is_string()) {
+                            found_name = j["name"].get<std::string>();
                             if (!found_name.empty()) {
                                 ++via_mojang;
                             }
@@ -895,22 +948,27 @@ void AppState::start_resolve_player_names_online() {
                 !mmep::net::is_global_http_cancelled() &&
                 !player_lookup.cancel_requested.load(std::memory_order_relaxed)) {
                 auto r = mmep::net::http_get_response(
-                    "https://playerdb.co/api/player/minecraft/" + uuids[i],
+                    "https://playerdb.co/api/player/minecraft/" + key,
                     fb_opts,
                     256ULL * 1024ULL);
                 if (r.ok()) {
                     const long code = r.value().status_code;
                     if (code == 200) {
                         auto j = nlohmann::json::parse(r.value().body, nullptr, false);
-                        if (j.is_object() && j.value("success", false) &&
+                        const bool ok_flag = j.is_object() && j.contains("success") &&
+                                             j["success"].is_boolean() && j["success"].get<bool>();
+                        if (ok_flag &&
                             j.contains("data") && j["data"].is_object() &&
-                            j["data"].contains("player") && j["data"]["player"].is_object()) {
-                            found_name = j["data"]["player"].value("username", std::string{});
+                            j["data"].contains("player") && j["data"]["player"].is_object() &&
+                            j["data"]["player"].contains("username") &&
+                            j["data"]["player"]["username"].is_string()) {
+                            found_name = j["data"]["player"]["username"].get<std::string>();
                             if (!found_name.empty()) {
                                 ++via_playerdb_fallback;
                             }
-                        } else if (j.is_object() && j.value("error", false) &&
-                                   j.value("code", std::string{}) == "minecraft.invalid_username") {
+                        } else if (j.is_object() && j.contains("error") && j["error"].is_boolean() &&
+                                   j["error"].get<bool>() && j.contains("code") && j["code"].is_string() &&
+                                   j["code"].get<std::string>() == "minecraft.invalid_username") {
                             definitive_not_found = true;
                         }
                     } else if (code == 404) {
@@ -963,6 +1021,23 @@ void AppState::start_resolve_player_names_online() {
                     std::to_string(uuids.size()) + src_note + ".";
                 player_lookup.has_completion_notice = true;
             }
+            player_lookup.running = false;
+            player_lookup.worker_finished = true;
+            player_lookup.stage.clear();
+        }
+        } catch (const std::exception& e) {
+            std::lock_guard lock(player_lookup.mutex);
+            player_lookup.completion_severity = StatusSeverity::Error;
+            player_lookup.completion_message = std::string("Ошибка поиска ников: ") + e.what();
+            player_lookup.has_completion_notice = true;
+            player_lookup.running = false;
+            player_lookup.worker_finished = true;
+            player_lookup.stage.clear();
+        } catch (...) {
+            std::lock_guard lock(player_lookup.mutex);
+            player_lookup.completion_severity = StatusSeverity::Error;
+            player_lookup.completion_message = "Неизвестная ошибка при поиске ников игроков.";
+            player_lookup.has_completion_notice = true;
             player_lookup.running = false;
             player_lookup.worker_finished = true;
             player_lookup.stage.clear();
