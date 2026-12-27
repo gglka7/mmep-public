@@ -969,6 +969,9 @@ io::Result<Map2DImage> build_world_map_2d_from_regions(
                     if (auto parsed = nbt::parse_nbt_raw(raw.value()->uncompressed_nbt, map_nbt_opts)) {
                         if (auto decoded = world::decode_chunk_nbt(
                                 parsed.value(), local_blocks, local_biomes, raw.value()->compression_id)) {
+                            // Always write into the region slot coordinate `cpos` (never untrusted NBT xPos/zPos)
+                            // so parallel region workers write strictly disjoint tiles with zero data races.
+                            decoded.value().pos = cpos;
                             const ChunkScanSummary s = canvas.scan_chunk(decoded.value(), lookup);
                             if (s.had_any_block) {
                                 ++agg.chunks_rendered;

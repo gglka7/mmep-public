@@ -170,32 +170,54 @@ io::Result<PackedAtlas> build_texture_atlas(
         return a.width > b.width;
     });
 
+    constexpr int kMaxAtlasDim = 16384;
+    if (max_tile_w > kMaxAtlasDim) {
+        return io::make_error("Single texture tile exceeds 16384px GLB atlas limit");
+    }
+
     const int est_side = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(total_area) * 1.25)));
     int atlas_w = std::clamp(next_pow2(std::max(est_side, max_tile_w)), 64, 8192);
     if (atlas_w < max_tile_w) {
         atlas_w = next_pow2(max_tile_w);
     }
 
-    int cur_x = 0;
-    int cur_y = 0;
-    int shelf_h = 0;
-
-    for (auto& tile : tiles) {
-        const int pw = tile.width + 2 * gutter_px;
-        const int ph = tile.height + 2 * gutter_px;
-        if (cur_x + pw > atlas_w) {
-            cur_x = 0;
-            cur_y += shelf_h;
-            shelf_h = 0;
+    auto pack_shelves = [&](int width_limit) -> int {
+        int cur_x = 0;
+        int cur_y = 0;
+        int shelf_h = 0;
+        for (auto& tile : tiles) {
+            const int pw = tile.width + 2 * gutter_px;
+            const int ph = tile.height + 2 * gutter_px;
+            if (pw > width_limit) {
+                return kMaxAtlasDim + 1;
+            }
+            if (cur_x + pw > width_limit) {
+                cur_x = 0;
+                cur_y += shelf_h;
+                shelf_h = 0;
+            }
+            if (cur_y > kMaxAtlasDim - ph) {
+                return kMaxAtlasDim + 1;
+            }
+            tile.atlas_x = cur_x + gutter_px;
+            tile.atlas_y = cur_y + gutter_px;
+            cur_x += pw;
+            shelf_h = std::max(shelf_h, ph);
         }
-        tile.atlas_x = cur_x + gutter_px;
-        tile.atlas_y = cur_y + gutter_px;
-        cur_x += pw;
-        shelf_h = std::max(shelf_h, ph);
+        return cur_y + shelf_h;
+    };
+
+    int required_h = pack_shelves(atlas_w);
+    if (required_h > kMaxAtlasDim && atlas_w < kMaxAtlasDim) {
+        atlas_w = kMaxAtlasDim;
+        required_h = pack_shelves(atlas_w);
+    }
+    if (atlas_w > kMaxAtlasDim || required_h > kMaxAtlasDim) {
+        return io::make_error("Packed texture atlas exceeds 16384x16384 limit");
     }
 
-    const int atlas_h = next_pow2(std::max(16, cur_y + shelf_h));
-    if (atlas_w > 16384 || atlas_h > 16384) {
+    const int atlas_h = next_pow2(std::max(16, required_h));
+    if (atlas_w > kMaxAtlasDim || atlas_h > kMaxAtlasDim || atlas_h < required_h) {
         return io::make_error("Packed texture atlas exceeds 16384x16384 limit");
     }
 
@@ -205,6 +227,12 @@ io::Result<PackedAtlas> build_texture_atlas(
         static_cast<std::size_t>(atlas_w) * static_cast<std::size_t>(atlas_h) * 4, 0);
 
     for (auto& tile : tiles) {
+        if (tile.atlas_x - gutter_px < 0 ||
+            tile.atlas_y - gutter_px < 0 ||
+            tile.atlas_x + tile.width + gutter_px > atlas.width ||
+            tile.atlas_y + tile.height + gutter_px > atlas.height) {
+            return io::make_error("Packed texture tile exceeds allocated GLB atlas bounds");
+        }
         for (int dy = -gutter_px; dy < tile.height + gutter_px; ++dy) {
             const int sy = std::clamp(dy, 0, tile.height - 1);
             for (int dx = -gutter_px; dx < tile.width + gutter_px; ++dx) {

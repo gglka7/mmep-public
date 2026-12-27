@@ -97,14 +97,18 @@ io::Result<SchemImportResult> decode_schem_nbt(
     if (width <= 0 || height <= 0 || length <= 0) {
         return io::make_error("Sponge schematic has non-positive dimensions");
     }
-    const std::int64_t vol64 =
-        static_cast<std::int64_t>(width) *
-        static_cast<std::int64_t>(height) *
-        static_cast<std::int64_t>(length);
-    if (vol64 > kMaxSchemVolume) {
+    const std::int64_t w64 = static_cast<std::int64_t>(width);
+    const std::int64_t h64 = static_cast<std::int64_t>(height);
+    const std::int64_t l64 = static_cast<std::int64_t>(length);
+    if (w64 > kMaxSchemVolume || h64 > kMaxSchemVolume || l64 > kMaxSchemVolume ||
+        w64 > (kMaxSchemVolume / h64)) {
         return io::make_error("Sponge schematic exceeds 256M block safety limit");
     }
-    const std::size_t volume = static_cast<std::size_t>(vol64);
+    const std::int64_t wh64 = w64 * h64;
+    if (wh64 > (kMaxSchemVolume / l64)) {
+        return io::make_error("Sponge schematic exceeds 256M block safety limit");
+    }
+    const std::size_t volume = static_cast<std::size_t>(wh64 * l64);
 
     SchemImportResult res;
     res.schem_version = version;

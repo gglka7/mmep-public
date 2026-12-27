@@ -665,6 +665,7 @@ io::Result<bool> VoxelRenderer::update_chunks(const std::vector<PackedChunkMesh>
     staged.reserve(updated_chunks.size());
 
     bool ok = true;
+    std::optional<ChunkGpuBuckets> failed_chunk;
     for (const auto& cm : updated_chunks) {
         ChunkGpuBuckets gpu_chunk{};
         gpu_chunk.origin = cm.origin;
@@ -675,20 +676,28 @@ io::Result<bool> VoxelRenderer::update_chunks(const std::vector<PackedChunkMesh>
              upload_bucket(cmd, copy_pass, cm.cutout, gpu_chunk.cutout, temp_transfers) &&
              upload_bucket(cmd, copy_pass, cm.translucent, gpu_chunk.translucent, temp_transfers);
         if (!ok) {
-            release_chunk_buckets(gpu_chunk);
+            failed_chunk = gpu_chunk;
             break;
         }
         staged.emplace_back(cm.chunk_pos, gpu_chunk);
     }
 
     SDL_EndGPUCopyPass(copy_pass);
-    const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
+    bool submitted = false;
+    if (ok) {
+        submitted = SDL_SubmitGPUCommandBuffer(cmd);
+    } else {
+        SDL_CancelGPUCommandBuffer(cmd);
+    }
 
     for (SDL_GPUTransferBuffer* tb : temp_transfers) {
         SDL_ReleaseGPUTransferBuffer(device_, tb);
     }
 
     if (!ok || !submitted) {
+        if (failed_chunk.has_value()) {
+            release_chunk_buckets(*failed_chunk);
+        }
         for (auto& [cpos, cb] : staged) {
             (void)cpos;
             release_chunk_buckets(cb);
@@ -1009,6 +1018,7 @@ io::Result<bool> VoxelRenderer::update_lod_chunks(const std::vector<PackedChunkM
     staged.reserve(updated_lod_chunks.size());
 
     bool ok = true;
+    std::optional<ChunkGpuBuckets> failed_chunk;
     for (const auto& cm : updated_lod_chunks) {
         ChunkGpuBuckets gpu_chunk{};
         gpu_chunk.origin = cm.origin;
@@ -1019,20 +1029,28 @@ io::Result<bool> VoxelRenderer::update_lod_chunks(const std::vector<PackedChunkM
              upload_bucket(cmd, copy_pass, cm.cutout, gpu_chunk.cutout, temp_transfers) &&
              upload_bucket(cmd, copy_pass, cm.translucent, gpu_chunk.translucent, temp_transfers);
         if (!ok) {
-            release_chunk_buckets(gpu_chunk);
+            failed_chunk = gpu_chunk;
             break;
         }
         staged.emplace_back(cm.chunk_pos, gpu_chunk);
     }
 
     SDL_EndGPUCopyPass(copy_pass);
-    const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
+    bool submitted = false;
+    if (ok) {
+        submitted = SDL_SubmitGPUCommandBuffer(cmd);
+    } else {
+        SDL_CancelGPUCommandBuffer(cmd);
+    }
 
     for (SDL_GPUTransferBuffer* tb : temp_transfers) {
         SDL_ReleaseGPUTransferBuffer(device_, tb);
     }
 
     if (!ok || !submitted) {
+        if (failed_chunk.has_value()) {
+            release_chunk_buckets(*failed_chunk);
+        }
         for (auto& [lpos, cb] : staged) {
             (void)lpos;
             release_chunk_buckets(cb);
@@ -1478,6 +1496,12 @@ io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
     render_into_targets(cmd, off_color, off_depth, width, height, params);
 
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+    if (copy_pass == nullptr) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        cleanup();
+        return io::make_error(
+            std::string("Failed to begin GPU copy pass for HD render readback: ") + SDL_GetError());
+    }
     SDL_GPUTextureRegion src_reg{};
     src_reg.texture = off_color;
     src_reg.w = width;
@@ -1982,6 +2006,7 @@ void VoxelRenderer::render_into_targets(
     const std::size_t depth_count = depth_lines.size();
     const std::size_t xray_count = xray_lines.size();
     const std::size_t total_line_verts = depth_count + xray_count;
+    bool lines_uploaded = false;
 
     if (total_line_verts > 0) {
         ensure_line_buffers(total_line_verts);
@@ -2006,6 +2031,7 @@ void VoxelRenderer::render_into_targets(
                     };
                     SDL_UploadToGPUBuffer(copy_pass, &src_loc, &dst_reg, true);
                     SDL_EndGPUCopyPass(copy_pass);
+                    lines_uploaded = true;
                 }
             }
         }
@@ -2256,7 +2282,7 @@ void VoxelRenderer::render_into_targets(
     }
 
     // 4. Отрисовка 3D-сетки, рамки выделения и курсора
-    if (total_line_verts > 0 && lines_vb_ != nullptr) {
+    if (lines_uploaded && total_line_verts > 0 && lines_vb_ != nullptr) {
         LinesVertUniforms lu{};
         lu.view_proj = vp;
         lu.offset = glm::vec4(0.0f, 0.0f, 0.0f, 0.0f);

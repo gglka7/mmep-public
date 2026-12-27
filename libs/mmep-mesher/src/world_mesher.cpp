@@ -1679,9 +1679,15 @@ io::Result<MeshResult> mesh_snapshot_box(
     }
 
     // Fast Surface-Only mode for giant multi-hundred/multi-thousand chunk areas
-    const std::size_t box_w = static_cast<std::size_t>(x1 - x0 + 1);
-    const std::size_t box_h = static_cast<std::size_t>(y1 - y0 + 1);
-    const std::size_t box_l = static_cast<std::size_t>(z1 - z0 + 1);
+    const std::int64_t span_x64 = static_cast<std::int64_t>(x1) - static_cast<std::int64_t>(x0) + 1;
+    const std::int64_t span_y64 = static_cast<std::int64_t>(y1) - static_cast<std::int64_t>(y0) + 1;
+    const std::int64_t span_z64 = static_cast<std::int64_t>(z1) - static_cast<std::int64_t>(z0) + 1;
+    if (span_x64 <= 0 || span_y64 <= 0 || span_z64 <= 0) {
+        return result;
+    }
+    const std::size_t box_w = static_cast<std::size_t>(span_x64);
+    const std::size_t box_h = static_cast<std::size_t>(span_y64);
+    const std::size_t box_l = static_cast<std::size_t>(span_z64);
 
     std::vector<std::int32_t> surface_top_any;
     std::vector<std::int32_t> surface_top_opaque;
@@ -1786,19 +1792,42 @@ io::Result<MeshResult> mesh_snapshot_box(
         }
     }
 
-    // Optional Cave Culling: 6-neighbor BFS through non-opaque cells starting from sky/open air
-    const bool use_cave_cull = options.cull_caves && !options.surface_only;
-    std::vector<std::uint8_t> cave_reachable;
-    std::vector<std::uint8_t> cave_solid;
+    // Optional Cave Culling: 6-neighbor BFS through non-opaque cells starting from sky/open air.
+    // Uses compact 1-bit bitsets + flat uint32 BFS queue and gracefully disables itself above 64M cells
+    // so giant exports never trigger multi-GB OOM crashes.
+    constexpr std::uint64_t kMaxCaveCullCells = 64ULL * 1024ULL * 1024ULL; // 16 MiB bitsets max
+    bool use_cave_cull = options.cull_caves && !options.surface_only;
+    std::uint64_t cave_total_cells = 0;
+    if (use_cave_cull) {
+        const auto w64 = static_cast<std::uint64_t>(span_x64);
+        const auto h64 = static_cast<std::uint64_t>(span_y64);
+        const auto l64 = static_cast<std::uint64_t>(span_z64);
+        if (w64 > kMaxCaveCullCells || h64 > kMaxCaveCullCells || l64 > kMaxCaveCullCells ||
+            w64 > (kMaxCaveCullCells / h64) || (w64 * h64) > (kMaxCaveCullCells / l64)) {
+            use_cave_cull = false;
+        } else {
+            cave_total_cells = w64 * h64 * l64;
+        }
+    }
+
+    std::vector<std::uint64_t> cave_reachable_bits;
+    std::vector<std::uint64_t> cave_solid_bits;
+    auto test_bit = [](const std::vector<std::uint64_t>& bits, std::size_t idx) noexcept -> bool {
+        return ((bits[idx >> 6U] >> (idx & 63U)) & 1ULL) != 0ULL;
+    };
+    auto set_bit = [](std::vector<std::uint64_t>& bits, std::size_t idx) noexcept {
+        bits[idx >> 6U] |= (1ULL << (idx & 63U));
+    };
 
     auto cell_index = [&](std::size_t lx, std::size_t ly, std::size_t lz) noexcept -> std::size_t {
         return (ly * box_l + lz) * box_w + lx;
     };
 
-    if (use_cave_cull) {
-        const std::size_t total_cells = box_w * box_h * box_l;
-        cave_solid.assign(total_cells, 0);
-        cave_reachable.assign(total_cells, 0);
+    if (use_cave_cull && cave_total_cells > 0) {
+        const std::size_t total_cells = static_cast<std::size_t>(cave_total_cells);
+        const std::size_t word_count = (total_cells + 63U) >> 6U;
+        cave_solid_bits.assign(word_count, 0ULL);
+        cave_reachable_bits.assign(word_count, 0ULL);
 
         for (std::size_t ly = 0; ly < box_h; ++ly) {
             for (std::size_t lz = 0; lz < box_l; ++lz) {
@@ -1808,18 +1837,20 @@ io::Result<MeshResult> mesh_snapshot_box(
                         y0 + static_cast<std::int32_t>(ly),
                         z0 + static_cast<std::int32_t>(lz));
                     if (is_full_opaque_occluder(sid)) {
-                        cave_solid[cell_index(lx, ly, lz)] = 1;
+                        set_bit(cave_solid_bits, cell_index(lx, ly, lz));
                     }
                 }
             }
         }
 
-        std::queue<std::array<std::size_t, 3>> q;
+        const std::size_t slice_stride = box_w * box_l;
+        std::vector<std::uint32_t> bfs_q;
+        bfs_q.reserve(std::min<std::size_t>(total_cells, 65536U));
         auto seed_cell = [&](std::size_t lx, std::size_t ly, std::size_t lz) {
             const std::size_t idx = cell_index(lx, ly, lz);
-            if (!cave_solid[idx] && !cave_reachable[idx]) {
-                cave_reachable[idx] = 1;
-                q.push({lx, ly, lz});
+            if (!test_bit(cave_solid_bits, idx) && !test_bit(cave_reachable_bits, idx)) {
+                set_bit(cave_reachable_bits, idx);
+                bfs_q.push_back(static_cast<std::uint32_t>(idx));
             }
         };
 
@@ -1830,7 +1861,7 @@ io::Result<MeshResult> mesh_snapshot_box(
             }
         }
         // Fallback if top layer is completely solid (e.g. closed interior room selection)
-        if (q.empty()) {
+        if (bfs_q.empty()) {
             for (std::size_t ly = 0; ly < box_h; ++ly) {
                 for (std::size_t lx = 0; lx < box_w; ++lx) {
                     seed_cell(lx, ly, 0);
@@ -1843,9 +1874,12 @@ io::Result<MeshResult> mesh_snapshot_box(
             }
         }
 
-        while (!q.empty()) {
-            const auto [cx, cy, cz] = q.front();
-            q.pop();
+        for (std::size_t head = 0; head < bfs_q.size(); ++head) {
+            const std::size_t cur = bfs_q[head];
+            const std::size_t cy = cur / slice_stride;
+            const std::size_t rem = cur - cy * slice_stride;
+            const std::size_t cz = rem / box_w;
+            const std::size_t cx = rem - cz * box_w;
             if (cx > 0)         seed_cell(cx - 1, cy, cz);
             if (cx + 1 < box_w) seed_cell(cx + 1, cy, cz);
             if (cy > 0)         seed_cell(cx, cy - 1, cz);
@@ -1921,17 +1955,17 @@ io::Result<MeshResult> mesh_snapshot_box(
                     const auto clz = static_cast<std::size_t>(wz - z0);
                     const std::size_t cidx = cell_index(clx, cly, clz);
                     bool visible = false;
-                    if (!cave_solid[cidx]) {
-                        visible = (cave_reachable[cidx] != 0);
+                    if (!test_bit(cave_solid_bits, cidx)) {
+                        visible = test_bit(cave_reachable_bits, cidx);
                     } else if (cly + 1 == box_h) {
                         visible = true;
                     } else {
-                        if (clx > 0 && cave_reachable[cell_index(clx - 1, cly, clz)])         visible = true;
-                        else if (clx + 1 < box_w && cave_reachable[cell_index(clx + 1, cly, clz)]) visible = true;
-                        else if (cly > 0 && cave_reachable[cell_index(clx, cly - 1, clz)])         visible = true;
-                        else if (cly + 1 < box_h && cave_reachable[cell_index(clx, cly + 1, clz)]) visible = true;
-                        else if (clz > 0 && cave_reachable[cell_index(clx, cly, clz - 1)])         visible = true;
-                        else if (clz + 1 < box_l && cave_reachable[cell_index(clx, cly, clz + 1)]) visible = true;
+                        if (clx > 0 && test_bit(cave_reachable_bits, cell_index(clx - 1, cly, clz)))         visible = true;
+                        else if (clx + 1 < box_w && test_bit(cave_reachable_bits, cell_index(clx + 1, cly, clz))) visible = true;
+                        else if (cly > 0 && test_bit(cave_reachable_bits, cell_index(clx, cly - 1, clz)))         visible = true;
+                        else if (cly + 1 < box_h && test_bit(cave_reachable_bits, cell_index(clx, cly + 1, clz))) visible = true;
+                        else if (clz > 0 && test_bit(cave_reachable_bits, cell_index(clx, cly, clz - 1)))         visible = true;
+                        else if (clz + 1 < box_l && test_bit(cave_reachable_bits, cell_index(clx, cly, clz + 1))) visible = true;
                     }
                     if (!visible) {
                         continue;

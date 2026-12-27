@@ -131,20 +131,42 @@ io::Result<StructureImportResult> decode_litematic_nbt(
 
         ParsedRegion pr;
         pr.comp = rcomp;
-        pr.w = std::abs(sx);
-        pr.h = std::abs(sy);
-        pr.l = std::abs(sz);
+        const std::int64_t sx64 = static_cast<std::int64_t>(sx);
+        const std::int64_t sy64 = static_cast<std::int64_t>(sy);
+        const std::int64_t sz64 = static_cast<std::int64_t>(sz);
+        const std::int64_t w64 = (sx64 < 0) ? -sx64 : sx64;
+        const std::int64_t h64 = (sy64 < 0) ? -sy64 : sy64;
+        const std::int64_t l64 = (sz64 < 0) ? -sz64 : sz64;
+        if (w64 <= 0 || h64 <= 0 || l64 <= 0 ||
+            w64 > 65536 || h64 > 4096 || l64 > 65536 ||
+            (w64 * h64) > (kMaxStructureVolume / l64)) {
+            return io::make_error("Litematic region dimensions exceed safety limit");
+        }
+        pr.w = static_cast<std::int32_t>(w64);
+        pr.h = static_cast<std::int32_t>(h64);
+        pr.l = static_cast<std::int32_t>(l64);
         // Litematica negative Size extends backwards from Position (inclusive of Position)
-        pr.min_x = (sx < 0) ? (px + sx + 1) : px;
-        pr.min_y = (sy < 0) ? (py + sy + 1) : py;
-        pr.min_z = (sz < 0) ? (pz + sz + 1) : pz;
+        const std::int64_t min_x64 = (sx64 < 0) ? (static_cast<std::int64_t>(px) + sx64 + 1) : px;
+        const std::int64_t min_y64 = (sy64 < 0) ? (static_cast<std::int64_t>(py) + sy64 + 1) : py;
+        const std::int64_t min_z64 = (sz64 < 0) ? (static_cast<std::int64_t>(pz) + sz64 + 1) : pz;
+        const std::int64_t max_x64 = min_x64 + w64 - 1;
+        const std::int64_t max_y64 = min_y64 + h64 - 1;
+        const std::int64_t max_z64 = min_z64 + l64 - 1;
+        if (min_x64 < std::numeric_limits<std::int32_t>::min() || max_x64 > std::numeric_limits<std::int32_t>::max() ||
+            min_y64 < std::numeric_limits<std::int32_t>::min() || max_y64 > std::numeric_limits<std::int32_t>::max() ||
+            min_z64 < std::numeric_limits<std::int32_t>::min() || max_z64 > std::numeric_limits<std::int32_t>::max()) {
+            return io::make_error("Litematic region coordinates overflow 32-bit bounds");
+        }
+        pr.min_x = static_cast<std::int32_t>(min_x64);
+        pr.min_y = static_cast<std::int32_t>(min_y64);
+        pr.min_z = static_cast<std::int32_t>(min_z64);
 
         gmin_x = std::min(gmin_x, pr.min_x);
         gmin_y = std::min(gmin_y, pr.min_y);
         gmin_z = std::min(gmin_z, pr.min_z);
-        gmax_x = std::max(gmax_x, pr.min_x + pr.w - 1);
-        gmax_y = std::max(gmax_y, pr.min_y + pr.h - 1);
-        gmax_z = std::max(gmax_z, pr.min_z + pr.l - 1);
+        gmax_x = std::max(gmax_x, static_cast<std::int32_t>(max_x64));
+        gmax_y = std::max(gmax_y, static_cast<std::int32_t>(max_y64));
+        gmax_z = std::max(gmax_z, static_cast<std::int32_t>(max_z64));
         parsed_regions.push_back(pr);
     }
 
@@ -152,12 +174,12 @@ io::Result<StructureImportResult> decode_litematic_nbt(
         return io::make_error("Litematic contains no valid non-empty regions");
     }
 
-    const std::int64_t total_w = static_cast<std::int64_t>(gmax_x) - gmin_x + 1;
-    const std::int64_t total_h = static_cast<std::int64_t>(gmax_y) - gmin_y + 1;
-    const std::int64_t total_l = static_cast<std::int64_t>(gmax_z) - gmin_z + 1;
+    const std::int64_t total_w = static_cast<std::int64_t>(gmax_x) - static_cast<std::int64_t>(gmin_x) + 1;
+    const std::int64_t total_h = static_cast<std::int64_t>(gmax_y) - static_cast<std::int64_t>(gmin_y) + 1;
+    const std::int64_t total_l = static_cast<std::int64_t>(gmax_z) - static_cast<std::int64_t>(gmin_z) + 1;
     if (total_w <= 0 || total_h <= 0 || total_l <= 0 ||
         total_w > 65536 || total_h > 4096 || total_l > 65536 ||
-        total_w * total_h * total_l > kMaxStructureVolume) {
+        (total_w * total_h) > (kMaxStructureVolume / total_l)) {
         return io::make_error("Litematic enclosing volume exceeds 256M block safety limit");
     }
 
@@ -287,11 +309,14 @@ io::Result<StructureImportResult> decode_vanilla_nbt_structure(
     if (!ow || !oh || !ol || *ow <= 0 || *oh <= 0 || *ol <= 0) {
         return io::make_error("Vanilla structure .nbt has invalid dimensions");
     }
-    const std::int64_t vol64 =
-        static_cast<std::int64_t>(*ow) * static_cast<std::int64_t>(*oh) * static_cast<std::int64_t>(*ol);
-    if (vol64 > kMaxStructureVolume) {
+    const std::int64_t w64 = static_cast<std::int64_t>(*ow);
+    const std::int64_t h64 = static_cast<std::int64_t>(*oh);
+    const std::int64_t l64 = static_cast<std::int64_t>(*ol);
+    if (w64 > kMaxStructureVolume || h64 > kMaxStructureVolume || l64 > kMaxStructureVolume ||
+        w64 > (kMaxStructureVolume / h64) || (w64 * h64) > (kMaxStructureVolume / l64)) {
         return io::make_error("Vanilla structure .nbt exceeds 256M block safety limit");
     }
+    const std::int64_t vol64 = (w64 * h64) * l64;
 
     const nbt::NbtList* pal_list = root.get_list("palette");
     if (!pal_list) {

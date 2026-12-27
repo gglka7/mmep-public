@@ -746,8 +746,25 @@ int main(int argc, char** argv) {
         win_h,
         ui_scale);
     if (!imgui_sdl_ok || !imgui_gpu_ok) {
+        const std::string err = SDL_GetError();
         spdlog::error("ImGui backend initialization failed! sdl3_ok={}, sdlgpu3_ok={}, SDL_GetError={}",
-                      imgui_sdl_ok, imgui_gpu_ok, SDL_GetError());
+                      imgui_sdl_ok, imgui_gpu_ok, err);
+        report_fatal_error(
+            window,
+            "MMEP UI Initialization Error",
+            "Failed to initialize Dear ImGui SDL3/GPU backend (sdl3_ok=" +
+                std::string(imgui_sdl_ok ? "true" : "false") + ", sdlgpu3_ok=" +
+                std::string(imgui_gpu_ok ? "true" : "false") + "):\n" + err);
+        if (imgui_gpu_ok) ImGui_ImplSDLGPU3_Shutdown();
+        if (imgui_sdl_ok) ImGui_ImplSDL3_Shutdown();
+        ImGui::DestroyContext();
+        state.thumbnails.shutdown();
+        voxel_renderer.shutdown();
+        SDL_ReleaseWindowFromGPUDevice(gpu_device, window);
+        SDL_DestroyGPUDevice(gpu_device);
+        SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
     }
 
 #ifndef _WIN32
@@ -1207,9 +1224,10 @@ int main(int argc, char** argv) {
                     "Frame skipped: ImGui DisplaySize={:.0f}x{:.0f} (win_logical={}x{}, win_px={}x{}, count={})",
                     draw_data->DisplaySize.x, draw_data->DisplaySize.y, cw, ch, pw, ph, zero_display_size_frames);
             }
-        } else {
-            zero_display_size_frames = 0;
+            SDL_Delay(16);
+            continue;
         }
+        zero_display_size_frames = 0;
 
         SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(gpu_device);
         if (cmd == nullptr) {
@@ -1234,19 +1252,21 @@ int main(int argc, char** argv) {
         Uint32 swapchain_h = 0;
         const bool acquired_swapchain =
             SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &swapchain_tex, &swapchain_w, &swapchain_h);
-        if (!acquired_swapchain) {
+        if (!acquired_swapchain || swapchain_tex == nullptr) {
             if (gpu_acquire_fail_logs < 5) {
                 ++gpu_acquire_fail_logs;
-                spdlog::error("SDL_WaitAndAcquireGPUSwapchainTexture failed: {}", SDL_GetError());
+                if (!acquired_swapchain) {
+                    spdlog::error("SDL_WaitAndAcquireGPUSwapchainTexture failed: {}", SDL_GetError());
+                } else {
+                    spdlog::warn("SDL_WaitAndAcquireGPUSwapchainTexture returned null texture");
+                }
             }
-        } else if (swapchain_tex == nullptr) {
-            if (gpu_acquire_fail_logs < 5) {
-                ++gpu_acquire_fail_logs;
-                spdlog::warn("SDL_WaitAndAcquireGPUSwapchainTexture returned null texture (is_minimized={})", is_minimized);
-            }
+            SDL_CancelGPUCommandBuffer(cmd);
+            SDL_Delay(16);
+            continue;
         }
         bool rendered_main_pass = false;
-        if (acquired_swapchain && swapchain_tex != nullptr && !is_minimized) {
+        {
             // 0. Инкрементальная заливка измененных 3D-чанков на GPU в том же кадре (0-frame lag)
             if (auto chunk_updates = state.take_pending_chunk_updates(); !chunk_updates.empty()) {
                 if (auto upd_res = voxel_renderer.update_chunks(chunk_updates); !upd_res) {
