@@ -3,16 +3,22 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "mmep/assets/asset_vfs.hpp"
+#include "mmep/assets/biome_colors.hpp"
+#include "mmep/assets/block_model.hpp"
 #include "mmep/assets/obj_loader.hpp"
+#include "mmep/assets/texture_registry.hpp"
 #include "mmep/export/schem_exporter.hpp"
 #include "mmep/export/schem_importer.hpp"
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/jar_classifier.hpp"
 #include "mmep/io/zip_archive.hpp"
 #include "mmep/nbt/nbt_io.hpp"
+#include "mmep/render/world_map_2d.hpp"
 #include "mmep/world/chunk.hpp"
 #include "mmep/world/chunk_section.hpp"
 #include "mmep/world/world_generator.hpp"
+#include "mmep/world/world_metadata.hpp"
 #include "mmep/world/world_session.hpp"
 
 #include <atomic>
@@ -204,4 +210,83 @@ TEST_CASE("EGM P2 #6: Sponge v2 .schem exporter enforces volume cap and exports 
         if (b == "minecraft:desert") found_desert = true;
     }
     REQUIRE(found_desert);
+}
+
+TEST_CASE("Batch 12: fast 2D map with dirty chunk overlay reflects unsaved edits", "[batch12][map2d]") {
+    ScopedTempDir tmp;
+    const auto world_dir = tmp.path / "map2d_world";
+    mmep::world::BenchWorldOptions bopt;
+    bopt.output_dir = world_dir;
+    bopt.chunks = 4;
+    auto gen = mmep::world::generate_bench_world(bopt);
+    REQUIRE(gen.ok());
+
+    mmep::world::WorldSessionOptions sopt;
+    sopt.read_only = false;
+    auto sess_res = mmep::world::WorldSession::open(world_dir, "minecraft:overworld", sopt);
+    REQUIRE(sess_res.ok());
+    auto& sess = *sess_res.value();
+
+    // Mutate a single block in chunk (0,0) high above terrain so surface_y must jump to 120
+    const auto gold_id = sess.block_interner().intern(mmep::world::BlockState{"minecraft:gold_block", {}, std::nullopt, false});
+    REQUIRE(sess.set_block({2, 120, 2}, gold_id).ok());
+    REQUIRE(sess.dirty_chunk_count() == 1);
+    REQUIRE(sess.snapshot_dirty_chunks().size() == 1);
+
+    mmep::assets::AssetVfs vfs;
+    mmep::assets::ModelResolver models(vfs);
+    mmep::assets::TextureRegistry textures(vfs);
+    mmep::assets::BiomeColorRegistry biomes(vfs);
+
+    const std::vector<mmep::world::ChunkPos> chunks = {{-1, -1}, {0, -1}, {-1, 0}, {0, 0}};
+    mmep::render::Map2DBuildOptions mopt{};
+    auto map_res = mmep::render::build_world_map_2d(sess, chunks, models, textures, biomes, mopt);
+    REQUIRE(map_res.ok());
+    REQUIRE(map_res.value().chunks_rendered == 4);
+    auto sy = map_res.value().surface_y_at(2, 2);
+    REQUIRE(sy.has_value());
+    REQUIRE(*sy == 120);
+}
+
+TEST_CASE("Batch 12: Floodgate Bedrock UUID rejects synthetic legacy zero-prefixed UUIDs", "[batch12][players]") {
+    ScopedTempDir tmp;
+    const auto pdir = tmp.path / "playerdata";
+    std::filesystem::create_directories(pdir);
+
+    auto write_player = [&](const std::string& filename) {
+        mmep::nbt::NbtCompound root;
+        mmep::nbt::NbtList pos_list;
+        pos_list.element_type = mmep::nbt::TagType::Double;
+        pos_list.items.push_back(mmep::nbt::NbtTag(0.0));
+        pos_list.items.push_back(mmep::nbt::NbtTag(64.0));
+        pos_list.items.push_back(mmep::nbt::NbtTag(0.0));
+        root.set("Pos", mmep::nbt::NbtTag(std::move(pos_list)));
+        root.set("Dimension", mmep::nbt::NbtTag(std::string("minecraft:overworld")));
+        mmep::nbt::WriteOptions wopt;
+        wopt.compression = mmep::nbt::CompressionKind::Gzip;
+        auto bytes = mmep::nbt::serialize_nbt(mmep::nbt::NamedTag{"", mmep::nbt::NbtTag(std::move(root))}, wopt);
+        REQUIRE(bytes.ok());
+        REQUIRE(mmep::io::write_file_atomic_durable(pdir / filename, bytes.value()).ok());
+    };
+
+    // Synthetic/legacy low-integer zero-prefixed UUID -> must NOT be tagged Bedrock!
+    write_player("00000000-0000-0000-0000-000000000001.dat");
+    // Real Floodgate XUID (2535455123456789 = 0x000901f6...) -> MUST be tagged Bedrock!
+    write_player("00000000-0000-0000-0009-01f612345678.dat");
+
+    const auto players = mmep::world::scan_world_players(tmp.path);
+    REQUIRE(players.size() == 2);
+    bool saw_legacy_non_bedrock = false;
+    bool saw_real_bedrock = false;
+    for (const auto& p : players) {
+        if (p.uuid == "00000000-0000-0000-0000-000000000001") {
+            REQUIRE_FALSE(p.is_bedrock_floodgate());
+            saw_legacy_non_bedrock = true;
+        } else if (p.uuid == "00000000-0000-0000-0009-01f612345678") {
+            REQUIRE(p.is_bedrock_floodgate());
+            saw_real_bedrock = true;
+        }
+    }
+    REQUIRE(saw_legacy_non_bedrock);
+    REQUIRE(saw_real_bedrock);
 }
