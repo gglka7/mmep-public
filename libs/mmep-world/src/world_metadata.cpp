@@ -5,6 +5,7 @@
 
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/compression.hpp"
+#include "mmep/io/hash.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/world_session.hpp"
@@ -1148,13 +1149,15 @@ io::Result<bool> save_mmep_project_file(
 
 io::Result<MmepProjectMetadata> load_mmep_project_file(
     const std::filesystem::path& mmep_path) {
-    std::ifstream in(mmep_path, std::ios::binary);
-    if (!in) {
-        return io::make_error("Cannot open .mmep file: " + io::path_to_utf8(mmep_path));
+    constexpr std::size_t kMaxMmepProjectBytes = 32ULL * 1024ULL * 1024ULL;
+    auto bytes = io::read_file_bytes(mmep_path, kMaxMmepProjectBytes);
+    if (!bytes) {
+        return io::make_error("Cannot read .mmep file: " + bytes.error().message);
     }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return parse_mmep_metadata(ss.str());
+    const std::string_view sv(
+        reinterpret_cast<const char*>(bytes.value().data()),
+        bytes.value().size());
+    return parse_mmep_metadata(sv);
 }
 
 } // namespace mmep::world

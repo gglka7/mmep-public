@@ -2,15 +2,19 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/net/http_client.hpp"
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 
 #include <curl/curl.h>
 
+#include <atomic>
 #include <fstream>
 #include <memory>
 
 namespace mmep::net {
 namespace {
+
+std::atomic<bool> g_http_shutdown_cancel{false};
 
 struct CurlGlobalInit {
     CurlGlobalInit() { curl_global_init(CURL_GLOBAL_DEFAULT); }
@@ -55,6 +59,11 @@ std::size_t write_to_file_cb(char* ptr, std::size_t size, std::size_t nmemb, voi
     return total;
 }
 
+struct XferContext {
+    const ProgressCallback* progress = nullptr;
+    const std::atomic<bool>* cancel_flag = nullptr;
+};
+
 int xfer_progress_cb(
     void* clientp,
     curl_off_t dltotal,
@@ -63,11 +72,19 @@ int xfer_progress_cb(
     curl_off_t ulnow) {
     (void)ultotal;
     (void)ulnow;
-    const auto* cb = static_cast<const ProgressCallback*>(clientp);
-    if (cb != nullptr && *cb) {
-        const auto now_u = (dlnow > 0) ? static_cast<std::uint64_t>(dlnow) : 0ULL;
-        const auto tot_u = (dltotal > 0) ? static_cast<std::uint64_t>(dltotal) : 0ULL;
-        (*cb)(now_u, tot_u);
+    const auto* ctx = static_cast<const XferContext*>(clientp);
+    if (g_http_shutdown_cancel.load(std::memory_order_relaxed)) {
+        return 1;
+    }
+    if (ctx != nullptr) {
+        if (ctx->cancel_flag != nullptr && ctx->cancel_flag->load(std::memory_order_relaxed)) {
+            return 1;
+        }
+        if (ctx->progress != nullptr && *(ctx->progress)) {
+            const auto now_u = (dlnow > 0) ? static_cast<std::uint64_t>(dlnow) : 0ULL;
+            const auto tot_u = (dltotal > 0) ? static_cast<std::uint64_t>(dltotal) : 0ULL;
+            (*(ctx->progress))(now_u, tot_u);
+        }
     }
     return 0;
 }
@@ -82,11 +99,26 @@ void apply_common_options(CURL* curl, std::string_view url, const HttpOptions& o
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, options.connect_timeout_seconds);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, options.timeout_seconds);
+    if (options.force_ipv4) {
+        curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+    }
 }
 
 } // namespace
 
+void set_global_http_cancel(bool cancelled) noexcept {
+    g_http_shutdown_cancel.store(cancelled, std::memory_order_relaxed);
+}
+
+bool is_global_http_cancelled() noexcept {
+    return g_http_shutdown_cancel.load(std::memory_order_relaxed);
+}
+
 io::Result<std::string> http_get_string(std::string_view url, const HttpOptions& options) {
+    if (g_http_shutdown_cancel.load(std::memory_order_relaxed) ||
+        (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed))) {
+        return io::make_error("HTTP request cancelled");
+    }
     ensure_curl_initialized();
     CurlPtr curl(curl_easy_init());
     if (!curl) {
@@ -94,9 +126,13 @@ io::Result<std::string> http_get_string(std::string_view url, const HttpOptions&
     }
 
     std::string response;
+    XferContext xfer{nullptr, options.cancel_flag};
     apply_common_options(curl.get(), url, options);
     curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_to_string_cb);
     curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, xfer_progress_cb);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &xfer);
 
     const CURLcode rc = curl_easy_perform(curl.get());
     if (rc != CURLE_OK) {
@@ -111,6 +147,10 @@ io::Result<std::uint64_t> http_download_file(
     const std::filesystem::path& target_path,
     const ProgressCallback& on_progress,
     const HttpOptions& options) {
+    if (g_http_shutdown_cancel.load(std::memory_order_relaxed) ||
+        (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed))) {
+        return io::make_error("HTTP download cancelled");
+    }
     ensure_curl_initialized();
     CurlPtr curl(curl_easy_init());
     if (!curl) {
@@ -136,14 +176,13 @@ io::Result<std::uint64_t> http_download_file(
         }
         st.stream = &out;
 
+        XferContext xfer{on_progress ? &on_progress : nullptr, options.cancel_flag};
         apply_common_options(curl.get(), url, options);
         curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_to_file_cb);
         curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &st);
-        if (on_progress) {
-            curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
-            curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, xfer_progress_cb);
-            curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &on_progress);
-        }
+        curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, xfer_progress_cb);
+        curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &xfer);
 
         const CURLcode rc = curl_easy_perform(curl.get());
         out.flush();
@@ -160,6 +199,7 @@ io::Result<std::uint64_t> http_download_file(
         std::filesystem::remove(tmp_path, ec);
         return io::make_error("Failed finalizing downloaded file: " + ec.message());
     }
+    io::add_session_bytes_written(st.bytes_written);
     return st.bytes_written;
 }
 

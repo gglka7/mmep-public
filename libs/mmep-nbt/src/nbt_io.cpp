@@ -404,7 +404,17 @@ public:
                 if (count > remaining()) {
                     return io::make_error("Truncated NBT List payload");
                 }
-                list.items.reserve(count);
+                if (count > max_total_tags_ || total_tags_ > max_total_tags_ ||
+                    count > (max_total_tags_ - total_tags_)) {
+                    return io::make_error("NBT List length exceeds max_total_tags limit");
+                }
+                if (count > (max_total_alloc_bytes_ / sizeof(NbtTag))) {
+                    return io::make_error("NBT List allocation exceeds max_total_alloc_bytes limit");
+                }
+                if (auto ac = account_alloc(count * sizeof(NbtTag)); !ac) {
+                    return ac.error();
+                }
+                list.items.reserve(std::min<std::size_t>(count, 4096ULL));
                 for (std::size_t i = 0; i < count; ++i) {
                     auto item = read_payload(elem_type, depth + 1);
                     if (!item) return item.error();

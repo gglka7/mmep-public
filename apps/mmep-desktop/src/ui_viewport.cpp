@@ -830,6 +830,13 @@ void handle_viewport_3d_editing(
     if (!canvas_hovered) {
         return;
     }
+    // Не читаем ChunkData во время массового редактирования в воркере (мутация секций)
+    if (state.is_bulk_edit_running()) {
+        state.hover_hit_3d.reset();
+        state.hover_block_label.clear();
+        state.hover_biome_label.clear();
+        return;
+    }
 
     mmep::render::RaycastOptions ray_opts{};
     ray_opts.max_distance = state.camera.is_ortho() ? 32768.0 : 512.0;

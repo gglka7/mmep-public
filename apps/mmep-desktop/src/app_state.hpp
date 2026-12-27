@@ -376,6 +376,7 @@ struct AutosaveVersionEntry {
     std::filesystem::path dir;
     std::string kind_label;
     mmep::world::AutosaveSnapshotInfo info;
+    bool has_session_snapshot = false;
 };
 
 struct GlobalAutosaveEntry {
@@ -388,6 +389,7 @@ struct GlobalAutosaveEntry {
     std::size_t chunk_count = 0;
     std::size_t version_count = 0;
     std::int64_t saved_at_unix = 0;
+    bool has_session_snapshot = false;
 };
 
 struct WorldDocument {
@@ -427,6 +429,8 @@ struct WorldDocument {
     mmep::world::BlockPos selection_max{16, 96, 16};
 
     std::uint64_t last_autosaved_revision = 0;
+    std::uint64_t session_state_revision = 0;
+    std::uint64_t last_autosaved_session_revision = 0;
     std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
     bool autosave_had_dirty_chunks = false;
     std::string last_autosave_label;
@@ -565,6 +569,8 @@ public:
     int autosave_max_versions = 5;
     bool autosave_write_directly_to_world = false;
     std::uint64_t last_autosaved_revision = 0;
+    std::uint64_t session_state_revision = 0;
+    std::uint64_t last_autosaved_session_revision = 0;
     std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
     bool autosave_had_dirty_chunks = false;
     std::string last_autosave_label;
@@ -791,7 +797,16 @@ public:
     [[nodiscard]] bool doc_has_unsaved_session(int doc_index) const noexcept;
     [[nodiscard]] std::size_t total_dirty_chunk_count() const noexcept;
     [[nodiscard]] bool has_any_unsaved_docs() const noexcept;
-    void mark_session_modified() noexcept { session_modified = true; }
+    void mark_session_modified() noexcept {
+        session_modified = true;
+        ++session_state_revision;
+    }
+    [[nodiscard]] mmep::world::MmepProjectMetadata build_mmep_metadata_snapshot(
+        bool include_edit_layers = true) const;
+    void apply_mmep_session_state(
+        const mmep::world::MmepProjectMetadata& loaded,
+        bool restore_assets,
+        bool restore_edit_layers);
     void set_studio_workspace(StudioWorkspace ws, int preferred_resources_tab = -1) noexcept;
     [[nodiscard]] bool is_huge_world() const noexcept {
         return world_existing_chunks.size() > 2048 || world_region_files.size() > 32;

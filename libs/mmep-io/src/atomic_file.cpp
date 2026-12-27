@@ -6,8 +6,13 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -17,6 +22,7 @@
 #else
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #ifdef __linux__
 #include <linux/fs.h>
 #endif
@@ -29,12 +35,35 @@ namespace {
 std::atomic<std::uint64_t> g_tmp_counter{0};
 std::atomic<std::uint64_t> g_session_bytes_written{0};
 
+std::uint64_t current_process_id() noexcept {
+#ifdef _WIN32
+    return static_cast<std::uint64_t>(GetCurrentProcessId());
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
 std::filesystem::path make_temp_sibling(const std::filesystem::path& target) {
     const std::uint64_t seq = g_tmp_counter.fetch_add(1, std::memory_order_relaxed);
     auto tmp = target;
-    tmp += ".mmep." + std::to_string(seq) + ".tmp";
+    tmp += ".mmep." + std::to_string(current_process_id()) + "." + std::to_string(seq) + ".tmp";
     return tmp;
 }
+
+#if defined(__linux__) && defined(FICLONE)
+std::mutex g_no_reflink_dev_mutex;
+std::set<std::pair<dev_t, dev_t>> g_no_reflink_dev_pairs;
+
+bool is_reflink_known_unsupported(dev_t src_dev, dev_t dst_dev) {
+    std::lock_guard lock(g_no_reflink_dev_mutex);
+    return g_no_reflink_dev_pairs.contains({src_dev, dst_dev});
+}
+
+void mark_reflink_unsupported(dev_t src_dev, dev_t dst_dev) {
+    std::lock_guard lock(g_no_reflink_dev_mutex);
+    g_no_reflink_dev_pairs.insert({src_dev, dst_dev});
+}
+#endif
 
 } // namespace
 
@@ -91,10 +120,23 @@ Result<bool> write_file_atomic_durable(
     }
     CloseHandle(h);
 
-    if (!MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD err = GetLastError();
+    // Retry MoveFileExW transiently on ERROR_SHARING_VIOLATION / ERROR_ACCESS_DENIED (Windows Defender scan)
+    DWORD move_err = 0;
+    bool moved = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        move_err = GetLastError();
+        if (move_err != ERROR_SHARING_VIOLATION && move_err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5 << attempt));
+    }
+    if (!moved) {
         DeleteFileW(tmp.c_str());
-        return make_error("Atomic MoveFileExW failed (" + std::to_string(err) + ") for " + path_to_utf8(target));
+        return make_error("Atomic MoveFileExW failed (" + std::to_string(move_err) + ") for " + path_to_utf8(target));
     }
     add_session_bytes_written(written_total);
     return true;
@@ -173,8 +215,12 @@ Result<bool> clone_or_link_file(
         }
     }
 
-    // Remove existing destination entry first so reflink/hardlink can replace atomically
-    if (std::filesystem::exists(dst, ec)) {
+    // Never unlink src if dst already refers to the exact same file/inode!
+    if (std::filesystem::exists(dst, ec) && !ec) {
+        std::error_code eq_ec;
+        if (std::filesystem::equivalent(src, dst, eq_ec) && !eq_ec) {
+            return true;
+        }
         std::filesystem::remove(dst, ec);
     }
 
@@ -182,26 +228,90 @@ Result<bool> clone_or_link_file(
     {
         const int src_fd = ::open(src.c_str(), O_RDONLY);
         if (src_fd >= 0) {
+            struct stat src_st{};
+            const bool have_src_stat = (::fstat(src_fd, &src_st) == 0);
             const int dst_fd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (dst_fd >= 0) {
-                const int rc = ::ioctl(dst_fd, FICLONE, src_fd);
-                ::close(dst_fd);
-                ::close(src_fd);
-                if (rc == 0) {
-                    if (used_zero_copy != nullptr) {
-                        *used_zero_copy = true;
+                struct stat dst_st{};
+                const bool have_dst_stat = (::fstat(dst_fd, &dst_st) == 0);
+
+                // 1. Try true CoW reflink (btrfs/XFS/bcachefs) unless device pair is known unsupported.
+                // Note: EINVAL on btrfs can be per-file chattr +C (NODATACOW), so only cache EOPNOTSUPP/ENOSYS/EXDEV.
+                const bool skip_ficlone =
+                    have_src_stat && have_dst_stat && is_reflink_known_unsupported(src_st.st_dev, dst_st.st_dev);
+                if (!skip_ficlone) {
+                    const int rc = ::ioctl(dst_fd, FICLONE, src_fd);
+                    if (rc == 0) {
+                        ::close(dst_fd);
+                        ::close(src_fd);
+                        if (used_zero_copy != nullptr) {
+                            *used_zero_copy = true;
+                        }
+                        return true;
                     }
-                    return true;
+                    const int ferr = errno;
+                    if (have_src_stat && have_dst_stat &&
+                        (ferr == EOPNOTSUPP || ferr == ENOTSUP || ferr == ENOSYS || ferr == EXDEV)) {
+                        mark_reflink_unsupported(src_st.st_dev, dst_st.st_dev);
+                    }
                 }
-                std::error_code rm_ec;
-                std::filesystem::remove(dst, rm_ec);
+
+                // 2. If hardlink is explicitly allowed, clean up empty dst and try hardlink before copying bytes
+                if (allow_hardlink) {
+                    ::close(dst_fd);
+                    ::close(src_fd);
+                    std::error_code rm_ec;
+                    std::filesystem::remove(dst, rm_ec);
+                    std::filesystem::create_hard_link(src, dst, ec);
+                    if (!ec) {
+                        if (used_zero_copy != nullptr) {
+                            *used_zero_copy = true;
+                        }
+                        return true;
+                    }
+                    ec.clear();
+                } else if (have_src_stat) {
+                    // 3. Kernel-space copy_file_range cascade (fast server-side/VFS copy on ext4/NFS/SMB/btrfs+C)
+                    std::uint64_t remaining = (src_st.st_size > 0) ? static_cast<std::uint64_t>(src_st.st_size) : 0ULL;
+                    std::uint64_t copied = 0;
+                    bool cfr_ok = true;
+                    while (remaining > 0) {
+                        const std::size_t chunk = static_cast<std::size_t>(
+                            remaining > 0x40000000ULL ? 0x40000000ULL : remaining);
+                        const ssize_t n = ::copy_file_range(src_fd, nullptr, dst_fd, nullptr, chunk, 0);
+                        if (n < 0) {
+                            if (errno == EINTR) {
+                                continue;
+                            }
+                            cfr_ok = false;
+                            break;
+                        }
+                        if (n == 0) {
+                            break;
+                        }
+                        copied += static_cast<std::uint64_t>(n);
+                        remaining -= static_cast<std::uint64_t>(n);
+                    }
+                    const int close_rc = ::close(dst_fd);
+                    ::close(src_fd);
+                    if (cfr_ok && close_rc == 0 && remaining == 0) {
+                        add_session_bytes_written(copied);
+                        return true;
+                    }
+                    std::error_code rm_ec;
+                    std::filesystem::remove(dst, rm_ec);
+                } else {
+                    ::close(dst_fd);
+                    ::close(src_fd);
+                    std::error_code rm_ec;
+                    std::filesystem::remove(dst, rm_ec);
+                }
             } else {
                 ::close(src_fd);
             }
         }
     }
-#endif
-
+#else
     if (allow_hardlink) {
         std::filesystem::create_hard_link(src, dst, ec);
         if (!ec) {
@@ -212,11 +322,33 @@ Result<bool> clone_or_link_file(
         }
         ec.clear();
     }
+#endif
 
+#ifdef _WIN32
+    // Retry CopyFileW on transient ERROR_SHARING_VIOLATION (Windows Defender / indexer)
+    DWORD copy_err = 0;
+    bool copied_ok = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+            copied_ok = true;
+            break;
+        }
+        copy_err = GetLastError();
+        if (copy_err != ERROR_SHARING_VIOLATION && copy_err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5 << attempt));
+    }
+    if (!copied_ok) {
+        return make_error(
+            "Failed copying file '" + path_to_utf8(src) + "' (Win32 error " + std::to_string(copy_err) + ")");
+    }
+#else
     std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
     if (ec) {
         return make_error("Failed copying file '" + path_to_utf8(src) + "': " + ec.message());
     }
+#endif
     const auto sz = std::filesystem::file_size(dst, ec);
     if (!ec) {
         add_session_bytes_written(sz);

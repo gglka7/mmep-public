@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -125,8 +126,12 @@ public:
         return oversized_chunks_protected_.load(std::memory_order_relaxed);
     }
     [[nodiscard]] std::int32_t world_data_version() const noexcept { return world_data_version_; }
-    [[nodiscard]] std::int32_t min_valid_y() const noexcept { return min_valid_y_; }
-    [[nodiscard]] std::int32_t max_valid_y() const noexcept { return max_valid_y_; }
+    [[nodiscard]] std::int32_t min_valid_y() const noexcept {
+        return min_valid_y_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] std::int32_t max_valid_y() const noexcept {
+        return max_valid_y_.load(std::memory_order_relaxed);
+    }
     [[nodiscard]] const std::unordered_map<std::uint16_t, std::string>& legacy_fml_block_ids() const noexcept {
         return legacy_fml_block_ids_;
     }
@@ -254,14 +259,21 @@ private:
 
     WorldSession() = default;
 
-    void touch_lru(ChunkPos pos);
-    void update_cached_bytes(CacheEntry& entry);
-    void sync_dirty_tracking(CacheEntry& entry) noexcept;
-    void ensure_chunk_cached(ChunkPos pos, const std::shared_ptr<ChunkData>& chunk);
-    void evict_lru_if_needed(std::optional<ChunkPos> pinned_pos = std::nullopt);
+    void touch_lru_locked(ChunkPos pos);
+    void update_cached_bytes_locked(CacheEntry& entry);
+    void sync_dirty_tracking_locked(CacheEntry& entry) noexcept;
+    void ensure_chunk_cached_locked(ChunkPos pos, const std::shared_ptr<ChunkData>& chunk);
+    void evict_lru_if_needed_locked(std::optional<ChunkPos> pinned_pos = std::nullopt);
     void trim_undo_stack_to_budget();
     void expand_valid_y_from_chunk(const ChunkData& chunk) noexcept;
     void record_chunk_before_mutation(ChunkPos pos, const ChunkData& chunk);
+    [[nodiscard]] std::vector<ChunkPos> collect_box_target_chunks(
+        std::int32_t cx0,
+        std::int32_t cx1,
+        std::int32_t cz0,
+        std::int32_t cz1,
+        const std::vector<ChunkPos>* existing_chunks_filter) const;
+    void load_chunk_entities_if_missing(ChunkData& chunk, RegionPos rpos) const;
     void collect_neighbor_light_invalidations(
         const std::map<RegionPos, std::vector<ChunkPos>>& dirty_by_region,
         std::map<RegionPos, std::vector<std::shared_ptr<ChunkData>>>& neighbors_by_region);
@@ -272,14 +284,15 @@ private:
     DimensionInfo dimension_;
     WorldSessionOptions options_;
     std::int32_t world_data_version_ = 0;
-    std::int32_t min_valid_y_ = -64;
-    std::int32_t max_valid_y_ = 319;
+    std::atomic<std::int32_t> min_valid_y_{-64};
+    std::atomic<std::int32_t> max_valid_y_{319};
     std::unordered_map<std::uint16_t, std::string> legacy_fml_block_ids_;
     std::optional<SessionLock> session_lock_;
 
     BlockStateInterner block_interner_;
     BiomeInterner biome_interner_;
 
+    mutable std::shared_mutex cache_mutex_;
     std::map<ChunkPos, CacheEntry> chunks_;
     std::list<ChunkPos> lru_order_; // front = most recently used, back = eviction candidate
     std::atomic<std::size_t> cached_bytes_{0};

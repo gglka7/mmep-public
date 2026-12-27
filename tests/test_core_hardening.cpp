@@ -1256,3 +1256,141 @@ TEST_CASE("P0: 1.12.2 Forge modded chunk round-trips FML block IDs >= 256 withou
         CHECK_FALSE(bad_enc.ok());
     }
 }
+
+TEST_CASE("P1: WorldSession concurrent get_chunk_shared and find_loaded_chunk_shared are thread-safe", "[world][hardening][p1]") {
+    using namespace mmep::world;
+    TempHardeningDir tmp("ws_concurrent");
+    std::filesystem::create_directories(tmp.dir / "region");
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed;
+    for (int z = 0; z < 4; ++z) {
+        for (int x = 0; x < 4; ++x) {
+            seed[{x, z}] = make_simple_chunk(x, z);
+        }
+    }
+    REQUIRE(write_region_chunks_atomic(tmp.dir / "region" / "r.0.0.mca", RegionPos{0, 0}, seed).ok());
+
+    WorldSessionOptions opts;
+    opts.read_only = true;
+    opts.max_cache_bytes = 32ULL * 1024ULL * 1024ULL;
+    auto ws_res = WorldSession::open(tmp.dir, "minecraft:overworld", opts);
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+
+    std::atomic<bool> stop{false};
+    std::atomic<std::size_t> reader_hits{0};
+
+    std::thread reader([&]() {
+        while (!stop.load(std::memory_order_relaxed)) {
+            for (int z = 0; z < 4; ++z) {
+                for (int x = 0; x < 4; ++x) {
+                    if (auto ch = ws.find_loaded_chunk_shared(ChunkPos{x, z})) {
+                        (void)ch->get_block(0, 64, 0);
+                        reader_hits.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    });
+
+    for (int iter = 0; iter < 15; ++iter) {
+        for (int z = 0; z < 4; ++z) {
+            for (int x = 0; x < 4; ++x) {
+                auto c = ws.get_chunk_shared(ChunkPos{x, z});
+                REQUIRE(c.ok());
+                REQUIRE(c.value() != nullptr);
+            }
+        }
+        ws.clear_clean_cache();
+    }
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+    CHECK(reader_hits.load() > 0);
+}
+
+TEST_CASE("P1: NBT TAG_List rejects OOM-bomb length before vector::reserve", "[nbt][hardening][p1]") {
+    using namespace mmep::nbt;
+    // Construct a 10 MiB raw NBT with TAG_Compound -> TAG_List("bomb", TAG_Byte, len=10'000'000)
+    // Previously list.items.reserve(10'000'000) allocated >320 MiB BEFORE account_tag/account_alloc!
+    const std::uint32_t bomb_len = 5'000'000U;
+    std::vector<std::uint8_t> raw;
+    raw.reserve(32 + bomb_len);
+    raw.push_back(static_cast<std::uint8_t>(TagType::Compound)); // root
+    raw.push_back(0); raw.push_back(0);                          // empty root name
+    raw.push_back(static_cast<std::uint8_t>(TagType::List));     // child list
+    raw.push_back(0); raw.push_back(4);                          // name "bomb"
+    raw.push_back('b'); raw.push_back('o'); raw.push_back('m'); raw.push_back('b');
+    raw.push_back(static_cast<std::uint8_t>(TagType::Byte));     // elem type = Byte
+    raw.push_back(static_cast<std::uint8_t>((bomb_len >> 24U) & 0xFFU));
+    raw.push_back(static_cast<std::uint8_t>((bomb_len >> 16U) & 0xFFU));
+    raw.push_back(static_cast<std::uint8_t>((bomb_len >> 8U) & 0xFFU));
+    raw.push_back(static_cast<std::uint8_t>(bomb_len & 0xFFU));
+    raw.resize(raw.size() + bomb_len, 0x01);
+    raw.push_back(0); // TAG_End
+
+    ParseOptions opts{}; // default max_total_tags = 2M, max_alloc_bytes = 128 MiB
+    auto res = parse_nbt_raw(raw, opts);
+    REQUIRE_FALSE(res.ok());
+}
+
+TEST_CASE("P1: fill_box_parallel handles +-30M bounds without OOM and clone_or_link_file guards self-copy", "[world][io][hardening][p1]") {
+    using namespace mmep::world;
+    TempHardeningDir tmp("huge_fill_and_self_clone");
+    std::filesystem::create_directories(tmp.dir / "region");
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed;
+    seed[{0, 0}] = make_simple_chunk(0, 0);
+    REQUIRE(write_region_chunks_atomic(tmp.dir / "region" / "r.0.0.mca", RegionPos{0, 0}, seed).ok());
+
+    auto ws_res = WorldSession::open(tmp.dir, "minecraft:overworld");
+    REQUIRE(ws_res.ok());
+    auto& ws = *ws_res.value();
+
+    const auto gold = ws.block_interner().intern_simple("minecraft:gold_block");
+    // Unfiltered +-30,000,000 box must scan existing regions instead of reserving trillions of chunks!
+    auto fill_res = ws.fill_box_parallel(
+        BlockPos{-30'000'000, 64, -30'000'000},
+        BlockPos{30'000'000, 64, 30'000'000},
+        gold);
+    REQUIRE(fill_res.ok());
+    CHECK(fill_res.value().chunks_touched == 1);
+    CHECK(fill_res.value().blocks_changed > 0);
+
+    // clone_or_link_file(same, same) MUST NOT unlink the file!
+    const auto f = tmp.dir / "keep_me.bin";
+    const std::vector<std::uint8_t> payload = {1, 2, 3, 4, 5};
+    REQUIRE(mmep::io::write_file_atomic_durable(f, payload).ok());
+    REQUIRE(mmep::io::clone_or_link_file(f, f, false).ok());
+    REQUIRE(std::filesystem::is_regular_file(f));
+    REQUIRE(std::filesystem::file_size(f) == payload.size());
+}
+
+TEST_CASE("P1: write_region_chunks_atomic refuses to silently drop corrupt untouched chunk slots", "[world][hardening][p1]") {
+    using namespace mmep::world;
+    TempHardeningDir tmp("corrupt_slot_guard");
+    const auto rpath = tmp.dir / "r.0.0.mca";
+
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> seed;
+    seed[{0, 0}] = make_simple_chunk(0, 0);
+    REQUIRE(write_region_chunks_atomic(rpath, RegionPos{0, 0}, seed).ok());
+
+    // Corrupt slot (1, 0) in header to point past EOF
+    {
+        auto bytes_res = mmep::io::read_file_bytes(rpath);
+        REQUIRE(bytes_res.ok());
+        auto bytes = std::move(bytes_res.value());
+        // slot 1 = bytes 4..7 -> sector 9999 (past EOF), count 1
+        const std::uint32_t bad_loc = (9999U << 8U) | 1U;
+        bytes[4] = static_cast<std::uint8_t>((bad_loc >> 24U) & 0xFFU);
+        bytes[5] = static_cast<std::uint8_t>((bad_loc >> 16U) & 0xFFU);
+        bytes[6] = static_cast<std::uint8_t>((bad_loc >> 8U) & 0xFFU);
+        bytes[7] = static_cast<std::uint8_t>(bad_loc & 0xFFU);
+        REQUIRE(mmep::io::write_file_atomic_durable(rpath, bytes).ok());
+    }
+
+    // Updating slot (0,0) while untouched slot (1,0) is corrupt MUST fail instead of dropping (1,0)
+    std::map<RegionChunkKey, std::optional<RawChunkPayload>> upd;
+    upd[{0, 0}] = make_simple_chunk(0, 0);
+    auto wr = write_region_chunks_atomic(rpath, RegionPos{0, 0}, upd);
+    CHECK_FALSE(wr.ok());
+}
