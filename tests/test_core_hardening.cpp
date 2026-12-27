@@ -8,6 +8,7 @@
 #include "mmep/export/schem_exporter.hpp"
 #include "mmep/export/schem_importer.hpp"
 #include "mmep/io/atomic_file.hpp"
+#include "mmep/io/compression.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/zip_archive.hpp"
 #include "mmep/mesher/world_mesher.hpp"
@@ -2000,4 +2001,310 @@ TEST_CASE("Step 6: Pre-1.13 iron_door lower/upper sync and iron_door[half=upper]
     auto top_tex = textures.load_texture(east_face->texture);
     REQUIRE(top_tex.ok());
     CHECK(top_tex.value()->alpha_class == AlphaClass::Cutout);
+}
+
+TEST_CASE("Batch 10: 32x32 aligned 8px-gutter atlas keeps 0% neighbor bleed through mip level 4", "[atlas][batch10]") {
+    using namespace mmep::assets;
+    using namespace mmep::render;
+
+    auto make_solid_png = [](std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+        std::vector<std::uint8_t> px(16ULL * 16ULL * 4ULL);
+        for (std::size_t i = 0; i < px.size(); i += 4) {
+            px[i + 0] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = 255;
+        }
+        std::vector<std::uint8_t> out;
+        auto cb = [](void* ctx, void* d, int sz) {
+            auto* v = static_cast<std::vector<std::uint8_t>*>(ctx);
+            const auto* p = static_cast<const std::uint8_t*>(d);
+            v->insert(v->end(), p, p + sz);
+        };
+        REQUIRE(stbi_write_png_to_func(cb, &out, 16, 16, 4, px.data(), 64) != 0);
+        return out;
+    };
+
+    auto zip = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/red_tile.png", make_solid_png(240, 10, 10)},
+        {"assets/minecraft/textures/block/green_tile.png", make_solid_png(10, 220, 20)},
+    });
+    REQUIRE(zip.ok());
+
+    AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"v", "v", SourceLayer::VanillaBase, {}, true, 0}, zip.value()).ok());
+    TextureRegistry textures(vfs);
+
+    DynamicTextureAtlas atlas(512, 512, 8);
+    const auto uv_red = atlas.ensure_texture("minecraft:block/red_tile", textures);
+    const auto uv_green = atlas.ensure_texture("minecraft:block/green_tile", textures);
+    const auto dirty = atlas.take_dirty_rows();
+    CHECK((dirty.y_start % 16) == 0);
+    CHECK((dirty.y_height % 16) == 0);
+
+    const int red_y = static_cast<int>(std::lround(uv_red.v0 * 512.0f));
+    const int green_x = static_cast<int>(std::lround(uv_green.u0 * 512.0f));
+    const int green_y = static_cast<int>(std::lround(uv_green.v0 * 512.0f));
+    CHECK(red_y >= 64);
+    CHECK(((green_x - 8) % 32) == 0);
+    CHECK(((green_y - 8) % 32) == 0);
+
+    // Downsample all 4 times to Mip 4 (32x32) where each 32x32 cell is exactly 2x2 texels
+    const auto m1 = downsample_atlas_mip_rgba(atlas.rgba().data(), 512, 512, 4);
+    const auto m2 = downsample_atlas_mip_rgba(m1.data(), 256, 256, 4);
+    const auto m3 = downsample_atlas_mip_rgba(m2.data(), 128, 128, 4);
+    const auto m4 = downsample_atlas_mip_rgba(m3.data(), 64, 64, 2);
+
+    const int cell_x4 = (green_x - 8) / 16;
+    const int cell_y4 = (green_y - 8) / 16;
+    for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+            const std::size_t off = (static_cast<std::size_t>(cell_y4 + dy) * 32ULL +
+                                     static_cast<std::size_t>(cell_x4 + dx)) * 4ULL;
+            CHECK(m4[off + 0] == 10);
+            CHECK(m4[off + 1] == 220);
+            CHECK(m4[off + 2] == 20);
+            CHECK(m4[off + 3] == 255);
+        }
+    }
+}
+
+TEST_CASE("Batch 10: void-bottom culling, redstone overlay offset, and Piglin/Dragon 3D heads", "[mesher][batch10]") {
+    using namespace mmep::assets;
+    using namespace mmep::world;
+    using namespace mmep::mesher;
+
+    auto make_png = [](int w, int h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
+        std::vector<std::uint8_t> px(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4ULL);
+        for (std::size_t i = 0; i < px.size(); i += 4) {
+            px[i + 0] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = a;
+        }
+        std::vector<std::uint8_t> out;
+        auto cb = [](void* ctx, void* d, int sz) {
+            auto* v = static_cast<std::vector<std::uint8_t>*>(ctx);
+            const auto* p = static_cast<const std::uint8_t*>(d);
+            v->insert(v->end(), p, p + sz);
+        };
+        REQUIRE(stbi_write_png_to_func(cb, &out, w, h, 4, px.data(), w * 4) != 0);
+        return out;
+    };
+    auto str_b = [](std::string_view s) { return std::vector<std::uint8_t>(s.begin(), s.end()); };
+
+    const std::string cube_bs = R"({"variants":{"":{"model":"minecraft:block/bedrock"}}})";
+    const std::string cube_m = R"({"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{
+        "down":{"texture":"#all","cullface":"down"},"up":{"texture":"#all","cullface":"up"},
+        "north":{"texture":"#all","cullface":"north"},"south":{"texture":"#all","cullface":"south"},
+        "west":{"texture":"#all","cullface":"west"},"east":{"texture":"#all","cullface":"east"}
+    }}],"textures":{"all":"minecraft:block/bedrock"}})";
+    const std::string rs_bs = R"({"variants":{"":{"model":"minecraft:block/redstone_dust_dot"}}})";
+    const std::string rs_m = R"({"elements":[
+        {"from":[0,0.25,0],"to":[16,0.25,16],"faces":{"up":{"texture":"#line","tintindex":0}}},
+        {"from":[0,0.25,0],"to":[16,0.25,16],"faces":{"up":{"texture":"#overlay"}}}
+    ],"textures":{"line":"minecraft:block/redstone_dust_dot","overlay":"minecraft:block/redstone_dust_overlay"}})";
+
+    auto zip = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/bedrock.png", make_png(16, 16, 80, 80, 80, 255)},
+        {"assets/minecraft/textures/block/redstone_dust_dot.png", make_png(16, 16, 200, 20, 20, 255)},
+        {"assets/minecraft/textures/block/redstone_dust_overlay.png", make_png(16, 16, 255, 255, 255, 255)},
+        {"assets/minecraft/textures/entity/piglin/piglin.png", make_png(64, 64, 210, 150, 120, 255)},
+        {"assets/minecraft/textures/entity/enderdragon/dragon.png", make_png(256, 256, 30, 30, 35, 255)},
+        {"assets/minecraft/blockstates/bedrock.json", str_b(cube_bs)},
+        {"assets/minecraft/models/block/bedrock.json", str_b(cube_m)},
+        {"assets/minecraft/blockstates/redstone_wire.json", str_b(rs_bs)},
+        {"assets/minecraft/models/block/redstone_dust_dot.json", str_b(rs_m)},
+    });
+    REQUIRE(zip.ok());
+
+    AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"v", "v", SourceLayer::VanillaBase, {}, true, 0}, zip.value()).ok());
+    ModelResolver models(vfs);
+    TextureRegistry textures(vfs);
+    BiomeColorRegistry biomes(vfs);
+
+    // 1. Void-bottom culling drops downward faces at Y=-64
+    {
+        BlockStateInterner bi;
+        BiomeInterner bmi;
+        auto chunk = std::make_shared<ChunkData>();
+        chunk->pos = {0, 0};
+        chunk->y_pos = -4;
+        chunk->set_block(2, -64, 2, bi.intern_simple("minecraft:bedrock"));
+        ChunkGridSnapshot snap;
+        snap.block_interner = &bi;
+        snap.biome_interner = &bmi;
+        snap.chunks.emplace(ChunkPos{0, 0}, chunk);
+
+        MeshOptions opt_no_cull{};
+        opt_no_cull.cull_void_bottom = false;
+        auto r0 = mesh_snapshot_box(snap, models, textures, biomes, {2, -64, 2}, {2, -64, 2}, opt_no_cull);
+        REQUIRE(r0.ok());
+        CHECK(r0.value().stats.total_triangles == 12);
+
+        MeshOptions opt_cull{};
+        opt_cull.cull_void_bottom = true;
+        opt_cull.world_min_y = -64;
+        auto r1 = mesh_snapshot_box(snap, models, textures, biomes, {2, -64, 2}, {2, -64, 2}, opt_cull);
+        REQUIRE(r1.ok());
+        CHECK(r1.value().stats.total_triangles == 10);
+    }
+
+    // 2. Redstone dust overlay pushed strictly above coplanar redstone dust base (zero Cycles black dots)
+    {
+        BlockStateInterner bi;
+        BiomeInterner bmi;
+        auto chunk = std::make_shared<ChunkData>();
+        chunk->pos = {0, 0};
+        chunk->set_block(1, 10, 1, bi.intern_simple("minecraft:redstone_wire"));
+        ChunkGridSnapshot snap;
+        snap.block_interner = &bi;
+        snap.biome_interner = &bmi;
+        snap.chunks.emplace(ChunkPos{0, 0}, chunk);
+
+        auto r = mesh_snapshot_box(snap, models, textures, biomes, {1, 10, 1}, {1, 10, 1}, MeshOptions{});
+        REQUIRE(r.ok());
+        float dot_y = -1.0f;
+        float ov_y = -1.0f;
+        for (const auto& b : r.value().batches) {
+            const auto& tid = r.value().texture_ids[b.texture_index];
+            if (tid == "minecraft:block/redstone_dust_dot" && !b.vertices.empty()) dot_y = b.vertices[0].pos[1];
+            if (tid == "minecraft:block/redstone_dust_overlay" && !b.vertices.empty()) ov_y = b.vertices[0].pos[1];
+        }
+        REQUIRE(dot_y >= 0.0f);
+        REQUIRE(ov_y >= 0.0f);
+        CHECK(ov_y > dot_y + 0.0005f);
+    }
+
+    // 3. Piglin head (cranium + snout + 2 tusks + 2 tilted ears = 6 boxes = 72 tris)
+    //    and Dragon head (cranium + snout + hinged jaw + 2 horns + 2 nostrils = 7 boxes = 84 tris; jaw opens when powered)
+    {
+        BlockStateInterner bi;
+        BiomeInterner bmi;
+        auto chunk = std::make_shared<ChunkData>();
+        chunk->pos = {0, 0};
+        chunk->set_block(0, 10, 0, bi.intern(BlockState{"minecraft:piglin_head", {{"rotation", "0"}, {"powered", "false"}}, std::nullopt, false}));
+        chunk->set_block(2, 10, 0, bi.intern(BlockState{"minecraft:dragon_head", {{"rotation", "0"}, {"powered", "false"}}, std::nullopt, false}));
+        chunk->set_block(4, 10, 0, bi.intern(BlockState{"minecraft:dragon_head", {{"rotation", "0"}, {"powered", "true"}}, std::nullopt, false}));
+        ChunkGridSnapshot snap;
+        snap.block_interner = &bi;
+        snap.biome_interner = &bmi;
+        snap.chunks.emplace(ChunkPos{0, 0}, chunk);
+
+        auto rp = mesh_snapshot_box(snap, models, textures, biomes, {0, 10, 0}, {0, 10, 0}, MeshOptions{});
+        REQUIRE(rp.ok());
+        CHECK(rp.value().stats.total_triangles == 72); // 6 boxes * 12 tris
+
+        auto rd0 = mesh_snapshot_box(snap, models, textures, biomes, {2, 10, 0}, {2, 10, 0}, MeshOptions{});
+        auto rd1 = mesh_snapshot_box(snap, models, textures, biomes, {4, 10, 0}, {4, 10, 0}, MeshOptions{});
+        REQUIRE(rd0.ok());
+        REQUIRE(rd1.ok());
+        CHECK(rd0.value().stats.total_triangles == 84); // 7 boxes * 12 tris
+        CHECK(rd1.value().stats.total_triangles == 84);
+        auto min_y_of = [](const MeshResult& mr) {
+            float lo = 1e9f;
+            for (const auto& b : mr.batches) {
+                for (const auto& v : b.vertices) lo = std::min(lo, v.pos[1]);
+            }
+            return lo;
+        };
+        // Powered dragon head opens lower jaw noticeably downward
+        CHECK(min_y_of(rd1.value()) < min_y_of(rd0.value()) - 0.08f);
+    }
+}
+
+TEST_CASE("Batch 10: skinrestorer offline UUID v4/v3 lookup and standalone clipboard temp world", "[world][clipboard][batch10]") {
+    using namespace mmep::world;
+    using namespace mmep::nbt;
+
+    TempHardeningDir tmp("batch10_sr_struct");
+
+    // 1. skinrestorer/*.json signed profileId -> profileName lookup (does NOT mislabel filename UUID wearing another skin)
+    {
+        const auto wdir = tmp.dir / "srv_world";
+        std::filesystem::create_directories(wdir / "playerdata");
+        std::filesystem::create_directories(wdir / "skinrestorer");
+
+        auto write_player_dat = [&](const std::string& uuid_name) {
+            NbtCompound root;
+            NbtList pos;
+            pos.element_type = TagType::Double;
+            pos.items = {NbtTag(10.0), NbtTag(64.0), NbtTag(20.0)};
+            root.set("Pos", NbtTag(std::move(pos)));
+            root.set("Dimension", NbtTag(std::string("minecraft:overworld")));
+            auto wire = serialize_nbt(NamedTag{"", NbtTag(std::move(root))});
+            REQUIRE(wire.ok());
+            auto gz = mmep::io::gzip_compress(wire.value());
+            REQUIRE(gz.ok());
+            REQUIRE(mmep::io::write_file_atomic_durable(wdir / "playerdata" / (uuid_name + ".dat"), gz.value()).ok());
+        };
+
+        // Base64 of {"profileId":"11112222333344448888aaaabbbbcccc","profileName":"TestBuilder"}
+        const std::string sr_json = R"({
+            "provider": "mojang",
+            "argument": "TestBuilder",
+            "value": {
+                "name": "textures",
+                "value": "eyJwcm9maWxlSWQiOiIxMTExMjIyMjMzMzM0NDQ0ODg4OGFhYWFiYmJiY2NjYyIsInByb2ZpbGVOYW1lIjoiVGVzdEJ1aWxkZXIifQ=="
+            }
+        })";
+        REQUIRE(mmep::io::write_file_atomic_durable(
+            wdir / "skinrestorer" / "00000000-0000-3000-8000-000000000001.json",
+            std::vector<std::uint8_t>(sr_json.begin(), sr_json.end())).ok());
+
+        write_player_dat("11112222-3333-4444-8888-aaaabbbbcccc");
+        write_player_dat("00000000-0000-3000-8000-000000000001");
+
+        const auto players = scan_world_players(wdir);
+        REQUIRE(players.size() == 2);
+        bool found_v4 = false;
+        bool other_not_mislabeled = false;
+        for (const auto& p : players) {
+            if (p.uuid == "11112222-3333-4444-8888-aaaabbbbcccc") {
+                found_v4 = true;
+                CHECK(p.name == "TestBuilder");
+                CHECK(p.name_resolved);
+                CHECK(p.uuid_version == 4);
+            } else if (p.uuid == "00000000-0000-3000-8000-000000000001") {
+                other_not_mislabeled = (p.name != "TestBuilder");
+            }
+        }
+        CHECK(found_v4);
+        CHECK(other_not_mislabeled);
+    }
+
+    // 2. Standalone structure temp world materialization via write_clipboard_as_temp_world
+    {
+        VoxelClipboard clip;
+        clip.name = "MiniTower";
+        clip.width = 4;
+        clip.height = 4;
+        clip.length = 4;
+        clip.palette = {
+            BlockState{"minecraft:air", {}, std::nullopt, false},
+            BlockState{"minecraft:stone_bricks", {}, std::nullopt, false},
+            BlockState{"minecraft:chest", {{"facing", "north"}}, std::nullopt, false},
+        };
+        clip.blocks.assign(clip.volume(), 0U);
+        clip.blocks[clip.index(0, 0, 0)] = 1U;
+        clip.blocks[clip.index(2, 1, 2)] = 2U;
+        ClipboardBlockEntity be;
+        be.local_pos = {2, 1, 2};
+        be.id = "minecraft:chest";
+        clip.block_entities.push_back(std::move(be));
+
+        const auto sw_dir = tmp.dir / "struct_world";
+        auto wr = write_clipboard_as_temp_world(clip, sw_dir, {0, 0, 0});
+        REQUIRE(wr.ok());
+        CHECK(wr.value() == 1);
+
+        auto sess_res = WorldSession::open(sw_dir, "minecraft:overworld", WorldSessionOptions{.read_only = true});
+        REQUIRE(sess_res.ok());
+        auto& sess = *sess_res.value();
+        auto b0 = sess.get_block({0, 0, 0});
+        auto b1 = sess.get_block({2, 1, 2});
+        REQUIRE(b0.ok());
+        REQUIRE(b1.ok());
+        CHECK(sess.block_interner().get(b0.value()).id == "minecraft:stone_bricks");
+        CHECK(sess.block_interner().get(b1.value()).id == "minecraft:chest");
+        auto ch = sess.get_chunk_shared({0, 0});
+        REQUIRE(ch.ok());
+        REQUIRE(ch.value() != nullptr);
+        CHECK(ch.value()->block_entities.size() == 1);
+    }
 }
