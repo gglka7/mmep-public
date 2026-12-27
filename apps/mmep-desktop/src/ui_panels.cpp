@@ -1837,9 +1837,15 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                     ? ("Точка " + std::to_string(b.camera_bookmarks.size() + 1))
                                     : state.ui_bookmark_name_draft;
                                 cm.dimension_id = state.session->dimension().id;
-                                cm.x = rp.x;
-                                cm.y = rp.y;
-                                cm.z = rp.z;
+                                if (state.viewport_mode == ViewportMode::Map2D) {
+                                    cm.x = state.map_2d_view.center_x;
+                                    cm.y = rp.y;
+                                    cm.z = state.map_2d_view.center_z;
+                                } else {
+                                    cm.x = rp.x;
+                                    cm.y = rp.y;
+                                    cm.z = rp.z;
+                                }
                                 cm.yaw_deg = state.camera.yaw_deg();
                                 cm.pitch_deg = state.camera.pitch_deg();
                                 cm.viewport_mode = static_cast<int>(state.viewport_mode);
@@ -1861,10 +1867,13 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                 }
                                 ImGui::SameLine(0.0f, 5.0f);
                                 if (ImGui::Selectable(bm.name.c_str(), false, ImGuiSelectableFlags_None, ImVec2(0.0f, 0.0f))) {
+                                    const auto target_vp = static_cast<ViewportMode>(std::clamp(bm.viewport_mode, 0, 3));
+                                    state.set_viewport_mode(target_vp);
                                     const glm::dvec3 cur_p = state.camera.reference_origin();
                                     state.camera.translate_world(glm::dvec3(bm.x - cur_p.x, bm.y - cur_p.y, bm.z - cur_p.z));
                                     state.camera.set_yaw_pitch_deg(bm.yaw_deg, bm.pitch_deg);
-                                    state.viewport_mode = static_cast<ViewportMode>(std::clamp(bm.viewport_mode, 0, 3));
+                                    state.map_2d_view.center_x = bm.x;
+                                    state.map_2d_view.center_z = bm.z;
                                     if (bm.dimension_id != state.session->dimension().id) {
                                         state.show_toast("Закладка из измерения: " + bm.dimension_id);
                                     }

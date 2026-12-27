@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -69,23 +70,30 @@ int cmd_bench(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--chunks" && i + 1 < argc) {
-            try {
-                const int n = std::clamp(std::stoi(argv[++i]), 4, 256);
-                side_chunks = std::max(2, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n)))));
-            } catch (...) {
-                spdlog::error("Invalid --chunks value");
+            const std::string_view sv(argv[++i]);
+            int raw_n = 0;
+            const auto r = std::from_chars(sv.data(), sv.data() + sv.size(), raw_n);
+            if (r.ec != std::errc{} || r.ptr != sv.data() + sv.size() || raw_n <= 0) {
+                spdlog::error("Invalid --chunks value '{}'", sv);
                 return 1;
             }
+            const int n = std::clamp(raw_n, 4, 256);
+            side_chunks = std::max(2, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n)))));
         } else if (arg == "--threads" && i + 1 < argc) {
-            try {
-                threads = static_cast<unsigned int>(std::clamp(std::stoi(argv[++i]), 1, 64));
-            } catch (...) {
-                spdlog::error("Invalid --threads value");
+            const std::string_view sv(argv[++i]);
+            int raw_t = 0;
+            const auto r = std::from_chars(sv.data(), sv.data() + sv.size(), raw_t);
+            if (r.ec != std::errc{} || r.ptr != sv.data() + sv.size() || raw_t <= 0) {
+                spdlog::error("Invalid --threads value '{}'", sv);
                 return 1;
             }
-        } else if (arg == "--help") {
+            threads = static_cast<unsigned int>(std::clamp(raw_t, 1, 64));
+        } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: mmep-cli bench [--chunks N] [--threads T]\n";
             return 0;
+        } else {
+            spdlog::error("Unknown option or missing value for bench: '{}'", arg);
+            return 1;
         }
     }
 

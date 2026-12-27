@@ -10,6 +10,8 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -34,12 +36,17 @@ int cmd_versions(int argc, char** argv) {
             opt.show_alphas = true;
             opt.show_others = true;
         } else if (arg == "--limit" && i + 1 < argc) {
-            try {
-                limit = static_cast<std::size_t>(std::stoul(argv[++i]));
-            } catch (...) {
-                spdlog::error("Invalid --limit value");
+            const std::string_view sv(argv[++i]);
+            std::int64_t parsed = 0;
+            const auto r = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+            if (r.ec != std::errc{} || r.ptr != sv.data() + sv.size() || parsed <= 0 || parsed > 100000) {
+                spdlog::error("Invalid --limit value '{}' (must be integer in 1..100000)", sv);
                 return 1;
             }
+            limit = static_cast<std::size_t>(parsed);
+        } else {
+            spdlog::error("Unknown option or missing value for versions: '{}'", arg);
+            return 1;
         }
     }
 

@@ -2154,8 +2154,13 @@ void draw_center_viewport(
                     io.MousePos.x >= tpanel_min.x && io.MousePos.x <= tpanel_max.x &&
                     io.MousePos.y >= tpanel_min.y && io.MousePos.y <= tpanel_max.y;
 
-                // Интерактивная миникарта в правом нижнем углу 3D-вьюпорта (переключается клавишей M)
-                if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_M, false)) {
+                // Интерактивная миникарта в правом нижнем углу 3D-вьюпорта (переключается клавишей M без модификаторов)
+                const bool any_popup_open = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) ||
+                    state.show_preferences_modal || state.show_mods_manager_modal ||
+                    state.show_save_confirm_modal || state.show_unsaved_close_tab_modal ||
+                    state.show_unsaved_exit_modal || state.show_command_bar;
+                if (!io.WantTextInput && !any_popup_open && !io.KeyCtrl && !io.KeyAlt && !io.KeyShift &&
+                    state.rebinding_key_action < 0 && ImGui::IsKeyPressed(ImGuiKey_M, false)) {
                     state.show_3d_minimap = !state.show_3d_minimap;
                 }
                 const bool show_minimap = state.show_3d_minimap &&
@@ -2256,11 +2261,12 @@ void draw_center_viewport(
                     ImGui::PopStyleColor();
                 }
 
-                // Вращающийся 3D-триэдр мировых осей X / Y / Z
+                // Вращающийся 3D-триэдр мировых осей X / Y / Z (поднимаем над миникартой, чтобы не было наложения!)
                 if (canvas_size.x > 120.0f && canvas_size.y > 120.0f) {
+                    const float triad_y = show_minimap ? (mini_p0.y - 36.0f) : (canvas_end.y - 42.0f);
                     draw_orientation_triad(
                         dl,
-                        ImVec2(canvas_end.x - 42.0f, canvas_end.y - 42.0f),
+                        ImVec2(canvas_end.x - 42.0f, triad_y),
                         state.camera);
                 }
 
@@ -2473,11 +2479,11 @@ void draw_center_viewport(
                                 ImGui::ColorConvertFloat4ToU32(colors.border), 4.0f, 0, 1.0f);
                     dl->AddText(ImVec2(mini_p0.x + 5.0f, mini_p0.y + 3.0f), IM_COL32(255, 255, 255, 190), "Карта (M)");
 
-                    if (over_minimap && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    if (canvas_hovered && !any_popup_open && over_minimap && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                         const double tx = vx0 + (static_cast<double>(io.MousePos.x - mini_p0.x) / kMiniSz) * view_span;
                         const double tz = vz0 + (static_cast<double>(io.MousePos.y - mini_p0.y) / kMiniSz) * view_span;
                         state.camera.translate_world(glm::dvec3(tx - ref_pt.x, 0.0, tz - ref_pt.z));
-                    } else if (over_minimap) {
+                    } else if (canvas_hovered && !any_popup_open && over_minimap) {
                         ImGui::SetTooltip("Клик — перенести камеру (M — скрыть)");
                     }
                 }

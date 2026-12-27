@@ -170,25 +170,35 @@ std::string build_gpu_init_guidance(const char* video_driver) {
 
 LaunchOptions parse_launch_options(std::span<const std::string> args) {
     LaunchOptions opts{};
+    auto take_val = [&](std::size_t& i, std::string_view flag) -> std::optional<std::string_view> {
+        const std::string_view arg = args[i];
+        if (arg.starts_with(flag) && arg.size() > flag.size() && arg[flag.size()] == '=') {
+            return arg.substr(flag.size() + 1);
+        }
+        if (arg == flag && i + 1 < args.size()) {
+            return std::string_view(args[++i]);
+        }
+        return std::nullopt;
+    };
+
     for (std::size_t i = 1; i < args.size(); ++i) {
         const std::string_view arg = args[i];
-        if (arg == "--backend=vulkan") {
-            opts.requested_driver = "vulkan";
-            opts.gpu_pref = mmep::desktop::GpuBackendPreference::Vulkan;
-        } else if (arg == "--backend=d3d12" || arg == "--backend=direct3d12") {
-            opts.requested_driver = "direct3d12";
-            opts.gpu_pref = mmep::desktop::GpuBackendPreference::Direct3D12;
-        } else if (arg == "--backend=auto") {
-            opts.requested_driver = nullptr;
-            opts.gpu_pref = mmep::desktop::GpuBackendPreference::Auto;
-        } else if (arg == "--view=2d") {
-            opts.initial_view = mmep::desktop::ViewportMode::Map2D;
-        } else if (arg == "--view=3d") {
-            opts.initial_view = mmep::desktop::ViewportMode::Perspective3D;
-        } else if (arg == "--view=ortho") {
-            opts.initial_view = mmep::desktop::ViewportMode::TopDownOrtho3D;
-        } else if (arg == "--view=indev") {
-            opts.initial_view = mmep::desktop::ViewportMode::IsometricIndev;
+        if (auto v = take_val(i, "--backend")) {
+            if (*v == "vulkan") {
+                opts.requested_driver = "vulkan";
+                opts.gpu_pref = mmep::desktop::GpuBackendPreference::Vulkan;
+            } else if (*v == "d3d12" || *v == "direct3d12") {
+                opts.requested_driver = "direct3d12";
+                opts.gpu_pref = mmep::desktop::GpuBackendPreference::Direct3D12;
+            } else if (*v == "auto") {
+                opts.requested_driver = nullptr;
+                opts.gpu_pref = mmep::desktop::GpuBackendPreference::Auto;
+            }
+        } else if (auto v = take_val(i, "--view")) {
+            if (*v == "2d") opts.initial_view = mmep::desktop::ViewportMode::Map2D;
+            else if (*v == "3d") opts.initial_view = mmep::desktop::ViewportMode::Perspective3D;
+            else if (*v == "ortho") opts.initial_view = mmep::desktop::ViewportMode::TopDownOrtho3D;
+            else if (*v == "indev") opts.initial_view = mmep::desktop::ViewportMode::IsometricIndev;
         } else if (arg == "--read-only") {
             opts.read_only = true;
         } else if (arg == "--whole-world") {
@@ -199,27 +209,27 @@ LaunchOptions parse_launch_options(std::span<const std::string> args) {
             opts.gpu_debug = true;
         } else if (arg == "--png-opaque") {
             opts.png_opaque = true;
-        } else if (arg.starts_with("--world=")) {
-            opts.world_dir = mmep::io::path_from_utf8(arg.substr(8));
-        } else if (arg.starts_with("--dimension=")) {
-            opts.dimension_id = std::string(arg.substr(12));
-        } else if (arg.starts_with("--vanilla-jar=")) {
-            opts.vanilla_jar = mmep::io::path_from_utf8(arg.substr(14));
-        } else if (arg.starts_with("--mods-dir=")) {
-            opts.mods_dir = mmep::io::path_from_utf8(arg.substr(11));
-        } else if (arg.starts_with("--export-indev-png=")) {
-            opts.export_indev_png = mmep::io::path_from_utf8(arg.substr(19));
-        } else if (arg.starts_with("--log-file=")) {
-            opts.log_file = mmep::io::path_from_utf8(arg.substr(11));
-        } else if (arg.starts_with("--png-width=")) {
+        } else if (auto v = take_val(i, "--world")) {
+            opts.world_dir = mmep::io::path_from_utf8(*v);
+        } else if (auto v = take_val(i, "--dimension")) {
+            opts.dimension_id = std::string(*v);
+        } else if (auto v = take_val(i, "--vanilla-jar")) {
+            opts.vanilla_jar = mmep::io::path_from_utf8(*v);
+        } else if (auto v = take_val(i, "--mods-dir")) {
+            opts.mods_dir = mmep::io::path_from_utf8(*v);
+        } else if (auto v = take_val(i, "--export-indev-png")) {
+            opts.export_indev_png = mmep::io::path_from_utf8(*v);
+        } else if (auto v = take_val(i, "--log-file")) {
+            opts.log_file = mmep::io::path_from_utf8(*v);
+        } else if (auto v = take_val(i, "--png-width")) {
             try {
                 opts.png_width = static_cast<std::uint32_t>(
-                    std::clamp(std::stoi(std::string(arg.substr(12))), 64, 8192));
+                    std::clamp(std::stoi(std::string(*v)), 64, 8192));
             } catch (...) {}
-        } else if (arg.starts_with("--png-height=")) {
+        } else if (auto v = take_val(i, "--png-height")) {
             try {
                 opts.png_height = static_cast<std::uint32_t>(
-                    std::clamp(std::stoi(std::string(arg.substr(13))), 64, 8192));
+                    std::clamp(std::stoi(std::string(*v)), 64, 8192));
             } catch (...) {}
         }
     }

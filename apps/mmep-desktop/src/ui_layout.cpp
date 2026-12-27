@@ -681,7 +681,16 @@ void draw_log_panel_if_open(AppState& state, const UiColors& colors) {
 
 void handle_global_shortcuts(SDL_Window* window, AppState& state) {
     const ImGuiIO& io = ImGui::GetIO();
-    if (io.WantTextInput) {
+    // Never fire global shortcuts while typing, rebinding a key, or when any modal/popup is open!
+    if (io.WantTextInput ||
+        state.rebinding_key_action >= 0 ||
+        state.show_preferences_modal ||
+        state.show_mods_manager_modal ||
+        state.show_save_confirm_modal ||
+        state.show_unsaved_close_tab_modal ||
+        state.show_unsaved_exit_modal ||
+        state.show_command_bar ||
+        ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
         return;
     }
 
@@ -1490,7 +1499,7 @@ bool draw_desktop_ui(
             }
             ImGui::SameLine();
             if (ImGui::Button("Не сохранять", ImVec2(130.0f, 0.0f))) {
-                state.close_doc_tab(idx);
+                state.close_doc_tab(idx, true);
                 state.pending_close_doc_idx = -1;
                 state.pending_close_doc_id = 0;
                 ImGui::CloseCurrentPopup();

@@ -810,7 +810,9 @@ void draw_start_home_workspace(
                 state.upsert_world_asset_binding(target_dir, cur);
                 state.save_settings();
             }
-            for (const auto& j : state.discovered_client_jars) {
+            for (std::size_t ji = 0; ji < state.discovered_client_jars.size(); ++ji) {
+                const auto& j = state.discovered_client_jars[ji];
+                ImGui::PushID(static_cast<int>(ji));
                 const std::string jp = mmep::io::path_to_utf8(j);
                 const std::string jl = std::string(is_mmep_cached_client_jar(j) ? "[Кэш] " : "[Лаунчер] ") + format_client_jar_label(j);
                 if (ImGui::Selectable(jl.c_str(), cur.client_jar == jp)) {
@@ -818,6 +820,7 @@ void draw_start_home_workspace(
                     state.upsert_world_asset_binding(target_dir, cur);
                     state.save_settings();
                 }
+                ImGui::PopID();
             }
             ImGui::EndCombo();
         }

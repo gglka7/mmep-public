@@ -99,13 +99,28 @@ int cmd_paste_schem(int argc, char** argv) {
         };
 
         if (auto v = take_val("--x")) {
-            has_x = parse_int(*v, x);
+            if (!parse_int(*v, x)) {
+                spdlog::error("Invalid integer for --x: '{}'", *v);
+                return 1;
+            }
+            has_x = true;
         } else if (auto v = take_val("--y")) {
-            has_y = parse_int(*v, y);
+            if (!parse_int(*v, y)) {
+                spdlog::error("Invalid integer for --y: '{}'", *v);
+                return 1;
+            }
+            has_y = true;
         } else if (auto v = take_val("--z")) {
-            has_z = parse_int(*v, z);
+            if (!parse_int(*v, z)) {
+                spdlog::error("Invalid integer for --z: '{}'", *v);
+                return 1;
+            }
+            has_z = true;
         } else if (auto v = take_val("--rotate")) {
-            parse_int(*v, rotate_deg);
+            if (!parse_int(*v, rotate_deg)) {
+                spdlog::error("Invalid integer for --rotate: '{}'", *v);
+                return 1;
+            }
         } else if (auto v = take_val("--dimension")) {
             dimension = std::string(*v);
         } else if (arg == "--flip-x") {
@@ -118,6 +133,9 @@ int cmd_paste_schem(int argc, char** argv) {
             paste_opts.include_block_entities = false;
         } else if (arg == "--paste-biomes") {
             paste_opts.paste_biomes = true;
+        } else {
+            spdlog::error("Unknown option or missing value for paste-schem: '{}'", arg);
+            return 1;
         }
     }
 
