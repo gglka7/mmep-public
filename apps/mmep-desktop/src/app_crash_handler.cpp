@@ -10,6 +10,7 @@
 #include <exception>
 #include <filesystem>
 
+#include "mmep_version_gen.hpp"
 #ifndef MMEP_GIT_COMMIT_HASH
 #define MMEP_GIT_COMMIT_HASH "unknown"
 #endif

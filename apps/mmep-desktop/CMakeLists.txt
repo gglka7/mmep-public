@@ -103,23 +103,27 @@ elseif(UNIX AND NOT APPLE)
     target_link_libraries(mmep-desktop PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
-# Embed short git commit hash for crash logs, bug-report ZIPs, and About dialog
-set(MMEP_GIT_COMMIT_HASH "unknown")
-find_package(Git QUIET)
-if(GIT_FOUND)
-    execute_process(
-        COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
-        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-        OUTPUT_VARIABLE _mmep_git_hash
-        OUTPUT_STRIP_TRAILING_WHITESPACE
-        ERROR_QUIET
-        RESULT_VARIABLE _mmep_git_res
-    )
-    if(_mmep_git_res EQUAL 0 AND NOT _mmep_git_hash STREQUAL "")
-        set(MMEP_GIT_COMMIT_HASH "${_mmep_git_hash}")
-    endif()
-endif()
-target_compile_definitions(mmep-desktop PRIVATE MMEP_GIT_COMMIT_HASH="${MMEP_GIT_COMMIT_HASH}")
+# Embed up-to-date short git commit hash at build time (only rewrites header when HEAD changes)
+set(MMEP_VERSION_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(MMEP_VERSION_GEN_HDR "${MMEP_VERSION_GEN_DIR}/mmep_version_gen.hpp")
+add_custom_target(mmep-version-header ALL
+    COMMAND "${CMAKE_COMMAND}"
+        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+        "-DOUTPUT_HEADER=${MMEP_VERSION_GEN_HDR}"
+        -P "${CMAKE_SOURCE_DIR}/cmake/GenerateVersionHeader.cmake"
+    BYPRODUCTS "${MMEP_VERSION_GEN_HDR}"
+    COMMENT "Updating build-time MMEP_GIT_COMMIT_HASH header"
+    VERBATIM
+)
+# Ensure header exists at configure time too for first-pass dependency scanning
+execute_process(
+    COMMAND "${CMAKE_COMMAND}"
+        "-DSOURCE_DIR=${CMAKE_SOURCE_DIR}"
+        "-DOUTPUT_HEADER=${MMEP_VERSION_GEN_HDR}"
+        -P "${CMAKE_SOURCE_DIR}/cmake/GenerateVersionHeader.cmake"
+)
+add_dependencies(mmep-desktop mmep-version-header)
+target_include_directories(mmep-desktop PRIVATE "${MMEP_VERSION_GEN_DIR}")
 
 if(MSVC)
     target_sources(mmep-desktop PRIVATE "${CMAKE_SOURCE_DIR}/cmake/mmep-win-utf8.manifest")

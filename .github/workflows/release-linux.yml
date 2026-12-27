@@ -40,7 +40,7 @@ jobs:
             ninja-build pkg-config glslang-tools \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxkbcommon-dev \
-            libwayland-dev wayland-protocols libvulkan-dev
+            libwayland-dev wayland-protocols libdecor-0-dev libvulkan-dev
 
       - name: Resolve build preset and archive label
         id: meta
@@ -165,6 +165,15 @@ jobs:
 
           echo "Dynamic dependencies of mmep-desktop:"
           ldd "${STAGE_DIR}/mmep-desktop"
+          echo "Verifying portable ELF DT_NEEDED hygiene & dynamic libdecor dlopen support:"
+          if readelf -d "${STAGE_DIR}/mmep-desktop" | grep -E 'NEEDED.*(libdecor|libwayland|libvulkan)'; then
+            echo "ERROR: hard DT_NEEDED dependency on Wayland/Vulkan/libdecor found!" >&2
+            exit 1
+          fi
+          if ! strings "${STAGE_DIR}/mmep-desktop" | grep -q "libdecor-0.so"; then
+            echo "ERROR: SDL3 dynamic libdecor support was NOT compiled in!" >&2
+            exit 1
+          fi
           echo "Max GLIBC symbols required by mmep-desktop:"
           objdump -T "${STAGE_DIR}/mmep-desktop" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
 
