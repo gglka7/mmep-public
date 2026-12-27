@@ -103,7 +103,39 @@ io::Result<bool> invalidate_poi_region(
 
 } // namespace
 
-std::vector<DimensionInfo> discover_dimensions(const std::filesystem::path& world_dir) {
+std::filesystem::path normalize_world_dir_path(std::filesystem::path p) {
+    p = p.lexically_normal();
+    while (!p.empty() && !p.has_filename() && p.has_parent_path() && p.parent_path() != p) {
+        p = p.parent_path();
+    }
+    return p;
+}
+
+std::optional<std::filesystem::path> detect_sibling_lock_root(
+    const std::filesystem::path& world_dir,
+    const std::filesystem::path& dim_root_dir) {
+    const std::string leaf = io::path_to_utf8(dim_root_dir.filename());
+    if (leaf != "DIM-1" && leaf != "DIM1") {
+        return std::nullopt;
+    }
+    if (!dim_root_dir.has_parent_path()) {
+        return std::nullopt;
+    }
+    const auto parent = normalize_world_dir_path(dim_root_dir.parent_path());
+    std::error_code ec;
+    const auto w_can = std::filesystem::weakly_canonical(world_dir, ec);
+    const auto p_can = std::filesystem::weakly_canonical(parent, ec);
+    if (ec || w_can.empty() || p_can.empty() || w_can == p_can) {
+        return std::nullopt;
+    }
+    if (!std::filesystem::is_directory(parent, ec) || ec) {
+        return std::nullopt;
+    }
+    return parent;
+}
+
+std::vector<DimensionInfo> discover_dimensions(const std::filesystem::path& raw_world_dir) {
+    const std::filesystem::path world_dir = normalize_world_dir_path(raw_world_dir);
     std::vector<DimensionInfo> result;
     std::set<std::string> seen;
     std::error_code ec;
@@ -170,9 +202,10 @@ std::vector<DimensionInfo> discover_dimensions(const std::filesystem::path& worl
 WorldSession::~WorldSession() = default;
 
 io::Result<std::unique_ptr<WorldSession>> WorldSession::open(
-    const std::filesystem::path& world_dir,
+    const std::filesystem::path& raw_world_dir,
     std::string_view dimension_id,
     const WorldSessionOptions& options) {
+    const std::filesystem::path world_dir = normalize_world_dir_path(raw_world_dir);
     std::error_code ec;
     if (!std::filesystem::is_directory(world_dir, ec) || ec) {
         return io::make_error("World directory does not exist: " + io::path_to_utf8(world_dir));
@@ -222,6 +255,13 @@ io::Result<std::unique_ptr<WorldSession>> WorldSession::open(
             return lock.error();
         }
         session->session_lock_ = std::move(lock.value());
+        if (auto sib = detect_sibling_lock_root(world_dir, session->dimension_.root_dir)) {
+            auto slock = SessionLock::acquire(*sib);
+            if (!slock) {
+                return slock.error();
+            }
+            session->sibling_session_lock_ = std::move(slock.value());
+        }
     }
 
     // Read optional world-level DataVersion (or pre-1.9 Anvil 'version' == 19133)
@@ -560,6 +600,13 @@ io::Result<std::shared_ptr<ChunkData>> WorldSession::get_chunk_shared(ChunkPos p
     }
 
     auto chunk_ptr = std::make_shared<ChunkData>(std::move(decoded.value()));
+    if (chunk_ptr->pos != pos) {
+        // Guard against corrupt/relocated region entries whose embedded xPos/zPos disagree with
+        // their Anvil slot: fix coordinates to the requested slot and lock read-only so saving
+        // or neighbor lighting invalidation can NEVER overwrite a different chunk slot!
+        chunk_ptr->pos = pos;
+        chunk_ptr->read_only_warning = true;
+    }
     if (used_geometry_only_fallback) {
         chunk_ptr->oversized_nbt_skipped = true;
         chunk_ptr->read_only_warning = true;
@@ -1834,10 +1881,23 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
     }
 
     std::optional<SessionLock> temp_lock;
+    std::optional<SessionLock> temp_sibling_lock;
     if (session_lock_.has_value()) {
         auto lock_ok = session_lock_->verify_still_owned();
         if (!lock_ok) {
             return lock_ok.error();
+        }
+        if (sibling_session_lock_.has_value()) {
+            auto slock_ok = sibling_session_lock_->verify_still_owned();
+            if (!slock_ok) {
+                return slock_ok.error();
+            }
+        } else if (auto sib = detect_sibling_lock_root(world_dir_, dimension_.root_dir)) {
+            auto slock = SessionLock::acquire(*sib);
+            if (!slock) {
+                return slock.error();
+            }
+            temp_sibling_lock = std::move(slock.value());
         }
     } else {
         // Always acquire session.lock before writing to the original world directory,
@@ -1847,6 +1907,13 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
             return lock.error();
         }
         temp_lock = std::move(lock.value());
+        if (auto sib = detect_sibling_lock_root(world_dir_, dimension_.root_dir)) {
+            auto slock = SessionLock::acquire(*sib);
+            if (!slock) {
+                return slock.error();
+            }
+            temp_sibling_lock = std::move(slock.value());
+        }
     }
 
     std::map<RegionPos, std::vector<ChunkPos>> dirty_by_region;

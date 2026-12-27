@@ -119,6 +119,26 @@ public:
     [[nodiscard]] const DimensionInfo& dimension() const noexcept { return dimension_; }
     [[nodiscard]] bool is_read_only() const noexcept { return options_.read_only; }
     [[nodiscard]] bool is_safe_copy_mode() const noexcept { return options_.safe_copy_mode; }
+    [[nodiscard]] bool allow_proto_chunk_edits() const noexcept { return options_.allow_proto_chunk_edits; }
+    [[nodiscard]] bool is_chunk_editable(const ChunkData& chunk) const noexcept {
+        return !options_.read_only &&
+               !chunk.read_only_warning &&
+               (options_.allow_proto_chunk_edits || !chunk.is_proto_chunk());
+    }
+    [[nodiscard]] bool holds_session_lock() const noexcept {
+        return session_lock_.has_value() && session_lock_->holds_lock();
+    }
+    [[nodiscard]] io::Result<bool> verify_session_lock() const {
+        if (!session_lock_.has_value()) {
+            return true;
+        }
+        auto main_ok = session_lock_->verify_still_owned();
+        if (!main_ok) return main_ok;
+        if (sibling_session_lock_.has_value()) {
+            return sibling_session_lock_->verify_still_owned();
+        }
+        return true;
+    }
     void set_safe_copy_mode(bool enabled) noexcept { options_.safe_copy_mode = enabled; }
     void set_world_copy_mode(WorldCopyMode mode) noexcept { options_.world_copy_mode = mode; }
     void set_incremental_autosave(bool enabled) noexcept { options_.incremental_autosave = enabled; }
@@ -303,6 +323,7 @@ private:
     std::atomic<std::int32_t> max_valid_y_{319};
     std::unordered_map<std::uint16_t, std::string> legacy_fml_block_ids_;
     std::optional<SessionLock> session_lock_;
+    std::optional<SessionLock> sibling_session_lock_;
 
     BlockStateInterner block_interner_;
     BiomeInterner biome_interner_;

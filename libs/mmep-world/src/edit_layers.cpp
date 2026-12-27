@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <set>
+#include <tuple>
 #include <utility>
 
 namespace mmep::world {
@@ -262,7 +263,47 @@ io::Result<std::vector<ChunkPos>> EditLayerStack::move_layer(
     }
     const auto dst_idx = static_cast<std::size_t>(target_i);
 
+    // Preserve the true world base_state (lowest layer containing pos BEFORE the reorder)
+    // for every coordinate touched by either swapped layer.
+    const std::size_t lo_idx = std::min(idx, dst_idx);
+    std::map<BlockPos, RuntimeStateId> true_bases;
+    auto collect_true_base = [&](const EditLayer& layer) {
+        for (const auto& [cp, cmap] : layer.chunk_deltas) {
+            for (const auto& [packed, d] : cmap) {
+                const BlockPos pos = unpack_layer_local_pos(cp, packed);
+                if (true_bases.contains(pos)) {
+                    continue;
+                }
+                RuntimeStateId base = d.base_state;
+                for (const auto& l : layers_) {
+                    if (const auto* ld = l.find_delta(pos); ld != nullptr) {
+                        base = ld->base_state;
+                        break;
+                    }
+                }
+                true_bases.emplace(pos, base);
+            }
+        }
+    };
+    collect_true_base(layers_[idx]);
+    collect_true_base(layers_[dst_idx]);
+
     std::swap(layers_[idx], layers_[dst_idx]);
+
+    // Propagate true_base onto the new lowest layer containing each pos so hiding/deleting later
+    // ALWAYS restores the real base world block rather than an intermediate layer's block.
+    std::vector<std::tuple<std::size_t, BlockPos, RuntimeStateId>> prev_base_states;
+    for (const auto& [pos, base] : true_bases) {
+        for (std::size_t li = lo_idx; li < layers_.size(); ++li) {
+            if (auto* d = layers_[li].find_delta_mut(pos); d != nullptr) {
+                if (d->base_state != base) {
+                    prev_base_states.emplace_back(li, pos, d->base_state);
+                    d->base_state = base;
+                }
+                break;
+            }
+        }
+    }
 
     std::set<ChunkPos> touched_chunks;
     if (!session.is_read_only() && layers_[idx].visible && layers_[dst_idx].visible &&
@@ -284,13 +325,8 @@ io::Result<std::vector<ChunkPos>> EditLayerStack::move_layer(
                     continue;
                 }
                 const BlockPos pos = unpack_layer_local_pos(cp, packed);
-                RuntimeStateId base = sdelta.base_state;
-                for (const auto& layer : layers_) {
-                    if (const auto* d = layer.find_delta(pos); d != nullptr) {
-                        base = d->base_state;
-                        break;
-                    }
-                }
+                const auto b_it = true_bases.find(pos);
+                const RuntimeStateId base = (b_it != true_bases.end()) ? b_it->second : sdelta.base_state;
                 const RuntimeStateId desired = compute_effective_state(pos, base);
                 if (started_tx && !tx_open) {
                     session.begin_transaction("Reorder Layer");
@@ -298,6 +334,11 @@ io::Result<std::vector<ChunkPos>> EditLayerStack::move_layer(
                 }
                 auto set_res = session.set_block(pos, desired);
                 if (!set_res) {
+                    for (const auto& [li, rpos, rbase] : prev_base_states) {
+                        if (auto* rd = layers_[li].find_delta_mut(rpos); rd != nullptr) {
+                            rd->base_state = rbase;
+                        }
+                    }
                     std::swap(layers_[idx], layers_[dst_idx]);
                     if (tx_open) {
                         session.rollback_transaction();
@@ -360,25 +401,62 @@ bool EditLayerStack::merge_down(std::uint64_t id) {
 
     EditLayer& lower = layers_[idx - 1];
     const EditLayer& upper = layers_[idx];
+
+    // Refuse merging a visible non-empty layer into a hidden layer without a WorldSession
+    // because that would desynchronize visible blocks in the world from the hidden layer state.
+    if (upper.visible && !lower.visible && !upper.empty()) {
+        return false;
+    }
+
+    auto propagate_base_up = [&](BlockPos pos, RuntimeStateId base) {
+        for (std::size_t li = 0; li < idx - 1; ++li) {
+            if (layers_[li].find_delta(pos) != nullptr) {
+                return; // A lower layer already carries the true world base_state
+            }
+        }
+        for (std::size_t li = idx + 1; li < layers_.size(); ++li) {
+            if (auto* d = layers_[li].find_delta_mut(pos); d != nullptr) {
+                d->base_state = base;
+                break;
+            }
+        }
+    };
+
     if (upper.visible) {
         for (const auto& [cp, cmap] : upper.chunk_deltas) {
             auto& lmap = lower.chunk_deltas[cp];
             for (const auto& [packed, udelta] : cmap) {
+                const BlockPos pos = unpack_layer_local_pos(cp, packed);
                 if (auto lit = lmap.find(packed); lit != lmap.end()) {
                     lit->second.layer_state = udelta.layer_state;
                     if (lit->second.layer_state == lit->second.base_state) {
+                        const RuntimeStateId orig_base = lit->second.base_state;
                         lmap.erase(lit);
                         if (lower.total_delta_count > 0) {
                             --lower.total_delta_count;
                         }
+                        propagate_base_up(pos, orig_base);
                     }
-                } else if (lower.total_delta_count < EditLayer::kDefaultMaxDeltas) {
+                } else {
                     lmap.emplace(packed, udelta);
                     ++lower.total_delta_count;
+                    if (lower.total_delta_count >= EditLayer::kDefaultMaxDeltas) {
+                        lower.hit_delta_limit = true;
+                    }
                 }
             }
             if (lmap.empty()) {
                 lower.chunk_deltas.erase(cp);
+            }
+        }
+    } else {
+        // Hidden upper layer is discarded; preserve any true base_state it carried for layers above.
+        for (const auto& [cp, cmap] : upper.chunk_deltas) {
+            for (const auto& [packed, udelta] : cmap) {
+                const BlockPos pos = unpack_layer_local_pos(cp, packed);
+                if (lower.find_delta(pos) == nullptr) {
+                    propagate_base_up(pos, udelta.base_state);
+                }
             }
         }
     }
@@ -389,6 +467,84 @@ bool EditLayerStack::merge_down(std::uint64_t id) {
         active_layer_id_ = lower_id;
     }
     return true;
+}
+
+io::Result<std::vector<ChunkPos>> EditLayerStack::merge_down(
+    WorldSession& session,
+    std::uint64_t id) {
+    std::size_t idx = layers_.size();
+    for (std::size_t i = 0; i < layers_.size(); ++i) {
+        if (layers_[i].id == id) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx >= layers_.size()) {
+        return io::make_error("Layer not found");
+    }
+    if (idx == 0) {
+        if (!flatten_layer(id)) {
+            return io::make_error("Layer not found");
+        }
+        return std::vector<ChunkPos>{};
+    }
+
+    std::vector<ChunkPos> touched;
+    // If merging a visible upper layer into a hidden lower layer, first hide upper in WorldSession
+    // so world blocks stay 100% consistent with the hidden merged layer, then merge upper's deltas in.
+    if (layers_[idx].visible && !layers_[idx - 1].visible && !layers_[idx].empty()) {
+        auto hide_res = set_layer_visible(session, id, false);
+        if (!hide_res) {
+            return hide_res.error();
+        }
+        touched = std::move(hide_res.value());
+        // Merge the now-hidden upper deltas into the hidden lower layer so unhiding lower restores them
+        EditLayer& lower = layers_[idx - 1];
+        const EditLayer& upper = layers_[idx];
+        for (const auto& [cp, cmap] : upper.chunk_deltas) {
+            auto& lmap = lower.chunk_deltas[cp];
+            for (const auto& [packed, udelta] : cmap) {
+                if (auto lit = lmap.find(packed); lit != lmap.end()) {
+                    lit->second.layer_state = udelta.layer_state;
+                    if (lit->second.layer_state == lit->second.base_state) {
+                        const BlockPos pos = unpack_layer_local_pos(cp, packed);
+                        const RuntimeStateId orig_base = lit->second.base_state;
+                        lmap.erase(lit);
+                        if (lower.total_delta_count > 0) --lower.total_delta_count;
+                        bool has_lower = false;
+                        for (std::size_t li = 0; li < idx - 1; ++li) {
+                            if (layers_[li].find_delta(pos) != nullptr) { has_lower = true; break; }
+                        }
+                        if (!has_lower) {
+                            for (std::size_t li = idx + 1; li < layers_.size(); ++li) {
+                                if (auto* d = layers_[li].find_delta_mut(pos); d != nullptr) {
+                                    d->base_state = orig_base;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    lmap.emplace(packed, udelta);
+                    ++lower.total_delta_count;
+                }
+            }
+            if (lmap.empty()) {
+                lower.chunk_deltas.erase(cp);
+            }
+        }
+        const std::uint64_t lower_id = lower.id;
+        layers_.erase(layers_.begin() + static_cast<std::ptrdiff_t>(idx));
+        if (active_layer_id_ == id) {
+            active_layer_id_ = lower_id;
+        }
+        return touched;
+    }
+
+    if (!merge_down(id)) {
+        return io::make_error("Failed to merge layer down");
+    }
+    return touched;
 }
 
 bool EditLayerStack::flatten_layer(std::uint64_t id) {
@@ -442,13 +598,19 @@ void EditLayerStack::restore_layer(EditLayer layer, bool make_active) {
 io::Result<std::vector<ChunkPos>> EditLayerStack::delete_layer(
     WorldSession& session,
     std::uint64_t id) {
-    EditLayer* target = find_layer(id);
-    if (target == nullptr) {
+    std::size_t idx = layers_.size();
+    for (std::size_t i = 0; i < layers_.size(); ++i) {
+        if (layers_[i].id == id) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx >= layers_.size()) {
         return io::make_error("Layer not found");
     }
 
     std::vector<ChunkPos> touched;
-    if (target->visible && !target->empty()) {
+    if (layers_[idx].visible && !layers_[idx].empty()) {
         auto hide_res = set_layer_visible(session, id, false);
         if (!hide_res) {
             return hide_res.error();
@@ -456,11 +618,32 @@ io::Result<std::vector<ChunkPos>> EditLayerStack::delete_layer(
         touched = std::move(hide_res.value());
     }
 
-    layers_.erase(
-        std::remove_if(layers_.begin(), layers_.end(), [id](const EditLayer& l) {
-            return l.id == id;
-        }),
-        layers_.end());
+    // Before erasing this layer, transfer its true world base_state to the next layer above
+    // for any coordinate not present in any lower layer.
+    const EditLayer& doomed = layers_[idx];
+    for (const auto& [cp, cmap] : doomed.chunk_deltas) {
+        for (const auto& [packed, delta] : cmap) {
+            const BlockPos pos = unpack_layer_local_pos(cp, packed);
+            bool has_lower = false;
+            for (std::size_t li = 0; li < idx; ++li) {
+                if (layers_[li].find_delta(pos) != nullptr) {
+                    has_lower = true;
+                    break;
+                }
+            }
+            if (has_lower) {
+                continue;
+            }
+            for (std::size_t li = idx + 1; li < layers_.size(); ++li) {
+                if (auto* d = layers_[li].find_delta_mut(pos); d != nullptr) {
+                    d->base_state = delta.base_state;
+                    break;
+                }
+            }
+        }
+    }
+
+    layers_.erase(layers_.begin() + static_cast<std::ptrdiff_t>(idx));
 
     if (active_layer_id_ == id) {
         active_layer_id_ = layers_.empty() ? 0 : layers_.back().id;

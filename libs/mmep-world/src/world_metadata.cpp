@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/world/world_metadata.hpp"
+#include "mmep/world/session_lock.hpp"
 
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/compression.hpp"
@@ -710,10 +711,19 @@ std::string data_version_to_mc_label(std::int32_t dv) {
     return "1.2 – 1.8.9 (Anvil)";
 }
 
+std::filesystem::path normalize_world_dir_meta(std::filesystem::path p) {
+    p = p.lexically_normal();
+    while (!p.empty() && !p.has_filename() && p.has_parent_path() && p.parent_path() != p) {
+        p = p.parent_path();
+    }
+    return p;
+}
+
 WorldSummary inspect_world_summary(
-    const std::filesystem::path& world_dir,
+    const std::filesystem::path& raw_world_dir,
     std::string_view active_dimension_id,
     std::size_t known_chunk_count) {
+    const std::filesystem::path world_dir = normalize_world_dir_meta(raw_world_dir);
     WorldSummary s{};
     s.folder_name = io::path_to_utf8(world_dir.filename());
     s.chunk_count = known_chunk_count;
@@ -859,7 +869,8 @@ WorldSummary inspect_world_summary(
     return s;
 }
 
-WorldBorderInfo read_world_border(const std::filesystem::path& world_dir) {
+WorldBorderInfo read_world_border(const std::filesystem::path& raw_world_dir) {
+    const std::filesystem::path world_dir = normalize_world_dir_meta(raw_world_dir);
     WorldBorderInfo info{};
     const auto level_dat = world_dir / "level.dat";
     std::error_code ec;
@@ -924,12 +935,33 @@ WorldBorderInfo read_world_border(const std::filesystem::path& world_dir) {
 }
 
 io::Result<bool> write_world_border(
-    const std::filesystem::path& world_dir,
-    const WorldBorderInfo& raw_border) {
+    const std::filesystem::path& raw_world_dir,
+    const WorldBorderInfo& raw_border,
+    bool acquire_session_lock) {
+    const std::filesystem::path world_dir = normalize_world_dir_meta(raw_world_dir);
+    if (!std::isfinite(raw_border.center_x) ||
+        !std::isfinite(raw_border.center_z) ||
+        !std::isfinite(raw_border.size) ||
+        !std::isfinite(raw_border.damage_per_block) ||
+        !std::isfinite(raw_border.safe_zone) ||
+        !std::isfinite(raw_border.warning_blocks) ||
+        !std::isfinite(raw_border.warning_time)) {
+        return io::make_error("WorldBorder contains non-finite (NaN/Inf) value");
+    }
+
     const auto level_dat = world_dir / "level.dat";
     std::error_code ec;
     if (!std::filesystem::is_regular_file(level_dat, ec) || ec) {
         return io::make_error("level.dat not found in " + io::path_to_utf8(world_dir));
+    }
+
+    std::optional<SessionLock> border_lock;
+    if (acquire_session_lock) {
+        auto lock = SessionLock::acquire(world_dir);
+        if (!lock) {
+            return lock.error();
+        }
+        border_lock = std::move(lock.value());
     }
 
     auto parsed = nbt::read_nbt_file(level_dat);
@@ -1020,7 +1052,8 @@ std::string compute_offline_player_uuid_v3_nodash(std::string_view player_name) 
     return out;
 }
 
-bool is_server_world(const std::filesystem::path& world_dir) {
+bool is_server_world(const std::filesystem::path& raw_world_dir) {
+    const std::filesystem::path world_dir = normalize_world_dir_meta(raw_world_dir);
     std::error_code ec;
     if (!std::filesystem::is_directory(world_dir, ec) || ec) {
         return false;
@@ -1088,7 +1121,8 @@ bool is_server_world(const std::filesystem::path& world_dir) {
     return false;
 }
 
-std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& world_dir) {
+std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& raw_world_dir) {
+    const std::filesystem::path world_dir = normalize_world_dir_meta(raw_world_dir);
     std::vector<WorldPlayerInfo> players;
     std::error_code ec;
     if (!std::filesystem::is_directory(world_dir, ec) || ec) {

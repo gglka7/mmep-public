@@ -293,17 +293,60 @@ io::Result<bool> write_region_chunks_atomic(
     const auto now_ts = static_cast<std::uint32_t>(std::time(nullptr));
     std::vector<std::filesystem::path> stale_mccs;
     std::vector<std::filesystem::path> newly_created_mccs;
-    auto cleanup_created_mccs = [&]() noexcept {
+    std::vector<std::pair<std::filesystem::path, std::filesystem::path>> backed_up_mccs;
+    auto rollback_mccs = [&]() noexcept {
+        for (auto it = backed_up_mccs.rbegin(); it != backed_up_mccs.rend(); ++it) {
+            std::error_code rb_ec;
+            std::filesystem::rename(it->second, it->first, rb_ec);
+        }
+        backed_up_mccs.clear();
         for (const auto& created : newly_created_mccs) {
             std::error_code rm_ec;
             std::filesystem::remove(created, rm_ec);
         }
         newly_created_mccs.clear();
     };
+    auto commit_mcc_backups = [&]() noexcept {
+        for (const auto& [orig, bak] : backed_up_mccs) {
+            (void)orig;
+            std::error_code rm_ec;
+            std::filesystem::remove(bak, rm_ec);
+        }
+        backed_up_mccs.clear();
+    };
+    auto write_mcc_transactional = [&](const std::filesystem::path& mcc,
+                                       std::span<const std::uint8_t> data) -> io::Result<bool> {
+        std::error_code mec;
+        const bool existed_before = std::filesystem::exists(mcc, mec) && !mec;
+        if (existed_before) {
+            // Preserve the previous .mcc so a later .mca write failure can roll it back cleanly.
+            const bool already_backed = std::any_of(
+                backed_up_mccs.begin(), backed_up_mccs.end(),
+                [&](const auto& p) { return p.first == mcc; });
+            if (!already_backed) {
+                auto bak = mcc;
+                bak += ".mmep.orig";
+                std::filesystem::copy_file(
+                    mcc, bak, std::filesystem::copy_options::overwrite_existing, mec);
+                if (mec) {
+                    return io::make_error("Failed backing up existing .mcc before overwrite: " + mec.message());
+                }
+                backed_up_mccs.emplace_back(mcc, std::move(bak));
+            }
+        }
+        auto mw = write_file_atomic(mcc, data);
+        if (!mw) {
+            return mw.error();
+        }
+        if (!existed_before) {
+            newly_created_mccs.push_back(mcc);
+        }
+        return true;
+    };
 
     for (const auto& [key, payload_opt] : updates) {
         if (key.local_x < 0 || key.local_x >= 32 || key.local_z < 0 || key.local_z >= 32) {
-            cleanup_created_mccs();
+            rollback_mccs();
             return io::make_error("Update chunk coords out of [0..31]");
         }
         const std::size_t s = static_cast<std::size_t>(key.local_x + key.local_z * 32);
@@ -319,7 +362,7 @@ io::Result<bool> write_region_chunks_atomic(
         const std::uint8_t base_c = p.compression_id & static_cast<std::uint8_t>(~kChunkCompExternalFlag);
         auto comp = compress_chunk_bytes(base_c, p.uncompressed_nbt);
         if (!comp) {
-            cleanup_created_mccs();
+            rollback_mccs();
             return comp.error();
         }
 
@@ -327,14 +370,10 @@ io::Result<bool> write_region_chunks_atomic(
         sc.present = true;
         sc.ts = (p.timestamp != 0) ? p.timestamp : now_ts;
         if (comp.value().size() > kMaxInlineChunkCompressedBytes) {
-            const bool existed_before = std::filesystem::exists(mcc, ec) && !ec;
-            auto mw = write_file_atomic(mcc, comp.value());
+            auto mw = write_mcc_transactional(mcc, comp.value());
             if (!mw) {
-                cleanup_created_mccs();
+                rollback_mccs();
                 return mw.error();
-            }
-            if (!existed_before) {
-                newly_created_mccs.push_back(mcc);
             }
             sc.wire_c = static_cast<std::uint8_t>(base_c | kChunkCompExternalFlag);
         } else {
@@ -354,14 +393,10 @@ io::Result<bool> write_region_chunks_atomic(
             const int lx = static_cast<int>(s % 32);
             const int lz = static_cast<int>(s / 32);
             const auto mcc = external_mcc_path(region_path, rpos, lx, lz);
-            const bool existed_before = std::filesystem::exists(mcc, ec) && !ec;
-            auto mw = write_file_atomic(mcc, slots[s].comp_inline);
+            auto mw = write_mcc_transactional(mcc, slots[s].comp_inline);
             if (!mw) {
-                cleanup_created_mccs();
+                rollback_mccs();
                 return mw.error();
-            }
-            if (!existed_before) {
-                newly_created_mccs.push_back(mcc);
             }
             slots[s].wire_c = static_cast<std::uint8_t>(slots[s].wire_c | kChunkCompExternalFlag);
             slots[s].comp_inline.clear();
@@ -375,11 +410,11 @@ io::Result<bool> write_region_chunks_atomic(
         const std::size_t total = 5 + slots[s].comp_inline.size();
         const std::size_t sectors_sz = (total + kSectorBytes - 1) / kSectorBytes;
         if (sectors_sz == 0 || sectors_sz > 255U) {
-            cleanup_created_mccs();
+            rollback_mccs();
             return io::make_error("Chunk slot sector count exceeds Anvil 255-sector inline limit");
         }
         if (next_sector > 0x00FFFFFFU) {
-            cleanup_created_mccs();
+            rollback_mccs();
             return io::make_error("Region file exceeds 24-bit Anvil sector offset limit");
         }
         const auto sectors = static_cast<std::uint32_t>(sectors_sz);
@@ -398,9 +433,10 @@ io::Result<bool> write_region_chunks_atomic(
 
     auto wr = write_file_atomic(region_path, out);
     if (!wr) {
-        cleanup_created_mccs();
+        rollback_mccs();
         return wr.error();
     }
+    commit_mcc_backups();
     for (const auto& stale : stale_mccs) {
         std::error_code rm_ec;
         std::filesystem::remove(stale, rm_ec);

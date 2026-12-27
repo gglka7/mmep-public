@@ -782,10 +782,16 @@ io::Result<PasteStats> paste_clipboard_into_session(
         for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
             const ChunkPos cpos{cx, cz};
             auto c_res = session.get_chunk(cpos);
-            if (!c_res || c_res.value() == nullptr || c_res.value()->read_only_warning) {
+            if (!c_res || c_res.value() == nullptr || !session.is_chunk_editable(*c_res.value())) {
                 if (!opts.skip_missing_chunks) {
                     if (managed_tx) session.rollback_transaction();
                     if (!c_res) return c_res.error();
+                    if (c_res.value() != nullptr && c_res.value()->is_proto_chunk() &&
+                        !session.allow_proto_chunk_edits()) {
+                        return io::make_error(
+                            "Refusing to paste into ungenerated proto-chunk (Status='" +
+                            c_res.value()->status + "')");
+                    }
                     return io::make_error("Target chunk missing or read-only at (" +
                                           std::to_string(cx) + ", " + std::to_string(cz) + ")");
                 }

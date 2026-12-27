@@ -160,7 +160,7 @@ io::Result<BrushResult> apply_shape_brush(
                     }
                     cached_chunk = chunk_res.value();
                 }
-                if (cached_chunk == nullptr || cached_chunk->read_only_warning) {
+                if (cached_chunk == nullptr || !session.is_chunk_editable(*cached_chunk)) {
                     continue;
                 }
 
@@ -250,7 +250,7 @@ io::Result<BrushResult> apply_smooth_brush(
                 if (cached_chunk != nullptr) {
                     initial[idx] = cached_chunk->get_block(
                         block_local_in_section(wx), wy, block_local_in_section(wz));
-                    if (!cached_chunk->read_only_warning &&
+                    if (session.is_chunk_editable(*cached_chunk) &&
                         wy >= session.min_valid_y() && wy <= session.max_valid_y()) {
                         chunk_writable[idx] = 1;
                     }
@@ -453,7 +453,7 @@ io::Result<BrushResult> apply_biome_brush(
                 }
                 cached_chunk = chunk_res.value();
             }
-            if (cached_chunk == nullptr || cached_chunk->read_only_warning) {
+            if (cached_chunk == nullptr || !session.is_chunk_editable(*cached_chunk)) {
                 continue;
             }
 

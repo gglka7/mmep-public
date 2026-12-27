@@ -3353,7 +3353,14 @@ void AppState::apply_world_border_to_disk() {
             "Исходный level.dat защищён.");
         return;
     }
-    auto wr = mmep::world::write_world_border(current_world_dir, world_border);
+    if (session->holds_session_lock()) {
+        if (auto lv = session->verify_session_lock(); !lv) {
+            log_status(StatusSeverity::Error, "Ошибка проверки session.lock: " + lv.error().message);
+            return;
+        }
+    }
+    auto wr = mmep::world::write_world_border(
+        current_world_dir, world_border, !session->holds_session_lock());
     if (!wr) {
         log_status(StatusSeverity::Error, "Ошибка записи World Border в level.dat: " + wr.error().message);
         return;

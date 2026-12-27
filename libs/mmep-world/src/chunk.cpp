@@ -146,6 +146,7 @@ void ChunkData::set_biome(int lx, int world_y, int lz, BiomeId biome) {
     }
     sections[sy8] = std::move(sec);
     dirty = true;
+    biomes_modified = true;
     ++edit_revision;
 }
 
@@ -578,28 +579,55 @@ std::size_t ChunkData::fill_biome_local_box(
             sections[sy8] = std::move(mut);
             changed += ChunkSection::kBlockCount;
             dirty = true;
+            biomes_modified = true;
             continue;
         }
 
         std::shared_ptr<ChunkSection> mut;
-        const int step = (cur.biome_resolution() == BiomeResolution::Grid4x4x4) ? 4 : 1;
-        for (int ly = ly0; ly <= ly1; ly += step) {
-            for (int lz = lz0; lz <= lz1; lz += step) {
-                for (int lx = lx0; lx <= lx1; lx += step) {
-                    if (cur.get_biome(lx, ly, lz) == biome) {
-                        continue;
+        if (cur.biome_resolution() == BiomeResolution::Grid4x4x4) {
+            const int bx0 = lx0 >> 2;
+            const int bx1 = lx1 >> 2;
+            const int by0 = ly0 >> 2;
+            const int by1 = ly1 >> 2;
+            const int bz0 = lz0 >> 2;
+            const int bz1 = lz1 >> 2;
+            for (int by = by0; by <= by1; ++by) {
+                const int ly = by * 4;
+                for (int bz = bz0; bz <= bz1; ++bz) {
+                    const int lz = bz * 4;
+                    for (int bx = bx0; bx <= bx1; ++bx) {
+                        const int lx = bx * 4;
+                        if (cur.get_biome(lx, ly, lz) == biome) {
+                            continue;
+                        }
+                        if (!mut) {
+                            mut = cur.clone_mutable();
+                        }
+                        mut->set_biome(lx, ly, lz, biome);
+                        changed += 64ULL;
                     }
-                    if (!mut) {
-                        mut = cur.clone_mutable();
+                }
+            }
+        } else {
+            for (int ly = ly0; ly <= ly1; ++ly) {
+                for (int lz = lz0; lz <= lz1; ++lz) {
+                    for (int lx = lx0; lx <= lx1; ++lx) {
+                        if (cur.get_biome(lx, ly, lz) == biome) {
+                            continue;
+                        }
+                        if (!mut) {
+                            mut = cur.clone_mutable();
+                        }
+                        mut->set_biome(lx, ly, lz, biome);
+                        ++changed;
                     }
-                    mut->set_biome(lx, ly, lz, biome);
-                    changed += static_cast<std::size_t>(step * step * step);
                 }
             }
         }
         if (mut) {
             sections[sy8] = std::move(mut);
             dirty = true;
+            biomes_modified = true;
         }
     }
     if (changed > 0) {
@@ -1217,39 +1245,56 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
         return kDefaultBiomeId;
     };
 
-    if (chunk.storage_format == ChunkStorageFormat::AnvilPreFlattening) {
-        nbt::ByteArray b256(256, 1);
-        for (int lz = 0; lz < 16; ++lz) {
-            for (int lx = 0; lx < 16; ++lx) {
-                const BiomeId bid = sample_legacy_biome(lx, 0, lz);
-                const std::int32_t lid = biome_name_to_legacy_id(biome_interner.get(bid));
-                b256[static_cast<std::size_t>(lz * 16 + lx)] = static_cast<std::int8_t>(lid & 0xFF);
+    // Preserve original Level.Biomes losslessly when biomes were NOT modified (avoids 4x4 downsampling
+    // of 1x1 column biomes in 1.2-1.14 and preserves modded/extended-height 1.17 biome arrays).
+    const bool has_existing_biomes = (level.get("Biomes") != nullptr);
+    if (chunk.biomes_modified || !has_existing_biomes) {
+        if (chunk.storage_format == ChunkStorageFormat::AnvilPreFlattening) {
+            nbt::ByteArray b256(256, 1);
+            for (int lz = 0; lz < 16; ++lz) {
+                for (int lx = 0; lx < 16; ++lx) {
+                    const BiomeId bid = sample_legacy_biome(lx, 0, lz);
+                    const std::int32_t lid = biome_name_to_legacy_id(biome_interner.get(bid));
+                    b256[static_cast<std::size_t>(lz * 16 + lx)] = static_cast<std::int8_t>(lid & 0xFF);
+                }
             }
-        }
-        level.set("Biomes", nbt::NbtTag(std::move(b256)));
-    } else if (chunk.legacy_biomes_3d || chunk.data_version >= kMin3DBiomeDataVersion) {
-        nbt::IntArray b1024(1024, 1);
-        for (int by = 0; by < 64; ++by) {
-            const std::int32_t wy = by * 4;
-            for (int bz = 0; bz < 4; ++bz) {
-                for (int bx = 0; bx < 4; ++bx) {
-                    const BiomeId bid = sample_legacy_biome(bx * 4, wy, bz * 4);
-                    b1024[static_cast<std::size_t>(by * 16 + bz * 4 + bx)] =
+            level.set("Biomes", nbt::NbtTag(std::move(b256)));
+        } else if (chunk.legacy_biomes_3d || chunk.data_version >= kMin3DBiomeDataVersion) {
+            // Preserve extended 1.17 biome array sizes (>1024 entries for tall/negative-Y worlds)
+            std::size_t target_len = 1024;
+            if (const auto* existing_b = level.get("Biomes");
+                existing_b != nullptr && existing_b->as_int_array() != nullptr &&
+                existing_b->as_int_array()->size() >= 1024 &&
+                (existing_b->as_int_array()->size() % 16) == 0) {
+                target_len = existing_b->as_int_array()->size();
+            }
+            const int by_count = static_cast<int>(target_len / 16);
+            const std::int32_t base_y = (target_len > 1024 && !chunk.sections.empty())
+                ? std::min<std::int32_t>(0, static_cast<std::int32_t>(chunk.sections.begin()->first) * 16)
+                : 0;
+            nbt::IntArray b3d(target_len, 1);
+            for (int by = 0; by < by_count; ++by) {
+                const std::int32_t wy = base_y + by * 4;
+                for (int bz = 0; bz < 4; ++bz) {
+                    for (int bx = 0; bx < 4; ++bx) {
+                        const BiomeId bid = sample_legacy_biome(bx * 4, wy, bz * 4);
+                        b3d[static_cast<std::size_t>(by * 16 + bz * 4 + bx)] =
+                            biome_name_to_legacy_id(biome_interner.get(bid));
+                    }
+                }
+            }
+            level.set("Biomes", nbt::NbtTag(std::move(b3d)));
+        } else {
+            nbt::IntArray b256(256, 1);
+            for (int lz = 0; lz < 16; ++lz) {
+                for (int lx = 0; lx < 16; ++lx) {
+                    const BiomeId bid = sample_legacy_biome(lx, 0, lz);
+                    b256[static_cast<std::size_t>(lz * 16 + lx)] =
                         biome_name_to_legacy_id(biome_interner.get(bid));
                 }
             }
+            level.set("Biomes", nbt::NbtTag(std::move(b256)));
         }
-        level.set("Biomes", nbt::NbtTag(std::move(b1024)));
-    } else {
-        nbt::IntArray b256(256, 1);
-        for (int lz = 0; lz < 16; ++lz) {
-            for (int lx = 0; lx < 16; ++lx) {
-                const BiomeId bid = sample_legacy_biome(lx, 0, lz);
-                b256[static_cast<std::size_t>(lz * 16 + lx)] =
-                    biome_name_to_legacy_id(biome_interner.get(bid));
-            }
-        }
-        level.set("Biomes", nbt::NbtTag(std::move(b256)));
     }
 
     nbt::NbtList te_list;

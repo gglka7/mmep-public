@@ -1068,7 +1068,19 @@ void AppState::clear_edit_layer(std::uint64_t layer_id) {
 void AppState::merge_down_edit_layer(std::uint64_t layer_id) {
     const auto* layer = edit_layers.find_layer(layer_id);
     const std::string lname = layer ? layer->name : std::string{};
-    if (edit_layers.merge_down(layer_id)) {
+    if (session != nullptr) {
+        auto res = edit_layers.merge_down(*session, layer_id);
+        if (!res) {
+            log_status(StatusSeverity::Error, "Ошибка объединения слоя: " + res.error().message);
+            return;
+        }
+        if (!res.value().empty()) {
+            remesh_chunks_incremental(res.value(), true);
+            map_2d_dirty_needs_refresh = true;
+        }
+        record_world_history("Объединение слоя вниз", lname);
+        log_status(StatusSeverity::Success, "Слой «" + lname + "» объединён с нижним слоем.");
+    } else if (edit_layers.merge_down(layer_id)) {
         record_world_history("Объединение слоя вниз", lname);
         log_status(StatusSeverity::Success, "Слой «" + lname + "» объединён с нижним слоем.");
     }

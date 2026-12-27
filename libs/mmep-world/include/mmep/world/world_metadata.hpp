@@ -248,7 +248,8 @@ struct MmepProjectMetadata {
 [[nodiscard]] WorldBorderInfo read_world_border(const std::filesystem::path& world_dir);
 [[nodiscard]] io::Result<bool> write_world_border(
     const std::filesystem::path& world_dir,
-    const WorldBorderInfo& border);
+    const WorldBorderInfo& border,
+    bool acquire_session_lock = true);
 
 // Определяет, является ли папка миром мультиплеерного сервера (два контура: внутри world и в родителе).
 [[nodiscard]] bool is_server_world(const std::filesystem::path& world_dir);
