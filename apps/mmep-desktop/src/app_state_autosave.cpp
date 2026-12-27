@@ -91,6 +91,8 @@ mmep::world::MmepProjectMetadata build_stashed_doc_mmep_snapshot(
         sv.stream_radius_chunks = state.stream_radius_chunks;
         sv.surface_render_mode = static_cast<int>(state.surface_render_mode);
         sv.stream_auto_follow_camera = state.stream_auto_follow_camera;
+        sv.has_loaded_3d_scene = doc.has_loaded_3d_scene;
+        sv.active_scene_whole_world = doc.active_scene_whole_world;
         sv.show_grid = state.viewport_show_grid;
         sv.show_selection_box = state.viewport_show_selection_box;
         sv.enable_fog = state.viewport_enable_fog;
@@ -269,19 +271,21 @@ void AppState::tick_autosave() {
     if (!autosave_enabled ||
         autosave_interval_sec <= 0 ||
         session == nullptr ||
+        is_active_doc_temp_structure() ||
         is_job_running() ||
         pending_autosave_recovery.has_value()) {
         return;
     }
 
     // Автоматически отслеживаем сдвиг камеры, области выделения, режимов и фильтров,
-    // чтобы резервный .mmepbak в временной/state-папке сохранялся даже без правки блоков (Read-Only / обзор).
+    // чтобы резервный .mmepbak в временной/state-папке сохранялся даже без правки блоков (Read-Only / обзор),
+    // но НЕ помечаем session_modified (чтобы перемещение камеры не вызывало ложных «Несохранённых изменений»!).
     const std::uint64_t cur_view_hash = compute_session_view_hash(*this);
     if (last_autosave_view_hash_ == 0) {
         last_autosave_view_hash_ = cur_view_hash;
     } else if (cur_view_hash != last_autosave_view_hash_) {
         last_autosave_view_hash_ = cur_view_hash;
-        session_modified = true;
+        autosave_view_dirty_ = true;
         ++session_state_revision;
     }
 
@@ -289,7 +293,7 @@ void AppState::tick_autosave() {
     const std::uint64_t rev = session->edit_revision();
     const bool has_chunk_changes = (dirty > 0 && rev != last_autosaved_revision);
     const bool has_session_changes =
-        (session_modified || world_border_modified) &&
+        (session_modified || world_border_modified || autosave_view_dirty_) &&
         (session_state_revision != last_autosaved_session_revision);
 
     const auto now = std::chrono::steady_clock::now();
@@ -330,7 +334,7 @@ void AppState::run_manual_autosave_now(bool quiet) {
     }
 
     const std::size_t dirty = session->is_read_only() ? 0ULL : session->dirty_chunk_count();
-    const bool has_session_changes = session_modified || world_border_modified;
+    const bool has_session_changes = session_modified || world_border_modified || autosave_view_dirty_;
     if (dirty == 0 && !has_session_changes && quiet) {
         last_autosave_time = std::chrono::steady_clock::now();
         last_autosaved_revision = session->edit_revision();
@@ -422,6 +426,7 @@ void AppState::run_manual_autosave_now(bool quiet) {
 
     last_autosaved_revision = session->edit_revision();
     last_autosaved_session_revision = session_state_revision;
+    autosave_view_dirty_ = false;
     last_autosave_label = format_unix_time_hms(now_unix);
 
     // Кольцевая очистка старых автосохранений (оставляем не более autosave_max_versions, как в Blender)
@@ -480,6 +485,7 @@ void AppState::flush_emergency_autosave_on_exit() {
         auto& doc = *doc_ptr;
         if (!autosave_enabled ||
             doc.session == nullptr ||
+            !doc.temp_workspace_dir.empty() ||
             doc.pending_autosave_recovery.has_value()) {
             continue;
         }
@@ -494,7 +500,8 @@ void AppState::flush_emergency_autosave_on_exit() {
             (!doc.session->is_read_only() && !autosave_write_directly_to_world)
                 ? doc.session->dirty_chunk_count()
                 : 0ULL;
-        const bool should_save_session = (dirty > 0) || doc.session_modified || doc.world_border_modified;
+        const bool should_save_session =
+            (dirty > 0) || doc.session_modified || doc.world_border_modified || doc.autosave_view_dirty_;
         if (!should_save_session) {
             continue;
         }
@@ -571,6 +578,7 @@ void AppState::restore_autosave_from_dir(const std::filesystem::path& snap_dir) 
                 return;
             }
             restored_chunks = res.value();
+            clear_ram_mesh_cache();
         }
     }
 
@@ -604,7 +612,7 @@ void AppState::restore_autosave_from_dir(const std::filesystem::path& snap_dir) 
             "Восстановлено состояние сессии (камера, выделение, настройки) из автосохранения.");
     }
 
-    if (!restored_session) {
+    if (!restored_session || (restored_chunks > 0 && !is_job_running())) {
         if (viewport_mode != ViewportMode::Map2D || has_loaded_3d_scene) {
             map_2d_dirty_needs_refresh = true;
             start_viewport_mesh_around_camera(false);

@@ -692,7 +692,7 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 pref_row("Авто-подхват инстанса лаунчера",
                          "Автоматически подключать client.jar и моды сборки лаунчера строго для открытой вкладки мира.", [&]() {
                     ImGui::Checkbox("Авто-подключать моды и JAR сборки##PrefAutoMountInst", &state.settings.auto_mount_instance_mods);
-                    ImGui::Checkbox("Автопоиск ников лицензионных игроков (PlayerDB, кэш 14 дн.)##PrefAutoPlayerDb", &state.settings.auto_lookup_online_player_names);
+                    ImGui::Checkbox("Автопоиск ников лицензионных игроков (Mojang API + запаска PlayerDB, кэш 14 дн.)##PrefAutoPlayerDb", &state.settings.auto_lookup_online_player_names);
                     ImGui::Checkbox("Предпочитать старый JAR для миров < 1.13##PrefLegacyJar", &state.settings.prefer_legacy_jar_for_old_worlds);
                 });
                 pref_row("Свои папки лаунчеров",

@@ -1092,15 +1092,17 @@ bool draw_desktop_ui(
                 open_native_dialog(window, state, DialogAction::LoadMmepProjectFile);
             }
             if (ImGui::BeginMenu("Восстановить")) {
-                const bool has_ed_world = (state.session != nullptr && !state.session->is_read_only() && !non_stream_busy);
-                if (ImGui::MenuItem("Последний сеанс", nullptr, false, has_ed_world)) {
+                // Разрешаем восстановление .mmepbak (камеры/выделения/ресурсов) и ручной снимок
+                // даже в режиме Read-Only и при dirty == 0 (P2-15).
+                const bool has_world_for_rec = (state.session != nullptr && !non_stream_busy);
+                if (ImGui::MenuItem("Последний сеанс", nullptr, false, has_world_for_rec)) {
                     state.recover_last_session();
                 }
-                if (ImGui::MenuItem("Автосохранение...", nullptr, false, has_ed_world)) {
+                if (ImGui::MenuItem("Автосохранение...", nullptr, false, has_world_for_rec)) {
                     state.show_recovery_browser_modal = true;
                 }
                 ImGui::Separator();
-                if (ImGui::MenuItem("Сделать авто-снимок сейчас", nullptr, false, can_save)) {
+                if (ImGui::MenuItem("Сделать авто-снимок сейчас", nullptr, false, has_world_for_rec && !state.is_active_doc_temp_structure())) {
                     state.run_manual_autosave_now(false);
                 }
                 if (ImGui::MenuItem("Настройки автосохранения...")) {

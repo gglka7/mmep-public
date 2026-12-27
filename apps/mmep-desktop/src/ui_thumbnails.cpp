@@ -237,6 +237,12 @@ SDL_GPUTexture* UiThumbnailCache::upload_rgba_pixels(
         return nullptr;
     }
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+    if (copy_pass == nullptr) {
+        SDL_SubmitGPUCommandBuffer(cmd);
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        SDL_ReleaseGPUTexture(device_, tex);
+        return nullptr;
+    }
     SDL_GPUTextureTransferInfo src{};
     src.transfer_buffer = tb;
     src.offset = 0;
@@ -250,7 +256,11 @@ SDL_GPUTexture* UiThumbnailCache::upload_rgba_pixels(
     dst.d = 1;
     SDL_UploadToGPUTexture(copy_pass, &src, &dst, false);
     SDL_EndGPUCopyPass(copy_pass);
-    SDL_SubmitGPUCommandBuffer(cmd);
+    if (!SDL_SubmitGPUCommandBuffer(cmd)) {
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        SDL_ReleaseGPUTexture(device_, tex);
+        return nullptr;
+    }
     SDL_ReleaseGPUTransferBuffer(device_, tb);
     return tex;
 }
@@ -466,6 +476,70 @@ ImTextureID UiThumbnailCache::get_block_icon(
     const ImTextureID tid = static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(entry.texture));
     block_icons_.emplace(key, entry);
     return tid;
+}
+
+ImTextureID UiThumbnailCache::get_remote_icon(std::string_view url) const {
+    if (device_ == nullptr || url.empty()) {
+        return 0;
+    }
+    const std::string key = "r:" + std::string(url);
+    auto it = textures_.find(key);
+    if (it == textures_.end() || it->second.texture == nullptr) {
+        return 0;
+    }
+    return static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(it->second.texture));
+}
+
+bool UiThumbnailCache::has_remote_icon_entry(std::string_view url) const {
+    if (url.empty()) {
+        return true;
+    }
+    const std::string key = "r:" + std::string(url);
+    return textures_.contains(key) || missing_icons_.contains(key);
+}
+
+void UiThumbnailCache::store_remote_icon_bytes(
+    std::string_view url,
+    const std::vector<std::uint8_t>& img_bytes) {
+    if (device_ == nullptr || url.empty()) {
+        return;
+    }
+    const std::string key = "r:" + std::string(url);
+    if (textures_.contains(key)) {
+        return;
+    }
+    if (textures_.size() >= kMaxCachedThumbnails) {
+        // Evict one remote icon entry to keep GPU memory bounded
+        for (auto it = textures_.begin(); it != textures_.end(); ++it) {
+            if (it->first.starts_with("r:")) {
+                if (it->second.texture != nullptr) {
+                    SDL_ReleaseGPUTexture(device_, it->second.texture);
+                }
+                textures_.erase(it);
+                break;
+            }
+        }
+    }
+    if (img_bytes.empty()) {
+        missing_icons_.insert(key);
+        return;
+    }
+    TextureEntry entry{};
+    entry.attempted = true;
+    entry.texture = upload_png_bytes(img_bytes, entry.width, entry.height);
+    if (entry.texture == nullptr) {
+        missing_icons_.insert(key);
+        return;
+    }
+    missing_icons_.erase(key);
+    textures_.emplace(key, entry);
+}
+
+void UiThumbnailCache::mark_remote_icon_failed(std::string_view url) {
+    if (url.empty()) {
+        return;
+    }
+    missing_icons_.insert("r:" + std::string(url));
 }
 
 const CachedWorldCardMeta& UiThumbnailCache::get_world_card_meta(const std::filesystem::path& world_dir) {

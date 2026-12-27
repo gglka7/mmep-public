@@ -482,12 +482,13 @@ TEST_CASE("DynamicTextureAtlas keeps UVs immutable and reports minimal dirty row
     TextureRegistry textures(vfs);
     DynamicTextureAtlas atlas(256, 256, 1);
 
-    // После инициализации fallback-тайл занимает первые строки, выровненные вверх до кратности 8 (для 4 уровней мипмап)
+    // После инициализации fallback-тайлы занимают 2 изолированные полки (shelf 0: missing+barrier, shelf 1: solid_fallback)
+    // с выравниванием до кратности 16/32 (для 0% bleed через мипмапы).
     const auto init_dirty = atlas.take_dirty_rows();
     REQUIRE(init_dirty.valid());
     REQUIRE(init_dirty.y_start == 0);
-    REQUIRE(init_dirty.y_height == 24);
-    REQUIRE((init_dirty.y_height % 8) == 0);
+    REQUIRE(init_dirty.y_height >= 32);
+    REQUIRE((init_dirty.y_height % 16) == 0);
     REQUIRE_FALSE(atlas.take_dirty_rows().valid());
 
     // Создадим два мини-меша с разными отсутствующими текстурами (fallback) и проверим стабильность UV

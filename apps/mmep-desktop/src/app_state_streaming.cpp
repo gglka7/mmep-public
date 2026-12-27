@@ -206,6 +206,25 @@ void AppState::remesh_dirty_bounds(
         }
     }
 
+    // Напрямую инвалидируем все записи RAM-кэша в [cx0-1..cx1+1, cz0-1..cz1+1]
+    // (включая выгруженные чанки, которых сейчас нет в loaded_3d_chunks).
+    {
+        std::lock_guard lock(ram_mesh_cache_mutex_);
+        if (!ram_mesh_map_.empty()) {
+            for (auto it = ram_mesh_map_.begin(); it != ram_mesh_map_.end(); ) {
+                const auto& c = it->first;
+                if (c.x >= cx0 - 1 && c.x <= cx1 + 1 && c.z >= cz0 - 1 && c.z <= cz1 + 1) {
+                    ram_mesh_bytes_ = (ram_mesh_bytes_ >= it->second.bytes)
+                        ? (ram_mesh_bytes_ - it->second.bytes) : 0;
+                    ram_mesh_lru_.erase(it->second.lru_it);
+                    it = ram_mesh_map_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
     invalidate_ram_mesh_cache_chunks(dirty_chunks);
     remesh_chunks_incremental(dirty_chunks, quiet_log);
 }
@@ -298,10 +317,43 @@ void AppState::remesh_chunks_incremental(
         targets.assign(expanded.begin(), expanded.end());
     }
 
-    // Для крупных инкрементальных правок (> 16 чанков) или 4x4 батчинга обновляем ТОЛЬКО затронутые чанки
-    // в многопотоке без сброса всей 3D-сцены и без пересборки остальных тысяч чанков!
+    // Если редактируемые чанки сейчас отрисованы как дальний LOD — пересобираем/выгружаем
+    // затронутые LOD супер-чанки, чтобы не было Z-fighting между LOD и новыми детальными чанками (P1-8).
+    std::vector<mmep::world::ChunkPos> evict_lod_keys;
+    std::vector<mmep::world::ChunkPos> rebuild_lod_targets;
+    std::vector<mmep::world::ChunkPos> lod_removed_covered;
+    if (!loaded_3d_lod_chunks.empty()) {
+        std::set<mmep::world::ChunkPos> lod_edit_set;
+        std::set<mmep::world::ChunkPos> affected_lod_supers;
+        for (const auto& c : targets) {
+            if (loaded_3d_lod_chunks.contains(c)) {
+                lod_edit_set.insert(c);
+                lod_removed_covered.push_back(c);
+                affected_lod_supers.insert(chunk_super_key_4x4(c));
+            }
+        }
+        for (const auto& sk : affected_lod_supers) {
+            if (auto it = lod_super_members_.find(sk); it != lod_super_members_.end()) {
+                bool any_left = false;
+                for (const auto& m : it->second) {
+                    if (!lod_edit_set.contains(m) && !loaded_3d_detailed_chunks.contains(m)) {
+                        rebuild_lod_targets.push_back(m);
+                        any_left = true;
+                    }
+                }
+                if (!any_left) {
+                    evict_lod_keys.push_back(sk);
+                }
+            } else {
+                evict_lod_keys.push_back(sk);
+            }
+        }
+    }
+
+    // Для крупных инкрементальных правок (> 16 чанков), 4x4 батчинга или правок поверх LOD обновляем
+    // ТОЛЬКО затронутые чанки в многопотоке без сброса всей 3D-сцены!
     if (streaming_scene_initialized && streaming_atlas_ != nullptr &&
-        (targets.size() > 16 || active_scene_batched_4x4)) {
+        (targets.size() > 16 || active_scene_batched_4x4 || !lod_removed_covered.empty())) {
         const auto [ref_x, ref_z] = resolve_streaming_focus_xz(*this);
         const mmep::world::ChunkPos center_chunk{
             mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_x))),
@@ -331,7 +383,11 @@ void AppState::remesh_chunks_incremental(
             false,
             center_chunk,
             active_scene_surface_only,
-            quiet_log);
+            quiet_log,
+            std::move(evict_lod_keys),
+            std::move(rebuild_lod_targets),
+            {},
+            std::move(lod_removed_covered));
         return;
     }
 
@@ -484,20 +540,35 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
         static_cast<std::int64_t>(evict_radius) * static_cast<std::int64_t>(evict_radius);
 
     const bool can_incremental = incremental_follow && streaming_scene_initialized && streaming_atlas_ != nullptr;
+    const bool lod_ring_active =
+        can_incremental && settings.enable_distant_lod &&
+        !mesh_options.hide_stone_and_deepslate && mesh_options.only_block_substring.empty();
+    const int lod_r = std::clamp(settings.lod_distance_chunks, 8, 64);
+    const int detailed_radius = lod_ring_active ? std::min(radius, lod_r) : radius;
+    const std::int64_t det_r2 = static_cast<std::int64_t>(detailed_radius) * static_cast<std::int64_t>(detailed_radius);
+    const int det_evict_radius = lod_ring_active ? std::min(evict_radius, lod_r + 5) : evict_radius;
+    const std::int64_t det_evict_r2 =
+        static_cast<std::int64_t>(det_evict_radius) * static_cast<std::int64_t>(det_evict_radius);
 
     std::vector<mmep::world::ChunkPos> targets;
+    std::vector<mmep::world::ChunkPos> incremental_lod_add;
     if (!world_existing_chunks.empty()) {
         for (const auto& c : world_existing_chunks) {
             const std::int64_t dx = static_cast<std::int64_t>(c.x) - center_chunk.x;
             const std::int64_t dz = static_cast<std::int64_t>(c.z) - center_chunk.z;
-            if (dx * dx + dz * dz <= r2) {
+            const std::int64_t d2 = dx * dx + dz * dz;
+            if (d2 <= det_r2) {
                 if (!can_incremental || !loaded_3d_detailed_chunks.contains(c)) {
                     targets.push_back(c);
+                }
+            } else if (lod_ring_active && d2 <= r2) {
+                if (!loaded_3d_detailed_chunks.contains(c) && !loaded_3d_lod_chunks.contains(c)) {
+                    incremental_lod_add.push_back(c);
                 }
             }
         }
     } else {
-        const int fallback_r = std::min(radius, 8);
+        const int fallback_r = std::min(detailed_radius, 8);
         for (int dz = -fallback_r; dz <= fallback_r; ++dz) {
             for (int dx = -fallback_r; dx <= fallback_r; ++dx) {
                 if (dx * dx + dz * dz <= fallback_r * fallback_r) {
@@ -523,7 +594,7 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
                 for (const auto& m : members) {
                     const std::int64_t dx = static_cast<std::int64_t>(m.x) - center_chunk.x;
                     const std::int64_t dz = static_cast<std::int64_t>(m.z) - center_chunk.z;
-                    if (dx * dx + dz * dz <= evict_r2) {
+                    if (dx * dx + dz * dz <= det_evict_r2) {
                         all_outside = false;
                         break;
                     }
@@ -532,6 +603,13 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
                     evict.push_back(sk);
                     for (const auto& m : members) {
                         evict_detailed.push_back(m);
+                        if (lod_ring_active) {
+                            const std::int64_t dx = static_cast<std::int64_t>(m.x) - center_chunk.x;
+                            const std::int64_t dz = static_cast<std::int64_t>(m.z) - center_chunk.z;
+                            if (dx * dx + dz * dz <= r2) {
+                                incremental_lod_add.push_back(m);
+                            }
+                        }
                     }
                 }
             }
@@ -539,15 +617,41 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
             for (const auto& c : loaded_3d_detailed_chunks) {
                 const std::int64_t dx = static_cast<std::int64_t>(c.x) - center_chunk.x;
                 const std::int64_t dz = static_cast<std::int64_t>(c.z) - center_chunk.z;
-                if (dx * dx + dz * dz > evict_r2) {
+                const std::int64_t d2 = dx * dx + dz * dz;
+                if (d2 > det_evict_r2) {
                     evict.push_back(c);
                     evict_detailed.push_back(c);
+                    if (lod_ring_active && d2 <= r2) {
+                        incremental_lod_add.push_back(c);
+                    }
                 }
             }
         }
-        // Если среди новых targets есть чанки, покрытые LOD — убираем или пересобираем их 4x4 LOD-суперчанк
-        if (!targets.empty() && !loaded_3d_lod_chunks.empty()) {
+        // Выгружаем LOD супер-чанки, ушедшие за пределы evict_radius (если сцена не «Весь мир»)
+        if (!active_scene_whole_world && !lod_super_members_.empty()) {
+            for (const auto& [sk, members] : lod_super_members_) {
+                bool all_outside = !members.empty();
+                for (const auto& m : members) {
+                    const std::int64_t dx = static_cast<std::int64_t>(m.x) - center_chunk.x;
+                    const std::int64_t dz = static_cast<std::int64_t>(m.z) - center_chunk.z;
+                    if (dx * dx + dz * dz <= evict_r2) {
+                        all_outside = false;
+                        break;
+                    }
+                }
+                if (all_outside) {
+                    evict_lod_keys.push_back(sk);
+                    for (const auto& m : members) {
+                        lod_removed_covered.push_back(m);
+                    }
+                }
+            }
+        }
+        // Объединяем все добавляемые/обновляемые LOD-чанки в единый дедуплицированный набор rebuild_lod_set,
+        // строго исключая переходящие в детализацию (targets) и остающиеся детальными чанки!
+        if (!incremental_lod_add.empty() || (!targets.empty() && !loaded_3d_lod_chunks.empty())) {
             std::set<mmep::world::ChunkPos> upgrade_set;
+            std::set<mmep::world::ChunkPos> evict_det_set(evict_detailed.begin(), evict_detailed.end());
             std::set<mmep::world::ChunkPos> affected_lod_supers;
             for (const auto& c : targets) {
                 if (loaded_3d_lod_chunks.contains(c)) {
@@ -556,22 +660,35 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
                     affected_lod_supers.insert(chunk_super_key_4x4(c));
                 }
             }
+            std::set<mmep::world::ChunkPos> rebuild_lod_set;
+            for (const auto& c : incremental_lod_add) {
+                if (!upgrade_set.contains(c)) {
+                    rebuild_lod_set.insert(c);
+                    affected_lod_supers.insert(chunk_super_key_4x4(c));
+                }
+            }
             for (const auto& sk : affected_lod_supers) {
                 if (auto it = lod_super_members_.find(sk); it != lod_super_members_.end()) {
-                    bool any_left = false;
                     for (const auto& m : it->second) {
-                        if (!upgrade_set.contains(m) && !loaded_3d_detailed_chunks.contains(m)) {
-                            rebuild_lod_targets.push_back(m);
-                            any_left = true;
+                        if (!upgrade_set.contains(m) &&
+                            (!loaded_3d_detailed_chunks.contains(m) || evict_det_set.contains(m))) {
+                            rebuild_lod_set.insert(m);
                         }
                     }
-                    if (!any_left) {
-                        evict_lod_keys.push_back(sk);
-                    }
-                } else {
+                }
+            }
+            std::set<mmep::world::ChunkPos> rebuilt_supers;
+            for (const auto& c : rebuild_lod_set) {
+                rebuilt_supers.insert(chunk_super_key_4x4(c));
+                rebuild_lod_targets.push_back(c);
+            }
+            for (const auto& sk : affected_lod_supers) {
+                if (!rebuilt_supers.contains(sk)) {
                     evict_lod_keys.push_back(sk);
                 }
             }
+            std::sort(evict_lod_keys.begin(), evict_lod_keys.end());
+            evict_lod_keys.erase(std::unique(evict_lod_keys.begin(), evict_lod_keys.end()), evict_lod_keys.end());
         }
         // При 4x4 батчинге дополняем targets сиблингами тех же супер-групп, чтобы обновление было целостным
         if (active_scene_batched_4x4 && !targets.empty()) {
@@ -589,7 +706,7 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
             }
             targets.assign(merged_targets.begin(), merged_targets.end());
         }
-        if (targets.empty() && evict.empty() && evict_lod_keys.empty()) {
+        if (targets.empty() && evict.empty() && evict_lod_keys.empty() && rebuild_lod_targets.empty()) {
             last_stream_center_chunk = center_chunk;
             has_stream_center = true;
             return;
@@ -665,7 +782,7 @@ void AppState::start_viewport_mesh_whole_world_surface() {
         log_status(StatusSeverity::Warning, "Откройте мир перед загрузкой 3D-сцены.");
         return;
     }
-    index_all_regions_up_to(2048);
+    index_all_regions_up_to(16384);
     if (world_existing_chunks.empty()) {
         log_status(StatusSeverity::Warning, "В текущем измерении не найдено сгенерированных чанков.");
         return;
@@ -759,17 +876,63 @@ void AppState::maybe_upgrade_nearby_lod_chunks() {
 
     const int lod_r = std::clamp(settings.lod_distance_chunks, 8, 64);
     const std::int64_t lod_r2 = static_cast<std::int64_t>(lod_r) * static_cast<std::int64_t>(lod_r);
+    const std::size_t max_gpu_bytes =
+        std::clamp<std::size_t>(stream_max_gpu_mb, 128, 131072) * 1024ULL * 1024ULL;
+    const std::size_t resident_gpu_bytes = current_gpu_geometry_bytes.load(std::memory_order_relaxed);
+    const bool vram_high = (resident_gpu_bytes >= (max_gpu_bytes * 70ULL) / 100ULL);
+    // Двунаправленное кольцо LOD: дальние детальные чанки за порогом (lod_r + 6, либо lod_r + 2 при >70% VRAM)
+    // автоматически понижаются обратно в компактный 4x4 LOD, чтобы VRAM не росла бесконечно при полёте (фикс 9.4 ГБ)!
+    const int downgrade_r = vram_high ? (lod_r + 2) : (lod_r + 6);
+    const std::int64_t downgrade_r2 =
+        static_cast<std::int64_t>(downgrade_r) * static_cast<std::int64_t>(downgrade_r);
+
+    std::vector<mmep::world::ChunkPos> evict_chunks;
+    std::vector<mmep::world::ChunkPos> evict_detailed;
+    std::set<mmep::world::ChunkPos> downgrade_to_lod_set;
+    if (active_scene_batched_4x4) {
+        for (const auto& [sk, members] : detailed_super_members_) {
+            bool all_far = !members.empty();
+            for (const auto& m : members) {
+                const std::int64_t dx = static_cast<std::int64_t>(m.x) - cur_c.x;
+                const std::int64_t dz = static_cast<std::int64_t>(m.z) - cur_c.z;
+                if (dx * dx + dz * dz <= downgrade_r2) {
+                    all_far = false;
+                    break;
+                }
+            }
+            if (all_far) {
+                evict_chunks.push_back(sk);
+                for (const auto& m : members) {
+                    evict_detailed.push_back(m);
+                    downgrade_to_lod_set.insert(m);
+                }
+            }
+        }
+    } else {
+        for (const auto& c : loaded_3d_detailed_chunks) {
+            const std::int64_t dx = static_cast<std::int64_t>(c.x) - cur_c.x;
+            const std::int64_t dz = static_cast<std::int64_t>(c.z) - cur_c.z;
+            if (dx * dx + dz * dz > downgrade_r2) {
+                evict_chunks.push_back(c);
+                evict_detailed.push_back(c);
+                downgrade_to_lod_set.insert(c);
+            }
+        }
+    }
 
     std::vector<mmep::world::ChunkPos> upgrade_candidates;
     upgrade_candidates.reserve(256);
-    for (const auto& c : loaded_3d_lod_chunks) {
-        const std::int64_t dx = static_cast<std::int64_t>(c.x) - cur_c.x;
-        const std::int64_t dz = static_cast<std::int64_t>(c.z) - cur_c.z;
-        if (dx * dx + dz * dz <= lod_r2) {
-            upgrade_candidates.push_back(c);
+    // Если VRAM уже > 90% и понизить нечего — не запускаем новый апгрейд, пока не освободится бюджет
+    if (resident_gpu_bytes < (max_gpu_bytes * 90ULL) / 100ULL || !evict_chunks.empty()) {
+        for (const auto& c : loaded_3d_lod_chunks) {
+            const std::int64_t dx = static_cast<std::int64_t>(c.x) - cur_c.x;
+            const std::int64_t dz = static_cast<std::int64_t>(c.z) - cur_c.z;
+            if (dx * dx + dz * dz <= lod_r2) {
+                upgrade_candidates.push_back(c);
+            }
         }
     }
-    if (upgrade_candidates.empty()) {
+    if (upgrade_candidates.empty() && evict_chunks.empty()) {
         return;
     }
 
@@ -783,7 +946,7 @@ void AppState::maybe_upgrade_nearby_lod_chunks() {
         return (da != db) ? (da < db) : (a < b);
     });
 
-    constexpr std::size_t kMaxUpgradeBurst = 256ULL;
+    constexpr std::size_t kMaxUpgradeBurst = 192ULL;
     const bool has_more_waves = (upgrade_candidates.size() > kMaxUpgradeBurst);
     if (has_more_waves) {
         upgrade_candidates.resize(kMaxUpgradeBurst);
@@ -796,33 +959,56 @@ void AppState::maybe_upgrade_nearby_lod_chunks() {
     for (const auto& c : upgrade_candidates) {
         affected_lod_supers.insert(chunk_super_key_4x4(c));
     }
+    for (const auto& c : downgrade_to_lod_set) {
+        affected_lod_supers.insert(chunk_super_key_4x4(c));
+    }
 
     std::vector<mmep::world::ChunkPos> evict_lod_keys;
-    std::vector<mmep::world::ChunkPos> rebuild_lod_targets;
+    std::set<mmep::world::ChunkPos> rebuild_lod_set = downgrade_to_lod_set;
     for (const auto& sk : affected_lod_supers) {
         if (auto it = lod_super_members_.find(sk); it != lod_super_members_.end()) {
             bool any_left = false;
             for (const auto& m : it->second) {
-                if (!upgrade_set.contains(m) && !loaded_3d_detailed_chunks.contains(m)) {
-                    rebuild_lod_targets.push_back(m);
+                if (!upgrade_set.contains(m) &&
+                    (!loaded_3d_detailed_chunks.contains(m) || downgrade_to_lod_set.contains(m))) {
+                    rebuild_lod_set.insert(m);
                     any_left = true;
                 }
             }
-            if (!any_left) {
+            if (!any_left && downgrade_to_lod_set.empty()) {
                 evict_lod_keys.push_back(sk);
             }
-        } else {
+        } else if (downgrade_to_lod_set.empty()) {
             evict_lod_keys.push_back(sk);
         }
     }
+    // Если среди affected_lod_supers есть супер-чанки, у которых не осталось ни одного участника в rebuild_lod_set — выгружаем их
+    {
+        std::set<mmep::world::ChunkPos> rebuilt_supers;
+        for (const auto& c : rebuild_lod_set) {
+            rebuilt_supers.insert(chunk_super_key_4x4(c));
+        }
+        for (const auto& sk : affected_lod_supers) {
+            if (!rebuilt_supers.contains(sk)) {
+                evict_lod_keys.push_back(sk);
+            }
+        }
+        std::sort(evict_lod_keys.begin(), evict_lod_keys.end());
+        evict_lod_keys.erase(std::unique(evict_lod_keys.begin(), evict_lod_keys.end()), evict_lod_keys.end());
+    }
+    std::vector<mmep::world::ChunkPos> rebuild_lod_targets(rebuild_lod_set.begin(), rebuild_lod_set.end());
 
     std::vector<mmep::world::ChunkPos> lod_removed = upgrade_candidates;
-    if (active_scene_batched_4x4) {
+    if (active_scene_batched_4x4 && !upgrade_candidates.empty()) {
         std::set<mmep::world::ChunkPos> expanded(upgrade_candidates.begin(), upgrade_candidates.end());
-        for (const auto& sk : affected_lod_supers) {
+        std::set<mmep::world::ChunkPos> evict_det_set(evict_detailed.begin(), evict_detailed.end());
+        for (const auto& c : upgrade_candidates) {
+            const auto sk = chunk_super_key_4x4(c);
             if (auto it = detailed_super_members_.find(sk); it != detailed_super_members_.end()) {
                 for (const auto& m : it->second) {
-                    expanded.insert(m);
+                    if (!evict_det_set.contains(m)) {
+                        expanded.insert(m);
+                    }
                 }
             }
         }
@@ -845,7 +1031,7 @@ void AppState::maybe_upgrade_nearby_lod_chunks() {
 
     start_streaming_3d_chunks(
         std::move(upgrade_candidates),
-        {},
+        std::move(evict_chunks),
         clip_lo,
         clip_hi,
         false,
@@ -855,7 +1041,7 @@ void AppState::maybe_upgrade_nearby_lod_chunks() {
         true,
         std::move(evict_lod_keys),
         std::move(rebuild_lod_targets),
-        {},
+        std::move(evict_detailed),
         std::move(lod_removed));
 }
 
@@ -1042,13 +1228,34 @@ void AppState::start_streaming_3d_chunks(
     mmep::mesher::MeshOptions m_opts = mesh_options;
     m_opts.world_min_y = session->min_valid_y();
     m_opts.animatable_split.enabled = false;
+    // При просмотре «Выдел.» (clip_xz_to_box) считаем блоки снаружи рамки воздухом, чтобы срез стен был сплошным (фикс полых стен)!
+    m_opts.treat_outside_bounds_as_air = clip_xz_to_box;
+    // Дальний LOD отключаем в режиме X-Ray или фильтра «Только блок», иначе подземные руды за порогом LOD скрываются макро-колоннами!
+    const bool xray_or_only_filter =
+        m_opts.hide_stone_and_deepslate || !m_opts.only_block_substring.empty();
+    const bool use_distant_lod =
+        reset_scene && !clip_xz_to_box && !xray_or_only_filter &&
+        settings.enable_distant_lod && (sorted_targets.size() > 64);
+    const int lod_dist_chunks = std::clamp(settings.lod_distance_chunks, 8, 64);
+
+    // Если включён дальний LOD, ближних детальных чанков немного (~pi*lod_dist^2), поэтому
+    // НЕ включаем автоматически surface_only ради 40 000 дальних чанков — сохраняем полные интерьеры зданий вблизи!
+    std::size_t foreground_targets_est = total_targets;
+    if (use_distant_lod) {
+        const std::size_t approx_near =
+            static_cast<std::size_t>(3.15 * static_cast<double>(lod_dist_chunks) * static_cast<double>(lod_dist_chunks));
+        foreground_targets_est = std::min(total_targets, approx_near);
+    }
     const bool auto_surface =
         (settings.auto_surface_threshold_chunks > 0 &&
-         total_targets > static_cast<std::size_t>(settings.auto_surface_threshold_chunks));
+         foreground_targets_est > static_cast<std::size_t>(settings.auto_surface_threshold_chunks));
     if (surface_render_mode == SurfaceRenderMode::ForceFullCaves) {
         m_opts.surface_only = false;
     } else if (surface_render_mode == SurfaceRenderMode::ForceSurface) {
         m_opts.surface_only = true;
+    } else if (use_distant_lod && force_surface_only && !mesh_options.surface_only) {
+        // В режиме «Весь мир» с активным LOD ближние чанки оставляем полными (не вырезаем этажи небоскрёбов под крышей!)
+        m_opts.surface_only = auto_surface;
     } else {
         m_opts.surface_only =
             force_surface_only || mesh_options.surface_only ||
@@ -1093,9 +1300,12 @@ void AppState::start_streaming_3d_chunks(
             << (m_opts.cull_void_bottom ? 1 : 0) << '|' << m_opts.world_min_y << '|'
             << (m_opts.include_fluids ? 1 : 0) << '|'
             << (m_opts.include_entities ? 1 : 0) << '|'
+            << (m_opts.include_display_entities ? 1 : 0) << '|'
             << (m_opts.include_generic_mob_markers ? 1 : 0) << '|'
             << (m_opts.solid_leaves ? 1 : 0) << '|'
             << (m_opts.show_barrier_blocks ? 1 : 0) << '|'
+            << (m_opts.highlight_missing_blocks ? 1 : 0) << '|'
+            << static_cast<int>(m_opts.missing_block_mode) << '|'
             << (m_opts.hide_plants ? 1 : 0) << '|'
             << (m_opts.hide_stone_and_deepslate ? 1 : 0) << '|'
             << m_opts.only_block_substring << '|'
@@ -1146,9 +1356,12 @@ void AppState::start_streaming_3d_chunks(
                      << (m_opts.cull_void_bottom ? 1 : 0) << '|' << m_opts.world_min_y << '|'
                      << (m_opts.include_fluids ? 1 : 0) << '|'
                      << (m_opts.include_entities ? 1 : 0) << '|'
+                     << (m_opts.include_display_entities ? 1 : 0) << '|'
                      << (m_opts.include_generic_mob_markers ? 1 : 0) << '|'
                      << (m_opts.solid_leaves ? 1 : 0) << '|'
                      << (m_opts.show_barrier_blocks ? 1 : 0) << '|'
+                     << (m_opts.highlight_missing_blocks ? 1 : 0) << '|'
+                     << static_cast<int>(m_opts.missing_block_mode) << '|'
                      << (m_opts.hide_plants ? 1 : 0) << '|'
                      << (m_opts.hide_stone_and_deepslate ? 1 : 0) << '|'
                      << m_opts.only_block_substring << '|'
@@ -1172,17 +1385,11 @@ void AppState::start_streaming_3d_chunks(
         request_clear_gpu_scene = false;
     }
 
-    // Дальний LOD работает независимо от режима «Пещеры: ВКЛ / Поверхн.»:
-    // ближние чанки (<= lod_dist_chunks) рендерятся с полной геометрией/пещерами,
-    // а дальние (> lod_dist_chunks) группируются в быстрые 4x4 LOD супер-чанки!
-    const bool use_distant_lod =
-        reset_scene && !clip_xz_to_box && settings.enable_distant_lod &&
-        (sorted_targets.size() > 64);
-    const int lod_dist_chunks = std::clamp(settings.lod_distance_chunks, 8, 64);
-
     const unsigned int workers = resolved_worker_thread_count();
     const std::size_t max_gpu_bytes =
         std::clamp<std::size_t>(stream_max_gpu_mb, 128, 131072) * 1024ULL * 1024ULL;
+    const std::size_t initial_gpu_bytes =
+        reset_scene ? 0ULL : current_gpu_geometry_bytes.load(std::memory_order_relaxed);
     const std::uint64_t soft_rss_budget =
         (safe_rss_budget_bytes > 0) ? safe_rss_budget_bytes : compute_safe_rss_budget_bytes();
 
@@ -1225,6 +1432,9 @@ void AppState::start_streaming_3d_chunks(
                std::to_string(total_targets) + " чанков...");
     }
 
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
     worker_thread_ = std::thread([this,
                                   session_ptr,
                                   is_nether,
@@ -1248,6 +1458,7 @@ void AppState::start_streaming_3d_chunks(
                                   m_opts,
                                   workers,
                                   max_gpu_bytes,
+                                  initial_gpu_bytes,
                                   soft_rss_budget,
                                   use_ram_cache,
                                   ram_cache_limit_bytes]() mutable {
@@ -1348,7 +1559,8 @@ void AppState::start_streaming_3d_chunks(
 
         mmep::mesher::MeshStats agg_stats{};
         std::size_t done_chunks = 0;
-        std::size_t accumulated_gpu_bytes = 0;
+        // На инкрементальных волнах учитываем реально занятую VRAM GPU, а не 0 (иначе лимит VRAM пробивался при полёте!)
+        std::size_t accumulated_gpu_bytes = initial_gpu_bytes;
         bool sent_first_batch = false;
         bool sent_lod_evicts = false;
         bool stopped_by_cancel = false;
@@ -1810,14 +2022,21 @@ void AppState::start_streaming_3d_chunks(
             }
         }
 
-        // Выгружаем заменённые LOD супер-чанки сразу после того, как детальные чанки уже залиты (0 кадров мигания!)
-        if (error_msg.empty() && !sent_lod_evicts && (!evict_lod.empty() || !lod_removed.empty())) {
+        // Выгружаем заменённые LOD супер-чанки ТОЛЬКО если Фаза 1 завершилась полностью (без прерывания по VRAM/RAM/Cancel),
+        // иначе в мире останутся пустые дыры на месте недостроенных детальных чанков!
+        const bool phase1_completed =
+            error_msg.empty() && !stopped_by_cancel && !stopped_by_vram_guard && !stopped_by_ram_guard;
+        if (phase1_completed && !sent_lod_evicts && (!evict_lod.empty() || !lod_removed.empty())) {
             flush_batch(true, true);
         }
 
         // Фаза 2: Дальние LOD супер-чанки (группируем 4x4 чанка в один GPU draw call -> 16x меньше draw calls, 50x меньше VRAM!)
+        // Если это волна понижения (evict освобождает детальные чанки в 50x тяжелее LOD), разрешаем пересборку
+        // заменяющих LOD-суперчанков даже при высоком VRAM, чтобы понижение никогда не оставляло пустых дыр!
+        const bool is_downgrade_lod_rebuild = (!evict.empty() && !rebuild_lod.empty());
         if (!far_targets.empty() && error_msg.empty() &&
-            !stopped_by_cancel && !stopped_by_vram_guard && !stopped_by_ram_guard) {
+            !stopped_by_cancel && !stopped_by_ram_guard &&
+            (!stopped_by_vram_guard || is_downgrade_lod_rebuild)) {
             std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>> super_groups;
             for (const auto& c : far_targets) {
                 super_groups[chunk_super_key_4x4(c)].push_back(c);
@@ -1858,7 +2077,7 @@ void AppState::start_streaming_3d_chunks(
                     stopped_by_cancel = true;
                     break;
                 }
-                if (accumulated_gpu_bytes >= max_gpu_bytes) {
+                if (!is_downgrade_lod_rebuild && accumulated_gpu_bytes >= max_gpu_bytes) {
                     stopped_by_vram_guard = true;
                     break;
                 }
@@ -1976,7 +2195,7 @@ void AppState::start_streaming_3d_chunks(
                     (void)sk;
                     accumulated_gpu_bytes += sm.estimated_gpu_bytes();
                     batch_lod_chunks.push_back(std::move(sm));
-                    if (accumulated_gpu_bytes >= max_gpu_bytes) {
+                    if (!is_downgrade_lod_rebuild && accumulated_gpu_bytes >= max_gpu_bytes) {
                         stopped_by_vram_guard = true;
                         break;
                     }
@@ -1986,7 +2205,8 @@ void AppState::start_streaming_3d_chunks(
         }
 
         if (error_msg.empty()) {
-            flush_batch(true, true);
+            const bool allow_lod_evict = !stopped_by_cancel && !stopped_by_vram_guard && !stopped_by_ram_guard;
+            flush_batch(true, allow_lod_evict);
         }
 
         // Освобождаем рабочие кэши моделей/биомов и возвращаем арены кучи ОС до завершения потока
@@ -2225,7 +2445,7 @@ void AppState::start_map_2d_job() {
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(map_2d_view.center_x))),
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(map_2d_view.center_z))),
     };
-    index_all_regions_up_to(1024);
+    index_all_regions_up_to(16384);
     if (world_existing_chunks.empty() && !world_region_files.empty()) {
         world_is_partial_region_index = true;
         ensure_regions_indexed_around(map_focus_chunk, 12);
@@ -2266,6 +2486,9 @@ void AppState::start_map_2d_job() {
             job.stage = "Обновление 2D-карты (с учетом несохраненных правок)...";
         }
 
+        if (worker_thread_.joinable()) {
+            worker_thread_.join();
+        }
         worker_thread_ = std::thread([this, session_ptr, vfs_snap, chunks_copy, opts]() {
             const auto t0 = std::chrono::steady_clock::now();
             mmep::assets::ModelResolver models(*vfs_snap);

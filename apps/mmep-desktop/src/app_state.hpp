@@ -332,8 +332,35 @@ struct ModrinthBrowserState {
     std::optional<std::pair<std::string, std::vector<mmep::net::ModrinthVersion>>> ready_versions;
     std::vector<std::filesystem::path> ready_mount_mods;
     std::vector<std::filesystem::path> ready_mount_resource_packs;
-    std::unordered_map<std::string, std::string> ready_resolved_player_names;
     std::set<std::string> selected_missing_mods;
+
+    // Неблокирующая фоновая загрузка иконок проектов Modrinth (32x32/64x64)
+    mutable std::mutex icon_mutex;
+    bool icon_worker_running = false;
+    bool icon_worker_finished = false;
+    std::atomic<bool> icon_cancel_requested{false};
+    std::deque<std::string> icon_queue;
+    std::set<std::string> icon_requested;
+    std::vector<std::pair<std::string, std::vector<std::uint8_t>>> ready_icons;
+};
+
+struct PlayerLookupJobState {
+    mutable std::mutex mutex;
+    bool running = false;
+    bool worker_finished = false;
+    std::atomic<bool> cancel_requested{false};
+    std::uint64_t world_gen = 0;
+    std::string stage;
+    std::uint64_t progress_now = 0;
+    std::uint64_t progress_total = 0;
+
+    bool has_completion_notice = false;
+    StatusSeverity completion_severity = StatusSeverity::Info;
+    std::string completion_message;
+
+    std::optional<std::vector<mmep::world::WorldPlayerInfo>> ready_scanned_players;
+    bool trigger_online_lookup_after_scan = false;
+    std::unordered_map<std::string, std::string> ready_resolved_names;
 };
 
 struct MojangDownloaderState {
@@ -442,12 +469,15 @@ struct WorldDocument {
     std::uint64_t session_state_revision = 0;
     std::uint64_t last_autosaved_session_revision = 0;
     std::uint64_t last_autosave_view_hash_ = 0;
+    bool autosave_view_dirty_ = false;
     std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
     bool autosave_had_dirty_chunks = false;
     std::string last_autosave_label;
     std::optional<AutosaveVersionEntry> pending_autosave_recovery;
 
     bool session_modified = false;
+    bool has_loaded_3d_scene = false;
+    bool active_scene_whole_world = false;
     bool map_2d_radius_mode = false;
     int map_2d_radius_chunks = 32;
     bool huge_world_banner_dismissed = false;
@@ -595,6 +625,7 @@ public:
     std::uint64_t session_state_revision = 0;
     std::uint64_t last_autosaved_session_revision = 0;
     std::uint64_t last_autosave_view_hash_ = 0;
+    bool autosave_view_dirty_ = false;
     std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
     bool autosave_had_dirty_chunks = false;
     std::string last_autosave_label;
@@ -609,6 +640,8 @@ public:
     bool show_world_border_overlay = true;
     std::vector<mmep::world::WorldPlayerInfo> world_players;
     bool show_world_players = true;
+    std::string player_search_query;
+    int player_account_filter = 0; // 0=Все, 1=Лицензия, 2=Пиратка/Оффлайн, 3=Bedrock
     mmep::world::MmepProjectMetadata mmep_metadata;
     mmep::world::EditLayerStack edit_layers;
     std::vector<mmep::assets::SourceDescriptor> local_mods;
@@ -710,6 +743,7 @@ public:
     bool stream_cull_caves_auto = true;
     SurfaceRenderMode surface_render_mode = SurfaceRenderMode::Auto;
     std::size_t stream_max_gpu_mb = 1024;
+    std::atomic<std::size_t> current_gpu_geometry_bytes{0};
     mmep::world::ChunkPos last_stream_center_chunk{0, 0};
     bool has_stream_center = false;
     mmep::world::ChunkPos last_lod_upgrade_check_chunk{0, 0};
@@ -801,6 +835,7 @@ public:
     Map2DJobState map_job;
     ModrinthBrowserState modrinth;
     MojangDownloaderState mojang;
+    PlayerLookupJobState player_lookup;
 
     // Управление логом и баг-репортом
     void log_status(StatusSeverity severity, std::string message);
@@ -815,7 +850,9 @@ public:
     bool open_world(
         const std::filesystem::path& world_dir,
         std::string_view preferred_dimension_id = {},
-        bool reuse_active_tab = false);
+        bool reuse_active_tab = false,
+        bool record_recent = true);
+    [[nodiscard]] bool is_active_doc_temp_structure() const noexcept;
     bool switch_dimension(int dimension_index);
     void activate_doc_tab(int doc_index);
     void request_close_doc_tab(int doc_index);
@@ -1023,11 +1060,13 @@ public:
     void set_active_map_2d_metadata(const mmep::render::Map2DImage& img);
     void start_export_job(const std::filesystem::path& output_path);
     [[nodiscard]] bool is_modrinth_job_running() const;
+    [[nodiscard]] bool is_player_lookup_running() const;
     [[nodiscard]] std::filesystem::path modrinth_cache_dir() const;
     void start_modrinth_search();
     void start_modrinth_fetch_versions(int hit_index);
     void start_modrinth_download_and_mount(int version_index);
     void start_modrinth_batch_download_missing(std::vector<std::string> mod_namespaces);
+    void queue_modrinth_icon_downloads(const std::vector<std::string>& urls);
     void start_resolve_player_names_online();
     void start_mrpack_install_and_mount(const std::filesystem::path& mrpack_path);
     [[nodiscard]] bool is_mojang_job_running() const;
@@ -1075,6 +1114,9 @@ private:
     void join_map_worker_if_needed();
     void cancel_and_join_map_worker();
     void join_modrinth_worker_if_needed();
+    void join_modrinth_icon_worker_if_needed();
+    void join_player_lookup_worker_if_needed();
+    void cancel_and_join_player_lookup_worker();
     void join_mojang_worker_if_needed();
 
     std::unique_ptr<mmep::assets::ModelResolver> editor_models_;
@@ -1099,7 +1141,10 @@ private:
     std::thread worker_thread_;
     std::thread map_worker_thread_;
     std::thread modrinth_worker_thread_;
+    std::thread modrinth_icon_worker_thread_;
+    std::thread player_lookup_worker_thread_;
     std::thread mojang_worker_thread_;
+    std::atomic<std::uint64_t> active_world_gen_{0};
 
     struct MissingModsCacheKey {
         const void* session_ptr = nullptr;

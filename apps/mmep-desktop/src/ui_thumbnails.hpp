@@ -56,6 +56,12 @@ public:
         mmep::assets::ModelResolver* models,
         mmep::assets::TextureRegistry* textures);
 
+    // Асинхронно загружаемые иконки проектов Modrinth (URL -> GPU текстура, до 128 шт.)
+    [[nodiscard]] ImTextureID get_remote_icon(std::string_view url) const;
+    [[nodiscard]] bool has_remote_icon_entry(std::string_view url) const;
+    void store_remote_icon_bytes(std::string_view url, const std::vector<std::uint8_t>& img_bytes);
+    void mark_remote_icon_failed(std::string_view url);
+
     // Кэшированные метаданные мира (версия MC, DataVersion, размер) для карточек на стартовом экране.
     [[nodiscard]] const CachedWorldCardMeta& get_world_card_meta(const std::filesystem::path& world_dir);
 

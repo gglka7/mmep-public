@@ -218,10 +218,11 @@ void draw_ui_icon(ImDrawList* dl, ImVec2 p, float s, UiIcon icon, ImU32 col) {
             break;
         }
         case UiIcon::JavaJar: {
-            dl->AddRect(pt(p, s, 0.24f, 0.24f), pt(p, s, 0.76f, 0.86f), col, 2.0f, 0, t);
-            dl->AddRect(pt(p, s, 0.34f, 0.12f), pt(p, s, 0.66f, 0.24f), col, 1.0f, 0, t);
-            dl->AddLine(pt(p, s, 0.34f, 0.48f), pt(p, s, 0.66f, 0.48f), col, t);
-            dl->AddLine(pt(p, s, 0.34f, 0.66f), pt(p, s, 0.60f, 0.66f), col, t);
+            // Классический силуэт архива/банки JAR с аккуратной крышкой и кофейной меткой
+            dl->AddRect(pt(p, s, 0.22f, 0.28f), pt(p, s, 0.78f, 0.86f), col, 2.5f, 0, t);
+            dl->AddRectFilled(pt(p, s, 0.30f, 0.14f), pt(p, s, 0.70f, 0.26f), col, 1.5f);
+            dl->AddLine(pt(p, s, 0.34f, 0.48f), pt(p, s, 0.66f, 0.48f), col, t * 0.95f);
+            dl->AddLine(pt(p, s, 0.34f, 0.66f), pt(p, s, 0.58f, 0.66f), col, t * 0.95f);
             break;
         }
         case UiIcon::DownloadCloud: {

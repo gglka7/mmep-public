@@ -281,6 +281,10 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
     const int tile_chunks = std::clamp(export_tile_chunks, 4, 64);
     mmep::mesher::MeshOptions m_opts = mesh_options;
     m_opts.world_min_y = session->min_valid_y();
+    // При экспорте ВСЕГДА оставляем нижнюю грань на уровне пустоты и делаем сплошной срез по границе бокса,
+    // чтобы в Blender не было полых стен или открытого дна!
+    m_opts.cull_void_bottom = false;
+    m_opts.treat_outside_bounds_as_air = true;
     // Для Blender / Cycles (OBJ и GLB) убираем дублирующиеся копланарные грани крестов (сталактиты/цветы)
     // и общих граней листвы, чтобы полностью исключить рябь (Z-fighting) и чёрные пиксели теней!
     m_opts.deduplicate_double_sided_faces = (fmt == ExportFormat::Obj || fmt == ExportFormat::Glb);
@@ -301,6 +305,9 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
         job.stage = do_tiles ? "Тайловый экспорт области..." : "Экспорт области...";
     }
 
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
     worker_thread_ = std::thread(
         [this, session_ptr, vfs_ptr, lo, hi, fmt, do_tiles, tile_chunks, m_opts, g_opts, o_opts, s_opts, output_path]() {
             const auto t0 = std::chrono::steady_clock::now();
@@ -396,9 +403,25 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                         const auto tile_path = parent_dir / mmep::io::path_from_utf8(
                             stem + "_x" + std::to_string(tx) + "_z" + std::to_string(tz) + ext);
 
+                        // Смещение тайла относительно общего начала экспорта, чтобы все тайлы
+                        // стыковались шов-в-шов в Blender, а не накладывались в (0, 0, 0)!
+                        const float origin_x = m_opts.center_xz_origin
+                            ? (static_cast<float>(lo.x + hi.x + 1) * 0.5f)
+                            : static_cast<float>(lo.x);
+                        const float origin_y = static_cast<float>(lo.y);
+                        const float origin_z = m_opts.center_xz_origin
+                            ? (static_cast<float>(lo.z + hi.z + 1) * 0.5f)
+                            : static_cast<float>(lo.z);
+                        const float dx_blocks = static_cast<float>(t_lo.x) - origin_x;
+                        const float dy_blocks = static_cast<float>(t_lo.y) - origin_y;
+                        const float dz_blocks = static_cast<float>(t_lo.z) - origin_z;
+
                         if (fmt == ExportFormat::Glb) {
+                            mmep::exporter::GlbExportOptions tile_g_opts = g_opts;
+                            // root_translation is specified in unscaled world blocks (glb_exporter multiplies by scale).
+                            tile_g_opts.root_translation = {dx_blocks, dy_blocks, dz_blocks};
                             auto res = mmep::exporter::export_mesh_to_glb(
-                                mesh_res.value(), textures, tile_path, g_opts);
+                                mesh_res.value(), textures, tile_path, tile_g_opts);
                             if (!res) {
                                 sev = StatusSeverity::Error;
                                 notice = "Ошибка экспорта тайла GLB: " + res.error().message;
@@ -408,8 +431,10 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                             total_tris += res.value().triangles_written;
                             total_bytes += res.value().glb_bytes;
                         } else {
+                            mmep::exporter::ObjExportOptions tile_o_opts = o_opts;
+                            tile_o_opts.world_offset = {dx_blocks, dy_blocks, dz_blocks};
                             auto res = mmep::exporter::export_mesh_to_obj(
-                                mesh_res.value(), textures, tile_path, o_opts);
+                                mesh_res.value(), textures, tile_path, tile_o_opts);
                             if (!res) {
                                 sev = StatusSeverity::Error;
                                 notice = "Ошибка экспорта тайла OBJ: " + res.error().message;

@@ -308,8 +308,10 @@ int main(int argc, char** argv) {
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 #ifdef _WIN32
     // На Windows показываем окно до SDL_ClaimWindowForGPUDevice (требование части DXGI/D3D12 драйверов),
-    // но тяжёлый скан инстансов держим компактным и сразу переходим к кадру #1.
-    SDL_ShowWindow(window);
+    // кроме headless-экспорта HD PNG.
+    if (!is_headless_export) {
+        SDL_ShowWindow(window);
+    }
 #endif
 
     const char* video_driver = SDL_GetCurrentVideoDriver();
@@ -394,7 +396,10 @@ int main(int argc, char** argv) {
             out_err = std::string(stage) + ": SDL_SubmitGPUCommandBuffer failed: " + SDL_GetError();
             return false;
         }
-        SDL_WaitForGPUIdle(dev);
+        if (!SDL_WaitForGPUIdle(dev)) {
+            out_err = std::string(stage) + ": SDL_WaitForGPUIdle failed: " + SDL_GetError();
+            return false;
+        }
         return true;
     };
 
@@ -438,15 +443,38 @@ int main(int argc, char** argv) {
         return true;
     };
 
+    auto recreate_window_for_fallback = [&]() -> bool {
+        if (window != nullptr) {
+            SDL_DestroyWindow(window);
+            window = nullptr;
+        }
+        window = SDL_CreateWindow(
+            "MMEP - 3D World Editor & Exporter",
+            win_w,
+            win_h,
+            SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        if (window == nullptr) {
+            return false;
+        }
+        SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+#ifdef _WIN32
+        if (!is_headless_export) {
+            SDL_ShowWindow(window);
+        }
+#endif
+        return true;
+    };
+
     std::string primary_err;
     if (!try_init_full_gpu_stack(launch.requested_driver, true, primary_err)) {
-        // Автоматический fallback с Direct3D 12 на Vulkan на Windows (например, при 0x887A0001
-        // ID3D12Device::CreateCommandAllocator или конфликте с оверлеями/драйвером D3D12).
+        bool recovered = false;
+#ifdef _WIN32
+        // Автоматический fallback с Direct3D 12 на Vulkan на Windows (пересоздаём HWND, чтобы не тянуть
+        // flip-model состояние DXGI на Vulkan surface).
         const bool can_try_vulkan_fallback =
             (launch.requested_driver == nullptr) &&
             ((shader_formats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
-        bool recovered = false;
-        if (can_try_vulkan_fallback) {
+        if (can_try_vulkan_fallback && recreate_window_for_fallback()) {
             spdlog::warn(
                 "Primary GPU backend failed ({}); automatically retrying with Vulkan backend...",
                 primary_err);
@@ -459,12 +487,22 @@ int main(int argc, char** argv) {
                 spdlog::warn("Hardware Vulkan fallback also failed ({}); trying software fallback...", vk_err);
             }
         }
+#endif
         if (!recovered) {
             std::string sw_err;
-            if (try_init_full_gpu_stack(launch.requested_driver, false, sw_err)) {
+            (void)recreate_window_for_fallback();
+            if (window != nullptr && try_init_full_gpu_stack(launch.requested_driver, false, sw_err)) {
                 used_software_gpu_fallback = true;
                 spdlog::warn(
                     "Hardware GPU unavailable ({}); fell back to software/non-HW GPU device!",
+                    primary_err);
+            } else if (window != nullptr && launch.requested_driver == nullptr &&
+                       ((shader_formats & SDL_GPU_SHADERFORMAT_SPIRV) != 0) &&
+                       recreate_window_for_fallback() &&
+                       try_init_full_gpu_stack("vulkan", false, sw_err)) {
+                used_software_gpu_fallback = true;
+                spdlog::warn(
+                    "Hardware GPU unavailable ({}); fell back to software Vulkan device!",
                     primary_err);
             } else {
                 report_fatal_error(
@@ -472,7 +510,9 @@ int main(int argc, char** argv) {
                     "MMEP GPU Error",
                     build_gpu_init_guidance(video_driver) + "\n\nPrimary error: " + primary_err +
                         "\nFallback error: " + sw_err);
-                SDL_DestroyWindow(window);
+                if (window != nullptr) {
+                    SDL_DestroyWindow(window);
+                }
                 SDL_Quit();
                 return 1;
             }
@@ -728,15 +768,19 @@ int main(int argc, char** argv) {
     const std::uint64_t perf_freq = SDL_GetPerformanceFrequency();
     std::uint64_t last_counter = SDL_GetPerformanceCounter();
     auto last_rss_poll = std::chrono::steady_clock::now();
+    auto last_window_resize_tp = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    bool resize_debounce_pending = false;
 
     while (running) {
         SDL_Event event;
         const bool keep_awake =
             active_frames_remaining > 0 ||
+            resize_debounce_pending ||
             state.is_job_running() ||
             state.has_pending_stream_batches() ||
             state.is_map_job_running() ||
             state.is_modrinth_job_running() ||
+            state.is_player_lookup_running() ||
             !state.hd_screenshot.pending_output_path.empty() ||
             state.camera_interaction_active ||
             state.viewport_dragging_rmb ||
@@ -803,7 +847,10 @@ int main(int argc, char** argv) {
                 release_relative_mouse();
             } else if (ev.type == SDL_EVENT_WINDOW_RESIZED ||
                        ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+                       ev.type == SDL_EVENT_WINDOW_MAXIMIZED ||
                        ev.type == SDL_EVENT_WINDOW_RESTORED) {
+                last_window_resize_tp = std::chrono::steady_clock::now();
+                resize_debounce_pending = true;
                 // Повторное подтверждение PresentMode после resize нужно только для X11/Vulkan (защита от tearing на X11/NVIDIA).
                 // На Windows Direct3D 12 SDL3 сам безопасно обновляет буферы через IDXGISwapChain::ResizeBuffers.
                 if (is_x11) {
@@ -852,6 +899,7 @@ int main(int argc, char** argv) {
 
         if (state.request_clear_gpu_scene) {
             voxel_renderer.clear_scene();
+            state.current_gpu_geometry_bytes.store(0, std::memory_order_relaxed);
             state.request_clear_gpu_scene = false;
             state.streaming_scene_initialized = false;
             state.active_scene_batched_4x4 = false;
@@ -922,6 +970,7 @@ int main(int argc, char** argv) {
             }
             state.apply_stream_batch_metadata(batch);
             const auto gstats = voxel_renderer.scene_stats();
+            state.current_gpu_geometry_bytes.store(gstats.gpu_geometry_bytes, std::memory_order_relaxed);
             if (gstats.has_geometry_bounds) {
                 state.has_loaded_3d_bounds = true;
                 state.loaded_3d_min = gstats.geometry_min;
@@ -1070,6 +1119,13 @@ int main(int argc, char** argv) {
             }
         }
 
+        if (is_headless_export) {
+            // В headless-режиме (CLI --export-indev-png) окно скрыто (SDL_WINDOW_HIDDEN),
+            // поэтому не вызываем ImGui / SDL_WaitAndAcquireGPUSwapchainTexture (защита от Wayland/DXGI дедлока).
+            SDL_Delay(4);
+            continue;
+        }
+
         if ((SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) != 0) {
             SDL_Delay(20);
             continue;
@@ -1077,7 +1133,24 @@ int main(int argc, char** argv) {
 
         // Инвариант: ресайз оффскрин-таргета строго ДО ImGui::NewFrame(),
         // чтобы color_texture() не менялся во время построения DrawData.
-        voxel_renderer.resize_if_needed(state.viewport_px_w, state.viewport_px_h);
+        // На интерактивном изменении размера / переходе в полноэкранный режим делаем лёгкий дебаунс (~90 мс),
+        // чтобы не пересоздавать 4K/MSAA текстуры GPU каждый кадр перетаскивания (убирает пролаг на Windows).
+        const bool target_uninitialized =
+            (voxel_renderer.target_width() == 0 || voxel_renderer.target_height() == 0);
+        const bool target_size_changed =
+            (voxel_renderer.target_width() != state.viewport_px_w ||
+             voxel_renderer.target_height() != state.viewport_px_h);
+        const auto since_resize_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - last_window_resize_tp).count();
+        if (target_uninitialized || (target_size_changed && since_resize_ms >= 90)) {
+            voxel_renderer.resize_if_needed(state.viewport_px_w, state.viewport_px_h);
+            resize_debounce_pending = false;
+        } else if (!target_size_changed && since_resize_ms >= 90) {
+            resize_debounce_pending = false;
+        } else if (target_size_changed) {
+            resize_debounce_pending = true;
+            active_frames_remaining = std::max(active_frames_remaining, 2);
+        }
 
         if (!first_imgui_device_check_done) {
             SDL_ClearError();
@@ -1182,6 +1255,7 @@ int main(int argc, char** argv) {
                         "Ошибка обновления 3D-чанков на GPU: " + upd_res.error().message);
                 } else {
                     const auto gstats = voxel_renderer.scene_stats();
+                    state.current_gpu_geometry_bytes.store(gstats.gpu_geometry_bytes, std::memory_order_relaxed);
                     if (gstats.has_geometry_bounds) {
                         state.has_loaded_3d_bounds = true;
                         state.loaded_3d_min = gstats.geometry_min;
@@ -1225,7 +1299,8 @@ int main(int argc, char** argv) {
                 frame_params.show_grid = state.viewport_show_grid;
                 frame_params.show_selection_box = state.viewport_show_selection_box;
                 frame_params.show_selection_handles =
-                    (state.editor_tool == mmep::desktop::EditorTool::SelectBox);
+                    (state.active_workspace == mmep::desktop::StudioWorkspace::Editing &&
+                     state.editor_tool == mmep::desktop::EditorTool::SelectBox);
                 frame_params.highlighted_selection_face =
                     (state.dragging_selection_face >= 0)
                         ? state.dragging_selection_face
