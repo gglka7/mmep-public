@@ -40,7 +40,7 @@ jobs:
             ninja-build pkg-config glslang-tools \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxkbcommon-dev \
-            libwayland-dev wayland-protocols libdecor-0-dev libvulkan-dev
+            libwayland-dev wayland-protocols libegl-dev libdecor-0-dev libvulkan-dev
 
       - name: Resolve build preset and archive label
         id: meta
