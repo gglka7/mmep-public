@@ -8,6 +8,7 @@ find_package(nlohmann_json CONFIG REQUIRED)
 FetchContent_Declare(
     dear_imgui
     URL https://github.com/ocornut/imgui/archive/refs/tags/v1.93.0-docking.tar.gz
+    URL_HASH SHA256=746c265540bd3aa109570f29492ef4d8f5b421dd9fd0049c35ca35f21496f1a5
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 

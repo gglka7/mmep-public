@@ -37,10 +37,15 @@ struct ScopedBenchDir {
     std::filesystem::path dir;
 
     ScopedBenchDir() {
-        const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-        dir = std::filesystem::temp_directory_path() / ("mmep_bench_" + std::to_string(ts));
         std::error_code ec;
+        const auto base = std::filesystem::temp_directory_path(ec);
+        if (ec || base.empty()) {
+            return;
+        }
+        const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+        dir = base / ("mmep_bench_" + std::to_string(ts));
         std::filesystem::remove_all(dir, ec);
+        ec.clear();
         std::filesystem::create_directories(dir, ec);
     }
 
@@ -86,8 +91,17 @@ int cmd_bench(int argc, char** argv) {
 
     const int total_chunks = side_chunks * side_chunks;
     ScopedBenchDir tmp;
+    if (tmp.dir.empty()) {
+        spdlog::error("Bench failed: unable to resolve temporary directory");
+        return 1;
+    }
     const auto world_dir = tmp.dir / "world";
-    std::filesystem::create_directories(world_dir / "region");
+    std::error_code dir_ec;
+    std::filesystem::create_directories(world_dir / "region", dir_ec);
+    if (dir_ec) {
+        spdlog::error("Bench failed creating world dir: {}", dir_ec.message());
+        return 1;
+    }
 
     // 1. Seed synthetic multi-layer terrain across multiple regions (including untouched region for SSD copy bench)
     const auto t_seed = std::chrono::steady_clock::now();
@@ -230,6 +244,10 @@ int cmd_bench(int argc, char** argv) {
     const world::BlockPos box_min{0, 0, 0};
     const world::BlockPos box_max{side_chunks * 16 - 1, 48, side_chunks * 16 - 1};
     auto full_mesh = mesher::mesh_snapshot_box(snap, models, textures, biomes, box_min, box_max, mopt);
+    if (!full_mesh) {
+        spdlog::error("Bench full mesh failed: {}", full_mesh.error().message);
+        return 1;
+    }
     const auto t_glb = std::chrono::steady_clock::now();
     auto glb_res = exporter::export_mesh_to_glb(full_mesh.value(), textures, tmp.dir / "bench.glb");
     const double glb_ms = elapsed_ms(t_glb);
