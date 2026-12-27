@@ -3,6 +3,7 @@
 
 #include "mmep/export/glb_exporter.hpp"
 #include "mmep/export/png_encode.hpp"
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 
 #include <nlohmann/json.hpp>
@@ -79,16 +80,16 @@ bool batch_has_vertex_tint(const mesher::MeshBatch& batch) noexcept {
 }
 
 // glTF 2.0 requires COLOR_0 vertex colors in linear RGB space (while MMEP biome tints are sRGB).
-std::uint8_t srgb_u8_to_linear_u8(std::uint8_t c) noexcept {
-    if (c == 0 || c == 255) {
-        return c;
-    }
+// Encode in 16-bit normalized UNSIGNED_SHORT (0..65535) to eliminate 8-bit linear shadow posterization.
+std::uint16_t srgb_u8_to_linear_u16(std::uint8_t c) noexcept {
+    if (c == 0) return 0U;
+    if (c == 255) return 65535U;
     const double s = static_cast<double>(c) / 255.0;
     const double lin = (s <= 0.04045)
         ? (s / 12.92)
         : std::pow((s + 0.055) / 1.055, 2.4);
-    const int q = static_cast<int>(std::lround(std::clamp(lin, 0.0, 1.0) * 255.0));
-    return static_cast<std::uint8_t>(std::clamp(q, 0, 255));
+    const long q = std::lround(std::clamp(lin, 0.0, 1.0) * 65535.0);
+    return static_cast<std::uint16_t>(std::clamp<long>(q, 0L, 65535L));
 }
 
 io::Result<PackedAtlas> build_texture_atlas(
@@ -226,7 +227,7 @@ struct SplitBucket {
     std::vector<float> positions;
     std::vector<float> normals;
     std::vector<float> uvs;
-    std::vector<std::uint8_t> colors; // Only populated when tinted == true
+    std::vector<std::uint16_t> colors; // Normalized 16-bit linear RGBA (VEC4 UNSIGNED_SHORT), only when tinted == true
     std::vector<std::uint32_t> indices;
     std::array<float, 3> pos_min = {
         std::numeric_limits<float>::max(),
@@ -354,10 +355,10 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             dst.uvs.push_back(av);
 
             if (is_tinted) {
-                dst.colors.push_back(srgb_u8_to_linear_u8(v.color[0]));
-                dst.colors.push_back(srgb_u8_to_linear_u8(v.color[1]));
-                dst.colors.push_back(srgb_u8_to_linear_u8(v.color[2]));
-                dst.colors.push_back(v.color[3]);
+                dst.colors.push_back(srgb_u8_to_linear_u16(v.color[0]));
+                dst.colors.push_back(srgb_u8_to_linear_u16(v.color[1]));
+                dst.colors.push_back(srgb_u8_to_linear_u16(v.color[2]));
+                dst.colors.push_back(static_cast<std::uint16_t>(static_cast<std::uint32_t>(v.color[3]) * 257U));
             }
         }
 
@@ -483,10 +484,11 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         };
 
         if (b.tinted && !b.colors.empty()) {
-            const auto col_bv = append_bin_view(bin, buffer_views, b.colors.data(), b.colors.size(), 34962);
+            const auto col_bv = append_bin_view(
+                bin, buffer_views, b.colors.data(), b.colors.size() * sizeof(std::uint16_t), 34962);
             const std::size_t col_acc = accessors.size();
             accessors.push_back({
-                {"bufferView", col_bv}, {"componentType", 5121}, {"count", vcount}, {"type", "VEC4"}, {"normalized", true}
+                {"bufferView", col_bv}, {"componentType", 5123}, {"count", vcount}, {"type", "VEC4"}, {"normalized", true}
             });
             attrs["COLOR_0"] = col_acc;
         }
@@ -579,6 +581,7 @@ io::Result<GlbExportStats> export_mesh_to_glb(
     if (!out) {
         return io::make_error("Failed writing GLB file: " + io::path_to_utf8(glb_path));
     }
+    io::add_session_bytes_written(static_cast<std::uint64_t>(glb.size()));
 
     stats.glb_bytes = glb.size();
     return stats;

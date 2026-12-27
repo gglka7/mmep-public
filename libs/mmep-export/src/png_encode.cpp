@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/export/png_encode.hpp"
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -78,6 +79,7 @@ io::Result<bool> write_rgba_png_file(
     if (!out) {
         return io::make_error("Failed writing PNG file: " + io::path_to_utf8(path));
     }
+    io::add_session_bytes_written(static_cast<std::uint64_t>(png.value().size()));
     return true;
 }
 

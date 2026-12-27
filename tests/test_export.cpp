@@ -10,6 +10,7 @@
 #include "mmep/export/png_encode.hpp"
 #include "mmep/export/schem_exporter.hpp"
 #include "mmep/export/schem_importer.hpp"
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/zip_archive.hpp"
 #include "mmep/mesher/world_mesher.hpp"
@@ -350,12 +351,12 @@ TEST_CASE("GLB exporter encodes COLOR_0 biome tint in linear RGB per glTF 2.0 sp
     MeshBatch batch;
     batch.texture_index = 0;
     batch.bucket = AlphaClass::Opaque;
-    // Standard Plains grass sRGB tint: (145, 189, 89, 255) -> linear u8 should be ~(72, 130, 25, 255)
+    // Standard Plains grass sRGB tint: (145, 189, 89, 255) -> linear u16 ~(18556, 33349, 6585, 65535)
     const std::array<std::uint8_t, 4> srgb_grass = {145, 189, 89, 255};
     batch.vertices = {
-        {{0.0f, 0.0f, 0.0f}, {0, 1, 0}, {0, 0}, srgb_grass},
-        {{1.0f, 0.0f, 0.0f}, {0, 1, 0}, {1, 0}, srgb_grass},
-        {{1.0f, 0.0f, 1.0f}, {0, 1, 0}, {1, 1}, srgb_grass},
+        {{0.0f, 0.0f, 0.0f}, {0, 1, 0}, {0, 0}, srgb_grass, 0},
+        {{1.0f, 0.0f, 0.0f}, {0, 1, 0}, {1, 0}, srgb_grass, 0},
+        {{1.0f, 0.0f, 1.0f}, {0, 1, 0}, {1, 1}, srgb_grass, 0},
     };
     batch.indices = {0, 1, 2};
     mesh.batches.push_back(std::move(batch));
@@ -364,8 +365,10 @@ TEST_CASE("GLB exporter encodes COLOR_0 biome tint in linear RGB per glTF 2.0 sp
     std::error_code ec;
     std::filesystem::remove(tmp_glb, ec);
 
+    const std::uint64_t ssd_before = mmep::io::session_bytes_written();
     auto res = export_mesh_to_glb(mesh, textures, tmp_glb);
     REQUIRE(res.ok());
+    CHECK(mmep::io::session_bytes_written() >= ssd_before + res.value().glb_bytes);
 
     auto bytes_res = mmep::io::read_file_bytes(tmp_glb);
     std::filesystem::remove(tmp_glb, ec);
@@ -379,26 +382,35 @@ TEST_CASE("GLB exporter encodes COLOR_0 biome tint in linear RGB per glTF 2.0 sp
                (static_cast<std::uint32_t>(glb[off + 2]) << 16U) |
                (static_cast<std::uint32_t>(glb[off + 3]) << 24U);
     };
+    auto read_le16 = [&](std::size_t off) -> std::uint16_t {
+        return static_cast<std::uint16_t>(
+            static_cast<std::uint16_t>(glb[off]) |
+            (static_cast<std::uint16_t>(glb[off + 1]) << 8U));
+    };
     const std::uint32_t json_len = read_le32(12);
     const std::string json_str(reinterpret_cast<const char*>(glb.data() + 20), json_len);
     const auto gltf = nlohmann::json::parse(json_str);
     const std::size_t bin_start = 20 + json_len + 8;
 
     const auto col_acc_idx = gltf["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"].get<std::size_t>();
-    const auto col_bv_idx = gltf["accessors"][col_acc_idx]["bufferView"].get<std::size_t>();
+    const auto& col_acc = gltf["accessors"][col_acc_idx];
+    REQUIRE(col_acc["componentType"] == 5123); // GL_UNSIGNED_SHORT (16-bit normalized linear RGB!)
+    REQUIRE(col_acc["type"] == "VEC4");
+    REQUIRE(col_acc["normalized"] == true);
+    const auto col_bv_idx = col_acc["bufferView"].get<std::size_t>();
     const auto col_off = gltf["bufferViews"][col_bv_idx]["byteOffset"].get<std::size_t>();
 
-    const std::uint8_t r_lin = glb[bin_start + col_off + 0];
-    const std::uint8_t g_lin = glb[bin_start + col_off + 1];
-    const std::uint8_t b_lin = glb[bin_start + col_off + 2];
-    const std::uint8_t a_lin = glb[bin_start + col_off + 3];
+    const std::uint16_t r_lin = read_le16(bin_start + col_off + 0);
+    const std::uint16_t g_lin = read_le16(bin_start + col_off + 2);
+    const std::uint16_t b_lin = read_le16(bin_start + col_off + 4);
+    const std::uint16_t a_lin = read_le16(bin_start + col_off + 6);
 
-    // Exact IEC 61966-2-1 sRGB->Linear: 145->72, 189->130, 89->25, alpha unchanged (255)
-    REQUIRE(r_lin >= 70);
-    REQUIRE(r_lin <= 74);
-    REQUIRE(g_lin >= 128);
-    REQUIRE(g_lin <= 132);
-    REQUIRE(b_lin >= 24);
-    REQUIRE(b_lin <= 27);
-    REQUIRE(a_lin == 255);
+    // Exact IEC 61966-2-1 sRGB->Linear 16-bit: 145->18556, 189->33349, 89->6585, 255->65535
+    CHECK(r_lin >= 18500);
+    CHECK(r_lin <= 18610);
+    CHECK(g_lin >= 33290);
+    CHECK(g_lin <= 33410);
+    CHECK(b_lin >= 6540);
+    CHECK(b_lin <= 6630);
+    CHECK(a_lin == 65535);
 }
