@@ -21,6 +21,11 @@ layout(std140, set = 3, binding = 0) uniform VoxelFragUniforms {
 layout(location = 0) out vec4 o_color;
 
 void main() {
+    // Sample texture and derivatives in uniform control flow BEFORE any conditional discard!
+    // (Prevents broken 2x2 quad derivatives / mipmap seams along clip_to_box boundaries under Vulkan 1.1.)
+    vec4 texel = texture(u_atlas, v_uv);
+    float alpha_fw = fwidth(texel.a);
+
     if (u_clip_min.w > 0.5) {
         if (v_rel_pos.x < u_clip_min.x || v_rel_pos.x > u_clip_max.x ||
             v_rel_pos.y < u_clip_min.y || v_rel_pos.y > u_clip_max.y ||
@@ -29,7 +34,6 @@ void main() {
         }
     }
 
-    vec4 texel = texture(u_atlas, v_uv);
     if (u_sun_dir.w > 0.0 && texel.a < u_sun_dir.w) {
         discard;
     }
@@ -63,7 +67,7 @@ void main() {
     float out_alpha = (u_fog_params.z > 0.5) ? 1.0 : (texel.a * v_color.a);
     if (u_fog_params.w > 0.5) {
         // Sharpened alpha for MSAA 4x Alpha-to-Coverage (anti-aliased foliage/grass edges without shimmer)
-        out_alpha = clamp((texel.a - 0.5) / max(fwidth(texel.a), 0.001) + 0.5, 0.0, 1.0);
+        out_alpha = clamp((texel.a - 0.5) / max(alpha_fw, 0.001) + 0.5, 0.0, 1.0);
     }
     o_color = vec4(lit_rgb, out_alpha);
 }

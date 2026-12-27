@@ -22,6 +22,10 @@ struct PSInput {
 };
 
 float4 main(PSInput input) : SV_Target0 {
+    // Sample texture and derivatives in uniform control flow BEFORE any conditional discard!
+    float4 texel = u_atlas.Sample(u_sampler, input.uv);
+    float alpha_fw = fwidth(texel.a);
+
     if (u_clip_min.w > 0.5) {
         if (input.rel_pos.x < u_clip_min.x || input.rel_pos.x > u_clip_max.x ||
             input.rel_pos.y < u_clip_min.y || input.rel_pos.y > u_clip_max.y ||
@@ -30,7 +34,6 @@ float4 main(PSInput input) : SV_Target0 {
         }
     }
 
-    float4 texel = u_atlas.Sample(u_sampler, input.uv);
     if (u_sun_dir.w > 0.0 && texel.a < u_sun_dir.w) {
         discard;
     }
@@ -62,7 +65,7 @@ float4 main(PSInput input) : SV_Target0 {
 
     float out_alpha = (u_fog_params.z > 0.5) ? 1.0 : (texel.a * input.color.a);
     if (u_fog_params.w > 0.5) {
-        out_alpha = saturate((texel.a - 0.5) / max(fwidth(texel.a), 0.001) + 0.5);
+        out_alpha = saturate((texel.a - 0.5) / max(alpha_fw, 0.001) + 0.5);
     }
     return float4(lit_rgb, out_alpha);
 }

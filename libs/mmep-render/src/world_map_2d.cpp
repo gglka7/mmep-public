@@ -573,23 +573,38 @@ public:
         int remaining = 256;
         constexpr int kMaxWaterScanDepth = 24;
 
-        // Идем сверху вниз по секциям чанка (std::map отсортирован по возрастанию section_y)
+        // Идем сверху вниз по секциям чанка (std::map отсортирован по возрастанию section_y).
+        // В Незере пропущенная (отсутствующая) секция между ceiling и нижней секцией эквивалентна
+        // сплошному воздуху — отмечаем passed_ceiling=true, чтобы ландшафт ниже не стирался!
+        int expected_nether_sec_y = opts_.nether_mode ? (opts_.nether_ceiling_y >> 4) : 0;
         for (auto it = chunk.sections.rbegin(); it != chunk.sections.rend() && remaining > 0; ++it) {
             const int sec_y = static_cast<int>(it->first);
             const auto& sec = it->second;
-            if (!sec || !sec->has_block_states()) {
+            const int sec_base_y = sec_y * 16;
+            if (opts_.nether_mode && sec_base_y > opts_.nether_ceiling_y) {
                 continue;
             }
-
-            const int sec_base_y = sec_y * 16;
-            int max_ly = 15;
+            if (opts_.nether_mode && sec_y < expected_nether_sec_y) {
+                for (auto& col : cols) {
+                    col.passed_ceiling = true;
+                }
+            }
+            if (!sec || !sec->has_block_states()) {
+                if (opts_.nether_mode) {
+                    for (auto& col : cols) {
+                        col.passed_ceiling = true;
+                    }
+                    expected_nether_sec_y = sec_y - 1;
+                }
+                continue;
+            }
             if (opts_.nether_mode) {
-                if (sec_base_y > opts_.nether_ceiling_y) {
-                    continue;
-                }
-                if (sec_base_y + 15 > opts_.nether_ceiling_y) {
-                    max_ly = opts_.nether_ceiling_y - sec_base_y;
-                }
+                expected_nether_sec_y = sec_y - 1;
+            }
+
+            int max_ly = 15;
+            if (opts_.nether_mode && sec_base_y + 15 > opts_.nether_ceiling_y) {
+                max_ly = opts_.nether_ceiling_y - sec_base_y;
             }
 
             // Быстрый пропуск однородных секций через ChunkSection::is_uniform_blocks()

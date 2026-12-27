@@ -1463,6 +1463,28 @@ io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
     depth_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
     SDL_GPUTexture* off_depth = SDL_CreateGPUTexture(device_, &depth_info);
 
+    SDL_GPUTexture* off_msaa_color = nullptr;
+    SDL_GPUTexture* off_msaa_depth = nullptr;
+    const bool want_off_msaa = params.enable_msaa && msaa_4x_supported_ &&
+                               pipeline_opaque_msaa_ != nullptr &&
+                               pipeline_cutout_msaa_ != nullptr &&
+                               pipeline_translucent_msaa_ != nullptr &&
+                               pipeline_lines_msaa_ != nullptr &&
+                               pipeline_lines_xray_msaa_ != nullptr;
+    if (want_off_msaa) {
+        SDL_GPUTextureCreateInfo mc_info = color_info;
+        mc_info.sample_count = SDL_GPU_SAMPLECOUNT_4;
+        off_msaa_color = SDL_CreateGPUTexture(device_, &mc_info);
+
+        SDL_GPUTextureCreateInfo md_info = depth_info;
+        md_info.sample_count = SDL_GPU_SAMPLECOUNT_4;
+        off_msaa_depth = SDL_CreateGPUTexture(device_, &md_info);
+        if (off_msaa_color == nullptr || off_msaa_depth == nullptr) {
+            if (off_msaa_color != nullptr) { SDL_ReleaseGPUTexture(device_, off_msaa_color); off_msaa_color = nullptr; }
+            if (off_msaa_depth != nullptr) { SDL_ReleaseGPUTexture(device_, off_msaa_depth); off_msaa_depth = nullptr; }
+        }
+    }
+
     SDL_GPUTransferBufferCreateInfo tb_info{};
     tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
     tb_info.size = static_cast<std::uint32_t>(byte_size);
@@ -1471,6 +1493,12 @@ io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
     auto cleanup = [&]() {
         if (dl_tb != nullptr) {
             SDL_ReleaseGPUTransferBuffer(device_, dl_tb);
+        }
+        if (off_msaa_color != nullptr) {
+            SDL_ReleaseGPUTexture(device_, off_msaa_color);
+        }
+        if (off_msaa_depth != nullptr) {
+            SDL_ReleaseGPUTexture(device_, off_msaa_depth);
         }
         if (off_color != nullptr) {
             SDL_ReleaseGPUTexture(device_, off_color);
@@ -1493,7 +1521,7 @@ io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
             std::string("Failed to acquire SDL_GPUCommandBuffer for HD render: ") + SDL_GetError());
     }
 
-    render_into_targets(cmd, off_color, off_depth, width, height, params);
+    render_into_targets(cmd, off_color, off_depth, width, height, params, off_msaa_color, off_msaa_depth);
 
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
     if (copy_pass == nullptr) {
@@ -1541,6 +1569,21 @@ io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
     std::vector<std::uint8_t> rgba(byte_size);
     std::memcpy(rgba.data(), mapped, byte_size);
     SDL_UnmapGPUTransferBuffer(device_, dl_tb);
+
+    // When rendering onto a transparent background (clear alpha < 1), GPU blending produces
+    // premultiplied RGB (src_rgb * src_a) while PNG requires straight (unassociated) RGBA!
+    // Unpremultiply partially transparent pixels so stained glass & water keep true brightness.
+    if (params.clear_color[3] < 0.999f) {
+        for (std::size_t i = 0; i + 3 < rgba.size(); i += 4) {
+            const std::uint8_t a = rgba[i + 3];
+            if (a > 0U && a < 255U) {
+                const float inv_a = 255.0f / static_cast<float>(a);
+                rgba[i + 0] = static_cast<std::uint8_t>(std::min(255.0f, static_cast<float>(rgba[i + 0]) * inv_a + 0.5f));
+                rgba[i + 1] = static_cast<std::uint8_t>(std::min(255.0f, static_cast<float>(rgba[i + 1]) * inv_a + 0.5f));
+                rgba[i + 2] = static_cast<std::uint8_t>(std::min(255.0f, static_cast<float>(rgba[i + 2]) * inv_a + 0.5f));
+            }
+        }
+    }
 
     cleanup();
     return rgba;
@@ -2147,6 +2190,9 @@ void VoxelRenderer::render_into_targets(
             std::max(params.clip_min.z, params.clip_max.z),
         };
 
+        const bool is_ortho_cam = cam.is_ortho();
+        const glm::dvec3 cam_fwd = cam.forward();
+
         auto collect_visible = [&](const std::map<world::ChunkPos, ChunkGpuBuckets>& map_ref) {
             for (const auto& [cpos, chunk] : map_ref) {
                 (void)cpos;
@@ -2180,7 +2226,12 @@ void VoxelRenderer::render_into_targets(
                     const double ddx = cx - ref_origin.x;
                     const double ddy = cy - ref_origin.y;
                     const double ddz = cz - ref_origin.z;
-                    vis_translucent_.emplace_back(ddx * ddx + ddy * ddy + ddz * ddz, &chunk);
+                    // In Ortho / 2.5D Indev, sort strictly by signed projection along cam.forward()
+                    // (larger dot = farther away along view direction -> back-to-front!).
+                    const double sort_key = is_ortho_cam
+                        ? (ddx * cam_fwd.x + ddy * cam_fwd.y + ddz * cam_fwd.z)
+                        : (ddx * ddx + ddy * ddy + ddz * ddz);
+                    vis_translucent_.emplace_back(sort_key, &chunk);
                 }
             }
         };
@@ -2262,11 +2313,12 @@ void VoxelRenderer::render_into_targets(
             }
         }
         if (!vis_cutout_.empty()) {
-            // При активном MSAA 4x используем Alpha-to-Coverage + sharpened alpha вместо жёсткого discard
+            // При активном MSAA 4x используем Alpha-to-Coverage + sharpened alpha вместо жёсткого discard;
+            // при выключенном MSAA форсируем out_alpha = 1.0 для выживших cutout-пикселей, чтобы не проступал фон ImGui!
             bind_pass_state(
                 use_msaa ? pipeline_cutout_msaa_ : pipeline_cutout_,
                 use_msaa ? 0.0f : 0.5f,
-                0.0f,
+                use_msaa ? 0.0f : 1.0f,
                 use_msaa ? 1.0f : 0.0f);
             for (const ChunkGpuBuckets* chunk_ptr : vis_cutout_) {
                 draw_chunk_bucket(*chunk_ptr, chunk_ptr->cutout);

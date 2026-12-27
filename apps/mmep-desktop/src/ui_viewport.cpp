@@ -918,7 +918,9 @@ void handle_viewport_3d_editing(
     }
 
     mmep::render::RaycastOptions ray_opts{};
-    ray_opts.max_distance = state.camera.is_ortho() ? 32768.0 : 512.0;
+    ray_opts.max_distance = state.camera.is_ortho()
+        ? std::max(32768.0, state.camera.ortho_height() * 10.0)
+        : 512.0;
     ray_opts.max_steps = state.camera.is_ortho() ? 4096 : 1024;
     // Быстрый отсев на большой высоте (например, полёт на Y=3000+): не запускаем DDA по пустоте
     if (!state.camera.is_ortho()) {

@@ -110,23 +110,36 @@ glm::dvec3 Camera::position() const noexcept {
 }
 
 void Camera::set_yaw_pitch_deg(double yaw, double pitch) noexcept {
-    yaw_deg_ = wrap_angle_deg(yaw);
-    pitch_deg_ = std::clamp(pitch, -89.0, 89.0);
+    if (std::isfinite(yaw)) {
+        yaw_deg_ = wrap_angle_deg(yaw);
+    }
+    if (std::isfinite(pitch)) {
+        pitch_deg_ = std::clamp(pitch, -89.0, 89.0);
+    }
 }
 
 void Camera::set_fov_y_deg(float deg) noexcept {
-    fov_y_deg_ = std::clamp(deg, 30.0f, 150.0f);
+    if (std::isfinite(deg)) {
+        fov_y_deg_ = std::clamp(deg, 30.0f, 150.0f);
+    }
 }
 
 void Camera::set_ortho_height(double blocks_tall) noexcept {
-    ortho_height_ = std::clamp(blocks_tall, 2.0, 16384.0);
+    if (std::isfinite(blocks_tall)) {
+        ortho_height_ = std::clamp(blocks_tall, 2.0, 16384.0);
+    }
 }
 
 void Camera::set_top_down_yaw_deg(double deg) noexcept {
-    top_down_yaw_deg_ = wrap_angle_deg(deg);
+    if (std::isfinite(deg)) {
+        top_down_yaw_deg_ = wrap_angle_deg(deg);
+    }
 }
 
 void Camera::translate_world(const glm::dvec3& delta) noexcept {
+    if (!std::isfinite(delta.x) || !std::isfinite(delta.y) || !std::isfinite(delta.z)) {
+        return;
+    }
     if (mode_ == CameraMode::Perspective) {
         eye_ += delta;
     } else {
@@ -179,6 +192,9 @@ glm::dvec3 Camera::horizontal_forward() const noexcept {
 }
 
 void Camera::look_delta(double dx_deg, double dy_deg) noexcept {
+    if (!std::isfinite(dx_deg) || !std::isfinite(dy_deg)) {
+        return;
+    }
     if (mode_ == CameraMode::TopDownOrtho) {
         top_down_yaw_deg_ = wrap_angle_deg(top_down_yaw_deg_ + dx_deg);
         return;
@@ -188,6 +204,9 @@ void Camera::look_delta(double dx_deg, double dy_deg) noexcept {
 }
 
 void Camera::move_local(double forward_delta, double right_delta, double up_delta) noexcept {
+    if (!std::isfinite(forward_delta) || !std::isfinite(right_delta) || !std::isfinite(up_delta)) {
+        return;
+    }
     if (mode_ == CameraMode::Perspective) {
         const glm::dvec3 delta =
             forward() * forward_delta +
@@ -205,6 +224,9 @@ void Camera::move_local(double forward_delta, double right_delta, double up_delt
 }
 
 void Camera::pan_screen(double dx_pixels, double dy_pixels, float viewport_height_px) noexcept {
+    if (!std::isfinite(dx_pixels) || !std::isfinite(dy_pixels) || !std::isfinite(viewport_height_px)) {
+        return;
+    }
     const double vh = std::max(1.0, static_cast<double>(viewport_height_px));
     const double world_per_pixel =
         is_ortho()
@@ -234,6 +256,9 @@ void Camera::pan_screen(double dx_pixels, double dy_pixels, float viewport_heigh
 }
 
 void Camera::zoom_ortho(double wheel_steps) noexcept {
+    if (!std::isfinite(wheel_steps)) {
+        return;
+    }
     if (is_ortho()) {
         const double factor = std::pow(0.86, wheel_steps);
         set_ortho_height(ortho_height_ * factor);
@@ -344,7 +369,7 @@ glm::mat4 Camera::view_relative() const noexcept {
 }
 
 glm::mat4 Camera::projection(float aspect) const noexcept {
-    const float safe_aspect = std::max(0.05f, aspect);
+    const float safe_aspect = (std::isfinite(aspect) && aspect > 0.05f) ? aspect : 1.0f;
     glm::mat4 p(0.0f);
 
     if (mode_ == CameraMode::Perspective) {
@@ -374,7 +399,9 @@ glm::mat4 Camera::view_projection_relative(float aspect) const noexcept {
 }
 
 Ray64 Camera::screen_ray(float ndc_x, float ndc_y, float aspect) const noexcept {
-    const float safe_aspect = std::max(0.05f, aspect);
+    const float safe_aspect = (std::isfinite(aspect) && aspect > 0.05f) ? aspect : 1.0f;
+    const double safe_nx = std::isfinite(ndc_x) ? static_cast<double>(ndc_x) : 0.0;
+    const double safe_ny = std::isfinite(ndc_y) ? static_cast<double>(ndc_y) : 0.0;
     const glm::dvec3 fwd = forward();
     const glm::dvec3 r = right();
     const glm::dvec3 u = up();
@@ -383,8 +410,8 @@ Ray64 Camera::screen_ray(float ndc_x, float ndc_y, float aspect) const noexcept 
         const double tan_half_fov = std::tan(static_cast<double>(fov_y_deg_) * kDegToRad * 0.5);
         const glm::dvec3 dir = glm::normalize(
             fwd +
-            r * (static_cast<double>(ndc_x) * tan_half_fov * static_cast<double>(safe_aspect)) +
-            u * (static_cast<double>(ndc_y) * tan_half_fov));
+            r * (safe_nx * tan_half_fov * static_cast<double>(safe_aspect)) +
+            u * (safe_ny * tan_half_fov));
         return Ray64{eye_, dir};
     }
 
@@ -393,8 +420,8 @@ Ray64 Camera::screen_ray(float ndc_x, float ndc_y, float aspect) const noexcept 
     const double eff_half_d = std::max({ortho_half_depth_, ortho_height_ * 4.0, 16384.0});
     const glm::dvec3 origin =
         iso_target_ +
-        r * (static_cast<double>(ndc_x) * half_w) +
-        u * (static_cast<double>(ndc_y) * half_h) -
+        r * (safe_nx * half_w) +
+        u * (safe_ny * half_h) -
         fwd * eff_half_d;
     return Ray64{origin, fwd};
 }

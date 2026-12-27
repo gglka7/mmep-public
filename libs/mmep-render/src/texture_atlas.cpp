@@ -251,10 +251,18 @@ void blit_tile_with_gutter(
 }
 
 float wrap_uv_unit(float coord) noexcept {
+    if (!std::isfinite(coord)) {
+        return 0.0f;
+    }
     if (coord >= 0.0f && coord <= 1.0f) {
         return coord;
     }
-    const float wrapped = coord - std::floor(coord);
+    // Preserve positive integer upper endpoints (e.g. 2.0 -> 1.0, not 0.0) so tiled quads don't collapse.
+    const float fl = std::floor(coord);
+    const float wrapped = coord - fl;
+    if (coord > 1.0f && wrapped < 1e-5f) {
+        return 1.0f;
+    }
     return std::clamp(wrapped, 0.0f, 1.0f);
 }
 
@@ -668,57 +676,120 @@ void DynamicTextureAtlas::mark_dirty_rows(int y0, int y1) noexcept {
 AtlasUvRect DynamicTextureAtlas::allocate_and_blit(
     int tile_w,
     int tile_h,
-    const std::uint8_t* tile_rgba) {
-    // Выравнивание ячеек: при gutter >= 8 кратно 32 px (все тайлы 16x16, 32x32, 64x64, 96x48, 256x256
-    // сохраняют строгое выравнивание блоков Игнасио Кастаньо вплоть до mip 4!), при gutter >= 4 кратно 8 px.
-    const int align_mask = (gutter_px_ >= 8) ? 31 : ((gutter_px_ >= 4) ? 7 : 0);
-    const int cell_w = (tile_w + gutter_px_ * 2 + align_mask) & ~align_mask;
-    const int cell_h = (tile_h + gutter_px_ * 2 + align_mask) & ~align_mask;
-    if (cell_w > width_ || cell_h > height_) {
+    const std::uint8_t* tile_rgba,
+    bool* out_allocated) {
+    if (out_allocated != nullptr) {
+        *out_allocated = false;
+    }
+    if (tile_w <= 0 || tile_h <= 0 || tile_rgba == nullptr) {
         return fallback_uv_;
     }
 
-    Shelf* chosen = nullptr;
-    // Сначала ищем полку с точным совпадением высоты (максимальная плотность для 16x16 / 32x32 / 64x64)
-    for (auto& s : shelves_) {
-        if (s.height == cell_h && s.cursor_x + cell_w <= width_) {
-            chosen = &s;
-            break;
+    auto find_shelf = [&](int cw, int ch) -> Shelf* {
+        if (cw > width_ || ch > height_) {
+            return nullptr;
         }
-    }
-    // Если нет точной — открываем новую полку
-    if (chosen == nullptr && next_shelf_y_ + cell_h <= height_) {
-        shelves_.push_back(Shelf{next_shelf_y_, cell_h, 0});
-        next_shelf_y_ += cell_h;
-        chosen = &shelves_.back();
-    }
-    // Если вертикальное место закончилось — пробуем вписать в любую более высокую полку
-    if (chosen == nullptr) {
         for (auto& s : shelves_) {
-            if (s.height >= cell_h && s.cursor_x + cell_w <= width_) {
-                chosen = &s;
-                break;
+            if (s.height == ch && s.cursor_x + cw <= width_) {
+                return &s;
             }
         }
-    }
-    if (chosen == nullptr) {
-        return fallback_uv_;
+        if (next_shelf_y_ + ch <= height_) {
+            shelves_.push_back(Shelf{next_shelf_y_, ch, 0});
+            next_shelf_y_ += ch;
+            return &shelves_.back();
+        }
+        for (auto& s : shelves_) {
+            if (s.height >= ch && s.cursor_x + cw <= width_) {
+                return &s;
+            }
+        }
+        return nullptr;
+    };
+
+    // Выравнивание ячеек: при gutter >= 8 кратно 32 px для <=64px тайлов (и кратно 16 для HD тайлов >=128px,
+    // что значительно экономит площадь атласа на 128x/256x HD-паках). При нехватке места автоматически
+    // даунсемплим HD-тайлы в 2x (128->64->32->16) вместо переполнения в фиолетовую шахматку!
+    std::vector<std::uint8_t> downsampled_buf;
+    int cur_w = tile_w;
+    int cur_h = tile_h;
+    const std::uint8_t* cur_rgba = tile_rgba;
+
+    Shelf* chosen = nullptr;
+    int cell_w = 0;
+    int cell_h = 0;
+    while (true) {
+        const int align_mask = (gutter_px_ >= 8)
+            ? ((cur_w >= 128 || cur_h >= 128) ? 15 : 31)
+            : ((gutter_px_ >= 4) ? 7 : 0);
+        cell_w = (cur_w + gutter_px_ * 2 + align_mask) & ~align_mask;
+        cell_h = (cur_h + gutter_px_ * 2 + align_mask) & ~align_mask;
+        chosen = find_shelf(cell_w, cell_h);
+        if (chosen != nullptr) {
+            break;
+        }
+        // Try graceful 2x box-downsample for HD textures before failing into overflow fallback
+        if (cur_w <= 16 && cur_h <= 16) {
+            return fallback_uv_;
+        }
+        const int next_w = std::max(16, cur_w / 2);
+        const int next_h = std::max(16, cur_h / 2);
+        if (next_w == cur_w && next_h == cur_h) {
+            return fallback_uv_;
+        }
+        std::vector<std::uint8_t> tmp(static_cast<std::size_t>(next_w) * static_cast<std::size_t>(next_h) * 4ULL, 0);
+        for (int dy = 0; dy < next_h; ++dy) {
+            const int sy0 = std::min(cur_h - 1, (dy * cur_h) / next_h);
+            const int sy1 = std::min(cur_h - 1, ((dy + 1) * cur_h - 1) / next_h);
+            for (int dx = 0; dx < next_w; ++dx) {
+                const int sx0 = std::min(cur_w - 1, (dx * cur_w) / next_w);
+                const int sx1 = std::min(cur_w - 1, ((dx + 1) * cur_w - 1) / next_w);
+                std::uint64_t sr = 0, sg = 0, sb = 0, sa = 0, sw = 0, cnt = 0;
+                for (int sy = sy0; sy <= sy1; ++sy) {
+                    for (int sx = sx0; sx <= sx1; ++sx) {
+                        const std::size_t si = (static_cast<std::size_t>(sy) * static_cast<std::size_t>(cur_w) +
+                                                static_cast<std::size_t>(sx)) * 4ULL;
+                        const std::uint64_t a = cur_rgba[si + 3];
+                        sa += a;
+                        if (a > 0) {
+                            sr += static_cast<std::uint64_t>(cur_rgba[si + 0]) * a;
+                            sg += static_cast<std::uint64_t>(cur_rgba[si + 1]) * a;
+                            sb += static_cast<std::uint64_t>(cur_rgba[si + 2]) * a;
+                            sw += a;
+                        }
+                        ++cnt;
+                    }
+                }
+                const std::size_t di = (static_cast<std::size_t>(dy) * static_cast<std::size_t>(next_w) +
+                                        static_cast<std::size_t>(dx)) * 4ULL;
+                tmp[di + 3] = static_cast<std::uint8_t>(cnt > 0 ? (sa / cnt) : 0);
+                if (sw > 0) {
+                    tmp[di + 0] = static_cast<std::uint8_t>(sr / sw);
+                    tmp[di + 1] = static_cast<std::uint8_t>(sg / sw);
+                    tmp[di + 2] = static_cast<std::uint8_t>(sb / sw);
+                }
+            }
+        }
+        downsampled_buf = std::move(tmp);
+        cur_w = next_w;
+        cur_h = next_h;
+        cur_rgba = downsampled_buf.data();
     }
 
     std::vector<std::uint8_t> dilated_tile;
     const std::uint8_t* effective_rgba =
-        dilate_transparent_rgb_if_needed(tile_rgba, tile_w, tile_h, 4, dilated_tile)
+        dilate_transparent_rgb_if_needed(cur_rgba, cur_w, cur_h, 4, dilated_tile)
             ? dilated_tile.data()
-            : tile_rgba;
-    const TileSource src{0, tile_w, tile_h, effective_rgba};
+            : cur_rgba;
+    const TileSource src{0, cur_w, cur_h, effective_rgba};
     const TilePlacement dst{
         chosen->cursor_x + gutter_px_,
         chosen->y + gutter_px_,
-        tile_w,
-        tile_h,
+        cur_w,
+        cur_h,
     };
-    const int pad_x = std::max(gutter_px_, cell_w - tile_w - gutter_px_);
-    const int pad_y = std::max(gutter_px_, cell_h - tile_h - gutter_px_);
+    const int pad_x = std::max(gutter_px_, cell_w - cur_w - gutter_px_);
+    const int pad_y = std::max(gutter_px_, cell_h - cur_h - gutter_px_);
     // Заливаем всю выровненную ячейку клемпом краёв тайла (чистый bleed-free мипмап)
     auto sample_src = [&](int sx, int sy) -> const std::uint8_t* {
         const int cx = std::clamp(sx, 0, src.width - 1);
@@ -741,6 +812,9 @@ AtlasUvRect DynamicTextureAtlas::allocate_and_blit(
     }
     mark_dirty_rows(chosen->y, chosen->y + cell_h);
     chosen->cursor_x += cell_w;
+    if (out_allocated != nullptr) {
+        *out_allocated = true;
+    }
 
     const float inv_w = 1.0f / static_cast<float>(width_);
     const float inv_h = 1.0f / static_cast<float>(height_);
@@ -769,6 +843,8 @@ AtlasUvRect DynamicTextureAtlas::ensure_texture(
     }
 
     AtlasUvRect rect = fallback_uv_;
+    bool allocated_new = false;
+    bool loaded_valid = false;
     auto tex_res = textures.load_texture(texture_id);
     if (tex_res && tex_res.value() != nullptr &&
         tex_res.value()->frame_width > 0 &&
@@ -776,10 +852,14 @@ AtlasUvRect DynamicTextureAtlas::ensure_texture(
         tex_res.value()->rgba_first_frame.size() >=
             static_cast<std::size_t>(tex_res.value()->frame_width) *
                 static_cast<std::size_t>(tex_res.value()->frame_height) * 4ULL) {
+        loaded_valid = true;
         const auto& ptr = tex_res.value();
-        rect = allocate_and_blit(ptr->frame_width, ptr->frame_height, ptr->rgba_first_frame.data());
+        rect = allocate_and_blit(ptr->frame_width, ptr->frame_height, ptr->rgba_first_frame.data(), &allocated_new);
     }
-    uv_by_id_.emplace(texture_id, rect);
+    // Never permanently poison uv_by_id_ with magenta fallback on transient atlas overflow!
+    if (allocated_new || !loaded_valid) {
+        uv_by_id_.emplace(texture_id, rect);
+    }
     return rect;
 }
 
