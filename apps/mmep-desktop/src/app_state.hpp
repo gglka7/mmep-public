@@ -285,6 +285,10 @@ struct MissingModReport {
     std::vector<std::string> sample_blocks;
     bool declared_in_level_dat = false;
     bool mounted_in_vfs = false;
+
+    [[nodiscard]] bool is_datapack_or_server_only() const noexcept {
+        return missing_blocks == 0 && unique_ids == 0 && declared_in_level_dat;
+    }
 };
 
 struct ModrinthBrowserState {
@@ -325,6 +329,8 @@ struct ModrinthBrowserState {
     std::optional<std::pair<std::string, std::vector<mmep::net::ModrinthVersion>>> ready_versions;
     std::vector<std::filesystem::path> ready_mount_mods;
     std::vector<std::filesystem::path> ready_mount_resource_packs;
+    std::unordered_map<std::string, std::string> ready_resolved_player_names;
+    std::set<std::string> selected_missing_mods;
 };
 
 struct MojangDownloaderState {
@@ -995,6 +1001,8 @@ public:
     void start_modrinth_search();
     void start_modrinth_fetch_versions(int hit_index);
     void start_modrinth_download_and_mount(int version_index);
+    void start_modrinth_batch_download_missing(std::vector<std::string> mod_namespaces);
+    void start_resolve_player_names_online();
     void start_mrpack_install_and_mount(const std::filesystem::path& mrpack_path);
     [[nodiscard]] bool is_mojang_job_running() const;
     [[nodiscard]] std::filesystem::path mojang_data_dir() const;

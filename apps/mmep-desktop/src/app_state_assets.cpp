@@ -8,6 +8,7 @@
 #include "mmep/assets/block_model.hpp"
 #include "mmep/assets/texture_registry.hpp"
 #include "mmep/io/atomic_file.hpp"
+#include "mmep/io/hash.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/region_file.hpp"
@@ -298,6 +299,109 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
                 }
             }
             break;
+        }
+    }
+
+    // 2b. Автопоиск встроенных/серверных ресурспаков карты (<world>/resources.zip, server.properties SHA-1 -> downloads/)
+    {
+        auto has_local_rp_path = [&](const std::filesystem::path& cand) -> bool {
+            std::error_code cec;
+            const auto cn = std::filesystem::weakly_canonical(cand, cec);
+            for (const auto& ex : local_resource_packs) {
+                std::error_code eec;
+                const auto en = std::filesystem::weakly_canonical(ex.path, eec);
+                if ((!cec && !eec && cn == en) || ex.path == cand) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        auto mount_embedded_rp = [&](const std::filesystem::path& rp_path, std::string display_label) {
+            if (!std::filesystem::is_regular_file(rp_path, ec) || ec || has_local_rp_path(rp_path)) {
+                return;
+            }
+            mmep::assets::SourceDescriptor desc{};
+            desc.id = make_unique_source_id(local_resource_packs, "world_rp", display_label);
+            desc.display_name = std::move(display_label);
+            desc.layer = mmep::assets::SourceLayer::ResourcePack;
+            desc.path = rp_path;
+            desc.enabled = true;
+            // Insert at back (lower priority than user-added manual packs, above Vanilla & Mods)
+            local_resource_packs.push_back(std::move(desc));
+            need_rebuild = true;
+            spdlog::info("Автоподключён ресурспак карты: {}", mmep::io::path_to_utf8(rp_path));
+        };
+
+        // Источник 1: <world>/resources.zip (стандартный встроенный пак одиночной/серверной карты)
+        mount_embedded_rp(world_dir / "resources.zip", "resources.zip (карта)");
+
+        // Источник 2: server.properties resource-pack-sha1 -> .minecraft/downloads/ или server-resource-packs/
+        std::filesystem::path server_props;
+        if (std::filesystem::is_regular_file(world_dir / "server.properties", ec) && !ec) {
+            server_props = world_dir / "server.properties";
+        } else if (world_dir.has_parent_path() &&
+                   std::filesystem::is_regular_file(world_dir.parent_path() / "server.properties", ec) && !ec) {
+            server_props = world_dir.parent_path() / "server.properties";
+        }
+        if (!server_props.empty()) {
+            std::string target_sha1;
+            std::ifstream pin(server_props, std::ios::binary);
+            std::string line;
+            while (std::getline(pin, line)) {
+                if (line.starts_with("resource-pack-sha1=")) {
+                    target_sha1 = to_lower_ascii(line.substr(19));
+                    while (!target_sha1.empty() &&
+                           (target_sha1.back() == '\r' || target_sha1.back() == '\n' || target_sha1.back() == ' ')) {
+                        target_sha1.pop_back();
+                    }
+                    break;
+                }
+            }
+            if (target_sha1.size() == 40) {
+                std::vector<std::filesystem::path> cache_dirs;
+                for (const auto& inst : local_instances) {
+                    if (!inst.game_dir.empty()) {
+                        cache_dirs.push_back(inst.game_dir / "downloads");
+                        cache_dirs.push_back(inst.game_dir / "server-resource-packs");
+                    }
+                }
+#ifdef _WIN32
+                if (const std::string appdata = get_env_str("APPDATA"); !appdata.empty()) {
+                    const auto mc = mmep::io::path_from_utf8(appdata) / ".minecraft";
+                    cache_dirs.push_back(mc / "downloads");
+                    cache_dirs.push_back(mc / "server-resource-packs");
+                }
+#else
+                if (const std::string home = get_env_str("HOME"); !home.empty()) {
+                    const auto mc = mmep::io::path_from_utf8(home) / ".minecraft";
+                    cache_dirs.push_back(mc / "downloads");
+                    cache_dirs.push_back(mc / "server-resource-packs");
+                }
+#endif
+                bool found_sha1_pack = false;
+                for (const auto& cdir : cache_dirs) {
+                    if (found_sha1_pack || !std::filesystem::is_directory(cdir, ec) || ec) {
+                        continue;
+                    }
+                    std::size_t checked = 0;
+                    for (auto it = std::filesystem::recursive_directory_iterator(
+                             cdir, std::filesystem::directory_options::skip_permission_denied, ec);
+                         !ec && it != std::filesystem::recursive_directory_iterator() && checked < 128;
+                         it.increment(ec)) {
+                        std::error_code fec;
+                        if (!it->is_regular_file(fec) || fec) continue;
+                        const auto fsz = it->file_size(fec);
+                        if (fec || fsz < 64 || fsz > 250ULL * 1024ULL * 1024ULL) continue;
+                        ++checked;
+                        if (auto h = mmep::io::sha1_file_hex(it->path());
+                            h && to_lower_ascii(h.value()) == target_sha1) {
+                            mount_embedded_rp(it->path(), "Серверный ресурспак (SHA-1 кэш)");
+                            found_sha1_pack = true;
+                            break;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1588,6 +1692,9 @@ std::vector<MissingModReport> AppState::compute_missing_mods_report() const {
     }
 
     std::sort(out.begin(), out.end(), [](const MissingModReport& a, const MissingModReport& b) {
+        const bool a_dp = a.is_datapack_or_server_only();
+        const bool b_dp = b.is_datapack_or_server_only();
+        if (a_dp != b_dp) return !a_dp && b_dp; // Реальные недостающие клиентские моды всегда выше 0-блоковых датапаков!
         if (a.missing_blocks != b.missing_blocks) return a.missing_blocks > b.missing_blocks;
         if (a.mounted_in_vfs != b.mounted_in_vfs) return !a.mounted_in_vfs && b.mounted_in_vfs;
         if (a.unique_ids != b.unique_ids) return a.unique_ids > b.unique_ids;

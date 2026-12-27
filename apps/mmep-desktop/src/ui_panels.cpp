@@ -1777,10 +1777,34 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         if (draw_icon_small_button(UiIcon::Refresh, "Обн.##RefPlayers", colors)) {
                             state.refresh_world_players();
                         }
+                        std::size_t unresolved_v4_cnt = 0;
+                        for (const auto& p : state.world_players) {
+                            if (!p.name_resolved && p.uuid_version == 4) {
+                                ++unresolved_v4_cnt;
+                            }
+                        }
+                        if (unresolved_v4_cnt > 0) {
+                            ImGui::BeginDisabled(state.is_modrinth_job_running());
+                            char pdb_lbl[64];
+                            std::snprintf(pdb_lbl, sizeof(pdb_lbl), "Найти ники PlayerDB (%zu)##ResolvePdb", unresolved_v4_cnt);
+                            if (draw_icon_small_button(UiIcon::DownloadCloud, pdb_lbl, colors)) {
+                                state.start_resolve_player_names_online();
+                            }
+                            ImGui::EndDisabled();
+                            if (ImGui::IsItemHovered()) {
+                                ImGui::SetTooltip("Опциональный онлайн-запрос лицензионных UUID v4 через PlayerDB (кэш 14 дн.).\nOffline/пиратские UUID v3 определяются только локально (usercache, scoreboard, Essentials).");
+                            }
+                        }
                         if (state.world_players.empty()) {
                             ImGui::TextDisabled("Игроки не найдены (нет Data/Player и playerdata/*.dat).");
                         } else {
-                            const float plist_h = std::min(150.0f, static_cast<float>(state.world_players.size()) * 28.0f + 12.0f);
+                            // Высота адаптируется под DPI-масштаб (1.25x/1.5x), без обрезки нижних строк
+                            const float row_h = ImGui::GetFrameHeightWithSpacing();
+                            const float pad_h = ImGui::GetStyle().WindowPadding.y * 2.0f + 4.0f;
+                            const float max_list_h = row_h * 6.5f + pad_h;
+                            const float plist_h = std::min(
+                                max_list_h,
+                                static_cast<float>(state.world_players.size()) * row_h + pad_h);
                             int tp_idx = -1;
                             if (ImGui::BeginChild("##WorldPlayersList", ImVec2(0.0f, plist_h), ImGuiChildFlags_Borders)) {
                                 for (std::size_t pi = 0; pi < state.world_players.size(); ++pi) {
@@ -1812,14 +1836,19 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                         ImGui::EndPopup();
                                     }
                                     ImGui::SameLine(0.0f, 6.0f);
-                                    const ImVec4 pcol = p.is_singleplayer ? colors.status_warn : colors.accent_hover;
+                                    const ImVec4 pcol = p.is_singleplayer
+                                        ? colors.status_warn
+                                        : (p.name_resolved ? colors.accent_hover : colors.text_muted);
                                     const std::string& shown_p = p.display_name();
                                     ImGui::TextColored(pcol, "%s", shown_p.c_str());
                                     if (ImGui::IsItemHovered()) {
                                         const std::string& orig = p.original_name.empty() ? p.name : p.original_name;
+                                        const char* uuid_kind = (p.uuid_version == 3)
+                                            ? "UUID v3 (offline/пиратский)"
+                                            : (p.uuid_version == 4 ? "UUID v4 (лицензионный)" : "UUID");
                                         ImGui::SetTooltip(
-                                            "Игрок: %s\nОригинальное имя: %s\nКоординаты: %.1f, %.1f, %.1f\nИзмерение: %s\nUUID: %s",
-                                            shown_p.c_str(), orig.c_str(), p.x, p.y, p.z, p.dimension.c_str(), p.uuid.c_str());
+                                            "Игрок: %s\nОригинальное имя: %s\nТип: %s\nКоординаты: %.1f, %.1f, %.1f\nИзмерение: %s\nUUID: %s",
+                                            shown_p.c_str(), orig.c_str(), uuid_kind, p.x, p.y, p.z, p.dimension.c_str(), p.uuid.c_str());
                                     }
                                     ImGui::SameLine();
                                     ImGui::TextDisabled("(%.0f, %.0f, %.0f)", p.x, p.y, p.z);
@@ -2340,8 +2369,14 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         }
                     }
 
-                    // Строка 4 (условно): баннер недостающих модов карты
-                    if (!missing_mods.empty()) {
+                    // Строка 4 (условно): баннер ТОЛЬКО реально недостающих клиентских модов (с блоками в чанках)
+                    std::size_t real_missing_count = 0;
+                    for (const auto& rep : missing_mods) {
+                        if (!rep.is_datapack_or_server_only()) {
+                            ++real_missing_count;
+                        }
+                    }
+                    if (real_missing_count > 0) {
                         ImGui::Separator();
                         const ImVec2 icon_pos = ImGui::GetCursorScreenPos();
                         draw_ui_icon(
@@ -2352,7 +2387,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             ImGui::ColorConvertFloat4ToU32(colors.status_warn));
                         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 17.0f);
                         ImGui::AlignTextToFramePadding();
-                        ImGui::TextColored(colors.status_warn, "Не хватает модов: %zu", missing_mods.size());
+                        ImGui::TextColored(colors.status_warn, "Не хватает модов: %zu", real_missing_count);
                         ImGui::SameLine(std::max(ImGui::GetCursorPosX() + 4.0f, inner_w - 64.0f + ImGui::GetStyle().WindowPadding.x));
                         if (ImGui::SmallButton("Показать##ShowMissingLeft")) {
                             state.left_res_subtab = 2;
@@ -2455,15 +2490,19 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             ImGui::PopStyleColor(4);
                         }
                     };
+                    std::size_t real_missing_tab_cnt = 0;
+                    for (const auto& rep : missing_mods) {
+                        if (!rep.is_datapack_or_server_only()) ++real_missing_tab_cnt;
+                    }
                     char t0[48], t1[48], t2[48];
                     std::snprintf(t0, sizeof(t0), "Моды (%zu)##LResT0", active_mods_cnt);
                     std::snprintf(t1, sizeof(t1), "Паки (%zu)##LResT1", active_rps_cnt);
-                    std::snprintf(t2, sizeof(t2), "Нет (%zu)##LResT2", missing_mods.size());
+                    std::snprintf(t2, sizeof(t2), "Нет (%zu)##LResT2", real_missing_tab_cnt);
                     draw_subtab_btn(0, t0, false);
                     ImGui::SameLine(0.0f, 2.0f);
                     draw_subtab_btn(1, t1, false);
                     ImGui::SameLine(0.0f, 2.0f);
-                    draw_subtab_btn(2, t2, !missing_mods.empty());
+                    draw_subtab_btn(2, t2, real_missing_tab_cnt > 0);
                 }
 
                 // -------------------------------------------------------------
@@ -2660,9 +2699,19 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         }
                     } else {
                         // ===== ПОДВКЛАДКА: НЕ ХВАТАЕТ МОДОВ ДЛЯ КАРТЫ =====
+                        std::vector<const MissingModReport*> real_missing;
+                        std::vector<const MissingModReport*> datapack_only;
+                        for (const auto& rep : missing_mods) {
+                            if (rep.is_datapack_or_server_only()) {
+                                datapack_only.push_back(&rep);
+                            } else {
+                                real_missing.push_back(&rep);
+                            }
+                        }
+
                         if (state.session == nullptr) {
                             ImGui::TextDisabled("Откройте мир, чтобы проверить недостающие моды.");
-                        } else if (missing_mods.empty()) {
+                        } else if (real_missing.empty() && datapack_only.empty()) {
                             const ImVec2 ipos = ImGui::GetCursorScreenPos();
                             draw_ui_icon(
                                 ImGui::GetWindowDrawList(),
@@ -2674,63 +2723,118 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             ImGui::TextColored(colors.status_ok, "Недостающих модов не найдено");
                             ImGui::Spacing();
                             ImGui::TextWrapped(
-                                "Проверены level.dat (DataPacks/FML), загруженные чанки и модели текущей 3D-сцены.");
+                                "Проверены палитры блоков загруженных чанков и модели текущей 3D-сцены.");
                         } else {
-                            int shown = 0;
-                            for (std::size_t i = 0; i < missing_mods.size(); ++i) {
-                                const auto& rep = missing_mods[i];
-                                if (!state.left_res_search.empty() &&
-                                    !contains_case_insensitive(rep.mod_namespace, state.left_res_search)) {
-                                    continue;
-                                }
-                                ++shown;
-                                ImGui::PushID(static_cast<int>(i + 50000));
-                                const float btn_w = 66.0f;
-                                const float text_clip_x = ImGui::GetWindowPos().x + row_max_x - btn_w - 6.0f;
-                                const ImVec2 tpos = ImGui::GetCursorScreenPos();
-                                ImGui::PushClipRect(tpos, ImVec2(text_clip_x, tpos.y + ImGui::GetFrameHeight()), true);
-                                const ImVec4 badge_col = (rep.missing_blocks > 0) ? colors.status_warn : colors.text_primary;
-                                if (rep.missing_blocks > 0) {
-                                    ImGui::TextColored(badge_col, "%s (%zu бл.)", rep.mod_namespace.c_str(), rep.missing_blocks);
-                                } else if (rep.unique_ids > 0) {
-                                    ImGui::TextColored(badge_col, "%s (%zu ID)", rep.mod_namespace.c_str(), rep.unique_ids);
-                                } else {
-                                    ImGui::TextColored(colors.text_muted, "%s (level.dat)", rep.mod_namespace.c_str());
-                                }
-                                ImGui::PopClipRect();
-                                if (ImGui::IsItemHovered()) {
-                                    std::string tip = "Пространство имён: " + rep.mod_namespace;
-                                    if (rep.mounted_in_vfs) {
-                                        tip += "\nСтатус: смонтирован в VFS, но часть моделей блоков отсутствует (другая версия или аддон).";
-                                    } else {
-                                        tip += "\nСтатус: не найден в подключённых ресурсах VFS.";
+                            if (real_missing.empty()) {
+                                ImGui::TextColored(colors.status_ok, "Клиентских модов с отсутствующими блоками нет");
+                            } else {
+                                // Панель пакетного скачивания выбранных модов с Modrinth
+                                std::vector<std::string> selected_to_download;
+                                for (const auto* rep : real_missing) {
+                                    if (state.modrinth.selected_missing_mods.contains(rep->mod_namespace)) {
+                                        selected_to_download.push_back(rep->mod_namespace);
                                     }
+                                }
+                                if (ImGui::SmallButton("Все##SelAllMiss")) {
+                                    for (const auto* rep : real_missing) {
+                                        state.modrinth.selected_missing_mods.insert(rep->mod_namespace);
+                                    }
+                                }
+                                ImGui::SameLine(0.0f, 3.0f);
+                                if (ImGui::SmallButton("Снять##ClrAllMiss")) {
+                                    state.modrinth.selected_missing_mods.clear();
+                                }
+                                ImGui::SameLine(0.0f, 4.0f);
+                                ImGui::BeginDisabled(selected_to_download.empty() || state.is_modrinth_job_running());
+                                char dl_lbl[64];
+                                std::snprintf(dl_lbl, sizeof(dl_lbl), "Скачать (%zu)##BatchDlMiss", selected_to_download.size());
+                                if (draw_icon_small_button(UiIcon::DownloadCloud, dl_lbl, colors, !selected_to_download.empty())) {
+                                    state.start_modrinth_batch_download_missing(selected_to_download);
+                                }
+                                ImGui::EndDisabled();
+                                ImGui::Separator();
+
+                                int shown = 0;
+                                for (std::size_t i = 0; i < real_missing.size(); ++i) {
+                                    const auto& rep = *real_missing[i];
+                                    if (!state.left_res_search.empty() &&
+                                        !contains_case_insensitive(rep.mod_namespace, state.left_res_search)) {
+                                        continue;
+                                    }
+                                    ++shown;
+                                    ImGui::PushID(static_cast<int>(i + 50000));
+                                    bool checked = state.modrinth.selected_missing_mods.contains(rep.mod_namespace);
+                                    if (ImGui::Checkbox("##MissChk", &checked)) {
+                                        if (checked) state.modrinth.selected_missing_mods.insert(rep.mod_namespace);
+                                        else state.modrinth.selected_missing_mods.erase(rep.mod_namespace);
+                                    }
+                                    ImGui::SameLine(0.0f, 4.0f);
+                                    const float btn_w = 66.0f;
+                                    const float text_clip_x = ImGui::GetWindowPos().x + row_max_x - btn_w - 6.0f;
+                                    const ImVec2 tpos = ImGui::GetCursorScreenPos();
+                                    ImGui::PushClipRect(tpos, ImVec2(text_clip_x, tpos.y + ImGui::GetFrameHeight()), true);
+                                    const ImVec4 badge_col = (rep.missing_blocks > 0) ? colors.status_warn : colors.text_primary;
                                     if (rep.missing_blocks > 0) {
-                                        tip += "\nБлоков без модели в 3D: " + std::to_string(rep.missing_blocks);
+                                        ImGui::TextColored(badge_col, "%s (%zu бл.)", rep.mod_namespace.c_str(), rep.missing_blocks);
+                                    } else {
+                                        ImGui::TextColored(badge_col, "%s (%zu ID)", rep.mod_namespace.c_str(), rep.unique_ids);
                                     }
-                                    if (rep.unique_ids > 0) {
-                                        tip += "\nУникальных ID в чанках: " + std::to_string(rep.unique_ids);
-                                    }
-                                    if (rep.declared_in_level_dat) {
-                                        tip += "\nУказан в level.dat карты.";
-                                    }
-                                    if (!rep.sample_blocks.empty()) {
-                                        tip += "\nПримеры блоков:";
-                                        for (const auto& sb : rep.sample_blocks) {
-                                            tip += "\n  • " + sb;
+                                    ImGui::PopClipRect();
+                                    if (ImGui::IsItemHovered()) {
+                                        std::string tip = "Пространство имён: " + rep.mod_namespace;
+                                        if (rep.mounted_in_vfs) {
+                                            tip += "\nСтатус: смонтирован в VFS, но часть моделей блоков отсутствует (другая версия или аддон).";
+                                        } else {
+                                            tip += "\nСтатус: не найден в подключённых ресурсах VFS.";
                                         }
+                                        if (rep.missing_blocks > 0) {
+                                            tip += "\nБлоков без модели в 3D: " + std::to_string(rep.missing_blocks);
+                                        }
+                                        if (rep.unique_ids > 0) {
+                                            tip += "\nУникальных ID в чанках: " + std::to_string(rep.unique_ids);
+                                        }
+                                        if (!rep.sample_blocks.empty()) {
+                                            tip += "\nПримеры блоков:";
+                                            for (const auto& sb : rep.sample_blocks) {
+                                                tip += "\n  • " + sb;
+                                            }
+                                        }
+                                        ImGui::SetTooltip("%s", tip.c_str());
                                     }
-                                    ImGui::SetTooltip("%s", tip.c_str());
+                                    ImGui::SameLine();
+                                    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 2.0f, row_max_x - btn_w));
+                                    if (ImGui::SmallButton("Modrinth")) {
+                                        search_missing_on_modrinth = rep.mod_namespace;
+                                    }
+                                    ImGui::PopID();
                                 }
-                                ImGui::SameLine();
-                                ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 2.0f, row_max_x - btn_w));
-                                if (ImGui::SmallButton("Modrinth")) {
-                                    search_missing_on_modrinth = rep.mod_namespace;
+                                if (shown == 0) {
+                                    ImGui::TextDisabled("Нет совпадений по фильтру.");
                                 }
-                                ImGui::PopID();
                             }
-                            if (shown == 0) {
-                                ImGui::TextDisabled("Нет совпадений по фильтру.");
+
+                            if (!datapack_only.empty()) {
+                                ImGui::Spacing();
+                                char dp_hdr[96];
+                                std::snprintf(
+                                    dp_hdr,
+                                    sizeof(dp_hdr),
+                                    "Датапаки / серверные плагины (0 бл., %zu)###DpOnlyNode",
+                                    datapack_only.size());
+                                if (ImGui::TreeNode(dp_hdr)) {
+                                    ImGui::TextDisabled("Записаны в level.dat, но не добавляют модовых блоков в чанки:");
+                                    for (std::size_t di = 0; di < datapack_only.size(); ++di) {
+                                        const auto& rep = *datapack_only[di];
+                                        ImGui::PushID(static_cast<int>(di + 58000));
+                                        ImGui::BulletText("%s", rep.mod_namespace.c_str());
+                                        ImGui::SameLine();
+                                        if (ImGui::SmallButton("Modrinth")) {
+                                            search_missing_on_modrinth = rep.mod_namespace;
+                                        }
+                                        ImGui::PopID();
+                                    }
+                                    ImGui::TreePop();
+                                }
                             }
                         }
                     }

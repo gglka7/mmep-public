@@ -1391,57 +1391,89 @@ void draw_local_world_assets_tab(SDL_Window* window, AppState& state, const UiCo
     ImGui::Spacing();
     (void)inner_h;
     const auto& missing_mods = state.cached_missing_mods_report();
-    if (!missing_mods.empty()) {
-        char mhdr[96];
-        std::snprintf(mhdr, sizeof(mhdr), "Не хватает модов для этой карты (%zu)##SessMissingModsHdr", missing_mods.size());
+    std::vector<const MissingModReport*> real_missing;
+    std::vector<const MissingModReport*> datapack_only;
+    for (const auto& rep : missing_mods) {
+        if (rep.is_datapack_or_server_only()) datapack_only.push_back(&rep);
+        else real_missing.push_back(&rep);
+    }
+
+    if (!real_missing.empty()) {
+        char mhdr[160];
+        std::snprintf(mhdr, sizeof(mhdr), "Не хватает клиентских модов для этой карты (%zu)##SessMissingModsHdr", real_missing.size());
         ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0.36f, 0.27f, 0.14f, 0.55f));
         if (ImGui::CollapsingHeader(mhdr, ImGuiTreeNodeFlags_DefaultOpen)) {
+            std::vector<std::string> batch_sel;
+            for (const auto* rep : real_missing) {
+                if (state.modrinth.selected_missing_mods.contains(rep->mod_namespace)) {
+                    batch_sel.push_back(rep->mod_namespace);
+                }
+            }
+            if (ImGui::SmallButton("Выбрать все##MgrSelAllMiss")) {
+                for (const auto* rep : real_missing) state.modrinth.selected_missing_mods.insert(rep->mod_namespace);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Снять выделение##MgrClrAllMiss")) {
+                state.modrinth.selected_missing_mods.clear();
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(batch_sel.empty() || state.is_modrinth_job_running());
+            char bdl[64];
+            std::snprintf(bdl, sizeof(bdl), "Скачать выбранные с Modrinth (%zu)##MgrBatchDl", batch_sel.size());
+            if (draw_icon_small_button(UiIcon::DownloadCloud, bdl, colors, !batch_sel.empty())) {
+                state.start_modrinth_batch_download_missing(batch_sel);
+            }
+            ImGui::EndDisabled();
+
             std::string search_ns;
             const bool local_lists_empty = state.local_mods.empty() && state.local_resource_packs.empty();
             const float max_mh = local_lists_empty
                 ? std::max(180.0f, ImGui::GetContentRegionAvail().y - 135.0f)
                 : 170.0f;
-            const float mh = std::min(max_mh, static_cast<float>(missing_mods.size()) * 27.0f + 28.0f);
+            const float mh = std::min(max_mh, static_cast<float>(real_missing.size()) * 27.0f + 28.0f);
             if (ImGui::BeginTable(
                     "##SessMissingModsTbl",
-                    4,
+                    5,
                     ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_SizingStretchProp,
                     ImVec2(0.0f, mh))) {
+                ImGui::TableSetupColumn("##Sel", ImGuiTableColumnFlags_WidthFixed, 26.0f);
                 ImGui::TableSetupColumn("Namespace / Mod ID", ImGuiTableColumnFlags_WidthStretch, 1.4f);
                 ImGui::TableSetupColumn("Источник", ImGuiTableColumnFlags_WidthFixed, 130.0f);
                 ImGui::TableSetupColumn("Блоки / ID", ImGuiTableColumnFlags_WidthFixed, 120.0f);
                 ImGui::TableSetupColumn("Поиск", ImGuiTableColumnFlags_WidthFixed, 176.0f);
                 ImGui::TableHeadersRow();
-                for (std::size_t i = 0; i < missing_mods.size(); ++i) {
-                    const auto& rep = missing_mods[i];
+                for (std::size_t i = 0; i < real_missing.size(); ++i) {
+                    const auto& rep = *real_missing[i];
                     ImGui::TableNextRow();
                     ImGui::PushID(static_cast<int>(i + 9000));
                     ImGui::TableSetColumnIndex(0);
+                    bool chk = state.modrinth.selected_missing_mods.contains(rep.mod_namespace);
+                    if (ImGui::Checkbox("##MgrMissChk", &chk)) {
+                        if (chk) state.modrinth.selected_missing_mods.insert(rep.mod_namespace);
+                        else state.modrinth.selected_missing_mods.erase(rep.mod_namespace);
+                    }
+                    ImGui::TableSetColumnIndex(1);
                     ImGui::TextColored(rep.missing_blocks > 0 ? colors.status_warn : colors.text_primary, "%s", rep.mod_namespace.c_str());
                     if (ImGui::IsItemHovered() && !rep.sample_blocks.empty()) {
                         std::string tip = "Примеры блоков:";
                         for (const auto& sb : rep.sample_blocks) tip += "\n  • " + sb;
                         ImGui::SetTooltip("%s", tip.c_str());
                     }
-                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TableSetColumnIndex(2);
                     if (rep.mounted_in_vfs) {
                         ImGui::TextDisabled("в VFS (неполн.)");
                     } else if (rep.declared_in_level_dat && rep.unique_ids > 0) {
                         ImGui::TextDisabled("level.dat + чанки");
-                    } else if (rep.declared_in_level_dat) {
-                        ImGui::TextDisabled("level.dat");
                     } else {
                         ImGui::TextDisabled("чанки / 3D");
                     }
-                    ImGui::TableSetColumnIndex(2);
+                    ImGui::TableSetColumnIndex(3);
                     if (rep.missing_blocks > 0) {
                         ImGui::TextColored(colors.status_warn, "%zu бл. (%zu ID)", rep.missing_blocks, rep.unique_ids);
-                    } else if (rep.unique_ids > 0) {
-                        ImGui::TextDisabled("%zu ID блоков", rep.unique_ids);
                     } else {
-                        ImGui::TextDisabled("—");
+                        ImGui::TextDisabled("%zu ID блоков", rep.unique_ids);
                     }
-                    ImGui::TableSetColumnIndex(3);
+                    ImGui::TableSetColumnIndex(4);
                     if (draw_icon_small_button(UiIcon::DownloadCloud, "Найти на Modrinth", colors, true)) {
                         search_ns = rep.mod_namespace;
                     }
@@ -1454,6 +1486,17 @@ void draw_local_world_assets_tab(SDL_Window* window, AppState& state, const UiCo
             }
         }
         ImGui::PopStyleColor();
+        ImGui::Spacing();
+    }
+    if (!datapack_only.empty()) {
+        char dph[96];
+        std::snprintf(dph, sizeof(dph), "Датапаки / серверные плагины из level.dat (0 бл., %zu)##SessDpOnlyHdr", datapack_only.size());
+        if (ImGui::CollapsingHeader(dph)) {
+            ImGui::TextDisabled("Не регистрируют модовых блоков в палитрах чанков — докачка клиентских JAR не требуется.");
+            for (const auto* rep : datapack_only) {
+                ImGui::BulletText("%s", rep->mod_namespace.c_str());
+            }
+        }
         ImGui::Spacing();
     }
 

@@ -9,6 +9,7 @@
 #include "mmep/export/schem_importer.hpp"
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/hash.hpp"
+#include "mmep/io/zip_archive.hpp"
 #include "mmep/mesher/world_mesher.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/block_state.hpp"
@@ -1393,4 +1394,150 @@ TEST_CASE("P1: write_region_chunks_atomic refuses to silently drop corrupt untou
     upd[{0, 0}] = make_simple_chunk(0, 0);
     auto wr = write_region_chunks_atomic(rpath, RegionPos{0, 0}, upd);
     CHECK_FALSE(wr.ok());
+}
+
+TEST_CASE("Step 4: Server world player scanning isolates launchers, resolves offline v3 scoreboard & banned-players", "[world][players][step4]") {
+    using namespace mmep::world;
+    using namespace mmep::nbt;
+    TempHardeningDir tmp("server_players");
+    const auto world_dir = tmp.dir / "world";
+    std::filesystem::create_directories(world_dir / "playerdata");
+    std::filesystem::create_directories(world_dir / "data");
+
+    // 1. Server marker in parent + banned-players.json
+    {
+        std::ofstream sp(tmp.dir / "server.properties");
+        sp << "level-name=world\n";
+    }
+    const std::string offline_u3 = compute_offline_player_uuid_v3_nodash("PirateBuilder");
+    REQUIRE(offline_u3.size() == 32);
+    CHECK(offline_u3[12] == '3'); // UUID v3 nibble
+
+    const std::string formatted_u3 =
+        offline_u3.substr(0, 8) + "-" + offline_u3.substr(8, 4) + "-" +
+        offline_u3.substr(12, 4) + "-" + offline_u3.substr(16, 4) + "-" + offline_u3.substr(20, 12);
+
+    const std::string licensed_u4 = "12345678-1234-4123-8123-123456789abc";
+    {
+        std::ofstream bp(tmp.dir / "banned-players.json");
+        bp << R"([{"uuid":")" << licensed_u4 << R"(","name":"BannedAdmin"}])";
+    }
+
+    // 2. Write scoreboard.dat containing "PirateBuilder"
+    {
+        NbtCompound sc;
+        sc.set("Name", NbtTag(std::string("PirateBuilder")));
+        sc.set("Score", NbtTag(std::int32_t{42}));
+        NbtList scores;
+        scores.element_type = TagType::Compound;
+        scores.items.push_back(NbtTag(std::move(sc)));
+        NbtCompound data;
+        data.set("PlayerScores", NbtTag(std::move(scores)));
+        NbtCompound root;
+        root.set("data", NbtTag(std::move(data)));
+        WriteOptions wopts{};
+        wopts.compression = CompressionKind::Gzip;
+        auto bytes = serialize_nbt(NamedTag{"", NbtTag(std::move(root))}, wopts);
+        REQUIRE(bytes.ok());
+        REQUIRE(mmep::io::write_file_atomic_durable(world_dir / "data" / "scoreboard.dat", bytes.value()).ok());
+    }
+
+    // 3. Write playerdata/*.dat for PirateBuilder (v3), BannedAdmin (v4), and an orphaned Data/Player in level.dat
+    auto make_player_dat = [](double x, double y, double z, const std::string& bukkit_name) {
+        NbtCompound root;
+        NbtList pos;
+        pos.element_type = TagType::Double;
+        pos.items.emplace_back(x);
+        pos.items.emplace_back(y);
+        pos.items.emplace_back(z);
+        root.set("Pos", NbtTag(std::move(pos)));
+        if (!bukkit_name.empty()) {
+            NbtCompound bk;
+            bk.set("lastKnownName", NbtTag(bukkit_name));
+            root.set("bukkit", NbtTag(std::move(bk)));
+        }
+        WriteOptions wopts{};
+        wopts.compression = CompressionKind::Gzip;
+        return serialize_nbt(NamedTag{"", NbtTag(std::move(root))}, wopts);
+    };
+    {
+        auto b1 = make_player_dat(10.0, 65.0, 20.0, "");
+        REQUIRE(b1.ok());
+        REQUIRE(mmep::io::write_file_atomic_durable(world_dir / "playerdata" / (formatted_u3 + ".dat"), b1.value()).ok());
+
+        auto b2 = make_player_dat(-5.0, 70.0, 30.0, "");
+        REQUIRE(b2.ok());
+        REQUIRE(mmep::io::write_file_atomic_durable(world_dir / "playerdata" / (licensed_u4 + ".dat"), b2.value()).ok());
+
+        // Orphaned level.dat/Data/Player MUST NOT appear on server world!
+        NbtCompound sp_player;
+        NbtList pos;
+        pos.element_type = TagType::Double;
+        pos.items.emplace_back(0.0);
+        pos.items.emplace_back(64.0);
+        pos.items.emplace_back(0.0);
+        sp_player.set("Pos", NbtTag(std::move(pos)));
+        NbtCompound ldata;
+        ldata.set("Player", NbtTag(std::move(sp_player)));
+        NbtCompound lroot;
+        lroot.set("Data", NbtTag(std::move(ldata)));
+        WriteOptions wopts{};
+        wopts.compression = CompressionKind::Gzip;
+        auto lb = serialize_nbt(NamedTag{"", NbtTag(std::move(lroot))}, wopts);
+        REQUIRE(lb.ok());
+        REQUIRE(mmep::io::write_file_atomic_durable(world_dir / "level.dat", lb.value()).ok());
+    }
+
+    CHECK(is_server_world(world_dir));
+    const auto players = scan_world_players(world_dir);
+    REQUIRE(players.size() == 2); // Orphaned singleplayer Data/Player was excluded!
+
+    bool found_pirate = false;
+    bool found_banned = false;
+    for (const auto& p : players) {
+        CHECK_FALSE(p.is_singleplayer);
+        if (p.name == "PirateBuilder") {
+            found_pirate = true;
+            CHECK(p.uuid_version == 3);
+            CHECK(p.name_resolved);
+        } else if (p.name == "BannedAdmin") {
+            found_banned = true;
+            CHECK(p.uuid_version == 4);
+            CHECK(p.name_resolved);
+        }
+    }
+    CHECK(found_pirate);
+    CHECK(found_banned);
+}
+
+TEST_CASE("Step 4: AssetVfs cascades set_source_enabled/remove_source to Jar-in-Jar children", "[assets][vfs][step4]") {
+    TempHardeningDir tmp("vfs_jij_cascade");
+    const std::vector<std::uint8_t> txt = {'o', 'k'};
+    auto inner = mmep::io::create_zip_in_memory({
+        {"assets/nested/textures/block/x.png", txt},
+    });
+    REQUIRE(inner.ok());
+    const std::string fmj = R"({"id":"parent","jars":[{"file":"META-INF/jars/nested.jar"}]})";
+    auto outer = mmep::io::create_zip_in_memory({
+        {"fabric.mod.json", std::vector<std::uint8_t>(fmj.begin(), fmj.end())},
+        {"META-INF/jars/nested.jar", inner.value()},
+    });
+    REQUIRE(outer.ok());
+    const auto jar_path = tmp.dir / "parent.jar";
+    REQUIRE(mmep::io::write_file_atomic_durable(jar_path, outer.value()).ok());
+
+    mmep::assets::AssetVfs vfs;
+    REQUIRE(vfs.add_path_source(
+                {"parent", "parent", mmep::assets::SourceLayer::Mod, jar_path, true, 0}).ok());
+    REQUIRE(vfs.exists("assets/nested/textures/block/x.png"));
+
+    REQUIRE(vfs.set_source_enabled("parent", false));
+    CHECK_FALSE(vfs.exists("assets/nested/textures/block/x.png"));
+
+    REQUIRE(vfs.set_source_enabled("parent", true));
+    CHECK(vfs.exists("assets/nested/textures/block/x.png"));
+
+    REQUIRE(vfs.remove_source("parent"));
+    CHECK_FALSE(vfs.exists("assets/nested/textures/block/x.png"));
+    CHECK(vfs.list_sources().empty());
 }

@@ -13,10 +13,12 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -44,6 +46,197 @@ std::string normalize_uuid_key(std::string_view s) {
         out.push_back(static_cast<char>(std::tolower(c)));
     }
     return out;
+}
+
+int extract_uuid_version(std::string_view norm_uuid32) noexcept {
+    if (norm_uuid32.size() < 13) {
+        return 0;
+    }
+    const char c = norm_uuid32[12];
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    return 0;
+}
+
+// Clean-room RFC 1321 MD5 for Minecraft offline player UUID v3: MD5("OfflinePlayer:" + name).
+std::array<std::uint8_t, 16> md5_bytes(std::string_view data) {
+    static constexpr std::array<std::uint32_t, 64> kK = {
+        0xd76aa478U, 0xe8c7b756U, 0x242070dbU, 0xc1bdceeeU, 0xf57c0fafU, 0x4787c62aU, 0xa8304613U, 0xfd469501U,
+        0x698098d8U, 0x8b44f7afU, 0xffff5bb1U, 0x895cd7beU, 0x6b901122U, 0xfd987193U, 0xa679438eU, 0x49b40821U,
+        0xf61e2562U, 0xc040b340U, 0x265e5a51U, 0xe9b6c7aaU, 0xd62f105dU, 0x02441453U, 0xd8a1e681U, 0xe7d3fbc8U,
+        0x21e1cde6U, 0xc33707d6U, 0xf4d50d87U, 0x455a14edU, 0xa9e3e905U, 0xfcefa3f8U, 0x676f02d9U, 0x8d2a4c8aU,
+        0xfffa3942U, 0x8771f681U, 0x6d9d6122U, 0xfde5380cU, 0xa4beea44U, 0x4bdecfa9U, 0xf6bb4b60U, 0xbebfbc70U,
+        0x289b7ec6U, 0xeaa127faU, 0xd4ef3085U, 0x04881d05U, 0xd9d4d039U, 0xe6db99e5U, 0x1fa27cf8U, 0xc4ac5665U,
+        0xf4292244U, 0x432aff97U, 0xab9423a7U, 0xfc93a039U, 0x655b59c3U, 0x8f0ccc92U, 0xffeff47dU, 0x85845dd1U,
+        0x6fa87e4fU, 0xfe2ce6e0U, 0xa3014314U, 0x4e0811a1U, 0xf7537e82U, 0xbd3af235U, 0x2ad7d2bbU, 0xeb86d391U,
+    };
+    static constexpr std::array<unsigned, 64> kS = {
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    };
+    auto rotl = [](std::uint32_t x, unsigned c) noexcept -> std::uint32_t {
+        return (x << c) | (x >> (32U - c));
+    };
+
+    const std::uint64_t bit_len = static_cast<std::uint64_t>(data.size()) * 8ULL;
+    std::vector<std::uint8_t> msg(data.begin(), data.end());
+    msg.push_back(0x80U);
+    while ((msg.size() % 64ULL) != 56ULL) {
+        msg.push_back(0x00U);
+    }
+    for (int i = 0; i < 8; ++i) {
+        msg.push_back(static_cast<std::uint8_t>((bit_len >> (i * 8)) & 0xFFU));
+    }
+
+    std::uint32_t a0 = 0x67452301U;
+    std::uint32_t b0 = 0xefcdab89U;
+    std::uint32_t c0 = 0x98badcfeU;
+    std::uint32_t d0 = 0x10325476U;
+
+    for (std::size_t off = 0; off < msg.size(); off += 64) {
+        std::uint32_t M[16]{};
+        for (int j = 0; j < 16; ++j) {
+            const std::size_t p = off + static_cast<std::size_t>(j * 4);
+            M[j] = static_cast<std::uint32_t>(msg[p]) |
+                   (static_cast<std::uint32_t>(msg[p + 1]) << 8U) |
+                   (static_cast<std::uint32_t>(msg[p + 2]) << 16U) |
+                   (static_cast<std::uint32_t>(msg[p + 3]) << 24U);
+        }
+        std::uint32_t A = a0, B = b0, C = c0, D = d0;
+        for (unsigned i = 0; i < 64; ++i) {
+            std::uint32_t F = 0;
+            unsigned g = 0;
+            if (i < 16) {
+                F = (B & C) | ((~B) & D);
+                g = i;
+            } else if (i < 32) {
+                F = (D & B) | ((~D) & C);
+                g = (5U * i + 1U) % 16U;
+            } else if (i < 48) {
+                F = B ^ C ^ D;
+                g = (3U * i + 5U) % 16U;
+            } else {
+                F = C ^ (B | (~D));
+                g = (7U * i) % 16U;
+            }
+            const std::uint32_t tmp = D;
+            D = C;
+            C = B;
+            B = B + rotl(A + F + kK[i] + M[g], kS[i]);
+            A = tmp;
+        }
+        a0 += A;
+        b0 += B;
+        c0 += C;
+        d0 += D;
+    }
+
+    std::array<std::uint8_t, 16> digest{};
+    const std::uint32_t words[4] = {a0, b0, c0, d0};
+    for (int i = 0; i < 4; ++i) {
+        digest[static_cast<std::size_t>(i * 4 + 0)] = static_cast<std::uint8_t>(words[i] & 0xFFU);
+        digest[static_cast<std::size_t>(i * 4 + 1)] = static_cast<std::uint8_t>((words[i] >> 8U) & 0xFFU);
+        digest[static_cast<std::size_t>(i * 4 + 2)] = static_cast<std::uint8_t>((words[i] >> 16U) & 0xFFU);
+        digest[static_cast<std::size_t>(i * 4 + 3)] = static_cast<std::uint8_t>((words[i] >> 24U) & 0xFFU);
+    }
+    return digest;
+}
+
+void load_essentials_userdata_dir(
+    const std::filesystem::path& userdata_dir,
+    std::unordered_map<std::string, std::string>& out_map) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(userdata_dir, ec) || ec) {
+        return;
+    }
+    std::size_t scanned = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(userdata_dir, ec)) {
+        if (ec || ++scanned > 2048) break;
+        std::error_code fec;
+        if (!entry.is_regular_file(fec) || fec || entry.path().extension() != ".yml") continue;
+        const std::string uuid_key = normalize_uuid_key(io::path_to_utf8(entry.path().stem()));
+        if (uuid_key.size() != 32 || out_map.contains(uuid_key)) continue;
+        std::ifstream in(entry.path(), std::ios::binary);
+        if (!in) continue;
+        std::string line;
+        int lines = 0;
+        while (std::getline(in, line) && ++lines <= 40) {
+            std::string_view sv(line);
+            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+            std::string_view val;
+            if (sv.starts_with("last-account-name:")) {
+                val = sv.substr(18);
+            } else if (sv.starts_with("lastAccountName:")) {
+                val = sv.substr(16);
+            } else {
+                continue;
+            }
+            while (!val.empty() && (val.front() == ' ' || val.front() == '\t' || val.front() == '\'' || val.front() == '"')) {
+                val.remove_prefix(1);
+            }
+            while (!val.empty() && (val.back() == '\r' || val.back() == '\n' || val.back() == ' ' || val.back() == '\t' || val.back() == '\'' || val.back() == '"')) {
+                val.remove_suffix(1);
+            }
+            if (!val.empty() && val.size() <= 32) {
+                out_map[uuid_key] = std::string(val);
+            }
+            break;
+        }
+    }
+}
+
+void load_scoreboard_offline_names(
+    const std::filesystem::path& world_dir,
+    std::unordered_map<std::string, std::string>& out_map) {
+    const auto sb_path = world_dir / "data" / "scoreboard.dat";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(sb_path, ec) || ec) {
+        return;
+    }
+    auto parsed = nbt::read_nbt_file(sb_path);
+    if (!parsed) {
+        return;
+    }
+    const auto* root = parsed.value().tag.as_compound();
+    const auto* data = root ? root->get_compound("data") : nullptr;
+    if (data == nullptr) {
+        return;
+    }
+    auto register_candidate_name = [&](const std::string& cand) {
+        if (cand.size() < 2 || cand.size() > 16) return;
+        for (unsigned char c : cand) {
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '_';
+            if (!ok) return;
+        }
+        const std::string v3 = compute_offline_player_uuid_v3_nodash(cand);
+        out_map.emplace(v3, cand);
+    };
+    if (const auto* scores = data->get_list("PlayerScores")) {
+        for (const auto& item : scores->items) {
+            if (const auto* sc = item.as_compound()) {
+                if (const auto* nm = sc->get_string("Name")) {
+                    register_candidate_name(*nm);
+                }
+            }
+        }
+    }
+    if (const auto* teams = data->get_list("Teams")) {
+        for (const auto& item : teams->items) {
+            if (const auto* tc = item.as_compound()) {
+                if (const auto* players = tc->get_list("Players")) {
+                    for (const auto& pe : players->items) {
+                        if (const auto* nm = pe.as_string()) {
+                            register_candidate_name(*nm);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 std::string read_env_meta(const char* name) {
@@ -154,19 +347,23 @@ bool parse_player_compound(
         }
     }
 
-    // Приоритет имени: строго по ТОЧНОМУ совпадению UUID (usercache/usernamecache/ops/whitelist/аккаунты лаунчера)
+    // Приоритет имени: строго по ТОЧНОМУ совпадению UUID (usercache/usernamecache/ops/whitelist/banned/Essentials/scoreboard)
     // -> bukkit.lastKnownName -> безопасный стандартный ярлык.
     // НИКОГДА не подставляем случайный ник активного лаунчера при отсутствии или несовпадении UUID!
     const std::string norm_uuid = normalize_uuid_key(out.uuid);
+    out.uuid_version = extract_uuid_version(norm_uuid);
+    out.name_resolved = false;
     if (!norm_uuid.empty()) {
         if (auto it = uuid_to_name.find(norm_uuid); it != uuid_to_name.end()) {
             out.name = it->second;
+            out.name_resolved = true;
         }
     }
     if (out.name.empty()) {
         if (const auto* bukkit = comp.get_compound("bukkit")) {
             if (const auto* lkn = bukkit->get_string("lastKnownName"); lkn != nullptr && !lkn->empty()) {
                 out.name = *lkn;
+                out.name_resolved = true;
             }
         }
     }
@@ -650,6 +847,89 @@ io::Result<bool> write_world_border(
     return true;
 }
 
+std::string compute_offline_player_uuid_v3_nodash(std::string_view player_name) {
+    std::string input;
+    input.reserve(14 + player_name.size());
+    input.append("OfflinePlayer:");
+    input.append(player_name);
+    auto digest = md5_bytes(input);
+    // RFC 4122 UUID v3 (MD5) version & variant bits
+    digest[6] = static_cast<std::uint8_t>((digest[6] & 0x0FU) | 0x30U);
+    digest[8] = static_cast<std::uint8_t>((digest[8] & 0x3FU) | 0x80U);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(32, '0');
+    for (std::size_t i = 0; i < 16; ++i) {
+        out[i * 2 + 0] = kHex[(digest[i] >> 4U) & 0x0FU];
+        out[i * 2 + 1] = kHex[digest[i] & 0x0FU];
+    }
+    return out;
+}
+
+bool is_server_world(const std::filesystem::path& world_dir) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(world_dir, ec) || ec) {
+        return false;
+    }
+    // Contour 1: server marker files in parent directory (or inside world_dir itself)
+    auto has_server_markers = [](const std::filesystem::path& dir) -> bool {
+        std::error_code mec;
+        static constexpr const char* kMarkers[] = {
+            "server.properties",
+            "usercache.json",
+            "ops.json",
+            "whitelist.json",
+            "banned-players.json",
+            "bukkit.yml",
+            "spigot.yml",
+            "purpur.yml",
+            "config/paper-global.yml",
+            "plugins",
+        };
+        for (const char* m : kMarkers) {
+            if (std::filesystem::exists(dir / m, mec) && !mec) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (has_server_markers(world_dir) ||
+        (world_dir.has_parent_path() && has_server_markers(world_dir.parent_path()))) {
+        return true;
+    }
+
+    // Contour 2: inside world_dir — >1 playerdata/*.dat OR absence of level.dat/Data/Player with >=1 playerdata/*.dat
+    std::size_t pdata_count = 0;
+    const auto pdata_dir = world_dir / "playerdata";
+    if (std::filesystem::is_directory(pdata_dir, ec) && !ec) {
+        for (const auto& entry : std::filesystem::directory_iterator(pdata_dir, ec)) {
+            if (ec) break;
+            std::error_code fec;
+            if (entry.is_regular_file(fec) && !fec && entry.path().extension() == ".dat") {
+                if (++pdata_count > 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    if (pdata_count >= 1) {
+        bool has_sp_player = false;
+        const auto level_dat = world_dir / "level.dat";
+        if (std::filesystem::is_regular_file(level_dat, ec) && !ec) {
+            if (auto parsed = nbt::read_nbt_file(level_dat)) {
+                if (const auto* root = parsed.value().tag.as_compound()) {
+                    if (const auto* data = root->get_compound("Data")) {
+                        has_sp_player = (data->get_compound("Player") != nullptr);
+                    }
+                }
+            }
+        }
+        if (!has_sp_player) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& world_dir) {
     std::vector<WorldPlayerInfo> players;
     std::error_code ec;
@@ -657,49 +937,38 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
         return players;
     }
 
-    // 1. Загружаем имена игроков из локальных кэшей сервера/инстанса и аккаунтов лаунчеров (read-only)
+    const bool server_world = is_server_world(world_dir);
+
+    // 1. Загружаем имена игроков: на серверной карте ОТКЛЮЧАЕМ профили локальных лаунчеров,
+    // чтобы локальный аккаунт пользователя никогда не подмешивался в чужой/серверный мир!
     std::unordered_map<std::string, std::string> uuid_to_name;
-    load_local_launcher_usernames(uuid_to_name);
+    if (!server_world) {
+        load_local_launcher_usernames(uuid_to_name);
+    }
+    auto load_server_caches_in = [&](const std::filesystem::path& dir) {
+        load_usercache_file(dir / "usercache.json", uuid_to_name);
+        load_usercache_file(dir / "usernamecache.json", uuid_to_name);
+        load_usercache_file(dir / "ops.json", uuid_to_name);
+        load_usercache_file(dir / "whitelist.json", uuid_to_name);
+        load_usercache_file(dir / "banned-players.json", uuid_to_name);
+        load_essentials_userdata_dir(dir / "plugins" / "Essentials" / "userdata", uuid_to_name);
+    };
     if (world_dir.has_parent_path()) {
         const auto parent = world_dir.parent_path();
-        load_usercache_file(parent / "usercache.json", uuid_to_name);
-        load_usercache_file(parent / "usernamecache.json", uuid_to_name);
-        load_usercache_file(parent / "ops.json", uuid_to_name);
-        load_usercache_file(parent / "whitelist.json", uuid_to_name);
+        load_server_caches_in(parent);
         if (parent.has_parent_path()) {
             const auto gparent = parent.parent_path();
             load_usercache_file(gparent / "usercache.json", uuid_to_name);
             load_usercache_file(gparent / "usernamecache.json", uuid_to_name);
+            load_usercache_file(gparent / "banned-players.json", uuid_to_name);
         }
     }
-    load_usercache_file(world_dir / "usercache.json", uuid_to_name);
-    load_usercache_file(world_dir / "usernamecache.json", uuid_to_name);
+    load_server_caches_in(world_dir);
+    load_scoreboard_offline_names(world_dir, uuid_to_name);
 
     std::unordered_map<std::string, std::size_t> seen_uuid_index;
 
-    // 2. Одиночный игрок из level.dat/Data/Player
-    const auto level_dat = world_dir / "level.dat";
-    if (std::filesystem::is_regular_file(level_dat, ec) && !ec) {
-        if (auto parsed = nbt::read_nbt_file(level_dat)) {
-            if (const auto* root = parsed.value().tag.as_compound()) {
-                if (const auto* data = root->get_compound("Data")) {
-                    if (const auto* sp = data->get_compound("Player")) {
-                        WorldPlayerInfo p{};
-                        p.is_singleplayer = true;
-                        if (parse_player_compound(*sp, p, uuid_to_name)) {
-                            const std::string key = normalize_uuid_key(p.uuid);
-                            if (!key.empty()) {
-                                seen_uuid_index[key] = players.size();
-                            }
-                            players.push_back(std::move(p));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 3. Серверные/мультиплеерные игроки из playerdata/*.dat (пропускаем *.dat_old)
+    // 2. Серверные/мультиплеерные игроки из playerdata/*.dat (имеют приоритет над Data/Player!)
     const auto pdata_dir = world_dir / "playerdata";
     if (std::filesystem::is_directory(pdata_dir, ec) && !ec) {
         constexpr std::size_t kMaxPlayersScan = 512;
@@ -751,10 +1020,39 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
         }
     }
 
-    // Сортируем: сначала одиночный игрок, затем по имени
+    // 3. Одиночный игрок из level.dat/Data/Player — только для одиночного мира (либо если playerdata пуст)
+    if (!server_world || players.empty()) {
+        const auto level_dat = world_dir / "level.dat";
+        if (std::filesystem::is_regular_file(level_dat, ec) && !ec) {
+            if (auto parsed = nbt::read_nbt_file(level_dat)) {
+                if (const auto* root = parsed.value().tag.as_compound()) {
+                    if (const auto* data = root->get_compound("Data")) {
+                        if (const auto* sp = data->get_compound("Player")) {
+                            WorldPlayerInfo p{};
+                            p.is_singleplayer = true;
+                            if (parse_player_compound(*sp, p, uuid_to_name)) {
+                                const std::string key = normalize_uuid_key(p.uuid);
+                                if (key.empty() || !seen_uuid_index.contains(key)) {
+                                    if (!key.empty()) {
+                                        seen_uuid_index[key] = players.size();
+                                    }
+                                    players.push_back(std::move(p));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Сортируем: сначала одиночный игрок, затем с известным ником, затем по алфавиту
     std::sort(players.begin(), players.end(), [](const WorldPlayerInfo& a, const WorldPlayerInfo& b) {
         if (a.is_singleplayer != b.is_singleplayer) {
             return a.is_singleplayer;
+        }
+        if (a.name_resolved != b.name_resolved) {
+            return a.name_resolved;
         }
         return to_lower_ascii_str(a.name) < to_lower_ascii_str(b.name);
     });

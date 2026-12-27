@@ -97,6 +97,7 @@ private:
 
     mutable std::shared_mutex mutex_;
     int target_pack_format_ = 46; // Default modern format; overridden per opened world version
+    std::uint64_t next_insertion_seq_ = 1;
     std::vector<std::shared_ptr<SourceEntry>> sources_;
 
     struct ResolvedRef {

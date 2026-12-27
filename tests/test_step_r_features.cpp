@@ -442,6 +442,15 @@ TEST_CASE("Step R: World Players scanner and Paper/Spigot sibling dimensions", "
         REQUIRE(mmep::io::write_file_atomic_durable(world_dir / "level.dat", gz.value()).ok());
     }
 
+    // 1b. Пока нет серверных маркеров и playerdata — одиночный Data/Player виден
+    {
+        const auto sp_players = scan_world_players(world_dir);
+        REQUIRE(sp_players.size() == 1);
+        REQUIRE(sp_players[0].is_singleplayer);
+        REQUIRE(sp_players[0].x == Catch::Approx(10.5));
+        REQUIRE(sp_players[0].dimension == "minecraft:overworld");
+    }
+
     // 2. usercache.json рядом с папкой мира (как у сервера)
     {
         std::ofstream out(parent / "usercache.json");
@@ -479,18 +488,15 @@ TEST_CASE("Step R: World Players scanner and Paper/Spigot sibling dimensions", "
         NbtTag(static_cast<std::int32_t>(1)),
         "ServerAdmin");
 
+    // На серверном мире (usercache.json + >1 playerdata) устаревший Data/Player не подмешивается
     const auto players = scan_world_players(world_dir);
-    REQUIRE(players.size() == 3);
+    REQUIRE(players.size() == 2);
 
-    bool found_sp = false;
     bool found_builder = false;
     bool found_admin = false;
     for (const auto& pl : players) {
-        if (pl.is_singleplayer) {
-            found_sp = true;
-            REQUIRE(pl.x == Catch::Approx(10.5));
-            REQUIRE(pl.dimension == "minecraft:overworld");
-        } else if (pl.name == "BuilderOne") {
+        REQUIRE_FALSE(pl.is_singleplayer);
+        if (pl.name == "BuilderOne") {
             found_builder = true;
             REQUIRE(pl.x == Catch::Approx(100.0));
             REQUIRE(pl.dimension == "minecraft:the_nether");
@@ -500,7 +506,6 @@ TEST_CASE("Step R: World Players scanner and Paper/Spigot sibling dimensions", "
             REQUIRE(pl.dimension == "minecraft:the_end");
         }
     }
-    REQUIRE(found_sp);
     REQUIRE(found_builder);
     REQUIRE(found_admin);
 

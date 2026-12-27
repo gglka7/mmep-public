@@ -2637,6 +2637,7 @@ void AppState::poll_background_job() {
     std::optional<std::pair<std::string, std::vector<mmep::net::ModrinthVersion>>> ready_versions;
     std::vector<std::filesystem::path> mount_mods;
     std::vector<std::filesystem::path> mount_rps;
+    std::unordered_map<std::string, std::string> resolved_players;
     {
         std::lock_guard lock(modrinth.mutex);
         if (modrinth.has_completion_notice) {
@@ -2660,6 +2661,29 @@ void AppState::poll_background_job() {
         if (!modrinth.ready_mount_resource_packs.empty()) {
             mount_rps = std::move(modrinth.ready_mount_resource_packs);
             modrinth.ready_mount_resource_packs.clear();
+        }
+        if (!modrinth.ready_resolved_player_names.empty()) {
+            resolved_players = std::move(modrinth.ready_resolved_player_names);
+            modrinth.ready_resolved_player_names.clear();
+        }
+    }
+
+    if (!resolved_players.empty()) {
+        auto norm_u = [](std::string_view s) {
+            std::string out;
+            out.reserve(32);
+            for (unsigned char c : s) {
+                if (c != '-' && c != ' ') out.push_back(static_cast<char>(std::tolower(c)));
+            }
+            return out;
+        };
+        for (auto& p : world_players) {
+            const std::string key = norm_u(p.uuid);
+            if (auto it = resolved_players.find(key); it != resolved_players.end() && !it->second.empty()) {
+                p.name = it->second;
+                p.original_name = it->second;
+                p.name_resolved = true;
+            }
         }
     }
 

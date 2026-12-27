@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <limits>
 #include <mutex>
-#include <regex>
 #include <utility>
 
 namespace mmep::assets {
@@ -22,9 +21,103 @@ struct OverlayRule {
     int max_format = std::numeric_limits<int>::max();
 };
 
+// Safe linear-time pattern matcher for pack.mcmeta filter.block rules (immune to std::regex ReDoS).
+// Supports basic anchors (^ / $), wildcards (.* / .+ / * / .), and escaped literals (\.).
+struct SimplePattern {
+    std::string raw;
+    bool anchor_start = false;
+    bool anchor_end = false;
+    // Normalized wildcard tokens: '*' = 0+ any chars, '?' = 1 any char, else literal char
+    std::string glob;
+    bool valid = false;
+
+    static SimplePattern compile(std::string_view expr) {
+        SimplePattern p;
+        if (expr.empty() || expr.size() > 256) {
+            return p;
+        }
+        p.raw = std::string(expr);
+        std::size_t i = 0;
+        std::size_t end = expr.size();
+        if (i < end && expr[i] == '^') {
+            p.anchor_start = true;
+            ++i;
+        }
+        if (end > i && expr[end - 1] == '$' && (end - 1 == i || expr[end - 2] != '\\')) {
+            p.anchor_end = true;
+            --end;
+        }
+        std::string g;
+        g.reserve(end - i + 4);
+        if (!p.anchor_start) g.push_back('*');
+        for (; i < end; ++i) {
+            const char c = expr[i];
+            if (c == '\\' && i + 1 < end) {
+                const char next = expr[++i];
+                // Keep literal escaped marker using 0x01 escape byte in glob
+                g.push_back('\x01');
+                g.push_back(next);
+            } else if (c == '.' && i + 1 < end && expr[i + 1] == '*') {
+                if (g.empty() || g.back() != '*') g.push_back('*');
+                ++i;
+            } else if (c == '.' && i + 1 < end && expr[i + 1] == '+') {
+                g.push_back('?');
+                if (g.empty() || g.back() != '*') g.push_back('*');
+                ++i;
+            } else if (c == '.') {
+                g.push_back('?');
+            } else if (c == '*') {
+                if (g.empty() || g.back() != '*') g.push_back('*');
+            } else {
+                g.push_back('\x01');
+                g.push_back(c);
+            }
+        }
+        if (!p.anchor_end && (g.empty() || g.back() != '*')) {
+            g.push_back('*');
+        }
+        p.glob = std::move(g);
+        p.valid = true;
+        return p;
+    }
+
+    [[nodiscard]] bool matches(std::string_view text) const noexcept {
+        if (!valid) return false;
+        // O(N) iterative two-pointer glob matcher with single star backtrack (guaranteed linear time!)
+        std::size_t ti = 0;
+        std::size_t pi = 0;
+        std::size_t star_pi = std::string::npos;
+        std::size_t star_ti = 0;
+        const std::size_t tn = text.size();
+        const std::size_t pn = glob.size();
+
+        while (ti < tn) {
+            if (pi < pn && glob[pi] == '*') {
+                star_pi = pi++;
+                star_ti = ti;
+            } else if (pi < pn && glob[pi] == '?') {
+                ++pi;
+                ++ti;
+            } else if (pi + 1 < pn && glob[pi] == '\x01' && glob[pi + 1] == text[ti]) {
+                pi += 2;
+                ++ti;
+            } else if (star_pi != std::string::npos) {
+                pi = star_pi + 1;
+                ti = ++star_ti;
+            } else {
+                return false;
+            }
+        }
+        while (pi < pn && glob[pi] == '*') {
+            ++pi;
+        }
+        return pi == pn;
+    }
+};
+
 struct FilterRule {
-    std::optional<std::regex> namespace_regex;
-    std::optional<std::regex> path_regex;
+    std::optional<SimplePattern> namespace_pattern;
+    std::optional<SimplePattern> path_pattern;
 };
 
 std::optional<int> extract_major_format(const nlohmann::json& j) {
@@ -107,18 +200,16 @@ void parse_pack_mcmeta(
                     continue;
                 }
                 FilterRule rule;
-                try {
-                    if (entry.contains("namespace") && entry["namespace"].is_string()) {
-                        rule.namespace_regex = std::regex(entry["namespace"].get<std::string>());
-                    }
-                    if (entry.contains("path") && entry["path"].is_string()) {
-                        rule.path_regex = std::regex(entry["path"].get<std::string>());
-                    }
-                    if (rule.namespace_regex || rule.path_regex) {
-                        filters.push_back(std::move(rule));
-                    }
-                } catch (const std::regex_error&) {
-                    // Ignore malformed third-party regex safely
+                if (entry.contains("namespace") && entry["namespace"].is_string()) {
+                    auto pat = SimplePattern::compile(entry["namespace"].get<std::string>());
+                    if (pat.valid) rule.namespace_pattern = std::move(pat);
+                }
+                if (entry.contains("path") && entry["path"].is_string()) {
+                    auto pat = SimplePattern::compile(entry["path"].get<std::string>());
+                    if (pat.valid) rule.path_pattern = std::move(pat);
+                }
+                if (rule.namespace_pattern || rule.path_pattern) {
+                    filters.push_back(std::move(rule));
                 }
             }
         }
@@ -142,13 +233,13 @@ bool matches_filter_rule(std::string_view vfs_path, const FilterRule& rule) {
     if (slash == std::string_view::npos) {
         return false;
     }
-    const std::string ns(rest.substr(0, slash));
-    const std::string rel(rest.substr(slash + 1));
+    const std::string_view ns = rest.substr(0, slash);
+    const std::string_view rel = rest.substr(slash + 1);
 
-    if (rule.namespace_regex && !std::regex_search(ns, *rule.namespace_regex)) {
+    if (rule.namespace_pattern && !rule.namespace_pattern->matches(ns)) {
         return false;
     }
-    if (rule.path_regex && !std::regex_search(rel, *rule.path_regex)) {
+    if (rule.path_pattern && !rule.path_pattern->matches(rel)) {
         return false;
     }
     return true;
@@ -422,24 +513,24 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
             return existing->desc.id == src->desc.id ||
                    existing->desc.id.starts_with(jij_prefix);
         });
-        std::uint64_t next_seq = static_cast<std::uint64_t>(sources_.size()) + 1ULL;
-        // Mount nested jars FIRST (lower insertion_seq) so parent mod overrides child!
+        // Mount nested jars FIRST (lower monotonic insertion_seq) so parent mod overrides child!
         for (auto& nsrc : nested_sources) {
-            nsrc->insertion_seq = next_seq++;
+            nsrc->insertion_seq = next_insertion_seq_++;
             sources_.push_back(std::move(nsrc));
         }
-        src->insertion_seq = next_seq;
+        src->insertion_seq = next_insertion_seq_++;
         sources_.push_back(std::move(src));
         rebuild_index_locked();
         return true;
     }
 
     std::unique_lock lock(mutex_);
-    src->insertion_seq = static_cast<std::uint64_t>(sources_.size()) + 1ULL;
-    // Replace existing source with the same id if present
+    const std::string jij_prefix = src->desc.id + "::jij:";
     std::erase_if(sources_, [&](const auto& existing) {
-        return existing->desc.id == src->desc.id;
+        return existing->desc.id == src->desc.id ||
+               existing->desc.id.starts_with(jij_prefix);
     });
+    src->insertion_seq = next_insertion_seq_++;
     sources_.push_back(std::move(src));
     rebuild_index_locked();
     return true;
@@ -472,10 +563,12 @@ io::Result<bool> AssetVfs::add_memory_zip_source(
     src->zip = std::move(zip_res.value());
 
     std::unique_lock lock(mutex_);
-    src->insertion_seq = static_cast<std::uint64_t>(sources_.size()) + 1ULL;
+    const std::string jij_prefix = src->desc.id + "::jij:";
     std::erase_if(sources_, [&](const auto& existing) {
-        return existing->desc.id == src->desc.id;
+        return existing->desc.id == src->desc.id ||
+               existing->desc.id.starts_with(jij_prefix);
     });
+    src->insertion_seq = next_insertion_seq_++;
     sources_.push_back(std::move(src));
     rebuild_index_locked();
     return true;
@@ -483,23 +576,30 @@ io::Result<bool> AssetVfs::add_memory_zip_source(
 
 bool AssetVfs::set_source_enabled(std::string_view source_id, bool enabled) {
     std::unique_lock lock(mutex_);
+    const std::string jij_prefix = std::string(source_id) + "::jij:";
+    bool found = false;
+    bool changed = false;
     for (auto& src : sources_) {
-        if (src->desc.id == source_id) {
+        if (src->desc.id == source_id || src->desc.id.starts_with(jij_prefix)) {
+            found = true;
             if (src->desc.enabled != enabled) {
                 src->desc.enabled = enabled;
-                rebuild_index_locked();
+                changed = true;
             }
-            return true;
         }
     }
-    return false;
+    if (changed) {
+        rebuild_index_locked();
+    }
+    return found;
 }
 
 bool AssetVfs::remove_source(std::string_view source_id) {
     std::unique_lock lock(mutex_);
+    const std::string jij_prefix = std::string(source_id) + "::jij:";
     const auto prev = sources_.size();
     std::erase_if(sources_, [&](const auto& src) {
-        return src->desc.id == source_id;
+        return src->desc.id == source_id || src->desc.id.starts_with(jij_prefix);
     });
     if (sources_.size() != prev) {
         rebuild_index_locked();
