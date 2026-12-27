@@ -18,6 +18,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <shared_mutex>
@@ -163,7 +164,9 @@ public:
     void clear_clean_cache();
     void set_max_undo_bytes(std::size_t bytes);
     [[nodiscard]] std::size_t undo_memory_bytes() const noexcept;
-    [[nodiscard]] std::uint64_t edit_revision() const noexcept { return edit_revision_; }
+    [[nodiscard]] std::uint64_t edit_revision() const noexcept {
+        return edit_revision_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const std::vector<ChunkPos>& last_undo_redo_chunks() const noexcept {
         return last_undo_redo_chunks_;
     }
@@ -176,7 +179,9 @@ public:
     void begin_transaction(std::string label);
     void commit_transaction();
     void rollback_transaction();
-    [[nodiscard]] bool has_active_transaction() const noexcept { return active_tx_.has_value(); }
+    [[nodiscard]] bool has_active_transaction() const noexcept {
+        return has_active_tx_.load(std::memory_order_acquire);
+    }
     // Low-level hooks for high-throughput bulk/clipboard editors mutating a cached ChunkData* directly
     void record_chunk_for_transaction(ChunkPos pos, const ChunkData& chunk);
     void notify_chunk_mutated(ChunkPos pos);
@@ -210,10 +215,18 @@ public:
         const BulkEditOptions& opts = {});
 
     // Undo / Redo
-    [[nodiscard]] bool can_undo() const noexcept { return !undo_stack_.empty(); }
-    [[nodiscard]] bool can_redo() const noexcept { return !redo_stack_.empty(); }
-    [[nodiscard]] std::size_t undo_count() const noexcept { return undo_stack_.size(); }
-    [[nodiscard]] std::size_t redo_count() const noexcept { return redo_stack_.size(); }
+    [[nodiscard]] bool can_undo() const noexcept {
+        return undo_count_.load(std::memory_order_acquire) > 0;
+    }
+    [[nodiscard]] bool can_redo() const noexcept {
+        return redo_count_.load(std::memory_order_acquire) > 0;
+    }
+    [[nodiscard]] std::size_t undo_count() const noexcept {
+        return undo_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::size_t redo_count() const noexcept {
+        return redo_count_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] io::Result<bool> undo();
     [[nodiscard]] io::Result<bool> redo();
 
@@ -264,7 +277,9 @@ private:
     void sync_dirty_tracking_locked(CacheEntry& entry) noexcept;
     void ensure_chunk_cached_locked(ChunkPos pos, const std::shared_ptr<ChunkData>& chunk);
     void evict_lru_if_needed_locked(std::optional<ChunkPos> pinned_pos = std::nullopt);
-    void trim_undo_stack_to_budget();
+    [[nodiscard]] std::size_t undo_memory_bytes_locked() const noexcept;
+    void trim_undo_stack_to_budget_locked();
+    void commit_transaction_locked();
     void expand_valid_y_from_chunk(const ChunkData& chunk) noexcept;
     void record_chunk_before_mutation(ChunkPos pos, const ChunkData& chunk);
     [[nodiscard]] std::vector<ChunkPos> collect_box_target_chunks(
@@ -295,16 +310,22 @@ private:
     mutable std::shared_mutex cache_mutex_;
     std::map<ChunkPos, CacheEntry> chunks_;
     std::list<ChunkPos> lru_order_; // front = most recently used, back = eviction candidate
+    std::set<ChunkPos> tx_pinned_chunks_; // protected by cache_mutex_; mirrors active_tx_->before keys
     std::atomic<std::size_t> cached_bytes_{0};
     std::atomic<std::size_t> loaded_chunk_count_{0};
     std::atomic<std::size_t> dirty_chunk_count_{0};
     std::atomic<std::size_t> oversized_chunks_protected_{0};
     std::set<RegionPos> backed_up_regions_;
 
+    // Lock order: ALWAYS lock tx_mutex_ BEFORE cache_mutex_.
+    mutable std::mutex tx_mutex_;
     std::optional<TransactionRecord> active_tx_;
     std::deque<TransactionRecord> undo_stack_;
     std::deque<TransactionRecord> redo_stack_;
-    std::uint64_t edit_revision_ = 0;
+    std::atomic<std::size_t> undo_count_{0};
+    std::atomic<std::size_t> redo_count_{0};
+    std::atomic<bool> has_active_tx_{false};
+    std::atomic<std::uint64_t> edit_revision_{0};
     std::vector<ChunkPos> last_undo_redo_chunks_;
 };
 

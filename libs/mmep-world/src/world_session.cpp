@@ -348,6 +348,8 @@ std::vector<ChunkPos> WorldSession::collect_box_target_chunks(
                 targets.push_back(c);
             }
         }
+        std::sort(targets.begin(), targets.end());
+        targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
         return targets;
     }
 
@@ -393,6 +395,8 @@ std::vector<ChunkPos> WorldSession::collect_box_target_chunks(
             }
         }
     }
+    std::sort(targets.begin(), targets.end());
+    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
     return targets;
 }
 
@@ -471,7 +475,7 @@ void WorldSession::evict_lru_if_needed_locked(std::optional<ChunkPos> pinned_pos
         }
 
         const bool is_dirty = map_it->second.chunk && map_it->second.chunk->dirty;
-        const bool in_active_tx = active_tx_.has_value() && active_tx_->before.contains(pos);
+        const bool in_active_tx = tx_pinned_chunks_.contains(pos);
         const bool is_pinned = pinned_pos.has_value() && (*pinned_pos == pos);
         if (is_dirty || in_active_tx || is_pinned) {
             ++rit;
@@ -631,7 +635,7 @@ void WorldSession::clear_clean_cache() {
     for (auto it = chunks_.begin(); it != chunks_.end();) {
         const ChunkPos pos = it->first;
         const bool is_dirty = it->second.chunk && it->second.chunk->dirty;
-        const bool in_active_tx = active_tx_.has_value() && active_tx_->before.contains(pos);
+        const bool in_active_tx = tx_pinned_chunks_.contains(pos);
         if (is_dirty || in_active_tx) {
             ++it;
             continue;
@@ -652,11 +656,12 @@ void WorldSession::clear_clean_cache() {
 }
 
 void WorldSession::set_max_undo_bytes(std::size_t bytes) {
+    std::lock_guard tx_lock(tx_mutex_);
     options_.max_undo_bytes = bytes;
-    trim_undo_stack_to_budget();
+    trim_undo_stack_to_budget_locked();
 }
 
-std::size_t WorldSession::undo_memory_bytes() const noexcept {
+std::size_t WorldSession::undo_memory_bytes_locked() const noexcept {
     std::unordered_set<const ChunkSection*> seen_sections;
     std::size_t total = 0;
     auto count_stack = [&](const std::deque<TransactionRecord>& stack) {
@@ -692,17 +697,22 @@ std::size_t WorldSession::undo_memory_bytes() const noexcept {
     return total;
 }
 
-void WorldSession::trim_undo_stack_to_budget() {
+std::size_t WorldSession::undo_memory_bytes() const noexcept {
+    std::lock_guard tx_lock(tx_mutex_);
+    return undo_memory_bytes_locked();
+}
+
+void WorldSession::trim_undo_stack_to_budget_locked() {
     while (undo_stack_.size() > options_.max_undo_steps && undo_stack_.size() > 1) {
         undo_stack_.pop_front();
     }
-    if (options_.max_undo_bytes == 0) {
-        return;
+    if (options_.max_undo_bytes != 0) {
+        // Always preserve at least the latest Undo step so the user can revert even a giant edit!
+        while (undo_stack_.size() > 1 && undo_memory_bytes_locked() > options_.max_undo_bytes) {
+            undo_stack_.pop_front();
+        }
     }
-    // Always preserve at least the latest Undo step so the user can revert even a giant edit!
-    while (undo_stack_.size() > 1 && undo_memory_bytes() > options_.max_undo_bytes) {
-        undo_stack_.pop_front();
-    }
+    undo_count_.store(undo_stack_.size(), std::memory_order_release);
 }
 
 void WorldSession::record_chunk_for_transaction(ChunkPos pos, const ChunkData& chunk) {
@@ -716,7 +726,7 @@ void WorldSession::notify_chunk_mutated(ChunkPos pos) {
             update_cached_bytes_locked(it->second);
         }
     }
-    ++edit_revision_;
+    edit_revision_.fetch_add(1, std::memory_order_release);
 }
 
 io::Result<RuntimeStateId> WorldSession::get_block(BlockPos pos) {
@@ -760,61 +770,81 @@ void WorldSession::apply_snapshot(ChunkData& chunk, const ChunkSnapshot& snap) {
 }
 
 void WorldSession::record_chunk_before_mutation(ChunkPos pos, const ChunkData& chunk) {
+    std::lock_guard tx_lock(tx_mutex_);
     if (!active_tx_.has_value()) {
         return;
     }
     if (!active_tx_->before.contains(pos)) {
         active_tx_->before.emplace(pos, capture_snapshot(chunk));
+        std::unique_lock cache_lock(cache_mutex_);
+        tx_pinned_chunks_.insert(pos);
     }
 }
 
 void WorldSession::begin_transaction(std::string label) {
+    std::lock_guard tx_lock(tx_mutex_);
     if (active_tx_.has_value()) {
-        commit_transaction();
+        commit_transaction_locked();
     }
     TransactionRecord tx;
     tx.label = std::move(label);
     active_tx_ = std::move(tx);
+    has_active_tx_.store(true, std::memory_order_release);
 }
 
-void WorldSession::commit_transaction() {
+void WorldSession::commit_transaction_locked() {
     if (!active_tx_.has_value()) {
         return;
     }
     TransactionRecord tx = std::move(*active_tx_);
     active_tx_.reset();
+    has_active_tx_.store(false, std::memory_order_release);
+
+    {
+        std::unique_lock lock(cache_mutex_);
+        tx_pinned_chunks_.clear();
+        if (!tx.before.empty()) {
+            for (const auto& [cpos, before_snap] : tx.before) {
+                (void)before_snap;
+                if (auto it = chunks_.find(cpos); it != chunks_.end() && it->second.chunk) {
+                    tx.after.emplace(cpos, capture_snapshot(*it->second.chunk));
+                    update_cached_bytes_locked(it->second);
+                }
+            }
+        }
+    }
 
     if (tx.before.empty()) {
         return;
     }
 
-    {
-        std::unique_lock lock(cache_mutex_);
-        for (const auto& [cpos, before_snap] : tx.before) {
-            (void)before_snap;
-            if (auto it = chunks_.find(cpos); it != chunks_.end() && it->second.chunk) {
-                tx.after.emplace(cpos, capture_snapshot(*it->second.chunk));
-                update_cached_bytes_locked(it->second);
-            }
-        }
-    }
-
     undo_stack_.push_back(std::move(tx));
     redo_stack_.clear();
+    redo_count_.store(0, std::memory_order_release);
+    trim_undo_stack_to_budget_locked();
+}
 
-    trim_undo_stack_to_budget();
+void WorldSession::commit_transaction() {
+    std::lock_guard tx_lock(tx_mutex_);
+    commit_transaction_locked();
 }
 
 void WorldSession::rollback_transaction() {
+    std::lock_guard tx_lock(tx_mutex_);
     if (!active_tx_.has_value()) {
         return;
     }
     TransactionRecord tx = std::move(*active_tx_);
     active_tx_.reset();
+    has_active_tx_.store(false, std::memory_order_release);
 
     std::unique_lock lock(cache_mutex_);
+    tx_pinned_chunks_.clear();
     for (const auto& [cpos, before_snap] : tx.before) {
         if (auto it = chunks_.find(cpos); it != chunks_.end() && it->second.chunk) {
+            if (it->second.chunk.use_count() > 1) {
+                it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
+            }
             apply_snapshot(*it->second.chunk, before_snap);
             update_cached_bytes_locked(it->second);
         }
@@ -826,19 +856,19 @@ io::Result<bool> WorldSession::set_block(BlockPos pos, RuntimeStateId state) {
         return io::make_error("Cannot edit world opened in read-only mode");
     }
 
-    const bool auto_tx = !active_tx_.has_value();
+    const bool auto_tx = !has_active_transaction();
     if (auto_tx) {
         begin_transaction("Set Block");
     }
 
     const ChunkPos cpos{block_to_chunk(pos.x), block_to_chunk(pos.z)};
-    auto chunk_res = get_chunk(cpos);
+    auto chunk_res = get_chunk_shared(cpos);
     if (!chunk_res) {
         if (auto_tx) rollback_transaction();
         return chunk_res.error();
     }
-    ChunkData* chunk = chunk_res.value();
-    if (chunk == nullptr) {
+    std::shared_ptr<ChunkData> chunk = std::move(chunk_res.value());
+    if (!chunk) {
         if (auto_tx) rollback_transaction();
         return io::make_error("Chunk does not exist on disk at (" +
                               std::to_string(cpos.x) + ", " + std::to_string(cpos.z) + ")");
@@ -868,15 +898,27 @@ io::Result<bool> WorldSession::set_block(BlockPos pos, RuntimeStateId state) {
     }
 
     record_chunk_before_mutation(cpos, *chunk);
-    chunk->set_block(lx, pos.y, lz, state);
-    chunk->remove_block_entity_at(pos);
     {
         std::unique_lock lock(cache_mutex_);
-        if (auto it = chunks_.find(cpos); it != chunks_.end()) {
-            sync_dirty_tracking_locked(it->second);
+        auto it = chunks_.find(cpos);
+        if (it != chunks_.end() && it->second.chunk) {
+            chunk.reset();
+            if (it->second.chunk.use_count() > 1) {
+                it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
+            }
+            it->second.chunk->set_block(lx, pos.y, lz, state);
+            it->second.chunk->remove_block_entity_at(pos);
+            update_cached_bytes_locked(it->second);
+        } else {
+            if (chunk.use_count() > 1) {
+                chunk = std::make_shared<ChunkData>(*chunk);
+            }
+            chunk->set_block(lx, pos.y, lz, state);
+            chunk->remove_block_entity_at(pos);
+            ensure_chunk_cached_locked(cpos, chunk);
         }
     }
-    ++edit_revision_;
+    edit_revision_.fetch_add(1, std::memory_order_release);
 
     if (auto_tx) {
         commit_transaction();
@@ -889,19 +931,19 @@ io::Result<bool> WorldSession::set_block_entity(const RawBlockEntity& be) {
         return io::make_error("Cannot edit world opened in read-only mode");
     }
 
-    const bool auto_tx = !active_tx_.has_value();
+    const bool auto_tx = !has_active_transaction();
     if (auto_tx) {
         begin_transaction("Set BlockEntity");
     }
 
     const ChunkPos cpos{block_to_chunk(be.pos.x), block_to_chunk(be.pos.z)};
-    auto chunk_res = get_chunk(cpos);
+    auto chunk_res = get_chunk_shared(cpos);
     if (!chunk_res) {
         if (auto_tx) rollback_transaction();
         return chunk_res.error();
     }
-    ChunkData* chunk = chunk_res.value();
-    if (chunk == nullptr) {
+    std::shared_ptr<ChunkData> chunk = std::move(chunk_res.value());
+    if (!chunk) {
         if (auto_tx) rollback_transaction();
         return io::make_error("Chunk does not exist on disk at (" +
                               std::to_string(cpos.x) + ", " + std::to_string(cpos.z) + ")");
@@ -924,16 +966,31 @@ io::Result<bool> WorldSession::set_block_entity(const RawBlockEntity& be) {
     }
 
     record_chunk_before_mutation(cpos, *chunk);
-    chunk->remove_block_entity_at(be.pos);
-    chunk->block_entities.push_back(be);
-    chunk->dirty = true;
     {
         std::unique_lock lock(cache_mutex_);
-        if (auto it = chunks_.find(cpos); it != chunks_.end()) {
-            sync_dirty_tracking_locked(it->second);
+        auto it = chunks_.find(cpos);
+        if (it != chunks_.end() && it->second.chunk) {
+            chunk.reset();
+            if (it->second.chunk.use_count() > 1) {
+                it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
+            }
+            it->second.chunk->remove_block_entity_at(be.pos);
+            it->second.chunk->block_entities.push_back(be);
+            it->second.chunk->dirty = true;
+            ++it->second.chunk->edit_revision;
+            update_cached_bytes_locked(it->second);
+        } else {
+            if (chunk.use_count() > 1) {
+                chunk = std::make_shared<ChunkData>(*chunk);
+            }
+            chunk->remove_block_entity_at(be.pos);
+            chunk->block_entities.push_back(be);
+            chunk->dirty = true;
+            ++chunk->edit_revision;
+            ensure_chunk_cached_locked(cpos, chunk);
         }
     }
-    ++edit_revision_;
+    edit_revision_.fetch_add(1, std::memory_order_release);
 
     if (auto_tx) {
         commit_transaction();
@@ -946,19 +1003,19 @@ io::Result<bool> WorldSession::set_biome(BlockPos pos, BiomeId biome) {
         return io::make_error("Cannot edit world opened in read-only mode");
     }
 
-    const bool auto_tx = !active_tx_.has_value();
+    const bool auto_tx = !has_active_transaction();
     if (auto_tx) {
         begin_transaction("Set Biome");
     }
 
     const ChunkPos cpos{block_to_chunk(pos.x), block_to_chunk(pos.z)};
-    auto chunk_res = get_chunk(cpos);
+    auto chunk_res = get_chunk_shared(cpos);
     if (!chunk_res) {
         if (auto_tx) rollback_transaction();
         return chunk_res.error();
     }
-    ChunkData* chunk = chunk_res.value();
-    if (chunk == nullptr) {
+    std::shared_ptr<ChunkData> chunk = std::move(chunk_res.value());
+    if (!chunk) {
         if (auto_tx) rollback_transaction();
         return io::make_error("Chunk does not exist on disk");
     }
@@ -980,14 +1037,25 @@ io::Result<bool> WorldSession::set_biome(BlockPos pos, BiomeId biome) {
     }
 
     record_chunk_before_mutation(cpos, *chunk);
-    chunk->set_biome(lx, pos.y, lz, biome);
     {
         std::unique_lock lock(cache_mutex_);
-        if (auto it = chunks_.find(cpos); it != chunks_.end()) {
-            sync_dirty_tracking_locked(it->second);
+        auto it = chunks_.find(cpos);
+        if (it != chunks_.end() && it->second.chunk) {
+            chunk.reset();
+            if (it->second.chunk.use_count() > 1) {
+                it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
+            }
+            it->second.chunk->set_biome(lx, pos.y, lz, biome);
+            update_cached_bytes_locked(it->second);
+        } else {
+            if (chunk.use_count() > 1) {
+                chunk = std::make_shared<ChunkData>(*chunk);
+            }
+            chunk->set_biome(lx, pos.y, lz, biome);
+            ensure_chunk_cached_locked(cpos, chunk);
         }
     }
-    ++edit_revision_;
+    edit_revision_.fetch_add(1, std::memory_order_release);
 
     if (auto_tx) {
         commit_transaction();
@@ -1042,7 +1110,7 @@ io::Result<EditStats> WorldSession::fill_box_parallel(
     std::vector<ChunkPos> targets =
         collect_box_target_chunks(cx0, cx1, cz0, cz1, opts.existing_chunks_filter);
 
-    const bool auto_tx = opts.record_undo && !active_tx_.has_value();
+    const bool auto_tx = opts.record_undo && !has_active_transaction();
     if (auto_tx) {
         begin_transaction("Fill Box");
     }
@@ -1107,17 +1175,23 @@ io::Result<EditStats> WorldSession::fill_box_parallel(
 
             BatchItem item{};
             item.cpos = cpos;
-            item.chunk = std::move(chunk);
+            if (opts.record_undo) {
+                std::lock_guard tx_lock(tx_mutex_);
+                if (active_tx_.has_value()) {
+                    item.had_before_tx = active_tx_->before.contains(cpos);
+                    if (!item.had_before_tx) {
+                        active_tx_->before.emplace(cpos, capture_snapshot(*chunk));
+                        std::unique_lock cache_lock(cache_mutex_);
+                        tx_pinned_chunks_.insert(cpos);
+                    }
+                }
+            }
+            // COW private copy so concurrent UI/raycast readers never race with worker-pool mutations.
+            item.chunk = std::make_shared<ChunkData>(*chunk);
             item.lx0 = block_local_in_section(bx0);
             item.lx1 = block_local_in_section(bx1);
             item.lz0 = block_local_in_section(bz0);
             item.lz1 = block_local_in_section(bz1);
-            if (opts.record_undo && active_tx_.has_value()) {
-                item.had_before_tx = active_tx_->before.contains(cpos);
-                if (!item.had_before_tx) {
-                    active_tx_->before.emplace(cpos, capture_snapshot(*item.chunk));
-                }
-            }
             batch.push_back(std::move(item));
         }
 
@@ -1159,8 +1233,13 @@ io::Result<EditStats> WorldSession::fill_box_parallel(
                     std::unique_lock lock(cache_mutex_);
                     ensure_chunk_cached_locked(item.cpos, item.chunk);
                 }
-            } else if (opts.record_undo && active_tx_.has_value() && !item.had_before_tx) {
-                active_tx_->before.erase(item.cpos);
+            } else if (opts.record_undo && !item.had_before_tx) {
+                std::lock_guard tx_lock(tx_mutex_);
+                if (active_tx_.has_value()) {
+                    active_tx_->before.erase(item.cpos);
+                    std::unique_lock cache_lock(cache_mutex_);
+                    tx_pinned_chunks_.erase(item.cpos);
+                }
             }
         }
 
@@ -1178,7 +1257,7 @@ io::Result<EditStats> WorldSession::fill_box_parallel(
     }
 
     if (total_stats.blocks_changed > 0) {
-        ++edit_revision_;
+        edit_revision_.fetch_add(1, std::memory_order_release);
     }
     if (auto_tx) {
         commit_transaction();
@@ -1214,7 +1293,7 @@ io::Result<EditStats> WorldSession::replace_matching_box_parallel(
     std::vector<ChunkPos> targets =
         collect_box_target_chunks(cx0, cx1, cz0, cz1, opts.existing_chunks_filter);
 
-    const bool auto_tx = opts.record_undo && !active_tx_.has_value();
+    const bool auto_tx = opts.record_undo && !has_active_transaction();
     if (auto_tx) {
         begin_transaction("Replace Box");
     }
@@ -1279,17 +1358,22 @@ io::Result<EditStats> WorldSession::replace_matching_box_parallel(
 
             BatchItem item{};
             item.cpos = cpos;
-            item.chunk = std::move(chunk);
+            if (opts.record_undo) {
+                std::lock_guard tx_lock(tx_mutex_);
+                if (active_tx_.has_value()) {
+                    item.had_before_tx = active_tx_->before.contains(cpos);
+                    if (!item.had_before_tx) {
+                        active_tx_->before.emplace(cpos, capture_snapshot(*chunk));
+                        std::unique_lock cache_lock(cache_mutex_);
+                        tx_pinned_chunks_.insert(cpos);
+                    }
+                }
+            }
+            item.chunk = std::make_shared<ChunkData>(*chunk);
             item.lx0 = block_local_in_section(bx0);
             item.lx1 = block_local_in_section(bx1);
             item.lz0 = block_local_in_section(bz0);
             item.lz1 = block_local_in_section(bz1);
-            if (opts.record_undo && active_tx_.has_value()) {
-                item.had_before_tx = active_tx_->before.contains(cpos);
-                if (!item.had_before_tx) {
-                    active_tx_->before.emplace(cpos, capture_snapshot(*item.chunk));
-                }
-            }
             batch.push_back(std::move(item));
         }
 
@@ -1331,8 +1415,13 @@ io::Result<EditStats> WorldSession::replace_matching_box_parallel(
                     std::unique_lock lock(cache_mutex_);
                     ensure_chunk_cached_locked(item.cpos, item.chunk);
                 }
-            } else if (opts.record_undo && active_tx_.has_value() && !item.had_before_tx) {
-                active_tx_->before.erase(item.cpos);
+            } else if (opts.record_undo && !item.had_before_tx) {
+                std::lock_guard tx_lock(tx_mutex_);
+                if (active_tx_.has_value()) {
+                    active_tx_->before.erase(item.cpos);
+                    std::unique_lock cache_lock(cache_mutex_);
+                    tx_pinned_chunks_.erase(item.cpos);
+                }
             }
         }
 
@@ -1350,7 +1439,7 @@ io::Result<EditStats> WorldSession::replace_matching_box_parallel(
     }
 
     if (total_stats.blocks_changed > 0) {
-        ++edit_revision_;
+        edit_revision_.fetch_add(1, std::memory_order_release);
     }
     if (auto_tx) {
         commit_transaction();
@@ -1382,7 +1471,7 @@ io::Result<EditStats> WorldSession::set_biome_box_parallel(
     std::vector<ChunkPos> targets =
         collect_box_target_chunks(cx0, cx1, cz0, cz1, opts.existing_chunks_filter);
 
-    const bool auto_tx = opts.record_undo && !active_tx_.has_value();
+    const bool auto_tx = opts.record_undo && !has_active_transaction();
     if (auto_tx) {
         begin_transaction("Set Biome Box");
     }
@@ -1447,17 +1536,22 @@ io::Result<EditStats> WorldSession::set_biome_box_parallel(
 
             BatchItem item{};
             item.cpos = cpos;
-            item.chunk = std::move(chunk);
+            if (opts.record_undo) {
+                std::lock_guard tx_lock(tx_mutex_);
+                if (active_tx_.has_value()) {
+                    item.had_before_tx = active_tx_->before.contains(cpos);
+                    if (!item.had_before_tx) {
+                        active_tx_->before.emplace(cpos, capture_snapshot(*chunk));
+                        std::unique_lock cache_lock(cache_mutex_);
+                        tx_pinned_chunks_.insert(cpos);
+                    }
+                }
+            }
+            item.chunk = std::make_shared<ChunkData>(*chunk);
             item.lx0 = block_local_in_section(bx0);
             item.lx1 = block_local_in_section(bx1);
             item.lz0 = block_local_in_section(bz0);
             item.lz1 = block_local_in_section(bz1);
-            if (opts.record_undo && active_tx_.has_value()) {
-                item.had_before_tx = active_tx_->before.contains(cpos);
-                if (!item.had_before_tx) {
-                    active_tx_->before.emplace(cpos, capture_snapshot(*item.chunk));
-                }
-            }
             batch.push_back(std::move(item));
         }
 
@@ -1498,8 +1592,13 @@ io::Result<EditStats> WorldSession::set_biome_box_parallel(
                     std::unique_lock lock(cache_mutex_);
                     ensure_chunk_cached_locked(item.cpos, item.chunk);
                 }
-            } else if (opts.record_undo && active_tx_.has_value() && !item.had_before_tx) {
-                active_tx_->before.erase(item.cpos);
+            } else if (opts.record_undo && !item.had_before_tx) {
+                std::lock_guard tx_lock(tx_mutex_);
+                if (active_tx_.has_value()) {
+                    active_tx_->before.erase(item.cpos);
+                    std::unique_lock cache_lock(cache_mutex_);
+                    tx_pinned_chunks_.erase(item.cpos);
+                }
             }
         }
 
@@ -1517,7 +1616,7 @@ io::Result<EditStats> WorldSession::set_biome_box_parallel(
     }
 
     if (total_stats.blocks_changed > 0) {
-        ++edit_revision_;
+        edit_revision_.fetch_add(1, std::memory_order_release);
     }
     if (auto_tx) {
         commit_transaction();
@@ -1526,15 +1625,19 @@ io::Result<EditStats> WorldSession::set_biome_box_parallel(
 }
 
 io::Result<bool> WorldSession::undo() {
-    if (undo_stack_.empty()) {
-        return false;
+    TransactionRecord tx;
+    {
+        std::lock_guard tx_lock(tx_mutex_);
+        if (undo_stack_.empty()) {
+            return false;
+        }
+        if (active_tx_.has_value()) {
+            return io::make_error("Cannot undo while a transaction is active");
+        }
+        tx = std::move(undo_stack_.back());
+        undo_stack_.pop_back();
+        undo_count_.store(undo_stack_.size(), std::memory_order_release);
     }
-    if (active_tx_.has_value()) {
-        return io::make_error("Cannot undo while a transaction is active");
-    }
-
-    TransactionRecord tx = std::move(undo_stack_.back());
-    undo_stack_.pop_back();
 
     // Two-phase atomic Undo: preload ALL referenced chunks as shared_ptr (LRU eviction-safe)
     std::vector<std::pair<ChunkPos, std::shared_ptr<ChunkData>>> loaded;
@@ -1543,41 +1646,74 @@ io::Result<bool> WorldSession::undo() {
         (void)before_snap;
         auto chunk_res = get_chunk_shared(cpos);
         if (!chunk_res || !chunk_res.value()) {
+            std::lock_guard tx_lock(tx_mutex_);
             undo_stack_.push_back(std::move(tx));
+            undo_count_.store(undo_stack_.size(), std::memory_order_release);
             return io::make_error("Failed loading chunk (" + std::to_string(cpos.x) + ", " +
                                   std::to_string(cpos.z) + ") during undo — no chunks were modified");
         }
         loaded.emplace_back(cpos, std::move(chunk_res.value()));
     }
 
-    last_undo_redo_chunks_.clear();
-    last_undo_redo_chunks_.reserve(loaded.size());
-    for (const auto& [cpos, chunk_ptr] : loaded) {
-        apply_snapshot(*chunk_ptr, tx.before.at(cpos));
-        chunk_ptr->dirty = true;
-        ++chunk_ptr->edit_revision;
-        {
-            std::unique_lock lock(cache_mutex_);
-            ensure_chunk_cached_locked(cpos, chunk_ptr);
+    std::vector<ChunkPos> touched_chunks;
+    touched_chunks.reserve(loaded.size());
+    {
+        std::unique_lock lock(cache_mutex_);
+        for (auto& [cpos, chunk_ptr] : loaded) {
+            auto it = chunks_.find(cpos);
+            if (it != chunks_.end() && it->second.chunk) {
+                if (chunk_ptr == it->second.chunk) {
+                    chunk_ptr.reset();
+                }
+                if (it->second.chunk.use_count() > 1) {
+                    it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
+                }
+                apply_snapshot(*it->second.chunk, tx.before.at(cpos));
+                it->second.chunk->dirty = true;
+                ++it->second.chunk->edit_revision;
+                it->second.chunk->border_dirty_mask =
+                    kChunkBorderWest | kChunkBorderEast | kChunkBorderNorth | kChunkBorderSouth;
+                touch_lru_locked(cpos);
+                update_cached_bytes_locked(it->second);
+            } else {
+                if (chunk_ptr.use_count() > 1) {
+                    chunk_ptr = std::make_shared<ChunkData>(*chunk_ptr);
+                }
+                apply_snapshot(*chunk_ptr, tx.before.at(cpos));
+                chunk_ptr->dirty = true;
+                ++chunk_ptr->edit_revision;
+                chunk_ptr->border_dirty_mask =
+                    kChunkBorderWest | kChunkBorderEast | kChunkBorderNorth | kChunkBorderSouth;
+                ensure_chunk_cached_locked(cpos, chunk_ptr);
+            }
+            touched_chunks.push_back(cpos);
         }
-        last_undo_redo_chunks_.push_back(cpos);
     }
 
-    ++edit_revision_;
-    redo_stack_.push_back(std::move(tx));
+    {
+        std::lock_guard tx_lock(tx_mutex_);
+        last_undo_redo_chunks_ = std::move(touched_chunks);
+        redo_stack_.push_back(std::move(tx));
+        redo_count_.store(redo_stack_.size(), std::memory_order_release);
+    }
+    edit_revision_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
 io::Result<bool> WorldSession::redo() {
-    if (redo_stack_.empty()) {
-        return false;
+    TransactionRecord tx;
+    {
+        std::lock_guard tx_lock(tx_mutex_);
+        if (redo_stack_.empty()) {
+            return false;
+        }
+        if (active_tx_.has_value()) {
+            return io::make_error("Cannot redo while a transaction is active");
+        }
+        tx = std::move(redo_stack_.back());
+        redo_stack_.pop_back();
+        redo_count_.store(redo_stack_.size(), std::memory_order_release);
     }
-    if (active_tx_.has_value()) {
-        return io::make_error("Cannot redo while a transaction is active");
-    }
-
-    TransactionRecord tx = std::move(redo_stack_.back());
-    redo_stack_.pop_back();
 
     // Two-phase atomic Redo: preload ALL referenced chunks as shared_ptr (LRU eviction-safe)
     std::vector<std::pair<ChunkPos, std::shared_ptr<ChunkData>>> loaded;
@@ -1586,29 +1722,57 @@ io::Result<bool> WorldSession::redo() {
         (void)after_snap;
         auto chunk_res = get_chunk_shared(cpos);
         if (!chunk_res || !chunk_res.value()) {
+            std::lock_guard tx_lock(tx_mutex_);
             redo_stack_.push_back(std::move(tx));
+            redo_count_.store(redo_stack_.size(), std::memory_order_release);
             return io::make_error("Failed loading chunk (" + std::to_string(cpos.x) + ", " +
                                   std::to_string(cpos.z) + ") during redo — no chunks were modified");
         }
         loaded.emplace_back(cpos, std::move(chunk_res.value()));
     }
 
-    last_undo_redo_chunks_.clear();
-    last_undo_redo_chunks_.reserve(loaded.size());
-    for (const auto& [cpos, chunk_ptr] : loaded) {
-        apply_snapshot(*chunk_ptr, tx.after.at(cpos));
-        chunk_ptr->dirty = true;
-        ++chunk_ptr->edit_revision;
-        {
-            std::unique_lock lock(cache_mutex_);
-            ensure_chunk_cached_locked(cpos, chunk_ptr);
+    std::vector<ChunkPos> touched_chunks;
+    touched_chunks.reserve(loaded.size());
+    {
+        std::unique_lock lock(cache_mutex_);
+        for (auto& [cpos, chunk_ptr] : loaded) {
+            auto it = chunks_.find(cpos);
+            if (it != chunks_.end() && it->second.chunk) {
+                if (chunk_ptr == it->second.chunk) {
+                    chunk_ptr.reset();
+                }
+                if (it->second.chunk.use_count() > 1) {
+                    it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
+                }
+                apply_snapshot(*it->second.chunk, tx.after.at(cpos));
+                it->second.chunk->dirty = true;
+                ++it->second.chunk->edit_revision;
+                it->second.chunk->border_dirty_mask =
+                    kChunkBorderWest | kChunkBorderEast | kChunkBorderNorth | kChunkBorderSouth;
+                touch_lru_locked(cpos);
+                update_cached_bytes_locked(it->second);
+            } else {
+                if (chunk_ptr.use_count() > 1) {
+                    chunk_ptr = std::make_shared<ChunkData>(*chunk_ptr);
+                }
+                apply_snapshot(*chunk_ptr, tx.after.at(cpos));
+                chunk_ptr->dirty = true;
+                ++chunk_ptr->edit_revision;
+                chunk_ptr->border_dirty_mask =
+                    kChunkBorderWest | kChunkBorderEast | kChunkBorderNorth | kChunkBorderSouth;
+                ensure_chunk_cached_locked(cpos, chunk_ptr);
+            }
+            touched_chunks.push_back(cpos);
         }
-        last_undo_redo_chunks_.push_back(cpos);
     }
 
-    ++edit_revision_;
-    undo_stack_.push_back(std::move(tx));
-    trim_undo_stack_to_budget();
+    {
+        std::lock_guard tx_lock(tx_mutex_);
+        last_undo_redo_chunks_ = std::move(touched_chunks);
+        undo_stack_.push_back(std::move(tx));
+        trim_undo_stack_to_budget_locked();
+    }
+    edit_revision_.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -1665,7 +1829,7 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
         return io::make_error(
             "Safe copy mode protects the original world; save to a world copy or confirm direct overwrite");
     }
-    if (active_tx_.has_value()) {
+    if (has_active_transaction()) {
         return io::make_error("Cannot save while a transaction is still open");
     }
 
@@ -1675,7 +1839,9 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
         if (!lock_ok) {
             return lock_ok.error();
         }
-    } else if (options_.safe_copy_mode && allow_overwrite_in_safe_mode) {
+    } else {
+        // Always acquire session.lock before writing to the original world directory,
+        // even if the session was initially opened in safe_copy_mode and later toggled.
         auto lock = SessionLock::acquire(world_dir_);
         if (!lock) {
             return lock.error();
@@ -1788,11 +1954,8 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
         const auto nit = light_neighbors_by_region.find(rpos);
         if (nit != light_neighbors_by_region.end()) {
             for (const auto& nchunk : nit->second) {
-                const bool prev_flag = nchunk->light_invalidation_only;
-                nchunk->light_invalidation_only = true;
                 auto nbt_res = encode_chunk_nbt(
-                    *nchunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
-                nchunk->light_invalidation_only = prev_flag;
+                    *nchunk, block_interner_, biome_interner_, &legacy_fml_block_ids_, true);
                 if (!nbt_res) {
                     return nbt_res.error();
                 }
@@ -1821,6 +1984,9 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
                 std::unique_lock lock(cache_mutex_);
                 for (ChunkPos cpos : dit->second) {
                     if (auto it = chunks_.find(cpos); it != chunks_.end() && it->second.chunk) {
+                        if (it->second.chunk.use_count() > 1) {
+                            it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
+                        }
                         it->second.chunk->dirty = false;
                         it->second.chunk->border_dirty_mask = 0;
                         sync_dirty_tracking_locked(it->second);
@@ -1845,7 +2011,7 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
 io::Result<SaveStats> WorldSession::save_as_world_copy(
     const std::filesystem::path& dest_world_dir,
     std::optional<WorldCopyMode> mode_override) {
-    if (active_tx_.has_value()) {
+    if (has_active_transaction()) {
         return io::make_error("Cannot save a world copy while a transaction is still open");
     }
     if (dest_world_dir.empty()) {
@@ -2066,11 +2232,8 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
         const auto nit = light_neighbors_by_region.find(rpos);
         if (nit != light_neighbors_by_region.end()) {
             for (const auto& nchunk : nit->second) {
-                const bool prev_flag = nchunk->light_invalidation_only;
-                nchunk->light_invalidation_only = true;
                 auto nbt_res = encode_chunk_nbt(
-                    *nchunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
-                nchunk->light_invalidation_only = prev_flag;
+                    *nchunk, block_interner_, biome_interner_, &legacy_fml_block_ids_, true);
                 if (!nbt_res) {
                     return nbt_res.error();
                 }
@@ -2180,7 +2343,7 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
     if (options_.read_only) {
         return io::make_error("Cannot write autosave snapshot in read-only mode");
     }
-    if (active_tx_.has_value()) {
+    if (has_active_transaction()) {
         return io::make_error("Cannot write autosave snapshot while a transaction is active");
     }
 
@@ -2278,20 +2441,6 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
         comps.push_back(static_cast<std::int8_t>(chunk.source_compression_id));
     }
 
-    // Prune stale chunk files that are no longer dirty
-    {
-        std::error_code ec;
-        const auto chunks_dir = snapshot_dir / "chunks";
-        if (std::filesystem::is_directory(chunks_dir, ec) && !ec) {
-            for (const auto& entry : std::filesystem::directory_iterator(chunks_dir, ec)) {
-                if (ec) break;
-                if (entry.is_regular_file(ec) && !active_chunk_filenames.contains(io::path_to_utf8(entry.path().filename()))) {
-                    std::filesystem::remove(entry.path(), ec);
-                }
-            }
-        }
-    }
-
     const std::int64_t now_unix = std::chrono::duration_cast<std::chrono::seconds>(
                                       std::chrono::system_clock::now().time_since_epoch())
                                       .count();
@@ -2315,6 +2464,20 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
         return m_wr.error();
     }
 
+    // Prune stale chunk files ONLY AFTER the new manifest.nbt has been atomically committed.
+    {
+        std::error_code ec;
+        const auto chunks_dir = snapshot_dir / "chunks";
+        if (std::filesystem::is_directory(chunks_dir, ec) && !ec) {
+            for (const auto& entry : std::filesystem::directory_iterator(chunks_dir, ec)) {
+                if (ec) break;
+                if (entry.is_regular_file(ec) && !active_chunk_filenames.contains(io::path_to_utf8(entry.path().filename()))) {
+                    std::filesystem::remove(entry.path(), ec);
+                }
+            }
+        }
+    }
+
     return dirty_list.size();
 }
 
@@ -2323,7 +2486,7 @@ io::Result<std::size_t> WorldSession::restore_autosave_snapshot(
     if (options_.read_only) {
         return io::make_error("Cannot restore autosave snapshot into read-only session");
     }
-    if (active_tx_.has_value()) {
+    if (has_active_transaction()) {
         return io::make_error("Cannot restore autosave snapshot while a transaction is active");
     }
 
@@ -2375,6 +2538,8 @@ io::Result<std::size_t> WorldSession::restore_autosave_snapshot(
         auto chunk_ptr = std::make_shared<ChunkData>(std::move(decoded.value()));
         chunk_ptr->pos = cpos;
         chunk_ptr->dirty = true;
+        chunk_ptr->border_dirty_mask =
+            kChunkBorderWest | kChunkBorderEast | kChunkBorderNorth | kChunkBorderSouth;
         load_chunk_entities_if_missing(*chunk_ptr, RegionPos{chunk_to_region(cpos.x), chunk_to_region(cpos.z)});
         {
             std::unique_lock lock(cache_mutex_);
@@ -2383,10 +2548,15 @@ io::Result<std::size_t> WorldSession::restore_autosave_snapshot(
         ++restored;
     }
 
-    undo_stack_.clear();
-    redo_stack_.clear();
+    {
+        std::lock_guard tx_lock(tx_mutex_);
+        undo_stack_.clear();
+        redo_stack_.clear();
+        undo_count_.store(0, std::memory_order_release);
+        redo_count_.store(0, std::memory_order_release);
+    }
     if (restored > 0) {
-        ++edit_revision_;
+        edit_revision_.fetch_add(1, std::memory_order_release);
     }
     return restored;
 }

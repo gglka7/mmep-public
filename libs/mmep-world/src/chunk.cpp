@@ -346,8 +346,52 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
     const std::int32_t sy_min = std::clamp(block_to_section_y(y0), -128, 127);
     const std::int32_t sy_max = std::clamp(block_to_section_y(y1), -128, 127);
     const bool full_xz = (lx0 == 0 && lx1 == 15 && lz0 == 0 && lz1 == 15);
+    const std::int32_t chunk_wx0 = pos.x * 16;
+    const std::int32_t chunk_wz0 = pos.z * 16;
 
-    std::vector<BlockPos> removed_be_positions;
+    // Erases only block entities and scheduled ticks inside [b_x0..b_x1, b_y0..b_y1, b_z0..b_z1]
+    // whose underlying block actually changed (preserving untouched chests/signs/ticks).
+    auto erase_be_and_ticks_if = [&](std::int32_t b_x0,
+                                     std::int32_t b_x1,
+                                     std::int32_t b_y0,
+                                     std::int32_t b_y1,
+                                     std::int32_t b_z0,
+                                     std::int32_t b_z1,
+                                     const auto& pos_changed_pred) {
+        if (!block_entities.empty()) {
+            const std::size_t before_be = block_entities.size();
+            std::erase_if(block_entities, [&](const RawBlockEntity& be) {
+                if (be.pos.x < b_x0 || be.pos.x > b_x1 ||
+                    be.pos.y < b_y0 || be.pos.y > b_y1 ||
+                    be.pos.z < b_z0 || be.pos.z > b_z1) {
+                    return false;
+                }
+                return pos_changed_pred(be.pos.x, be.pos.y, be.pos.z);
+            });
+            res.block_entities_removed += (before_be - block_entities.size());
+        }
+        for (const char* key : {"block_ticks", "fluid_ticks", "TileTicks", "LiquidTicks"}) {
+            auto* tag = passthrough_root.get(key);
+            auto* lst = tag ? tag->as_list() : nullptr;
+            if (lst == nullptr || lst->items.empty()) {
+                continue;
+            }
+            std::erase_if(lst->items, [&](const nbt::NbtTag& item) {
+                const auto* c = item.as_compound();
+                if (!c) return false;
+                const auto tx = c->get_int("x");
+                const auto ty = c->get_int("y");
+                const auto tz = c->get_int("z");
+                if (!tx || !ty || !tz) return false;
+                if (*tx < b_x0 || *tx > b_x1 ||
+                    *ty < b_y0 || *ty > b_y1 ||
+                    *tz < b_z0 || *tz > b_z1) {
+                    return false;
+                }
+                return pos_changed_pred(*tx, *ty, *tz);
+            });
+        }
+    };
 
     for (std::int32_t sy = sy_min; sy <= sy_max; ++sy) {
         const std::int32_t sec_base_y = sy * 16;
@@ -358,6 +402,12 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
         }
         const bool full_sec = full_xz && (ly0 == 0 && ly1 == 15);
         const auto sy8 = static_cast<std::int8_t>(sy);
+        const std::int32_t box_wx0 = chunk_wx0 + lx0;
+        const std::int32_t box_wx1 = chunk_wx0 + lx1;
+        const std::int32_t box_wy0 = sec_base_y + ly0;
+        const std::int32_t box_wy1 = sec_base_y + ly1;
+        const std::int32_t box_wz0 = chunk_wz0 + lz0;
+        const std::int32_t box_wz1 = chunk_wz0 + lz1;
 
         auto it = sections.find(sy8);
         if (it == sections.end() || !it->second) {
@@ -379,6 +429,9 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
                     }
                 }
             }
+            erase_be_and_ticks_if(
+                box_wx0, box_wx1, box_wy0, box_wy1, box_wz0, box_wz1,
+                [](std::int32_t, std::int32_t, std::int32_t) { return true; });
             sections[sy8] = std::move(sec);
             dirty = true;
             continue;
@@ -404,20 +457,12 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
         if (full_sec && cur.is_uniform_blocks()) {
             auto mut = cur.clone_mutable();
             mut->fill_blocks(to_state);
+            erase_be_and_ticks_if(
+                chunk_wx0, chunk_wx0 + 15, sec_base_y, sec_base_y + 15, chunk_wz0, chunk_wz0 + 15,
+                [](std::int32_t, std::int32_t, std::int32_t) { return true; });
             sections[sy8] = std::move(mut);
             res.blocks_changed += ChunkSection::kBlockCount;
             dirty = true;
-            if (!block_entities.empty()) {
-                const std::int32_t wx0 = pos.x * 16;
-                const std::int32_t wz0 = pos.z * 16;
-                const std::size_t before_be = block_entities.size();
-                std::erase_if(block_entities, [&](const RawBlockEntity& be) {
-                    return be.pos.x >= wx0 && be.pos.x <= wx0 + 15 &&
-                           be.pos.y >= sec_base_y && be.pos.y <= sec_base_y + 15 &&
-                           be.pos.z >= wz0 && be.pos.z <= wz0 + 15;
-                });
-                res.block_entities_removed += (before_be - block_entities.size());
-            }
             continue;
         }
 
@@ -433,30 +478,22 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
                 }
             }
             if (changed_here > 0) {
+                erase_be_and_ticks_if(
+                    chunk_wx0, chunk_wx0 + 15, sec_base_y, sec_base_y + 15, chunk_wz0, chunk_wz0 + 15,
+                    [&](std::int32_t wx, std::int32_t wy, std::int32_t wz) {
+                        return cur.get_block(wx - chunk_wx0, wy - sec_base_y, wz - chunk_wz0) != to_state;
+                    });
                 auto mut = cur.clone_mutable();
                 mut->fill_blocks(to_state);
                 sections[sy8] = std::move(mut);
                 res.blocks_changed += changed_here;
                 dirty = true;
-                if (!block_entities.empty()) {
-                    const std::int32_t wx0 = pos.x * 16;
-                    const std::int32_t wz0 = pos.z * 16;
-                    const std::size_t before_be = block_entities.size();
-                    std::erase_if(block_entities, [&](const RawBlockEntity& be) {
-                        return be.pos.x >= wx0 && be.pos.x <= wx0 + 15 &&
-                               be.pos.y >= sec_base_y && be.pos.y <= sec_base_y + 15 &&
-                               be.pos.z >= wz0 && be.pos.z <= wz0 + 15;
-                    });
-                    res.block_entities_removed += (before_be - block_entities.size());
-                }
             }
             continue;
         }
 
         std::shared_ptr<ChunkSection> mut;
-        const bool track_be = !block_entities.empty();
         for (int ly = ly0; ly <= ly1; ++ly) {
-            const std::int32_t wy = sec_base_y + ly;
             for (int lz = lz0; lz <= lz1; ++lz) {
                 for (int lx = lx0; lx <= lx1; ++lx) {
                     const RuntimeStateId old_sid = cur.get_block(lx, ly, lz);
@@ -468,13 +505,17 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
                     }
                     mut->set_block(lx, ly, lz, to_state);
                     ++res.blocks_changed;
-                    if (track_be) {
-                        removed_be_positions.push_back(BlockPos{pos.x * 16 + lx, wy, pos.z * 16 + lz});
-                    }
                 }
             }
         }
         if (mut) {
+            erase_be_and_ticks_if(
+                box_wx0, box_wx1, box_wy0, box_wy1, box_wz0, box_wz1,
+                [&](std::int32_t wx, std::int32_t wy, std::int32_t wz) {
+                    const RuntimeStateId old_sid =
+                        cur.get_block(wx - chunk_wx0, wy - sec_base_y, wz - chunk_wz0);
+                    return old_sid != to_state && match_pred(old_sid);
+                });
             sections[sy8] = std::move(mut);
             dirty = true;
         }
@@ -486,17 +527,6 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
         if (lx1 == 15) border_dirty_mask |= kChunkBorderEast;
         if (lz0 == 0)  border_dirty_mask |= kChunkBorderNorth;
         if (lz1 == 15) border_dirty_mask |= kChunkBorderSouth;
-        remove_scheduled_ticks_in_box(
-            BlockPos{pos.x * 16 + lx0, y0, pos.z * 16 + lz0},
-            BlockPos{pos.x * 16 + lx1, y1, pos.z * 16 + lz1});
-    }
-    if (!removed_be_positions.empty() && !block_entities.empty()) {
-        std::sort(removed_be_positions.begin(), removed_be_positions.end());
-        const std::size_t before_be = block_entities.size();
-        std::erase_if(block_entities, [&](const RawBlockEntity& be) {
-            return std::binary_search(removed_be_positions.begin(), removed_be_positions.end(), be.pos);
-        });
-        res.block_entities_removed += (before_be - block_entities.size());
     }
     return res;
 }
@@ -944,7 +974,8 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
     const ChunkData& chunk,
     const BlockStateInterner& block_interner,
     const BiomeInterner& biome_interner,
-    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids) {
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids,
+    bool force_light_invalidation) {
     nbt::NbtCompound level = chunk.passthrough_root;
     level.set("xPos", nbt::NbtTag(chunk.pos.x));
     level.set("zPos", nbt::NbtTag(chunk.pos.z));
@@ -964,7 +995,7 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
         }
     }
     std::unordered_map<RuntimeStateId, LegacyBlockIdMeta> pre_flat_state_cache;
-    const bool invalidate_light = chunk.dirty || chunk.light_invalidation_only;
+    const bool invalidate_light = chunk.dirty || chunk.light_invalidation_only || force_light_invalidation;
     if (chunk.dirty && !is_pre_flattening) {
         level.entries.erase("Heightmaps");
         level.entries.erase("HeightMap");
@@ -1137,9 +1168,14 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
 
                 const auto indices = sec.export_block_indices();
                 if (chunk.storage_format == ChunkStorageFormat::Anvil113To115) {
-                    auto packed = pack_palette_indices_spanning(indices, pal.size(), 4, true);
-                    if (!packed) return packed.error();
-                    sec_nbt.set("BlockStates", nbt::NbtTag(std::move(packed.value())));
+                    if (pal.size() <= 1) {
+                        // MC 1.13-1.15.2 PalettedContainer requires 256 longs (4096 * 4 bits) even for single-entry palettes.
+                        sec_nbt.set("BlockStates", nbt::NbtTag(nbt::LongArray(256, 0)));
+                    } else {
+                        auto packed = pack_palette_indices_spanning(indices, pal.size(), 4, true);
+                        if (!packed) return packed.error();
+                        sec_nbt.set("BlockStates", nbt::NbtTag(std::move(packed.value())));
+                    }
                 } else {
                     if (pal.size() == 1) {
                         sec_nbt.set("BlockStates", nbt::NbtTag(nbt::LongArray(256, 0)));
@@ -1706,9 +1742,11 @@ io::Result<nbt::NamedTag> encode_chunk_nbt(
     const ChunkData& chunk,
     const BlockStateInterner& block_interner,
     const BiomeInterner& biome_interner,
-    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids) {
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids,
+    bool force_light_invalidation) {
     if (chunk.storage_format != ChunkStorageFormat::Modern118Plus) {
-        return encode_legacy_level_chunk(chunk, block_interner, biome_interner, fml_block_ids);
+        return encode_legacy_level_chunk(
+            chunk, block_interner, biome_interner, fml_block_ids, force_light_invalidation);
     }
 
     nbt::NbtCompound root = chunk.passthrough_root;
@@ -1717,7 +1755,7 @@ io::Result<nbt::NamedTag> encode_chunk_nbt(
     root.set("zPos", nbt::NbtTag(chunk.pos.z));
     root.set("yPos", nbt::NbtTag(chunk.y_pos));
 
-    const bool invalidate_light = chunk.dirty || chunk.light_invalidation_only;
+    const bool invalidate_light = chunk.dirty || chunk.light_invalidation_only || force_light_invalidation;
     if (chunk.dirty) {
         root.entries.erase("Heightmaps");
     }

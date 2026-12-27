@@ -328,7 +328,7 @@ std::uint32_t xxhash32(std::span<const std::uint8_t> data, std::uint32_t seed) n
 
     h32 += static_cast<std::uint32_t>(data.size());
 
-    while (p + 4 <= end) {
+    while (static_cast<std::size_t>(end - p) >= 4U) {
         h32 += read_le32(p) * kPrime3;
         h32 = std::rotl(h32, 17) * kPrime4;
         p += 4;

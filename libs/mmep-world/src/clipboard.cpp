@@ -313,7 +313,7 @@ std::size_t VoxelClipboard::non_air_count() const noexcept {
 
 VoxelClipboard VoxelClipboard::rotated_y_90(int quarter_turns_cw) const {
     const int turns = ((quarter_turns_cw % 4) + 4) % 4;
-    if (turns == 0 || empty()) {
+    if (turns == 0 || !has_valid_storage()) {
         return *this;
     }
 
@@ -371,7 +371,7 @@ VoxelClipboard VoxelClipboard::rotated_y_90(int quarter_turns_cw) const {
 }
 
 VoxelClipboard VoxelClipboard::flipped(bool flip_x, bool flip_z) const {
-    if ((!flip_x && !flip_z) || empty()) {
+    if ((!flip_x && !flip_z) || !has_valid_storage()) {
         return *this;
     }
 
@@ -434,7 +434,7 @@ void VoxelClipboard::flip(bool flip_x, bool flip_z) {
 }
 
 bool VoxelClipboard::trim_empty_bounds() {
-    if (empty() || palette.empty()) {
+    if (!has_valid_storage() || palette.empty()) {
         return false;
     }
     std::vector<std::uint8_t> is_air_pid(palette.size(), 1);
@@ -707,8 +707,16 @@ io::Result<PasteStats> paste_clipboard_into_session(
     if (session.is_read_only()) {
         return io::make_error("Cannot paste into world opened in read-only mode");
     }
-    if (clip.empty()) {
-        return io::make_error("Clipboard is empty");
+    if (!clip.has_valid_storage()) {
+        return io::make_error("Clipboard is empty or has truncated block storage");
+    }
+    const std::int64_t x1_64 = static_cast<std::int64_t>(anchor.x) + static_cast<std::int64_t>(clip.width) - 1;
+    const std::int64_t y1_64 = static_cast<std::int64_t>(anchor.y) + static_cast<std::int64_t>(clip.height) - 1;
+    const std::int64_t z1_64 = static_cast<std::int64_t>(anchor.z) + static_cast<std::int64_t>(clip.length) - 1;
+    if (x1_64 > std::numeric_limits<std::int32_t>::max() ||
+        y1_64 > std::numeric_limits<std::int32_t>::max() ||
+        z1_64 > std::numeric_limits<std::int32_t>::max()) {
+        return io::make_error("Clipboard paste coordinates exceed 32-bit world bounds");
     }
 
     // Pre-intern clipboard palette into the destination session's BlockStateInterner
@@ -905,14 +913,11 @@ io::Result<std::size_t> write_clipboard_as_temp_world(
     const VoxelClipboard& clip,
     const std::filesystem::path& world_dir,
     BlockPos anchor) {
-    if (clip.empty()) {
-        return io::make_error("Structure clipboard is empty");
+    if (!clip.has_valid_storage()) {
+        return io::make_error("Structure clipboard is empty or has truncated block storage");
     }
-    const std::int64_t vol =
-        static_cast<std::int64_t>(clip.width) *
-        static_cast<std::int64_t>(clip.height) *
-        static_cast<std::int64_t>(clip.length);
-    if (vol <= 0 || vol > kMaxClipboardVolume || clip.blocks.size() < static_cast<std::size_t>(vol)) {
+    const std::size_t vol = clip.volume();
+    if (vol == 0 || vol > static_cast<std::size_t>(kMaxClipboardVolume) || clip.blocks.size() < vol) {
         return io::make_error("Structure clipboard dimensions exceed safety limit");
     }
 

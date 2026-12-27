@@ -293,9 +293,17 @@ io::Result<bool> write_region_chunks_atomic(
     const auto now_ts = static_cast<std::uint32_t>(std::time(nullptr));
     std::vector<std::filesystem::path> stale_mccs;
     std::vector<std::filesystem::path> newly_created_mccs;
+    auto cleanup_created_mccs = [&]() noexcept {
+        for (const auto& created : newly_created_mccs) {
+            std::error_code rm_ec;
+            std::filesystem::remove(created, rm_ec);
+        }
+        newly_created_mccs.clear();
+    };
 
     for (const auto& [key, payload_opt] : updates) {
         if (key.local_x < 0 || key.local_x >= 32 || key.local_z < 0 || key.local_z >= 32) {
+            cleanup_created_mccs();
             return io::make_error("Update chunk coords out of [0..31]");
         }
         const std::size_t s = static_cast<std::size_t>(key.local_x + key.local_z * 32);
@@ -310,7 +318,10 @@ io::Result<bool> write_region_chunks_atomic(
         const auto& p = *payload_opt;
         const std::uint8_t base_c = p.compression_id & static_cast<std::uint8_t>(~kChunkCompExternalFlag);
         auto comp = compress_chunk_bytes(base_c, p.uncompressed_nbt);
-        if (!comp) return comp.error();
+        if (!comp) {
+            cleanup_created_mccs();
+            return comp.error();
+        }
 
         Slot sc;
         sc.present = true;
@@ -318,7 +329,10 @@ io::Result<bool> write_region_chunks_atomic(
         if (comp.value().size() > kMaxInlineChunkCompressedBytes) {
             const bool existed_before = std::filesystem::exists(mcc, ec) && !ec;
             auto mw = write_file_atomic(mcc, comp.value());
-            if (!mw) return mw.error();
+            if (!mw) {
+                cleanup_created_mccs();
+                return mw.error();
+            }
             if (!existed_before) {
                 newly_created_mccs.push_back(mcc);
             }
@@ -331,12 +345,44 @@ io::Result<bool> write_region_chunks_atomic(
         slots[s] = std::move(sc);
     }
 
+    // Spill any untouched oversized inline chunks (>255 sectors) to external .mcc files
+    // so the 8-bit sector count in the .mca location header can NEVER overflow and corrupt offsets.
+    for (std::size_t s = 0; s < 1024; ++s) {
+        if (!slots[s].present) continue;
+        if ((slots[s].wire_c & kChunkCompExternalFlag) != 0) continue;
+        if (slots[s].comp_inline.size() > kMaxInlineChunkCompressedBytes) {
+            const int lx = static_cast<int>(s % 32);
+            const int lz = static_cast<int>(s / 32);
+            const auto mcc = external_mcc_path(region_path, rpos, lx, lz);
+            const bool existed_before = std::filesystem::exists(mcc, ec) && !ec;
+            auto mw = write_file_atomic(mcc, slots[s].comp_inline);
+            if (!mw) {
+                cleanup_created_mccs();
+                return mw.error();
+            }
+            if (!existed_before) {
+                newly_created_mccs.push_back(mcc);
+            }
+            slots[s].wire_c = static_cast<std::uint8_t>(slots[s].wire_c | kChunkCompExternalFlag);
+            slots[s].comp_inline.clear();
+        }
+    }
+
     std::vector<std::uint8_t> out(kHeaderBytes, 0);
     std::uint32_t next_sector = 2;
     for (std::size_t s = 0; s < 1024; ++s) {
         if (!slots[s].present) continue;
         const std::size_t total = 5 + slots[s].comp_inline.size();
-        const std::uint32_t sectors = static_cast<std::uint32_t>((total + kSectorBytes - 1) / kSectorBytes);
+        const std::size_t sectors_sz = (total + kSectorBytes - 1) / kSectorBytes;
+        if (sectors_sz == 0 || sectors_sz > 255U) {
+            cleanup_created_mccs();
+            return io::make_error("Chunk slot sector count exceeds Anvil 255-sector inline limit");
+        }
+        if (next_sector > 0x00FFFFFFU) {
+            cleanup_created_mccs();
+            return io::make_error("Region file exceeds 24-bit Anvil sector offset limit");
+        }
+        const auto sectors = static_cast<std::uint32_t>(sectors_sz);
         write_be32(out.data() + s * 4, (next_sector << 8U) | sectors);
         write_be32(out.data() + kSectorBytes + s * 4, slots[s].ts);
 
@@ -352,10 +398,7 @@ io::Result<bool> write_region_chunks_atomic(
 
     auto wr = write_file_atomic(region_path, out);
     if (!wr) {
-        for (const auto& created : newly_created_mccs) {
-            std::error_code rm_ec;
-            std::filesystem::remove(created, rm_ec);
-        }
+        cleanup_created_mccs();
         return wr.error();
     }
     for (const auto& stale : stale_mccs) {
