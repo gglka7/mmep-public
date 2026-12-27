@@ -890,12 +890,14 @@ void AppState::perform_undo() {
         log_status(StatusSeverity::Error, "Ошибка Undo: " + res.error().message);
         return;
     }
+    map_2d_dirty_needs_refresh = true;
     log_status(StatusSeverity::Info, "Отмена (Undo) выполнена.");
     if (has_loaded_3d_scene) {
         const auto& touched = session->last_undo_redo_chunks();
         if (!touched.empty()) {
             remesh_chunks_incremental(touched);
         } else if (has_loaded_3d_bounds) {
+            clear_ram_mesh_cache();
             remesh_dirty_bounds(loaded_3d_min, loaded_3d_max);
         }
     }
@@ -910,12 +912,14 @@ void AppState::perform_redo() {
         log_status(StatusSeverity::Error, "Ошибка Redo: " + res.error().message);
         return;
     }
+    map_2d_dirty_needs_refresh = true;
     log_status(StatusSeverity::Info, "Повтор (Redo) выполнен.");
     if (has_loaded_3d_scene) {
         const auto& touched = session->last_undo_redo_chunks();
         if (!touched.empty()) {
             remesh_chunks_incremental(touched);
         } else if (has_loaded_3d_bounds) {
+            clear_ram_mesh_cache();
             remesh_dirty_bounds(loaded_3d_min, loaded_3d_max);
         }
     }

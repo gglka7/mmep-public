@@ -1617,11 +1617,43 @@ void AppState::close_doc_tab(int doc_index) {
     }
 
     auto& doc = *open_docs[static_cast<std::size_t>(doc_index)];
-    if (doc.session != nullptr && !doc.session->is_read_only()) {
+    if (doc.session != nullptr) {
         const auto root = autosave_world_root_for(doc.world_dir, doc.session->dimension().id);
-        if (!root.empty() && autosave_enabled && !autosave_write_directly_to_world &&
-            doc.session->dirty_chunk_count() > 0 && !doc.pending_autosave_recovery.has_value()) {
-            (void)doc.session->write_autosave_snapshot(root / "quit");
+        if (!root.empty() && autosave_enabled && !doc.pending_autosave_recovery.has_value()) {
+            const auto quit_dir = root / "quit";
+            std::size_t saved_chunks = 0;
+            if (!doc.session->is_read_only() && !autosave_write_directly_to_world &&
+                doc.session->dirty_chunk_count() > 0) {
+                if (auto r = doc.session->write_autosave_snapshot(quit_dir)) {
+                    saved_chunks = r.value();
+                }
+            }
+            if (saved_chunks > 0 || doc.session_modified || doc.world_border_modified) {
+                mmep::world::MmepProjectMetadata snap = doc.mmep_metadata;
+                const std::int64_t now_unix = static_cast<std::int64_t>(
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::system_clock::now().time_since_epoch())
+                        .count());
+                if (snap.created_unix == 0) snap.created_unix = now_unix;
+                snap.updated_unix = now_unix;
+                snap.format_version = 2;
+                snap.world_path = mmep::io::path_to_utf8(doc.world_dir);
+                snap.dimension_id = doc.session->dimension().id;
+                snap.data_version = doc.session->world_data_version();
+                snap.safe_copy_mode = doc.session->is_safe_copy_mode();
+                snap.has_session_state = true;
+                snap.session_camera.viewport_mode = static_cast<int>(doc.viewport_mode);
+                const glm::dvec3 p = doc.camera.position();
+                snap.session_camera.pos[0] = p.x;
+                snap.session_camera.pos[1] = p.y;
+                snap.session_camera.pos[2] = p.z;
+                snap.session_camera.yaw_deg = doc.camera.yaw_deg();
+                snap.session_camera.pitch_deg = doc.camera.pitch_deg();
+                snap.session_camera.ortho_height = doc.camera.ortho_height();
+                snap.session_viewport.selection_min = doc.selection_min;
+                snap.session_viewport.selection_max = doc.selection_max;
+                (void)mmep::world::save_mmep_project_file(quit_dir / "session.mmepbak", snap);
+            }
         }
     }
 
@@ -2038,19 +2070,25 @@ bool AppState::open_world(
         "Открытие мира",
         "Измерение " + dim_id + " (" + std::to_string(world_existing_chunks.size()) + " чанков)");
 
-    // 4. Проверяем наличие снимков автосохранения (неблокирующий баннер — без принудительного модала!)
-    if (!session->is_read_only()) {
+    // 4. Проверяем наличие снимков автосохранения (.mmepbak + чанки, в т.ч. для Read-Only сессий!)
+    {
         const auto versions = scan_autosave_versions_for_active();
         if (!versions.empty()) {
-            pending_autosave_recovery = versions.front();
-            log_status(
-                StatusSeverity::Warning,
-                "Найдено автосохранение от " +
-                    format_unix_datetime(versions.front().info.saved_at_unix) + " (" +
-                    std::to_string(versions.front().info.chunks.size()) +
-                    " чанков). Восстановите через панель над картой или «Файл → Восстановить».");
+            const auto& latest = versions.front();
+            if (!session->is_read_only() || latest.has_session_snapshot) {
+                pending_autosave_recovery = latest;
+                log_status(
+                    StatusSeverity::Warning,
+                    "Найдено автосохранение от " +
+                        format_unix_datetime(latest.info.saved_at_unix) + " (" +
+                        std::to_string(latest.info.chunks.size()) +
+                        " чанков" + (latest.has_session_snapshot ? " + .mmepbak" : "") +
+                        "). Восстановите через панель над картой или «Файл → Восстановить».");
+            }
         }
     }
+    last_autosave_view_hash_ = 0;
+    last_autosave_time = std::chrono::steady_clock::now();
 
     // 5. Не запускаем холостой рендер 2D/3D при открытии мира (если автозагрузка не включена пользователем).
     if (settings.auto_load_view_on_open && !world_existing_chunks.empty()) {

@@ -439,6 +439,7 @@ struct WorldDocument {
     std::uint64_t last_autosaved_revision = 0;
     std::uint64_t session_state_revision = 0;
     std::uint64_t last_autosaved_session_revision = 0;
+    std::uint64_t last_autosave_view_hash_ = 0;
     std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
     bool autosave_had_dirty_chunks = false;
     std::string last_autosave_label;
@@ -591,6 +592,7 @@ public:
     std::uint64_t last_autosaved_revision = 0;
     std::uint64_t session_state_revision = 0;
     std::uint64_t last_autosaved_session_revision = 0;
+    std::uint64_t last_autosave_view_hash_ = 0;
     std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
     bool autosave_had_dirty_chunks = false;
     std::string last_autosave_label;
@@ -1070,6 +1072,7 @@ private:
     std::unique_ptr<mmep::assets::TextureRegistry> editor_textures_;
     std::unique_ptr<mmep::assets::BiomeColorRegistry> editor_biomes_;
     std::unique_ptr<mmep::render::DynamicTextureAtlas> streaming_atlas_;
+    std::uint64_t streaming_atlas_generation_ = 0;
     std::set<mmep::world::ChunkPos> queued_incremental_remesh_;
 
     // Опциональный потокобезопасный LRU RAM-кэш упакованных 3D-мешей чанков (по умолчанию выкл — только VRAM)

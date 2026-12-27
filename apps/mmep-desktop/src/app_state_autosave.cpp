@@ -118,16 +118,57 @@ mmep::world::MmepProjectMetadata build_stashed_doc_mmep_snapshot(
     return meta;
 }
 
+std::filesystem::path find_autosave_session_file(const std::filesystem::path& dir) {
+    std::error_code ec;
+    const auto bak = dir / "session.mmepbak";
+    if (std::filesystem::is_regular_file(bak, ec) && !ec) {
+        return bak;
+    }
+    const auto legacy = dir / "session.mmep";
+    if (std::filesystem::is_regular_file(legacy, ec) && !ec) {
+        return legacy;
+    }
+    return {};
+}
+
+std::uint64_t compute_session_view_hash(const AppState& state) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](std::uint64_t v) noexcept {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    const auto p = state.camera.position();
+    mix(static_cast<std::uint64_t>(std::llround(p.x * 0.5)));
+    mix(static_cast<std::uint64_t>(std::llround(p.y * 0.5)));
+    mix(static_cast<std::uint64_t>(std::llround(p.z * 0.5)));
+    mix(static_cast<std::uint64_t>(std::llround(state.camera.yaw_deg() * 0.2)));
+    mix(static_cast<std::uint64_t>(std::llround(state.camera.pitch_deg() * 0.2)));
+    mix(static_cast<std::uint64_t>(state.viewport_mode));
+    mix(static_cast<std::uint64_t>(state.selection_min.x));
+    mix(static_cast<std::uint64_t>(state.selection_min.y));
+    mix(static_cast<std::uint64_t>(state.selection_min.z));
+    mix(static_cast<std::uint64_t>(state.selection_max.x));
+    mix(static_cast<std::uint64_t>(state.selection_max.y));
+    mix(static_cast<std::uint64_t>(state.selection_max.z));
+    mix(static_cast<std::uint64_t>(state.stream_radius_chunks));
+    mix(static_cast<std::uint64_t>(state.surface_render_mode));
+    mix(static_cast<std::uint64_t>(state.mesh_options.include_fluids ? 1 : 0));
+    mix(static_cast<std::uint64_t>(state.mesh_options.hide_plants ? 1 : 0));
+    mix(static_cast<std::uint64_t>(state.mesh_options.solid_leaves ? 1 : 0));
+    mix(static_cast<std::uint64_t>(state.local_mods.size()));
+    mix(static_cast<std::uint64_t>(state.local_resource_packs.size()));
+    return h;
+}
+
 bool inspect_autosave_entry(
     const std::filesystem::path& dir,
     std::string_view expected_dim_id,
     std::string kind_label,
     AutosaveVersionEntry& out_entry) {
-    std::error_code ec;
     auto chunk_res = mmep::world::inspect_autosave_snapshot(dir);
     const bool has_chunks = chunk_res && chunk_res.value().has_value() && !chunk_res.value()->chunks.empty();
-    const auto session_mmep = dir / "session.mmep";
-    const bool has_session = std::filesystem::is_regular_file(session_mmep, ec) && !ec;
+    const auto session_file = find_autosave_session_file(dir);
+    const bool has_session = !session_file.empty();
     if (!has_chunks && !has_session) {
         return false;
     }
@@ -136,7 +177,7 @@ bool inspect_autosave_entry(
     if (has_chunks) {
         info = *chunk_res.value();
     } else if (has_session) {
-        if (auto meta_res = mmep::world::load_mmep_project_file(session_mmep)) {
+        if (auto meta_res = mmep::world::load_mmep_project_file(session_file)) {
             info.dimension_id = meta_res.value().dimension_id;
             info.saved_at_unix = meta_res.value().updated_unix;
         }
@@ -233,6 +274,17 @@ void AppState::tick_autosave() {
         return;
     }
 
+    // Автоматически отслеживаем сдвиг камеры, области выделения, режимов и фильтров,
+    // чтобы резервный .mmepbak в временной/state-папке сохранялся даже без правки блоков (Read-Only / обзор).
+    const std::uint64_t cur_view_hash = compute_session_view_hash(*this);
+    if (last_autosave_view_hash_ == 0) {
+        last_autosave_view_hash_ = cur_view_hash;
+    } else if (cur_view_hash != last_autosave_view_hash_) {
+        last_autosave_view_hash_ = cur_view_hash;
+        session_modified = true;
+        ++session_state_revision;
+    }
+
     const std::size_t dirty = session->is_read_only() ? 0ULL : session->dirty_chunk_count();
     const std::uint64_t rev = session->edit_revision();
     const bool has_chunk_changes = (dirty > 0 && rev != last_autosaved_revision);
@@ -246,13 +298,10 @@ void AppState::tick_autosave() {
             autosave_had_dirty_chunks = false;
             last_autosaved_revision = rev;
         }
-        last_autosave_time = now;
         return;
     }
     if (!autosave_had_dirty_chunks) {
         autosave_had_dirty_chunks = true;
-        last_autosave_time = now;
-        return;
     }
 
     if (session->has_active_transaction() || is_job_running() || viewport_brush_dragging) {
@@ -265,7 +314,7 @@ void AppState::tick_autosave() {
         return;
     }
 
-    // Тихое фоновое автосохранение без спама в строке состояния (как в Blender)
+    // Тихое фоновое автосохранение .mmepbak (+ чанков при наличии правок) без спама в строке состояния
     run_manual_autosave_now(true);
 }
 
@@ -338,11 +387,11 @@ void AppState::run_manual_autosave_now(bool quiet) {
         chunks_saved = res.value();
     }
 
-    // Всегда пишем лёгкий .mmep-снимок метаданных сессии (камера, выделение, фильтры, экспорт, ресурсы)
-    // даже при dirty == 0 и в режиме Read-Only!
+    // Всегда пишем лёгкий .mmepbak-снимок метаданных сессии (камера, выделение, фильтры, экспорт, ресурсы)
+    // во временной/state-папке автосохранений даже при dirty == 0 и в режиме Read-Only!
     {
         const auto session_snap = build_mmep_metadata_snapshot(false);
-        auto sm_res = mmep::world::save_mmep_project_file(snap_dir / "session.mmep", session_snap);
+        auto sm_res = mmep::world::save_mmep_project_file(snap_dir / "session.mmepbak", session_snap);
         if (!sm_res) {
             last_autosave_time = std::chrono::steady_clock::now();
             log_status(StatusSeverity::Error, "Ошибка автосохранения сессии: " + sm_res.error().message);
@@ -398,7 +447,7 @@ void AppState::run_manual_autosave_now(bool quiet) {
     }
 
     spdlog::info(
-        "Автосохранение ({}): {} ч. + session.mmep за {} мс",
+        "Автосохранение ({}): {} ч. + session.mmepbak за {} мс",
         mmep::io::path_to_utf8(snap_dir.filename()),
         chunks_saved,
         ms);
@@ -473,9 +522,9 @@ void AppState::flush_emergency_autosave_on_exit() {
             }
         }
 
-        // Всегда сохраняем session.mmep (камера, выделение, фильтры, ресурсы), в т.ч. для Read-Only / dirty == 0
+        // Всегда сохраняем session.mmepbak (камера, выделение, фильтры, ресурсы), в т.ч. для Read-Only / dirty == 0
         const auto doc_snap = build_stashed_doc_mmep_snapshot(doc, *this);
-        if (mmep::world::save_mmep_project_file(quit_dir / "session.mmep", doc_snap).ok()) {
+        if (mmep::world::save_mmep_project_file(quit_dir / "session.mmepbak", doc_snap).ok()) {
             nlohmann::json meta = {
                 {"world_name", doc.display_name},
                 {"world_dir", mmep::io::path_to_utf8(doc.world_dir)},
@@ -489,7 +538,7 @@ void AppState::flush_emergency_autosave_on_exit() {
                 reinterpret_cast<const std::uint8_t*>(dumped.data()), dumped.size());
             (void)mmep::io::write_file_atomic_durable(root / "world_meta.json", raw);
             spdlog::info(
-                "Quit-снимок при выходе ({}): {} чанков + session.mmep",
+                "Quit-снимок при выходе ({}): {} чанков + session.mmepbak",
                 doc.display_name,
                 chunks_saved);
         }
@@ -525,10 +574,9 @@ void AppState::restore_autosave_from_dir(const std::filesystem::path& snap_dir) 
         }
     }
 
-    std::error_code ec;
-    const auto session_mmep = snap_dir / "session.mmep";
-    if (std::filesystem::is_regular_file(session_mmep, ec) && !ec) {
-        if (auto mres = mmep::world::load_mmep_project_file(session_mmep)) {
+    const auto session_file = find_autosave_session_file(snap_dir);
+    if (!session_file.empty()) {
+        if (auto mres = mmep::world::load_mmep_project_file(session_file)) {
             apply_mmep_session_state(mres.value(), true, false);
             restored_session = true;
         }
