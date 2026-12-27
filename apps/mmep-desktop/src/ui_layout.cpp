@@ -1307,8 +1307,10 @@ bool draw_desktop_ui(
             ImGui::DockBuilderSetNodeSize(dockspace_id, work_size);
 
             ImGuiID dock_main = dockspace_id;
-            ImGuiID dock_left = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Left, 0.21f, nullptr, &dock_main);
-            ImGuiID dock_right = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Right, 0.26f, nullptr, &dock_main);
+            const float left_ratio = (work_size.x <= 1440.0f) ? 0.19f : 0.21f;
+            const float right_ratio = (work_size.x <= 1440.0f) ? 0.23f : 0.26f;
+            ImGuiID dock_left = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Left, left_ratio, nullptr, &dock_main);
+            ImGuiID dock_right = ImGui::DockBuilderSplitNode(dock_main, ImGuiDir_Right, right_ratio, nullptr, &dock_main);
 
             ImGui::DockBuilderDockWindow("Проект и Ресурсы###LeftDock", dock_left);
             ImGui::DockBuilderDockWindow("Вьюпорт###CenterViewport", dock_main);

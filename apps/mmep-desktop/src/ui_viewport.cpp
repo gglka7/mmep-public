@@ -2299,6 +2299,29 @@ void draw_center_viewport(
                             act_layer->locked ? ", ЗАБЛОК." : (act_layer->visible ? "" : ", СКРЫТ"));
                     }
 
+                    if (state.hover_hit_3d.has_value() && !state.hover_block_label.empty()) {
+                        const auto& hb = state.hover_hit_3d->block;
+                        std::string biome_fmt;
+                        if (!state.hover_biome_label.empty()) {
+                            std::string_view bv(state.hover_biome_label);
+                            if (bv.starts_with("minecraft:")) {
+                                bv.remove_prefix(10);
+                            }
+                            if (bv == "the_void") {
+                                biome_fmt = " | Биом: пустота (the_void)";
+                            } else {
+                                biome_fmt = " | Биом: " + std::string(bv);
+                            }
+                        }
+                        ImGui::TextColored(
+                            colors.accent,
+                            "%s (%d, %d, %d)%s",
+                            state.hover_block_label.c_str(),
+                            hb.x,
+                            hb.y,
+                            hb.z,
+                            biome_fmt.c_str());
+                    }
                     if (state.dragging_selection_face >= 0 || state.hovered_selection_face >= 0) {
                         const int f = (state.dragging_selection_face >= 0)
                             ? state.dragging_selection_face
@@ -2307,17 +2330,6 @@ void draw_center_viewport(
                             colors.status_ok,
                             "%s — тяните ЛКМ для изменения размера области",
                             selection_face_label(f));
-                    } else if (state.hover_hit_3d.has_value() && !state.hover_block_label.empty()) {
-                        const auto& hb = state.hover_hit_3d->block;
-                        ImGui::TextColored(
-                            colors.accent,
-                            "%s (%d, %d, %d)%s%s",
-                            state.hover_block_label.c_str(),
-                            hb.x,
-                            hb.y,
-                            hb.z,
-                            state.hover_biome_label.empty() ? "" : " | ",
-                            state.hover_biome_label.c_str());
                     }
                     if (state.fonts.mono != nullptr) {
                         ImGui::PopFont();

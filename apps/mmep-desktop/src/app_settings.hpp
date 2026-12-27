@@ -136,6 +136,7 @@ struct UserSettings {
     std::string programmer_art_path;
     bool remember_mods_on_startup = true;
     bool auto_mount_instance_mods = true;       // Авто-подхватывать JAR и моды из инстанса лаунчера строго для этой вкладки
+    bool auto_lookup_online_player_names = true; // Автоматически определять ники лицензионных UUID v4 через PlayerDB (кэш 14 дн.)
     bool prefer_legacy_jar_for_old_worlds = false; // Для миров < 1.13 искать старый client.jar вместо нового + Programmer Art
     bool prompt_open_options_on_world_click = false; // Показывать окно выбора режима/JAR/модов при открытии мира
 

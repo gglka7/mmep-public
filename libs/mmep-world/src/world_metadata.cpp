@@ -188,6 +188,88 @@ void load_essentials_userdata_dir(
     }
 }
 
+std::string decode_base64_meta(std::string_view input) {
+    static constexpr signed char kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+        52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+        15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+        41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    };
+    std::string out;
+    out.reserve((input.size() * 3) / 4);
+    int val = 0;
+    int valb = -8;
+    for (unsigned char c : input) {
+        if (c == '=') break;
+        const int d = kDec[c];
+        if (d < 0) continue;
+        val = (val << 6) | d;
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back(static_cast<char>((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
+void load_skinrestorer_dir(
+    const std::filesystem::path& sr_dir,
+    std::unordered_map<std::string, std::string>& out_map) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(sr_dir, ec) || ec) {
+        return;
+    }
+    std::size_t scanned = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(sr_dir, ec)) {
+        if (ec || ++scanned > 512) break;
+        std::error_code fec;
+        if (!entry.is_regular_file(fec) || fec || entry.path().extension() != ".json") continue;
+        const auto fsz = entry.file_size(fec);
+        if (fec || fsz == 0 || fsz > 131072ULL) continue;
+
+        std::ifstream in(entry.path(), std::ios::binary);
+        if (!in) continue;
+        try {
+            const auto j = nlohmann::json::parse(in, nullptr, false);
+            if (!j.is_object() || !j.contains("value") || !j["value"].is_object()) continue;
+            const auto& val_obj = j["value"];
+            if (!val_obj.contains("value") || !val_obj["value"].is_string()) continue;
+            const std::string decoded = decode_base64_meta(val_obj["value"].get<std::string>());
+            if (decoded.empty()) continue;
+            const auto inner = nlohmann::json::parse(decoded, nullptr, false);
+            if (!inner.is_object()) continue;
+            const std::string pid = inner.value("profileId", std::string{});
+            const std::string pname = inner.value("profileName", std::string{});
+            if (pname.size() < 2 || pname.size() > 32) continue;
+            // Строго по подписанному Mojang profileId -> profileName (не по имени файла, т.к.
+            // игрок может носить чужой скин!). Также дополняем оффлайн UUID v3 для этого же ника.
+            const std::string norm_pid = normalize_uuid_key(pid);
+            if (norm_pid.size() == 32) {
+                out_map.emplace(norm_pid, pname);
+            }
+            const std::string v3 = compute_offline_player_uuid_v3_nodash(pname);
+            if (v3.size() == 32) {
+                out_map.emplace(v3, pname);
+            }
+        } catch (...) {
+            // Ignore malformed skinrestorer JSON
+        }
+    }
+}
+
 void load_scoreboard_offline_names(
     const std::filesystem::path& world_dir,
     std::unordered_map<std::string, std::string>& out_map) {
@@ -952,6 +1034,9 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
         load_usercache_file(dir / "whitelist.json", uuid_to_name);
         load_usercache_file(dir / "banned-players.json", uuid_to_name);
         load_essentials_userdata_dir(dir / "plugins" / "Essentials" / "userdata", uuid_to_name);
+        load_skinrestorer_dir(dir / "skinrestorer", uuid_to_name);
+        load_skinrestorer_dir(dir / "plugins" / "SkinsRestorer" / "skins", uuid_to_name);
+        load_skinrestorer_dir(dir / "config" / "skinrestorer", uuid_to_name);
     };
     if (world_dir.has_parent_path()) {
         const auto parent = world_dir.parent_path();

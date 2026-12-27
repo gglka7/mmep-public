@@ -2937,6 +2937,19 @@ void AppState::refresh_world_players() {
         return;
     }
     world_players = mmep::world::scan_world_players(current_world_dir);
+
+    if (settings.auto_lookup_online_player_names && !is_modrinth_job_running()) {
+        bool has_unresolved_v4 = false;
+        for (const auto& p : world_players) {
+            if (!p.name_resolved && p.uuid_version == 4) {
+                has_unresolved_v4 = true;
+                break;
+            }
+        }
+        if (has_unresolved_v4) {
+            start_resolve_player_names_online();
+        }
+    }
 }
 
 void AppState::apply_world_border_to_disk() {

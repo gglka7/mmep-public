@@ -760,6 +760,10 @@ public:
     BlockCategory palette_category = BlockCategory::All;
     BlockCategory filter_picker_category = BlockCategory::All;
     std::string filter_picker_query;
+    int filter_picker_scope = 0; // 0 = Все VFS, 1 = В карте, 2 = Модовые/Кастом, 3 = Без мода
+    std::string local_jars_filter;
+    bool local_jars_show_snapshots = false;
+    bool local_jars_dedup = true;
     std::string scene_filter_exclude_input;
 
     // Буфер обмена (Copy/Cut/Paste) и импортированная схематика (.schem v1/v2/v3)

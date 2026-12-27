@@ -745,9 +745,17 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
 
     ImGui::BeginDisabled(non_stream_busy);
 
-    // 1. Визуальные переключатели категорий (понятные чипы вместо сухого списка)
+    // 1. Визуальные переключатели категорий (адаптивно: 2 колонки или 1 на узких экранах)
     ImGui::SeparatorText("Категории отображения");
-    const float half_w = std::max(90.0f, (ImGui::GetContentRegionAvail().x - 6.0f) * 0.5f);
+    const float panel_avail_w = ImGui::GetContentRegionAvail().x;
+    const bool compact_1col = (panel_avail_w < 238.0f);
+    const float col1_w = compact_1col ? -1.0f : std::max(90.0f, (panel_avail_w - 6.0f) * 0.5f);
+    const float col2_w = compact_1col ? -1.0f : col1_w;
+    auto next_filter_col = [&]() {
+        if (!compact_1col) {
+            ImGui::SameLine(0.0f, 6.0f);
+        }
+    };
 
     const bool filter_surface_on =
         (state.surface_render_mode == SurfaceRenderMode::ForceSurface) ||
@@ -758,7 +766,7 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
             : ((state.surface_render_mode == SurfaceRenderMode::Auto && state.active_scene_surface_only)
                    ? "Только верх (авто)"
                    : "Только верх");
-    if (draw_icon_button(UiIcon::Layers, filter_surf_lbl, colors, filter_surface_on, ImVec2(half_w, 28.0f))) {
+    if (draw_icon_button(UiIcon::Layers, filter_surf_lbl, colors, filter_surface_on, ImVec2(col1_w, 28.0f))) {
         if (filter_surface_on) {
             state.surface_render_mode = SurfaceRenderMode::ForceFullCaves;
             state.mesh_options.surface_only = false;
@@ -771,13 +779,13 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         ImGui::SetTooltip(
             "Переключить: «Только верх» <-> «Пещеры: ВКЛ» (полная подземная геометрия без авто-обрезки)");
     }
-    ImGui::SameLine(0.0f, 6.0f);
+    next_filter_col();
     const bool hide_fluids = !state.mesh_options.include_fluids;
-    if (draw_icon_button(UiIcon::DrainWater, "Скрыть воду", colors, hide_fluids, ImVec2(-1.0f, 28.0f))) {
+    if (draw_icon_button(UiIcon::DrainWater, "Скрыть воду", colors, hide_fluids, ImVec2(col2_w, 28.0f))) {
         state.mesh_options.include_fluids = !state.mesh_options.include_fluids;
     }
 
-    if (draw_icon_button(UiIcon::LeafOff, "Без растений", colors, state.mesh_options.hide_plants, ImVec2(half_w, 28.0f))) {
+    if (draw_icon_button(UiIcon::LeafOff, "Без растений", colors, state.mesh_options.hide_plants, ImVec2(col1_w, 28.0f))) {
         state.mesh_options.hide_plants = !state.mesh_options.hide_plants;
     }
     if (ImGui::BeginPopupContextItem("##CtxHidePlants")) {
@@ -788,8 +796,8 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Скрыть траву, цветы, листву и кусты\nПКМ — доп. параметры");
     }
-    ImGui::SameLine(0.0f, 6.0f);
-    if (draw_icon_button(UiIcon::FilterFunnel, "X-Ray (руды)", colors, state.mesh_options.hide_stone_and_deepslate, ImVec2(-1.0f, 28.0f))) {
+    next_filter_col();
+    if (draw_icon_button(UiIcon::FilterFunnel, "X-Ray (руды)", colors, state.mesh_options.hide_stone_and_deepslate, ImVec2(col2_w, 28.0f))) {
         state.mesh_options.hide_stone_and_deepslate = !state.mesh_options.hide_stone_and_deepslate;
     }
     if (ImGui::BeginPopupContextItem("##CtxXRay")) {
@@ -801,7 +809,7 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         ImGui::SetTooltip("Скрыть камень, глубинный сланец, гранит, андезит и диорит\nПКМ — доп. параметры");
     }
 
-    if (draw_icon_button(UiIcon::Stop, "Барьеры", colors, state.mesh_options.show_barrier_blocks, ImVec2(half_w, 26.0f))) {
+    if (draw_icon_button(UiIcon::Stop, "Барьеры", colors, state.mesh_options.show_barrier_blocks, ImVec2(col1_w, 26.0f))) {
         state.mesh_options.show_barrier_blocks = !state.mesh_options.show_barrier_blocks;
         state.settings.show_barrier_blocks = state.mesh_options.show_barrier_blocks;
     }
@@ -815,8 +823,8 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Отображать блоки барьеров (minecraft:barrier) красным знаком запрета\nПКМ — доп. параметры");
     }
-    ImGui::SameLine(0.0f, 6.0f);
-    if (draw_icon_button(UiIcon::Cube3D, "Дальний LOD", colors, state.settings.enable_distant_lod, ImVec2(-1.0f, 26.0f))) {
+    next_filter_col();
+    if (draw_icon_button(UiIcon::Cube3D, "Дальний LOD", colors, state.settings.enable_distant_lod, ImVec2(col2_w, 26.0f))) {
         state.settings.enable_distant_lod = !state.settings.enable_distant_lod;
     }
     if (ImGui::BeginPopupContextItem("##CtxDistantLod")) {
@@ -828,7 +836,7 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         ImGui::SetTooltip("Оптимизация дальних чанков (4×4 супер-чанки LOD)\nПКМ — доп. параметры");
     }
 
-    if (draw_icon_button(UiIcon::Check, "Сущности", colors, state.mesh_options.include_entities, ImVec2(half_w, 26.0f))) {
+    if (draw_icon_button(UiIcon::Check, "Сущности", colors, state.mesh_options.include_entities, ImVec2(col1_w, 26.0f))) {
         state.mesh_options.include_entities = !state.mesh_options.include_entities;
     }
     if (ImGui::BeginPopupContextItem("##CtxEntities")) {
@@ -841,8 +849,8 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Отображать сущности мира: картины, рамки, лодки, стойки, вагонетки, кристаллы\nПКМ — доп. параметры (включая маркеры мобов)");
     }
-    ImGui::SameLine(0.0f, 6.0f);
-    if (draw_icon_button(UiIcon::LeafOff, "Сплош. листва", colors, state.mesh_options.solid_leaves, ImVec2(-1.0f, 26.0f))) {
+    next_filter_col();
+    if (draw_icon_button(UiIcon::LeafOff, "Сплош. листва", colors, state.mesh_options.solid_leaves, ImVec2(col2_w, 26.0f))) {
         state.mesh_options.solid_leaves = !state.mesh_options.solid_leaves;
     }
     if (ImGui::BeginPopupContextItem("##CtxSolidLeaves")) {
@@ -949,7 +957,31 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         ImGui::Spacing();
     }
 
-    // Категория + поиск по русскому названию или ID
+    // Категория + область (Все / В карте / Модовые / Без мода) + поиск
+    {
+        const float scope_w = std::max(44.0f, (ImGui::GetContentRegionAvail().x - 9.0f) * 0.25f);
+        static constexpr const char* kScopeLabels[4] = {"Все", "В карте", "Моды", "Без мода"};
+        for (int si = 0; si < 4; ++si) {
+            if (si > 0) ImGui::SameLine(0.0f, 3.0f);
+            const bool act = (state.filter_picker_scope == si);
+            if (act) {
+                ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+            }
+            char slbl[48];
+            std::snprintf(slbl, sizeof(slbl), "%s##FiltScope_%d", kScopeLabels[si], si);
+            if (ImGui::Button(slbl, ImVec2(scope_w, 21.0f))) {
+                state.filter_picker_scope = si;
+            }
+            if (act) ImGui::PopStyleColor(3);
+        }
+    }
+    ImGui::Checkbox("Показывать кубы блоков без мода (LOD-прокси)", &state.mesh_options.emit_missing_cubes);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Если снять галочку, все блоки неустановленных модов будут скрыты (не мешают обзору и экспорту).");
+    }
+
     ImGui::SetNextItemWidth(-1.0f);
     if (ImGui::BeginCombo("##FiltCatCombo", block_category_label(state.filter_picker_category).data())) {
         for (int ci = 0; ci < static_cast<int>(BlockCategory::Count); ++ci) {
@@ -972,11 +1004,66 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
             "Поиск блока (напр. трава, stone, сундук, create:)...");
     }
 
+    std::map<std::string, std::size_t> missing_counts_copy;
+    {
+        std::lock_guard lock(state.job.mutex);
+        missing_counts_copy = state.job.last_mesh_stats.missing_block_counts;
+    }
+
+    std::vector<std::string> candidate_blocks;
+    if (state.filter_picker_scope == 0) {
+        candidate_blocks = state.vfs_block_ids;
+        if (!missing_counts_copy.empty()) {
+            std::set<std::string> existing(candidate_blocks.begin(), candidate_blocks.end());
+            for (const auto& [mid, cnt] : missing_counts_copy) {
+                (void)cnt;
+                if (existing.insert(mid).second) candidate_blocks.push_back(mid);
+            }
+        }
+    } else if (state.filter_picker_scope == 1) {
+        std::set<std::string> uniq;
+        if (state.session != nullptr) {
+            const auto& bi = state.session->block_interner();
+            const std::size_t n = bi.size();
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto& st = bi.get(static_cast<mmep::world::RuntimeStateId>(i));
+                if (!st.is_air() && !st.id.empty()) uniq.insert(st.id);
+            }
+        }
+        candidate_blocks.assign(uniq.begin(), uniq.end());
+    } else if (state.filter_picker_scope == 2) {
+        std::set<std::string> uniq;
+        if (state.session != nullptr) {
+            const auto& bi = state.session->block_interner();
+            const std::size_t n = bi.size();
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto& st = bi.get(static_cast<mmep::world::RuntimeStateId>(i));
+                if (!st.is_air() && !st.id.empty() && !st.id.starts_with("minecraft:")) {
+                    uniq.insert(st.id);
+                }
+            }
+        }
+        for (const auto& vid : state.vfs_block_ids) {
+            if (!vid.starts_with("minecraft:")) uniq.insert(vid);
+        }
+        for (const auto& [mid, cnt] : missing_counts_copy) {
+            (void)cnt;
+            if (!mid.starts_with("minecraft:")) uniq.insert(mid);
+        }
+        candidate_blocks.assign(uniq.begin(), uniq.end());
+    } else {
+        for (const auto& [mid, cnt] : missing_counts_copy) {
+            (void)cnt;
+            candidate_blocks.push_back(mid);
+        }
+    }
+
     const float picker_h = std::max(145.0f, std::min(220.0f, ImGui::GetContentRegionAvail().y - 78.0f));
     if (ImGui::BeginChild("##VisualFilterBlockPicker", ImVec2(0.0f, picker_h), ImGuiChildFlags_Borders)) {
         std::size_t shown = 0;
-        for (const auto& bid : state.vfs_block_ids) {
-            if (state.filter_picker_category != BlockCategory::All &&
+        for (const auto& bid : candidate_blocks) {
+            if (state.filter_picker_scope == 0 &&
+                state.filter_picker_category != BlockCategory::All &&
                 classify_block_category(bid) != state.filter_picker_category) {
                 continue;
             }
@@ -1009,8 +1096,11 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
                 }
                 ImGui::SameLine(0.0f, 5.0f);
             }
+            const auto miss_it = missing_counts_copy.find(bid);
             if (is_hidden) {
                 ImGui::TextDisabled("%s", ru_name.c_str());
+            } else if (miss_it != missing_counts_copy.end()) {
+                ImGui::TextColored(colors.status_warn, "%s (%zu)", ru_name.c_str(), miss_it->second);
             } else {
                 ImGui::TextUnformatted(ru_name.c_str());
             }
@@ -1031,7 +1121,10 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
             }
         }
         if (shown == 0) {
-            ImGui::TextDisabled("Нет блоков по выбранной категории/поиску.");
+            ImGui::TextDisabled(
+                state.filter_picker_scope == 3
+                    ? "Нет блоков без модели в загруженной 3D-сцене."
+                    : "Нет блоков по выбранной категории/поиску.");
         }
     }
     ImGui::EndChild();
@@ -1840,6 +1933,10 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                         : (p.name_resolved ? colors.accent_hover : colors.text_muted);
                                     const std::string& shown_p = p.display_name();
                                     ImGui::TextColored(pcol, "%s", shown_p.c_str());
+                                    if (!p.is_singleplayer && (p.uuid_version == 3 || p.uuid_version == 4)) {
+                                        ImGui::SameLine(0.0f, 4.0f);
+                                        ImGui::TextDisabled(p.uuid_version == 4 ? "[v4]" : "[v3]");
+                                    }
                                     if (ImGui::IsItemHovered()) {
                                         const std::string& orig = p.original_name.empty() ? p.name : p.original_name;
                                         const char* uuid_kind = (p.uuid_version == 3)
@@ -2247,7 +2344,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             ImGui::SetTooltip("Общий стек + локальные ресурсы карты");
                         }
                         ImGui::SameLine(0.0f, 3.0f);
-                        if (draw_scope_pill("Только карта##ResScopeMap", iso, -1.0f)) {
+                        if (draw_scope_pill("Только карта##ResScopeMap", iso, half_scope_w)) {
                             state.set_session_isolate_global_assets(true);
                         }
                         if (ImGui::IsItemHovered()) {
@@ -2305,11 +2402,12 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         if (eff_jar.empty()) {
                             ImGui::TextColored(colors.status_warn, "JAR: не выбран");
                         } else {
+                            const std::string jar_lbl = format_client_jar_label(eff_jar);
                             ImGui::TextColored(
                                 is_sess_jar ? colors.accent_hover : colors.status_ok,
                                 "%s%s",
                                 is_sess_jar ? "[Карта] " : "JAR: ",
-                                mmep::io::path_to_utf8(eff_jar.filename()).c_str());
+                                jar_lbl.c_str());
                         }
                         ImGui::PopClipRect();
                         if (ImGui::IsItemHovered() && !eff_jar.empty()) {
@@ -2673,9 +2771,33 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             ImGui::PopID();
                         };
 
-                        for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
-                            draw_rp_row(i, state.local_resource_packs.size(), state.local_resource_packs[i], true);
+                        auto is_embedded_rp = [](const mmep::assets::SourceDescriptor& rp) -> bool {
+                            return rp.id.starts_with("embedded_rp") || rp.id.starts_with("world_rp");
+                        };
+                        bool has_embedded_rps = false;
+                        for (const auto& rp : state.local_resource_packs) {
+                            if (is_embedded_rp(rp)) {
+                                has_embedded_rps = true;
+                                break;
+                            }
                         }
+                        if (has_embedded_rps) {
+                            ImGui::TextColored(colors.accent, "Встроенные паки карты / сервера");
+                            for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
+                                if (is_embedded_rp(state.local_resource_packs[i])) {
+                                    draw_rp_row(i, state.local_resource_packs.size(), state.local_resource_packs[i], true);
+                                }
+                            }
+                            ImGui::Separator();
+                        }
+                        bool any_manual_local = false;
+                        for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
+                            if (!is_embedded_rp(state.local_resource_packs[i])) {
+                                any_manual_local = true;
+                                draw_rp_row(i, state.local_resource_packs.size(), state.local_resource_packs[i], true);
+                            }
+                        }
+                        (void)any_manual_local;
                         if (!state.session_isolate_global_assets) {
                             for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
                                 draw_rp_row(i, state.asset_profile.resource_packs.size(), state.asset_profile.resource_packs[i], false);
