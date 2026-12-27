@@ -188,6 +188,9 @@ io::Result<BrushResult> apply_shape_brush(
     }
 
     for (const auto& cpos : touched_chunks) {
+        if (auto c_res = session.get_chunk(cpos); c_res && c_res.value() != nullptr) {
+            c_res.value()->compact_palettes();
+        }
         session.notify_chunk_mutated(cpos);
     }
     result.stats.chunks_touched = touched_chunks.size();
@@ -480,6 +483,9 @@ io::Result<BrushResult> apply_biome_brush(
     }
 
     for (const auto& cpos : touched_chunks) {
+        if (auto c_res = session.get_chunk(cpos); c_res && c_res.value() != nullptr) {
+            c_res.value()->compact_palettes();
+        }
         session.notify_chunk_mutated(cpos);
     }
     result.stats.chunks_touched = touched_chunks.size();

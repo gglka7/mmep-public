@@ -110,7 +110,11 @@ void ChunkData::set_block(int lx, int world_y, int lz, RuntimeStateId state) {
         sec->fill_biomes(kDefaultBiomeId, default_biome_resolution);
     } else {
         if (it->second->get_block(lx, block_local_in_section(world_y), lz) == state) return;
-        sec = it->second->clone_mutable();
+        // True Copy-on-Write: mutate in place when exclusively owned by this ChunkData
+        // (undo/redo snapshots hold their own shared_ptr, bumping use_count() > 1).
+        sec = (it->second.use_count() == 1)
+            ? std::const_pointer_cast<ChunkSection>(it->second)
+            : it->second->clone_mutable();
     }
     sec->set_block(lx, block_local_in_section(world_y), lz, state);
     sections[sy8] = std::move(sec);
@@ -141,13 +145,28 @@ void ChunkData::set_biome(int lx, int world_y, int lz, BiomeId biome) {
         sec = std::make_shared<ChunkSection>();
         sec->fill_biomes(biome, default_biome_resolution);
     } else {
-        sec = it->second->clone_mutable();
+        if (it->second->get_biome(lx, block_local_in_section(world_y), lz) == biome) return;
+        sec = (it->second.use_count() == 1)
+            ? std::const_pointer_cast<ChunkSection>(it->second)
+            : it->second->clone_mutable();
         sec->set_biome(lx, block_local_in_section(world_y), lz, biome);
     }
     sections[sy8] = std::move(sec);
     dirty = true;
     biomes_modified = true;
     ++edit_revision;
+}
+
+void ChunkData::compact_palettes() {
+    for (auto& [sy, sec_ptr] : sections) {
+        (void)sy;
+        if (!sec_ptr || sec_ptr.use_count() != 1) {
+            continue;
+        }
+        auto mutable_sec = std::const_pointer_cast<ChunkSection>(sec_ptr);
+        mutable_sec->compact_block_palette();
+        mutable_sec->compact_biome_palette();
+    }
 }
 
 bool ChunkData::remove_block_entity_at(BlockPos target) {

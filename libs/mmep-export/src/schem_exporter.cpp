@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/export/schem_exporter.hpp"
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 
@@ -71,6 +72,12 @@ io::Result<SchemExportStats> export_world_box_to_schem_v2(
     if (width > 32767 || height > 32767 || length > 32767) {
         return io::make_error("Schematic dimension exceeds Sponge v2 signed short limit (32767)");
     }
+    constexpr std::int64_t kMaxSchemExportVolume = 64LL * 1024LL * 1024LL; // 64M blocks safety cap
+    if (width > (kMaxSchemExportVolume / height) ||
+        (width * height) > (kMaxSchemExportVolume / length)) {
+        return io::make_error("Schematic volume exceeds 64M block safety limit");
+    }
+    const std::int64_t total_volume = width * height * length;
 
     // Pre-fetch chunks covering selection as shared_ptr (immune to LRU cache eviction)
     std::map<world::ChunkPos, std::shared_ptr<const world::ChunkData>> chunk_cache;
@@ -114,7 +121,7 @@ io::Result<SchemExportStats> export_world_box_to_schem_v2(
     const std::int32_t air_idx = intern_palette("minecraft:air");
 
     nbt::ByteArray block_data;
-    block_data.reserve(static_cast<std::size_t>(width * height * length));
+    block_data.reserve(static_cast<std::size_t>(total_volume));
 
     // Sponge v2 order: (y * length + z) * width + x
     for (std::int32_t wy = y0; wy <= y1; ++wy) {
@@ -225,6 +232,50 @@ io::Result<SchemExportStats> export_world_box_to_schem_v2(
     root.set("BlockData", nbt::NbtTag(std::move(block_data)));
     root.set("BlockEntities", nbt::NbtTag(std::move(be_list)));
 
+    if (options.include_biomes) {
+        std::unordered_map<std::string, std::int32_t> biome_palette_map;
+        auto intern_biome_palette = [&](const std::string& bid) -> std::int32_t {
+            if (auto it = biome_palette_map.find(bid); it != biome_palette_map.end()) {
+                return it->second;
+            }
+            const auto next_id = static_cast<std::int32_t>(biome_palette_map.size());
+            biome_palette_map.emplace(bid, next_id);
+            return next_id;
+        };
+        const std::int32_t default_biome_idx = intern_biome_palette("minecraft:plains");
+        const std::int32_t sample_y = y0 + static_cast<std::int32_t>((y1 - y0) / 2);
+
+        nbt::ByteArray biome_data;
+        biome_data.reserve(static_cast<std::size_t>(width * length));
+        // Sponge Schematic v2 2D BiomeData order: z * width + x
+        for (std::int32_t wz = z0; wz <= z1; ++wz) {
+            for (std::int32_t wx = x0; wx <= x1; ++wx) {
+                const world::ChunkPos cp{world::block_to_chunk(wx), world::block_to_chunk(wz)};
+                auto it = chunk_cache.find(cp);
+                if (it == chunk_cache.end()) {
+                    append_varint(biome_data, static_cast<std::uint32_t>(default_biome_idx));
+                    continue;
+                }
+                const auto bid = it->second->get_biome(
+                    world::block_local_in_section(wx), sample_y, world::block_local_in_section(wz));
+                const std::string& bname = session.biome_interner().get(bid);
+                if (bname.empty() || (options.vanilla_only && !is_vanilla_id(bname))) {
+                    append_varint(biome_data, static_cast<std::uint32_t>(default_biome_idx));
+                    continue;
+                }
+                const std::int32_t bpid = intern_biome_palette(bname);
+                append_varint(biome_data, static_cast<std::uint32_t>(bpid));
+            }
+        }
+        nbt::NbtCompound biome_palette_nbt;
+        for (const auto& [bname, bpid] : biome_palette_map) {
+            biome_palette_nbt.set(bname, nbt::NbtTag(bpid));
+        }
+        root.set("BiomePaletteMax", nbt::NbtTag(static_cast<std::int32_t>(biome_palette_map.size())));
+        root.set("BiomePalette", nbt::NbtTag(std::move(biome_palette_nbt)));
+        root.set("BiomeData", nbt::NbtTag(std::move(biome_data)));
+    }
+
     nbt::WriteOptions wopt;
     wopt.compression = nbt::CompressionKind::Gzip;
     auto gzip_res = nbt::serialize_nbt(nbt::NamedTag{"Schematic", nbt::NbtTag(std::move(root))}, wopt);
@@ -232,23 +283,9 @@ io::Result<SchemExportStats> export_world_box_to_schem_v2(
         return gzip_res.error();
     }
 
-    std::error_code ec;
-    if (schem_path.has_parent_path()) {
-        std::filesystem::create_directories(schem_path.parent_path(), ec);
-        if (ec) {
-            return io::make_error("Failed creating schematic directory: " + ec.message());
-        }
-    }
-
-    std::ofstream out(schem_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return io::make_error("Cannot open .schem file for writing: " + io::path_to_utf8(schem_path));
-    }
-    out.write(
-        reinterpret_cast<const char*>(gzip_res.value().data()),
-        static_cast<std::streamsize>(gzip_res.value().size()));
-    if (!out) {
-        return io::make_error("Failed writing .schem file: " + io::path_to_utf8(schem_path));
+    auto write_res = io::write_file_atomic_durable(schem_path, gzip_res.value());
+    if (!write_res) {
+        return write_res.error();
     }
 
     stats.file_bytes = gzip_res.value().size();

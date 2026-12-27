@@ -599,6 +599,9 @@ public:
                     return io::make_error("NBT List exceeds INT32_MAX");
                 }
                 const TagType elem_type = list.items.empty() ? list.element_type : list.items.front().type();
+                if (!list.items.empty() && elem_type == TagType::End) {
+                    return io::make_error("Non-empty NBT List cannot have TAG_End element type");
+                }
                 write_u8(static_cast<std::uint8_t>(elem_type));
                 write_be32(static_cast<std::uint32_t>(list.items.size()));
                 for (const auto& item : list.items) {

@@ -47,6 +47,10 @@ public:
     [[nodiscard]] const std::vector<BiomeId>& biome_palette() const noexcept { return biome_palette_; }
     [[nodiscard]] std::vector<std::uint16_t> export_biome_indices() const;
 
+    // Removes unreferenced palette entries, collapses uniform sections, and narrows 16-bit -> 8-bit indices when <= 256.
+    void compact_block_palette();
+    void compact_biome_palette();
+
     [[nodiscard]] nbt::NbtCompound& passthrough_nbt() noexcept { return passthrough_nbt_; }
     [[nodiscard]] const nbt::NbtCompound& passthrough_nbt() const noexcept { return passthrough_nbt_; }
     [[nodiscard]] std::size_t approximate_memory_bytes() const noexcept;

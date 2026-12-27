@@ -83,19 +83,29 @@ Result<bool> write_file_atomic_durable(
         }
     }
 
-    const auto tmp = make_temp_sibling(target);
+    std::filesystem::path tmp;
 
 #ifdef _WIN32
-    HANDLE h = CreateFileW(
-        tmp.c_str(),
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        tmp = make_temp_sibling(target);
+        h = CreateFileW(
+            tmp.c_str(),
+            GENERIC_WRITE,
+            0,
+            nullptr,
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        if (GetLastError() != ERROR_FILE_EXISTS) {
+            break;
+        }
+    }
     if (h == INVALID_HANDLE_VALUE) {
-        return make_error("Cannot open temporary file for write: " + path_to_utf8(tmp));
+        return make_error("Cannot create unique temporary file for write: " + path_to_utf8(tmp));
     }
 
     std::size_t written_total = 0;
@@ -141,10 +151,20 @@ Result<bool> write_file_atomic_durable(
     add_session_bytes_written(written_total);
     return true;
 #else
-    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        tmp = make_temp_sibling(target);
+        fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            break;
+        }
+    }
     if (fd < 0) {
         return make_error(
-            "Cannot open temporary file '" + path_to_utf8(tmp) + "': " + std::strerror(errno));
+            "Cannot create unique temporary file '" + path_to_utf8(tmp) + "': " + std::strerror(errno));
     }
 
     std::size_t written_total = 0;
@@ -186,7 +206,7 @@ Result<bool> write_file_atomic_durable(
 
     // Best-effort sync of parent directory so the rename entry itself survives power loss
     const auto sync_dir = parent.empty() ? std::filesystem::path(".") : parent;
-    const int dir_fd = ::open(sync_dir.c_str(), O_RDONLY | O_DIRECTORY);
+    const int dir_fd = ::open(sync_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir_fd >= 0) {
         (void)::fsync(dir_fd);
         ::close(dir_fd);
@@ -207,6 +227,11 @@ Result<bool> clone_or_link_file(
     }
 
     std::error_code ec;
+    // Validate source exists and is a regular file BEFORE touching or deleting dst!
+    if (!std::filesystem::is_regular_file(src, ec) || ec) {
+        return make_error("Source file does not exist or is not a regular file: " + path_to_utf8(src));
+    }
+
     const auto parent = dst.parent_path();
     if (!parent.empty()) {
         std::filesystem::create_directories(parent, ec);
@@ -226,11 +251,11 @@ Result<bool> clone_or_link_file(
 
 #if defined(__linux__) && defined(FICLONE)
     {
-        const int src_fd = ::open(src.c_str(), O_RDONLY);
+        const int src_fd = ::open(src.c_str(), O_RDONLY | O_CLOEXEC);
         if (src_fd >= 0) {
             struct stat src_st{};
             const bool have_src_stat = (::fstat(src_fd, &src_st) == 0);
-            const int dst_fd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            const int dst_fd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
             if (dst_fd >= 0) {
                 struct stat dst_st{};
                 const bool have_dst_stat = (::fstat(dst_fd, &dst_st) == 0);

@@ -574,6 +574,10 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         stats.vertices_written += vcount;
         stats.triangles_written += icount / 3;
     }
+    // Release intermediate static geometry buckets immediately to avoid 3x-4x peak RAM.
+    for (auto& b : buckets) {
+        b = SplitBucket{};
+    }
 
     // Emit separated animatable block objects (each with its own local hinge/base pivot translation)
     if (!mesh.separated_objects.empty()) {
@@ -757,31 +761,37 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         return io::make_error("GLB output exceeds 4 GiB binary glTF limit; export a smaller selection");
     }
 
-    std::vector<std::uint8_t> glb;
-    glb.reserve(static_cast<std::size_t>(total_size));
-    write_le32(glb, 0x46546C67U);
-    write_le32(glb, 2U);
-    write_le32(glb, static_cast<std::uint32_t>(total_size));
+    // Stream GLB header + JSON chunk + BIN chunk directly without duplicating `bin` in RAM.
+    std::vector<std::uint8_t> hdr;
+    hdr.reserve(20);
+    write_le32(hdr, 0x46546C67U);
+    write_le32(hdr, 2U);
+    write_le32(hdr, static_cast<std::uint32_t>(total_size));
+    write_le32(hdr, static_cast<std::uint32_t>(json_bytes.size()));
+    write_le32(hdr, 0x4E4F534AU);
 
-    write_le32(glb, static_cast<std::uint32_t>(json_bytes.size()));
-    write_le32(glb, 0x4E4F534AU);
-    glb.insert(glb.end(), json_bytes.begin(), json_bytes.end());
-
-    write_le32(glb, static_cast<std::uint32_t>(bin.size()));
-    write_le32(glb, 0x004E4942U);
-    glb.insert(glb.end(), bin.begin(), bin.end());
+    std::vector<std::uint8_t> bin_hdr;
+    bin_hdr.reserve(8);
+    write_le32(bin_hdr, static_cast<std::uint32_t>(bin.size()));
+    write_le32(bin_hdr, 0x004E4942U);
 
     std::ofstream out(glb_path, std::ios::binary | std::ios::trunc);
     if (!out) {
         return io::make_error("Cannot open GLB file for writing: " + io::path_to_utf8(glb_path));
     }
-    out.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
+    out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    out.write(reinterpret_cast<const char*>(json_bytes.data()), static_cast<std::streamsize>(json_bytes.size()));
+    out.write(reinterpret_cast<const char*>(bin_hdr.data()), static_cast<std::streamsize>(bin_hdr.size()));
+    if (!bin.empty()) {
+        out.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+    }
+    out.flush();
     if (!out) {
         return io::make_error("Failed writing GLB file: " + io::path_to_utf8(glb_path));
     }
-    io::add_session_bytes_written(static_cast<std::uint64_t>(glb.size()));
+    io::add_session_bytes_written(total_size);
 
-    stats.glb_bytes = glb.size();
+    stats.glb_bytes = static_cast<std::size_t>(total_size);
     return stats;
 }
 

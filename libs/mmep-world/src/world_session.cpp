@@ -537,10 +537,10 @@ void WorldSession::evict_lru_if_needed_locked(std::optional<ChunkPos> pinned_pos
         }
 
         auto fwd_it = std::prev(rit.base());
-        lru_order_.erase(fwd_it);
+        auto next_fwd = lru_order_.erase(fwd_it);
         chunks_.erase(map_it);
         loaded_chunk_count_.store(chunks_.size(), std::memory_order_relaxed);
-        rit = lru_order_.rbegin();
+        rit = std::make_reverse_iterator(next_fwd);
     }
 }
 

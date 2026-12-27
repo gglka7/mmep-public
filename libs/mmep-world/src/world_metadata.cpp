@@ -536,19 +536,40 @@ bool parse_player_compound(
     return true;
 }
 
-void load_usercache_file(
-    const std::filesystem::path& path,
-    std::unordered_map<std::string, std::string>& out_map) {
+constexpr std::uintmax_t kMaxAccountJsonBytes = 16ULL * 1024ULL * 1024ULL; // 16 MiB cap
+
+bool read_bounded_json_file(const std::filesystem::path& path, std::string& out_text) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) {
-        return;
+        return false;
+    }
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (ec || sz == 0 || sz > kMaxAccountJsonBytes) {
+        return false;
     }
     std::ifstream in(path, std::ios::binary);
     if (!in) {
+        return false;
+    }
+    out_text.resize(static_cast<std::size_t>(sz));
+    in.read(out_text.data(), static_cast<std::streamsize>(sz));
+    const std::streamsize got = in.gcount();
+    if (got <= 0) {
+        return false;
+    }
+    out_text.resize(static_cast<std::size_t>(got));
+    return true;
+}
+
+void load_usercache_file(
+    const std::filesystem::path& path,
+    std::unordered_map<std::string, std::string>& out_map) {
+    std::string raw;
+    if (!read_bounded_json_file(path, raw)) {
         return;
     }
     try {
-        const auto j = nlohmann::json::parse(in, nullptr, false);
+        const auto j = nlohmann::json::parse(raw, nullptr, false);
         if (j.is_array()) {
             // usercache.json / ops.json / whitelist.json: [{uuid, name}]
             for (const auto& item : j) {
@@ -580,16 +601,12 @@ void load_usercache_file(
 void load_prism_accounts_file(
     const std::filesystem::path& path,
     std::unordered_map<std::string, std::string>& out_map) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) {
-        return;
-    }
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
+    std::string raw;
+    if (!read_bounded_json_file(path, raw)) {
         return;
     }
     try {
-        const auto j = nlohmann::json::parse(in, nullptr, false);
+        const auto j = nlohmann::json::parse(raw, nullptr, false);
         if (!j.is_object() || !j.contains("accounts") || !j["accounts"].is_array()) {
             return;
         }
@@ -616,16 +633,12 @@ void load_prism_accounts_file(
 void load_official_launcher_accounts_file(
     const std::filesystem::path& path,
     std::unordered_map<std::string, std::string>& out_map) {
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(path, ec) || ec) {
-        return;
-    }
-    std::ifstream in(path, std::ios::binary);
-    if (!in) {
+    std::string raw;
+    if (!read_bounded_json_file(path, raw)) {
         return;
     }
     try {
-        const auto j = nlohmann::json::parse(in, nullptr, false);
+        const auto j = nlohmann::json::parse(raw, nullptr, false);
         if (!j.is_object()) {
             return;
         }

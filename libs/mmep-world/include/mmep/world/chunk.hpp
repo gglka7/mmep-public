@@ -155,6 +155,8 @@ struct ChunkData {
         int lz1,
         BiomeId biome);
 
+    void compact_palettes();
+
     [[nodiscard]] std::size_t approximate_memory_bytes() const noexcept;
 };
 
