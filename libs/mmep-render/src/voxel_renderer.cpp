@@ -198,6 +198,7 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     base_voxel.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     base_voxel.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     base_voxel.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+    base_voxel.rasterizer_state.enable_depth_clip = true;
     base_voxel.depth_stencil_state.enable_depth_test = true;
     base_voxel.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL; // Reverse-Z
     base_voxel.target_info.num_color_targets = 1;
@@ -252,6 +253,7 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     lines_info.primitive_type = SDL_GPU_PRIMITIVETYPE_LINELIST;
     lines_info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
     lines_info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+    lines_info.rasterizer_state.enable_depth_clip = true;
     lines_info.depth_stencil_state.enable_depth_test = true;
     lines_info.depth_stencil_state.enable_depth_write = false;
     lines_info.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
@@ -324,10 +326,10 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     sampler_info.max_lod = 0.0f;
     nearest_sampler_ = SDL_CreateGPUSampler(device_, &sampler_info);
 
-    // Чёткие пиксели вблизи (mag = NEAREST) + гладкие 5-уровневые trilinear-мипмапы вдали (min/mip = LINEAR).
-    // Анизотропная фильтрация отключена намеренно: в атласе без шейдерного клампа UV анизотропные выборки
-    // вдоль dFdx/dFdy на скользящих углах и сильном зуме 2.5D выходят за gutter в соседние тайлы (красный/маджентовый bleed).
-    // При 32x32 выровненных ячейках (gutter=8) и 5 мип-уровнях (0..4) чистый trilinear даёт 0% bleed и убирает муар!
+    // Чёткие пиксели вблизи (mag = NEAREST) + 4-уровневые trilinear-мипмапы (0..3) с 2x анизотропией.
+    // При gutter=8 (ячейки 32x32) на mip 3 остаётся >=1.0 px клемпнутого поля со всех 4 сторон,
+    // а 2x анизотропия берёт +-0.5 px вдоль скользящего угла -> 0% bleed соседних тайлов,
+    // без мыла на дорогах/траве под острым углом и без просачивания mip 4!
     SDL_GPUSamplerCreateInfo mip_sampler_info{};
     mip_sampler_info.min_filter = SDL_GPU_FILTER_LINEAR;
     mip_sampler_info.mag_filter = SDL_GPU_FILTER_NEAREST;
@@ -336,9 +338,9 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     mip_sampler_info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     mip_sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     mip_sampler_info.min_lod = 0.0f;
-    mip_sampler_info.max_lod = 4.0f;
-    mip_sampler_info.enable_anisotropy = false;
-    mip_sampler_info.max_anisotropy = 1.0f;
+    mip_sampler_info.max_lod = 3.0f;
+    mip_sampler_info.enable_anisotropy = true;
+    mip_sampler_info.max_anisotropy = 2.0f;
     mipmapped_sampler_ = SDL_CreateGPUSampler(device_, &mip_sampler_info);
 
     if (pipeline_opaque_ == nullptr ||
@@ -528,6 +530,7 @@ void VoxelRenderer::release_targets() {
     }
     target_w_ = 0;
     target_h_ = 0;
+    msaa_alloc_failed_ = false;
 }
 
 void VoxelRenderer::resize_if_needed(std::uint32_t width, std::uint32_t height) {
@@ -648,7 +651,14 @@ io::Result<bool> VoxelRenderer::update_chunks(const std::vector<PackedChunkMesh>
     }
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (cmd == nullptr) {
+        return io::make_error(std::string("Failed to acquire GPU command buffer for chunk upload: ") + SDL_GetError());
+    }
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+    if (copy_pass == nullptr) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        return io::make_error(std::string("Failed to begin GPU copy pass for chunk upload: ") + SDL_GetError());
+    }
 
     std::vector<SDL_GPUTransferBuffer*> temp_transfers;
     std::vector<std::pair<world::ChunkPos, ChunkGpuBuckets>> staged;
@@ -672,18 +682,19 @@ io::Result<bool> VoxelRenderer::update_chunks(const std::vector<PackedChunkMesh>
     }
 
     SDL_EndGPUCopyPass(copy_pass);
-    SDL_SubmitGPUCommandBuffer(cmd);
+    const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
 
     for (SDL_GPUTransferBuffer* tb : temp_transfers) {
         SDL_ReleaseGPUTransferBuffer(device_, tb);
     }
 
-    if (!ok) {
+    if (!ok || !submitted) {
         for (auto& [cpos, cb] : staged) {
             (void)cpos;
             release_chunk_buckets(cb);
         }
-        return io::make_error("Failed to upload updated chunk buffers to GPU");
+        return io::make_error(
+            std::string("Failed to upload updated chunk buffers to GPU: ") + SDL_GetError());
     }
 
     for (auto& [cpos, cb] : staged) {
@@ -787,7 +798,18 @@ io::Result<bool> VoxelRenderer::init_streaming_scene(
     SDL_UnmapGPUTransferBuffer(device_, tb);
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (cmd == nullptr) {
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        SDL_ReleaseGPUTexture(device_, new_atlas);
+        return io::make_error(std::string("Failed to acquire GPU command buffer for atlas init: ") + SDL_GetError());
+    }
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+    if (copy_pass == nullptr) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        SDL_ReleaseGPUTexture(device_, new_atlas);
+        return io::make_error(std::string("Failed to begin GPU copy pass for atlas init: ") + SDL_GetError());
+    }
     for (const auto& m : mips) {
         SDL_GPUTextureTransferInfo tex_src{};
         tex_src.transfer_buffer = tb;
@@ -804,8 +826,12 @@ io::Result<bool> VoxelRenderer::init_streaming_scene(
         SDL_UploadToGPUTexture(copy_pass, &tex_src, &tex_dst, false);
     }
     SDL_EndGPUCopyPass(copy_pass);
-    SDL_SubmitGPUCommandBuffer(cmd);
+    const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
     SDL_ReleaseGPUTransferBuffer(device_, tb);
+    if (!submitted) {
+        SDL_ReleaseGPUTexture(device_, new_atlas);
+        return io::make_error(std::string("Failed to submit GPU streaming atlas upload: ") + SDL_GetError());
+    }
 
     clear_scene();
     atlas_texture_ = new_atlas;
@@ -896,7 +922,16 @@ io::Result<bool> VoxelRenderer::update_atlas_rows(
     SDL_UnmapGPUTransferBuffer(device_, tb);
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (cmd == nullptr) {
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        return io::make_error(std::string("Failed to acquire GPU command buffer for atlas rows: ") + SDL_GetError());
+    }
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+    if (copy_pass == nullptr) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        return io::make_error(std::string("Failed to begin GPU copy pass for atlas rows: ") + SDL_GetError());
+    }
 
     for (const auto& m : mips) {
         SDL_GPUTextureTransferInfo tex_src{};
@@ -917,8 +952,11 @@ io::Result<bool> VoxelRenderer::update_atlas_rows(
     }
 
     SDL_EndGPUCopyPass(copy_pass);
-    SDL_SubmitGPUCommandBuffer(cmd);
+    const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
     SDL_ReleaseGPUTransferBuffer(device_, tb);
+    if (!submitted) {
+        return io::make_error(std::string("Failed to submit GPU atlas row update: ") + SDL_GetError());
+    }
 
     scene_stats_.texture_count = texture_count;
     return true;
@@ -957,7 +995,14 @@ io::Result<bool> VoxelRenderer::update_lod_chunks(const std::vector<PackedChunkM
     }
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (cmd == nullptr) {
+        return io::make_error(std::string("Failed to acquire GPU command buffer for LOD upload: ") + SDL_GetError());
+    }
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+    if (copy_pass == nullptr) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        return io::make_error(std::string("Failed to begin GPU copy pass for LOD upload: ") + SDL_GetError());
+    }
 
     std::vector<SDL_GPUTransferBuffer*> temp_transfers;
     std::vector<std::pair<world::ChunkPos, ChunkGpuBuckets>> staged;
@@ -981,18 +1026,19 @@ io::Result<bool> VoxelRenderer::update_lod_chunks(const std::vector<PackedChunkM
     }
 
     SDL_EndGPUCopyPass(copy_pass);
-    SDL_SubmitGPUCommandBuffer(cmd);
+    const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
 
     for (SDL_GPUTransferBuffer* tb : temp_transfers) {
         SDL_ReleaseGPUTransferBuffer(device_, tb);
     }
 
-    if (!ok) {
+    if (!ok || !submitted) {
         for (auto& [lpos, cb] : staged) {
             (void)lpos;
             release_chunk_buckets(cb);
         }
-        return io::make_error("Failed to upload LOD super-chunk buffers to GPU");
+        return io::make_error(
+            std::string("Failed to upload LOD super-chunk buffers to GPU: ") + SDL_GetError());
     }
 
     for (auto& [lpos, cb] : staged) {
@@ -1105,7 +1151,18 @@ io::Result<bool> VoxelRenderer::upload_map_2d(const Map2DImage& image) {
     SDL_UnmapGPUTransferBuffer(device_, tb);
 
     SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+    if (cmd == nullptr) {
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        SDL_ReleaseGPUTexture(device_, new_tex);
+        return io::make_error(std::string("Failed to acquire GPU command buffer for 2D map: ") + SDL_GetError());
+    }
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+    if (copy_pass == nullptr) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        SDL_ReleaseGPUTransferBuffer(device_, tb);
+        SDL_ReleaseGPUTexture(device_, new_tex);
+        return io::make_error(std::string("Failed to begin GPU copy pass for 2D map: ") + SDL_GetError());
+    }
 
     SDL_GPUTextureTransferInfo tex_src{};
     tex_src.transfer_buffer = tb;
@@ -1121,8 +1178,12 @@ io::Result<bool> VoxelRenderer::upload_map_2d(const Map2DImage& image) {
     SDL_UploadToGPUTexture(copy_pass, &tex_src, &tex_dst, false);
 
     SDL_EndGPUCopyPass(copy_pass);
-    SDL_SubmitGPUCommandBuffer(cmd);
+    const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
     SDL_ReleaseGPUTransferBuffer(device_, tb);
+    if (!submitted) {
+        SDL_ReleaseGPUTexture(device_, new_tex);
+        return io::make_error(std::string("Failed to submit GPU 2D map upload: ") + SDL_GetError());
+    }
 
     clear_map_2d();
     map_2d_texture_ = new_tex;
@@ -1289,8 +1350,17 @@ void VoxelRenderer::append_sphere_circles(
 }
 
 void VoxelRenderer::render(SDL_GPUCommandBuffer* cmd, const RenderFrameParams& params) {
-    if (params.enable_msaa && msaa_4x_supported_ && target_w_ > 0 && target_h_ > 0 &&
-        (msaa_color_target_ == nullptr || msaa_depth_target_ == nullptr)) {
+    if (!params.enable_msaa) {
+        if (msaa_color_target_ != nullptr) {
+            SDL_ReleaseGPUTexture(device_, msaa_color_target_);
+            msaa_color_target_ = nullptr;
+        }
+        if (msaa_depth_target_ != nullptr) {
+            SDL_ReleaseGPUTexture(device_, msaa_depth_target_);
+            msaa_depth_target_ = nullptr;
+        }
+    } else if (msaa_4x_supported_ && !msaa_alloc_failed_ && target_w_ > 0 && target_h_ > 0 &&
+               (msaa_color_target_ == nullptr || msaa_depth_target_ == nullptr)) {
         SDL_GPUTextureCreateInfo msaa_c{};
         msaa_c.type = SDL_GPU_TEXTURETYPE_2D;
         msaa_c.format = kColorTargetFormat;
@@ -1322,6 +1392,7 @@ void VoxelRenderer::render(SDL_GPUCommandBuffer* cmd, const RenderFrameParams& p
                 SDL_ReleaseGPUTexture(device_, msaa_depth_target_);
                 msaa_depth_target_ = nullptr;
             }
+            msaa_alloc_failed_ = true;
         }
     }
     render_into_targets(
@@ -1926,14 +1997,16 @@ void VoxelRenderer::render_into_targets(
                 SDL_UnmapGPUTransferBuffer(device_, lines_tb_);
 
                 SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
-                SDL_GPUTransferBufferLocation src_loc{lines_tb_, 0};
-                SDL_GPUBufferRegion dst_reg{
-                    lines_vb_,
-                    0,
-                    static_cast<std::uint32_t>(total_line_verts * sizeof(LineVertex)),
-                };
-                SDL_UploadToGPUBuffer(copy_pass, &src_loc, &dst_reg, true);
-                SDL_EndGPUCopyPass(copy_pass);
+                if (copy_pass != nullptr) {
+                    SDL_GPUTransferBufferLocation src_loc{lines_tb_, 0};
+                    SDL_GPUBufferRegion dst_reg{
+                        lines_vb_,
+                        0,
+                        static_cast<std::uint32_t>(total_line_verts * sizeof(LineVertex)),
+                    };
+                    SDL_UploadToGPUBuffer(copy_pass, &src_loc, &dst_reg, true);
+                    SDL_EndGPUCopyPass(copy_pass);
+                }
             }
         }
     }
@@ -1975,6 +2048,9 @@ void VoxelRenderer::render_into_targets(
     depth_target.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
 
     SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &color_target, 1, &depth_target);
+    if (pass == nullptr) {
+        return;
+    }
 
     SDL_GPUViewport vp_rect{};
     vp_rect.x = 0.0f;

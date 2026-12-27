@@ -10,6 +10,7 @@
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/path_utf8.hpp"
+#include "mmep/io/zip_archive.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/region_file.hpp"
 
@@ -302,7 +303,63 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
         }
     }
 
-    // 2b. Автопоиск встроенных/серверных ресурспаков карты (<world>/resources.zip, server.properties SHA-1 -> downloads/)
+    // 2a. Авто-подбор локального client.jar из лаунчеров по версии/снапшоту карты (включая 20w14infinite, 26.3 и др.)
+    if (session_client_jar.empty() && !discovered_client_jars.empty()) {
+        std::vector<std::string> wanted_versions;
+        auto push_ver = [&](std::string v) {
+            v = to_lower_ascii(v);
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.erase(v.begin());
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+            if (!v.empty() && v != "unknown" &&
+                std::find(wanted_versions.begin(), wanted_versions.end(), v) == wanted_versions.end()) {
+                wanted_versions.push_back(std::move(v));
+            }
+        };
+        if (!world_summary.mc_version_label.empty()) {
+            // mc_version_label может иметь вид "20w14infinite" или "1.20.1 (Snapshot)" -> пробуем целиком и первый токен
+            push_ver(world_summary.mc_version_label);
+            const auto sp = world_summary.mc_version_label.find(' ');
+            if (sp != std::string::npos) {
+                push_ver(world_summary.mc_version_label.substr(0, sp));
+            }
+        }
+        if (const std::string inferred = infer_world_mc_version_id(); !inferred.empty()) {
+            push_ver(inferred);
+        }
+        const int dv = (world_summary.data_version > 0)
+            ? world_summary.data_version
+            : (session != nullptr ? session->world_data_version() : 0);
+        const bool allow_legacy = (dv >= 1451 || settings.prefer_legacy_jar_for_old_worlds);
+        for (const auto& wv : wanted_versions) {
+            std::filesystem::path matched_jar;
+            for (const auto& cand : discovered_client_jars) {
+                if (!std::filesystem::is_regular_file(cand, ec) || ec) continue;
+                if (!allow_legacy && looks_like_pre_114_jar_path(cand)) continue;
+                const std::string stem = to_lower_ascii(mmep::io::path_to_utf8(cand.stem()));
+                const std::string parent = cand.has_parent_path()
+                    ? to_lower_ascii(mmep::io::path_to_utf8(cand.parent_path().filename()))
+                    : std::string{};
+                if (stem == wv || parent == wv ||
+                    stem == ("minecraft-" + wv + "-client") ||
+                    stem == (wv + "-client")) {
+                    matched_jar = cand;
+                    break;
+                }
+            }
+            if (!matched_jar.empty()) {
+                session_client_jar = matched_jar;
+                need_rebuild = true;
+                spdlog::info(
+                    "Автоматически подобран локальный client.jar под версию карты ({}): {}",
+                    wv,
+                    mmep::io::path_to_utf8(matched_jar));
+                break;
+            }
+        }
+    }
+
+    // 2b. Автопоиск встроенных/серверных ресурспаков карты (<world>/resources.zip, <world>/datapacks/,
+    //     <world>/resourcepacks/, server.properties SHA-1 -> downloads/)
     {
         auto has_local_rp_path = [&](const std::filesystem::path& cand) -> bool {
             std::error_code cec;
@@ -316,8 +373,10 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
             }
             return false;
         };
-        auto mount_embedded_rp = [&](const std::filesystem::path& rp_path, std::string display_label) {
-            if (!std::filesystem::is_regular_file(rp_path, ec) || ec || has_local_rp_path(rp_path)) {
+        auto mount_embedded_rp = [&](const std::filesystem::path& rp_path, std::string display_label, bool allow_dir = false) {
+            const bool ok_file = std::filesystem::is_regular_file(rp_path, ec) && !ec;
+            const bool ok_dir = allow_dir && std::filesystem::is_directory(rp_path, ec) && !ec;
+            if ((!ok_file && !ok_dir) || has_local_rp_path(rp_path)) {
                 return;
             }
             mmep::assets::SourceDescriptor desc{};
@@ -332,8 +391,62 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
             spdlog::info("Автоподключён ресурспак карты: {}", mmep::io::path_to_utf8(rp_path));
         };
 
+        auto pack_contains_visual_assets = [](const std::filesystem::path& p) -> bool {
+            std::error_code pec;
+            if (std::filesystem::is_symlink(p, pec) || pec) return false;
+            if (std::filesystem::is_directory(p, pec) && !pec) {
+                if (std::filesystem::is_directory(p / "assets", pec) && !pec) {
+                    return true;
+                }
+                std::size_t sub_checked = 0;
+                for (const auto& sub : std::filesystem::directory_iterator(p, pec)) {
+                    if (pec || ++sub_checked > 32) break;
+                    if (sub.is_directory(pec) && !pec &&
+                        std::filesystem::is_directory(sub.path() / "assets", pec) && !pec) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (!std::filesystem::is_regular_file(p, pec) || pec) return false;
+            const auto sz = std::filesystem::file_size(p, pec);
+            if (pec || sz < 32 || sz > 250ULL * 1024ULL * 1024ULL) return false;
+            const std::string ext = to_lower_ascii(mmep::io::path_to_utf8(p.extension()));
+            if (ext != ".zip" && ext != ".jar") return false;
+            auto zip_res = mmep::io::ZipArchive::open_file(p);
+            if (!zip_res) return false;
+            for (const auto& name : zip_res.value().list_entries()) {
+                if (name.find("..") != std::string::npos) continue;
+                if (name.starts_with("assets/") || name.find("/assets/") != std::string::npos) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         // Источник 1: <world>/resources.zip (стандартный встроенный пак одиночной/серверной карты)
         mount_embedded_rp(world_dir / "resources.zip", "resources.zip (карта)");
+
+        // Источник 1b: <world>/datapacks/* (гибридные датапаки с assets/ или overlay*/assets/) и <world>/resourcepacks/* (26.1+)
+        for (const auto& [subdir_name, tag] : std::array<std::pair<const char*, const char*>, 2>{
+                 std::pair{"datapacks", "датапак"},
+                 std::pair{"resourcepacks", "ресурспак карты"}}) {
+            const auto scan_dir = world_dir / subdir_name;
+            if (!std::filesystem::is_directory(scan_dir, ec) || ec) continue;
+            std::vector<std::filesystem::path> entries;
+            for (const auto& e : std::filesystem::directory_iterator(scan_dir, ec)) {
+                if (ec || entries.size() >= 64) break;
+                entries.push_back(e.path());
+            }
+            std::sort(entries.begin(), entries.end());
+            for (const auto& p : entries) {
+                if (pack_contains_visual_assets(p)) {
+                    const std::string label =
+                        mmep::io::path_to_utf8(p.filename()) + " (" + tag + ")";
+                    mount_embedded_rp(p, label, true);
+                }
+            }
+        }
 
         // Источник 2: server.properties resource-pack-sha1 -> .minecraft/downloads/ или server-resource-packs/
         std::filesystem::path server_props;
@@ -941,12 +1054,9 @@ void AppState::ensure_editor_asset_caches() {
 
 void AppState::ensure_streaming_atlas() {
     if (!streaming_atlas_) {
-        const bool has_packs_or_many_mods =
-            !local_resource_packs.empty() ||
-            (!session_isolate_global_assets && !asset_profile.resource_packs.empty()) ||
-            (local_mods.size() + (session_isolate_global_assets ? 0 : asset_profile.mods.size()) > 4);
-        const int dim = has_packs_or_many_mods ? 4096 : 2048;
-        streaming_atlas_ = std::make_unique<mmep::render::DynamicTextureAtlas>(dim, dim, 8);
+        // Всегда используем 4096x4096 (64 МиБ RGBA8 на GPU), чтобы исключить переполнение атласа
+        // на современных версиях Minecraft (1.21+/26.x), ресурспаках 32x/64x и модовых картах (P1-10).
+        streaming_atlas_ = std::make_unique<mmep::render::DynamicTextureAtlas>(4096, 4096, 8);
     }
 }
 

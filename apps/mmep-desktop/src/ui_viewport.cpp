@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -711,7 +712,23 @@ std::optional<SelectionFaceHit> raycast_selection_box_face(
         const int a2 = (axis + 2) % 3;
         if (pt[a1] >= bmin[a1] - kPad && pt[a1] <= bmax[a1] + kPad &&
             pt[a2] >= bmin[a2] - kPad && pt[a2] <= bmax[a2] + kPad) {
-            if (!best.has_value() || t < best->t) {
+            // Захватываем грань ТОЛЬКО у её центральной ручки (gizmo handle) или по самому контуру рамки,
+            // чтобы при осмотре блоков внутри/сквозь выделение невидимая стена грани не перехватывала наведение!
+            const double span1 = std::max(1.0, bmax[a1] - bmin[a1]);
+            const double span2 = std::max(1.0, bmax[a2] - bmin[a2]);
+            const double min_span = std::min(span1, span2);
+            const double c1 = (bmin[a1] + bmax[a1]) * 0.5;
+            const double c2 = (bmin[a2] + bmax[a2]) * 0.5;
+            const double handle_r = std::clamp(min_span * 0.14, 0.75, 4.5);
+            const double edge_band = std::clamp(min_span * 0.05, 0.25, 1.0);
+            const bool near_handle =
+                (std::fabs(pt[a1] - c1) <= handle_r && std::fabs(pt[a2] - c2) <= handle_r);
+            const bool near_edge =
+                (std::fabs(pt[a1] - bmin[a1]) <= edge_band ||
+                 std::fabs(pt[a1] - bmax[a1]) <= edge_band ||
+                 std::fabs(pt[a2] - bmin[a2]) <= edge_band ||
+                 std::fabs(pt[a2] - bmax[a2]) <= edge_band);
+            if ((near_handle || near_edge) && (!best.has_value() || t < best->t)) {
                 best = SelectionFaceHit{face, t, pt};
             }
         }
@@ -791,6 +808,7 @@ bool handle_selection_face_drag_3d(
 
     state.hovered_selection_face = -1;
     if (!canvas_hovered ||
+        state.active_workspace != StudioWorkspace::Editing ||
         state.editor_tool != EditorTool::SelectBox ||
         !state.viewport_show_selection_box ||
         io.KeyAlt || io.KeyCtrl || io.KeyShift) {
@@ -978,7 +996,7 @@ void handle_viewport_3d_editing(
                 }
                 if (slab_ok) {
                     int loaded_now = 0;
-                    mmep::world::ChunkPos prev_cp{std::numeric_limits<int32_t>::min(), 0};
+                    mmep::world::ChunkPos prev_cp{std::numeric_limits<std::int32_t>::min(), 0};
                     for (double t = t0; t <= t1 && loaded_now < 2; t += 8.0) {
                         const glm::dvec3 p = ray.origin + dir * t;
                         const mmep::world::ChunkPos cp{
@@ -1950,14 +1968,22 @@ void draw_center_viewport(
                         ImGui::ColorConvertFloat4ToU32(colors.bg_canvas));
                 }
 
-                // 2.05 Имена и мини-головы игроков мира поверх 3D-вьюпорта (проекция из double camera-relative)
+                // 2.05 Имена и мини-головы игроков мира поверх 3D-вьюпорта (ближайшие 64 + защита от наложения на мега-мирах 1000+)
                 if (state.show_world_players && state.session != nullptr && !state.world_players.empty() &&
                     canvas_size.x > 64.0f && canvas_size.y > 64.0f) {
                     const std::string& active_dim = state.session->dimension().id;
                     const glm::dvec3 ref_orig = state.camera.reference_origin();
                     const float vp_aspect = canvas_size.x / std::max(1.0f, canvas_size.y);
                     const glm::mat4 vp_mat = state.camera.view_projection_relative(vp_aspect);
-                    dl->PushClipRect(canvas_pos, canvas_end, true);
+
+                    struct ProjectedPlayerLabel {
+                        const mmep::world::WorldPlayerInfo* p = nullptr;
+                        float sx = 0.0f;
+                        float sy = 0.0f;
+                        double dist_m = 0.0;
+                    };
+                    std::vector<ProjectedPlayerLabel> projected;
+                    projected.reserve(std::min<std::size_t>(state.world_players.size(), 256ULL));
                     for (const auto& p : state.world_players) {
                         if (p.dimension != active_dim) {
                             continue;
@@ -1979,10 +2005,34 @@ void draw_center_viewport(
                         if (ndc_x < -1.05f || ndc_x > 1.05f || ndc_y < -1.05f || ndc_y > 1.05f || ndc_z < 0.0f) {
                             continue;
                         }
-                        const float sx = canvas_pos.x + (ndc_x * 0.5f + 0.5f) * canvas_size.x;
-                        const float sy = canvas_pos.y + (0.5f - ndc_y * 0.5f) * canvas_size.y;
+                        projected.push_back(ProjectedPlayerLabel{
+                            &p,
+                            canvas_pos.x + (ndc_x * 0.5f + 0.5f) * canvas_size.x,
+                            canvas_pos.y + (0.5f - ndc_y * 0.5f) * canvas_size.y,
+                            std::sqrt(dx * dx + dy * dy + dz * dz),
+                        });
+                    }
+                    constexpr std::size_t kMaxVisiblePlayerLabels3D = 64ULL;
+                    if (projected.size() > kMaxVisiblePlayerLabels3D) {
+                        std::nth_element(
+                            projected.begin(),
+                            projected.begin() + static_cast<std::ptrdiff_t>(kMaxVisiblePlayerLabels3D),
+                            projected.end(),
+                            [](const auto& a, const auto& b) { return a.dist_m < b.dist_m; });
+                        projected.resize(kMaxVisiblePlayerLabels3D);
+                    }
+                    std::sort(projected.begin(), projected.end(), [](const auto& a, const auto& b) {
+                        return a.dist_m < b.dist_m;
+                    });
 
-                        const double dist_m = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    std::vector<ImVec4> placed_rects;
+                    placed_rects.reserve(projected.size());
+                    dl->PushClipRect(canvas_pos, canvas_end, true);
+                    for (const auto& item : projected) {
+                        const auto& p = *item.p;
+                        const float sx = item.sx;
+                        const float sy = item.sy;
+                        const double dist_m = item.dist_m;
                         const std::string& p_disp = p.display_name();
                         char tag_buf[128];
                         if (dist_m >= 1000.0) {
@@ -1997,6 +2047,20 @@ void draw_center_viewport(
                         const float pill_h = std::max(kHeadSz + 4.0f, ts.y + 4.0f);
                         const ImVec2 bp0(sx - pill_w * 0.5f, sy - pill_h - 6.0f);
                         const ImVec2 bp1(bp0.x + pill_w, bp0.y + pill_h);
+
+                        // Подавляем перекрывающиеся подписи дальних игроков (чтобы при 1000+ игроков не было каши текста)
+                        bool overlaps = false;
+                        for (const auto& r : placed_rects) {
+                            if (bp0.x < r.z && bp1.x > r.x && bp0.y < r.w && bp1.y > r.y) {
+                                overlaps = true;
+                                break;
+                            }
+                        }
+                        if (overlaps) {
+                            continue;
+                        }
+                        placed_rects.emplace_back(bp0.x - 2.0f, bp0.y - 2.0f, bp1.x + 2.0f, bp1.y + 2.0f);
+
                         const ImU32 accent_col = p.is_singleplayer
                             ? IM_COL32(255, 212, 74, 240)
                             : IM_COL32(86, 226, 255, 240);
@@ -2198,20 +2262,23 @@ void draw_center_viewport(
                         state.camera);
                 }
 
-                // 3. Компактный клик-сквозной HUD телеметрии (справа от T-панели / под плашкой «Обзор», скрывается по F3)
+                // 3. Компактный клик-сквозной HUD телеметрии со стабильной шириной (без «плавающего» прыжка рамки при наведении!)
                 if (state.viewport_show_hud) {
                 const auto scene_stats = renderer.scene_stats();
                 const bool is_ortho = state.camera.is_ortho();
                 const glm::dvec3 ref_pt = is_ortho ? state.camera.iso_target() : state.camera.position();
 
+                const float hud_x = canvas_pos.x + (show_tpanel ? 62.0f : 10.0f);
                 const float hud_y = canvas_pos.y + 10.0f;
-                ImGui::SetCursorScreenPos(ImVec2(canvas_pos.x + (show_tpanel ? 62.0f : 10.0f), hud_y));
+                const float max_hud_w = std::max(260.0f, canvas_end.x - hud_x - 16.0f);
+                const float stable_hud_w = std::min(535.0f, max_hud_w);
+                ImGui::SetCursorScreenPos(ImVec2(hud_x, hud_y));
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.09f, 0.10f, 0.12f, 0.80f));
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
                 if (ImGui::BeginChild(
                         "##ViewportTelemetryHud3D",
-                        ImVec2(0.0f, 0.0f),
-                        ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY,
+                        ImVec2(stable_hud_w, 0.0f),
+                        ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
                         ImGuiWindowFlags_NoScrollbar |
                             ImGuiWindowFlags_NoScrollWithMouse |
                             ImGuiWindowFlags_NoInputs)) {
@@ -2313,10 +2380,15 @@ void draw_center_viewport(
                                 biome_fmt = " | Биом: " + std::string(bv);
                             }
                         }
+                        std::string short_blk = state.hover_block_label;
+                        if (short_blk.size() > 54) {
+                            short_blk.resize(51);
+                            short_blk += "...";
+                        }
                         ImGui::TextColored(
                             colors.accent,
                             "%s (%d, %d, %d)%s",
-                            state.hover_block_label.c_str(),
+                            short_blk.c_str(),
                             hb.x,
                             hb.y,
                             hb.z,

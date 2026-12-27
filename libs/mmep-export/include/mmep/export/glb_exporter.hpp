@@ -7,6 +7,7 @@
 #include "mmep/io/result.hpp"
 #include "mmep/mesher/mesh_data.hpp"
 
+#include <array>
 #include <cstddef>
 #include <filesystem>
 
@@ -19,6 +20,7 @@ struct GlbExportOptions {
     bool double_sided_transparent = true; // Double-sided Cutout/Translucent (leaves, water, signs)
     int rotate_y_turns = 0;              // 0..3 quarter turns CW around +Y (0/90/180/270 deg)
     bool up_axis_z = false;              // false = Y-up (glTF/Blender); true = Z-up (CAD/Unreal: x, -z, y)
+    std::array<float, 3> root_translation = {0.0f, 0.0f, 0.0f}; // Global tile offset in unscaled blocks (for seamless split-tile exports)
 };
 
 struct GlbExportStats {

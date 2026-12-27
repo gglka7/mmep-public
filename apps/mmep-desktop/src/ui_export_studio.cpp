@@ -119,6 +119,19 @@ void draw_export_2d_preview(
         if (pio.DrawCallback_SetSamplerLinear != nullptr) {
             dl->AddCallback(pio.DrawCallback_SetSamplerLinear, nullptr);
         }
+    } else if (state.session != nullptr) {
+        // Авто-запуск построения 2D-карты, если пользователь открыл Студию экспорта до загрузки 2D-карты (фикс 3/4.png)
+        if (!state.is_map_job_running() && !state.is_job_running() && !state.world_existing_chunks.empty()) {
+            state.start_map_2d_job();
+        }
+        const char* msg = state.is_map_job_running()
+            ? "Построение 2D-карты предпросмотра..."
+            : "2D-карта ещё не построена";
+        const ImVec2 ts = ImGui::CalcTextSize(msg);
+        dl->AddText(
+            ImVec2(p0.x + (w - ts.x) * 0.5f, p0.y + (preview_h - ts.y) * 0.5f),
+            ImGui::ColorConvertFloat4ToU32(colors.text_muted),
+            msg);
     }
 
     const ImVec2 s0 = w2s(static_cast<double>(lo.x), static_cast<double>(lo.z));
@@ -676,12 +689,48 @@ void draw_export_studio_workspace(
                     }
                     ImGui::Checkbox("Упростить листву (Solid Leaves, меньше полигонов)", &state.mesh_options.solid_leaves);
                     ImGui::Checkbox("Включать сущности (картины, рамки, лодки, стойки, вагонетки)", &state.mesh_options.include_entities);
+                    ImGui::Checkbox("Включать Display Entities (block_display / item_display)", &state.mesh_options.include_display_entities);
+                    if (state.mesh_options.include_display_entities) {
+                        ImGui::Indent(14.0f);
+                        ImGui::Checkbox("Отделить MMEP_DisplayEntities в отдельный узел", &state.mesh_options.separate_display_entities);
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("Позволяет в Blender одним кликом скрыть/выделить тяжёлые 3D-декорации из block_display / item_display.");
+                        }
+                        ImGui::Unindent(14.0f);
+                    }
                     ImGui::Checkbox("Включать жидкости (вода/лава)", &state.mesh_options.include_fluids);
                     ImGui::Checkbox("Включать барьеры (minecraft:barrier)", &state.mesh_options.show_barrier_blocks);
                     ImGui::Checkbox("Скрыть растения и траву", &state.mesh_options.hide_plants);
                     ImGui::Checkbox("X-Ray: скрыть камень и сланец", &state.mesh_options.hide_stone_and_deepslate);
-                    ImGui::Checkbox("Прокси-кубы для неизвестных блоков", &state.mesh_options.emit_missing_cubes);
-                    ImGui::Checkbox("Скрывать дно мира (грани в пустоту)", &state.mesh_options.cull_void_bottom);
+
+                    // Режим обработки неизвестных / недокачанных блоков (включить / отделить / вырезать + подсветка)
+                    {
+                        static constexpr const char* kMissingModes[] = {
+                            "Неизвестные блоки: прокси-кубы в общем меше",
+                            "Неизвестные блоки: отделить (MMEP_Missing_Blocks)",
+                            "Неизвестные блоки: вырезать из экспорта",
+                        };
+                        int mb_mode = static_cast<int>(state.mesh_options.missing_block_mode);
+                        if (!state.mesh_options.emit_missing_cubes && mb_mode == 0) {
+                            mb_mode = 2;
+                        }
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::Combo("##StudioMissingMode", &mb_mode, kMissingModes, 3)) {
+                            state.mesh_options.missing_block_mode = static_cast<mmep::mesher::MissingBlockMode>(mb_mode);
+                            state.mesh_options.emit_missing_cubes = (mb_mode != 2);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip(
+                                "Управление блоками без модели/мода:\n"
+                                "• Прокси-кубы — оставить в общем меше\n"
+                                "• Отделить — вынести в отдельный узел MMEP_Missing_Blocks (удобно скрывать в Blender)\n"
+                                "• Вырезать — полностью убрать без дыр в соседних блоках!");
+                        }
+                        if (state.mesh_options.missing_block_mode != mmep::mesher::MissingBlockMode::Exclude &&
+                            state.mesh_options.emit_missing_cubes) {
+                            ImGui::Checkbox("Подсветить неизвестные блоки (яркая маджента)##ExpHlMiss", &state.mesh_options.highlight_missing_blocks);
+                        }
+                    }
                     ImGui::SetNextItemWidth(-1.0f);
                     ImGui::SliderInt("##StudioBiomeBlend", &state.mesh_options.biome_blend_radius, 0, 7, "Сглаживание биомов: %d");
 

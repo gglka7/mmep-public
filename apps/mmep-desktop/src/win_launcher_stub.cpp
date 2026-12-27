@@ -37,7 +37,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
     }
 
     const std::wstring target_exe = dir + L"mmep-desktop.exe";
-    if (GetFileAttributesW(target_exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    const DWORD attrs = GetFileAttributesW(target_exe.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
         const std::wstring msg =
             L"mmep-desktop.exe was not found next to this launcher:\n" + target_exe +
             L"\n\nPlease extract the entire portable ZIP archive into one folder.";
@@ -55,6 +56,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
         cmdline += L" ";
         cmdline += lpCmdLine;
     }
+    if (cmdline.size() >= 32767) {
+        MessageBoxW(nullptr, L"Command line exceeds Windows 32767 character limit.", L"MMEP Launcher", MB_OK | MB_ICONERROR);
+        return 1;
+    }
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
@@ -67,7 +72,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
         FALSE,
         0,
         nullptr,
-        dir.empty() ? nullptr : dir.c_str(),
+        nullptr,
         &si,
         &pi);
     if (!ok) {

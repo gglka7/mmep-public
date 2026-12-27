@@ -7,6 +7,7 @@
 #include "mmep/world/block_state.hpp"
 #include "mmep/world/chunk_section.hpp"
 #include "mmep/world/coords.hpp"
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -72,6 +73,18 @@ struct WorldEntity {
     int attach_face = 0;       // Shulker AttachFace (0=Down..5=East)
     std::string custom_name;   // Optional entity CustomName
     bool is_living_mob = false;// True for other LivingEntity mobs (renders compact 3D mob marker)
+
+    // Display Entities (MC 1.19.4-26.4+: minecraft:block_display & minecraft:item_display)
+    bool has_display_data = false;
+    BlockState display_block_state{};
+    std::array<float, 16> display_matrix = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    }; // Row-major 4x4 transformation (T * L * S * R or raw 16-float matrix)
+    std::string display_billboard;      // fixed / vertical / horizontal / center
+    std::string display_item_transform; // none / ground / fixed / gui / head / ...
 };
 
 struct ChunkData {

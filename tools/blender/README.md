@@ -12,9 +12,12 @@ Licensed separately under **GNU GPL-3.0-or-later** (`blender_manifest.toml` incl
 ## What It Configures Automatically
 
 - Forces **Closest (Nearest)** texture interpolation on every imported image texture for crisp pixel-art blocks.
-- Preserves and wires biome vertex colors (`COLOR_0`, 16-bit normalized linear RGB per glTF 2.0) into `Principled BSDF -> Base Color` without double-multiplying.
+- Preserves and wires biome vertex colors (`COLOR_0`, 16-bit normalized linear RGB per glTF 2.0) into `Principled BSDF -> Base Color` using safe two-pass material detection (cloning shared materials automatically so untinted world meshes never darken in Cycles).
 - Enables **Backface Culling** and enforces strict opacity (`Alpha = 1.0`, `Transmission = 0.0`) on opaque voxel materials, and optionally raises the Blender 4.2/5.x **EEVEE Shadow Pool** (`1 GB / 1.5 GB / 2 GB`) to eliminate shadow flicker on large world exports.
-- Automatically organizes separated animatable blocks exported by MMEP (`MMEP_Anim_*`: doors with hinge pivots, trapdoors, chests, fence gates, levers, pistons, signs, banners, heads) into structured `MMEP_Animatable/<Category>` collections ready for keyframe animation.
+- Automatically organizes separated nodes exported by MMEP into clean scene-linked Blender collections:
+  - `MMEP_Animatable/<Category>` (`MMEP_Anim_*`: doors with hinge pivots, trapdoors, chests with rear-hinge lids, fence gates, levers, pistons, signs, banners, heads, bells).
+  - `MMEP_Missing_Blocks` (optional separated unknown/missing-mod blocks for one-click toggle/inspection).
+  - `MMEP_DisplayEntities` (optional separated `block_display` / `item_display` decorations).
 - Configures cutout alpha clipping on foliage/plants/rails and glossy `IOR 1.333` shading on translucent water/glass/ice layers (handling both Blender 3.6–4.1 `blend_method` and Blender 4.2–5.x `surface_render_method = "DITHERED"` with zero deprecation warnings).
 - Works seamlessly with MMEP's OBJ `_alpha.png` masks (`R=G=B=A`, compatible with both Blender 5.x `Alpha`-socket wiring and luminance-based `.mtl` importers) as well as `.glb` exports.
 - Optional one-click **Daylight Sky** world setup (`MULTIPLE_SCATTERING` on Blender 5.x, `NISHITA` on Blender 3.6–4.x, with balanced AgX/Filmic exposure).

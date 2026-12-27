@@ -327,14 +327,19 @@ io::Result<ObjExportStats> export_mesh_to_obj(
             obj_out << "o MMEP_World\n";
         }
         for (const auto& batch : mesh.batches) {
-            emit_obj_batch(batch, {0.0f, 0.0f, 0.0f});
+            emit_obj_batch(batch, options.world_offset);
         }
     }
     for (const auto& sep : mesh.separated_objects) {
         if (sep.batches.empty()) continue;
         obj_out << "o " << sep.name << "\n";
+        const std::array<float, 3> sep_off{
+            sep.pivot_local[0] + options.world_offset[0],
+            sep.pivot_local[1] + options.world_offset[1],
+            sep.pivot_local[2] + options.world_offset[2],
+        };
         for (const auto& batch : sep.batches) {
-            emit_obj_batch(batch, sep.pivot_local);
+            emit_obj_batch(batch, sep_off);
         }
     }
 

@@ -259,6 +259,7 @@ private:
     SDL_GPUDevice* device_ = nullptr;
     bool initialized_ = false;
     bool msaa_4x_supported_ = false;
+    bool msaa_alloc_failed_ = false;
     SDL_GPUTextureFormat depth_format_ = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 
     SDL_GPUGraphicsPipeline* pipeline_opaque_ = nullptr;

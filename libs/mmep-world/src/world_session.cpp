@@ -1555,6 +1555,7 @@ io::Result<bool> WorldSession::undo() {
     for (const auto& [cpos, chunk_ptr] : loaded) {
         apply_snapshot(*chunk_ptr, tx.before.at(cpos));
         chunk_ptr->dirty = true;
+        ++chunk_ptr->edit_revision;
         {
             std::unique_lock lock(cache_mutex_);
             ensure_chunk_cached_locked(cpos, chunk_ptr);
@@ -1597,6 +1598,7 @@ io::Result<bool> WorldSession::redo() {
     for (const auto& [cpos, chunk_ptr] : loaded) {
         apply_snapshot(*chunk_ptr, tx.after.at(cpos));
         chunk_ptr->dirty = true;
+        ++chunk_ptr->edit_revision;
         {
             std::unique_lock lock(cache_mutex_);
             ensure_chunk_cached_locked(cpos, chunk_ptr);

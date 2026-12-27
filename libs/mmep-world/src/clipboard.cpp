@@ -922,13 +922,13 @@ io::Result<std::size_t> write_clipboard_as_temp_world(
         return io::make_error("Failed to create temp structure world dir: " + ec.message());
     }
 
-    // Ensure structure sits safely inside modern Overworld [-64 .. 319]
-    const std::int32_t min_y = -64;
-    const std::int32_t max_y = 319;
-    std::int32_t eff_y0 = anchor.y;
-    if (eff_y0 + clip.height - 1 > max_y) {
-        eff_y0 = std::max(min_y, max_y - clip.height + 1);
-    }
+    // Allow structures taller than 384 blocks or with negative anchors without silent Y-truncation
+    const std::int32_t eff_y0 = (clip.height <= 384 && anchor.y >= -64 && anchor.y + clip.height - 1 <= 319)
+        ? anchor.y
+        : ((clip.height <= 384 && anchor.y >= -64) ? std::max<std::int32_t>(-64, 319 - clip.height + 1) : anchor.y);
+    const std::int32_t min_y = std::min<std::int32_t>(-64, (eff_y0 & ~15));
+    const std::int32_t max_y = std::max<std::int32_t>(319, eff_y0 + clip.height - 1);
+    const std::int32_t chunk_y_pos = block_to_section_y(min_y);
     const std::int32_t x0 = anchor.x;
     const std::int32_t y0 = eff_y0;
     const std::int32_t z0 = anchor.z;
@@ -991,7 +991,7 @@ io::Result<std::size_t> write_clipboard_as_temp_world(
             ChunkData c;
             c.pos = {cx, cz};
             c.data_version = data_ver;
-            c.y_pos = -4;
+            c.y_pos = chunk_y_pos;
             c.storage_format = ChunkStorageFormat::Modern118Plus;
             c.status = "minecraft:full";
 
@@ -1048,7 +1048,7 @@ io::Result<std::size_t> write_clipboard_as_temp_world(
             auto wire = nbt::serialize_nbt(encoded.value());
             if (!wire) return wire.error();
             const RegionPos rpos{chunk_to_region(cx), chunk_to_region(cz)};
-            region_batches[rpos][RegionChunkKey{cx, cz}] =
+            region_batches[rpos][RegionChunkKey{chunk_local_in_region(cx), chunk_local_in_region(cz)}] =
                 RawChunkPayload{kChunkCompZlib, 1700000000U, std::move(wire.value())};
             ++total_chunks;
         }

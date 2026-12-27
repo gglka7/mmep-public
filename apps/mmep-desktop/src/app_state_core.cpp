@@ -908,7 +908,6 @@ void AppState::apply_settings_to_runtime() {
     stream_cull_caves_auto = settings.auto_cull_caves;
     mesh_options.colorize_missing_blocks = settings.colorize_without_client_jar;
     mesh_options.show_barrier_blocks = settings.show_barrier_blocks;
-    mesh_options.cull_void_bottom = true;
     viewport_enable_fog = settings.enable_fog;
 
     // Адаптивный или полностью свободный ручной лимит ОЗУ в МиБ (как в Prism Launcher)
@@ -1035,8 +1034,8 @@ void AppState::refresh_views_after_vfs_change() {
     if (session == nullptr || world_existing_chunks.empty()) {
         return;
     }
-    start_map_2d_job();
-    if (viewport_mode != ViewportMode::Map2D && has_loaded_3d_scene) {
+    const bool want_3d_rebuild = (viewport_mode != ViewportMode::Map2D && has_loaded_3d_scene);
+    if (want_3d_rebuild) {
         if (active_scene_whole_world) {
             start_viewport_mesh_whole_world_surface();
         } else if (active_scene_clip_xz) {
@@ -1045,14 +1044,27 @@ void AppState::refresh_views_after_vfs_change() {
             start_viewport_mesh_around_camera(false);
         }
     }
+    // Если 3D-пересборка уже заняла worker_thread_ и при этом в сессии есть несохранённые правки (dirty > 0),
+    // не сталкиваемся с 3D на worker_thread_, а ставим отложенное обновление 2D-карты!
+    if (want_3d_rebuild && session->dirty_chunk_count() > 0) {
+        map_2d_dirty_needs_refresh = true;
+    } else {
+        map_2d_dirty_needs_refresh = false;
+        start_map_2d_job();
+    }
 }
 
 AppState::~AppState() {
     mmep::net::set_global_http_cancel(true);
+    modrinth.icon_cancel_requested.store(true, std::memory_order_relaxed);
     cancel_and_join_map_worker();
     cancel_and_join_worker();
+    cancel_and_join_player_lookup_worker();
     if (modrinth_worker_thread_.joinable()) {
         modrinth_worker_thread_.join();
+    }
+    if (modrinth_icon_worker_thread_.joinable()) {
+        modrinth_icon_worker_thread_.join();
     }
     if (mojang_worker_thread_.joinable()) {
         mojang_worker_thread_.join();
@@ -1191,6 +1203,8 @@ const StatusEntry* AppState::latest_status() const noexcept {
 }
 
 void AppState::clear_active_world_fields() {
+    active_world_gen_.fetch_add(1, std::memory_order_relaxed);
+    player_lookup.cancel_requested.store(true, std::memory_order_relaxed);
     session.reset();
     current_world_dir.clear();
     dimensions.clear();
@@ -1268,9 +1282,14 @@ void AppState::clear_active_world_fields() {
     last_autosaved_revision = 0;
     session_state_revision = 0;
     last_autosaved_session_revision = 0;
+    last_autosave_view_hash_ = 0;
+    autosave_view_dirty_ = false;
     autosave_had_dirty_chunks = false;
     last_autosave_time = std::chrono::steady_clock::now();
     session_modified = false;
+    player_search_query.clear();
+    player_account_filter = 0;
+    current_gpu_geometry_bytes.store(0, std::memory_order_relaxed);
     map_2d_radius_mode = false;
     map_2d_radius_chunks = 32;
     huge_world_banner_dismissed = false;
@@ -1290,23 +1309,23 @@ void AppState::stash_active_doc() {
         session->clear_clean_cache();
     }
     doc.session = std::move(session);
-    doc.dimensions = dimensions;
+    doc.dimensions = std::move(dimensions);
     doc.selected_dimension_idx = selected_dimension_idx;
     doc.world_spawn = world_spawn;
-    doc.world_region_files = world_region_files;
-    doc.indexed_regions = indexed_regions;
+    doc.world_region_files = std::move(world_region_files);
+    doc.indexed_regions = std::move(indexed_regions);
     doc.world_is_partial_region_index = world_is_partial_region_index;
-    doc.world_existing_chunks = world_existing_chunks;
+    doc.world_existing_chunks = std::move(world_existing_chunks);
     doc.world_bounds_min_y = world_bounds_min_y;
     doc.world_bounds_max_y = world_bounds_max_y;
-    doc.world_summary = world_summary;
+    doc.world_summary = std::move(world_summary);
     doc.world_border = world_border;
     doc.world_border_modified = world_border_modified;
-    doc.world_players = world_players;
-    doc.mmep_metadata = mmep_metadata;
+    doc.world_players = std::move(world_players);
+    doc.mmep_metadata = std::move(mmep_metadata);
     doc.edit_layers = std::move(edit_layers);
-    doc.local_mods = local_mods;
-    doc.local_resource_packs = local_resource_packs;
+    doc.local_mods = std::move(local_mods);
+    doc.local_resource_packs = std::move(local_resource_packs);
     doc.session_isolate_global_assets = session_isolate_global_assets;
     doc.session_client_jar = session_client_jar;
     doc.session_use_programmer_art = session_use_programmer_art;
@@ -1319,11 +1338,15 @@ void AppState::stash_active_doc() {
     doc.last_autosaved_revision = last_autosaved_revision;
     doc.session_state_revision = session_state_revision;
     doc.last_autosaved_session_revision = last_autosaved_session_revision;
+    doc.last_autosave_view_hash_ = last_autosave_view_hash_;
+    doc.autosave_view_dirty_ = autosave_view_dirty_;
     doc.last_autosave_time = last_autosave_time;
     doc.autosave_had_dirty_chunks = autosave_had_dirty_chunks;
     doc.last_autosave_label = last_autosave_label;
     doc.pending_autosave_recovery = pending_autosave_recovery;
     doc.session_modified = session_modified;
+    doc.has_loaded_3d_scene = has_loaded_3d_scene;
+    doc.active_scene_whole_world = active_scene_whole_world;
     doc.map_2d_radius_mode = map_2d_radius_mode;
     doc.map_2d_radius_chunks = map_2d_radius_chunks;
     doc.huge_world_banner_dismissed = huge_world_banner_dismissed;
@@ -1349,23 +1372,23 @@ void AppState::restore_doc_to_active(int doc_index) {
     auto& doc = *open_docs[static_cast<std::size_t>(doc_index)];
     session = std::move(doc.session);
     current_world_dir = doc.world_dir;
-    dimensions = doc.dimensions;
+    dimensions = std::move(doc.dimensions);
     selected_dimension_idx = doc.selected_dimension_idx;
     world_spawn = doc.world_spawn;
-    world_region_files = doc.world_region_files;
-    indexed_regions = doc.indexed_regions;
+    world_region_files = std::move(doc.world_region_files);
+    indexed_regions = std::move(doc.indexed_regions);
     world_is_partial_region_index = doc.world_is_partial_region_index;
-    world_existing_chunks = doc.world_existing_chunks;
+    world_existing_chunks = std::move(doc.world_existing_chunks);
     world_bounds_min_y = doc.world_bounds_min_y;
     world_bounds_max_y = doc.world_bounds_max_y;
-    world_summary = doc.world_summary;
+    world_summary = std::move(doc.world_summary);
     world_border = doc.world_border;
     world_border_modified = doc.world_border_modified;
-    world_players = doc.world_players;
-    mmep_metadata = doc.mmep_metadata;
+    world_players = std::move(doc.world_players);
+    mmep_metadata = std::move(doc.mmep_metadata);
     edit_layers = std::move(doc.edit_layers);
-    local_mods = doc.local_mods;
-    local_resource_packs = doc.local_resource_packs;
+    local_mods = std::move(doc.local_mods);
+    local_resource_packs = std::move(doc.local_resource_packs);
     session_isolate_global_assets = doc.session_isolate_global_assets;
     session_client_jar = doc.session_client_jar;
     session_use_programmer_art = doc.session_use_programmer_art;
@@ -1379,6 +1402,8 @@ void AppState::restore_doc_to_active(int doc_index) {
     last_autosaved_revision = doc.last_autosaved_revision;
     session_state_revision = doc.session_state_revision;
     last_autosaved_session_revision = doc.last_autosaved_session_revision;
+    last_autosave_view_hash_ = doc.last_autosave_view_hash_;
+    autosave_view_dirty_ = doc.autosave_view_dirty_;
     last_autosave_time = doc.last_autosave_time;
     autosave_had_dirty_chunks = doc.autosave_had_dirty_chunks;
     last_autosave_label = doc.last_autosave_label;
@@ -1629,7 +1654,7 @@ void AppState::close_doc_tab(int doc_index) {
     }
 
     auto& doc = *open_docs[static_cast<std::size_t>(doc_index)];
-    if (doc.session != nullptr) {
+    if (doc.session != nullptr && doc.temp_workspace_dir.empty()) {
         const auto root = autosave_world_root_for(doc.world_dir, doc.session->dimension().id);
         if (!root.empty() && autosave_enabled && !doc.pending_autosave_recovery.has_value()) {
             const auto quit_dir = root / "quit";
@@ -1640,7 +1665,7 @@ void AppState::close_doc_tab(int doc_index) {
                     saved_chunks = r.value();
                 }
             }
-            if (saved_chunks > 0 || doc.session_modified || doc.world_border_modified) {
+            if (saved_chunks > 0 || doc.session_modified || doc.world_border_modified || doc.autosave_view_dirty_) {
                 mmep::world::MmepProjectMetadata snap = doc.mmep_metadata;
                 const std::int64_t now_unix = static_cast<std::int64_t>(
                     std::chrono::duration_cast<std::chrono::seconds>(
@@ -1659,11 +1684,17 @@ void AppState::close_doc_tab(int doc_index) {
                 snap.session_camera.pos[0] = p.x;
                 snap.session_camera.pos[1] = p.y;
                 snap.session_camera.pos[2] = p.z;
+                const glm::dvec3 iso = doc.camera.iso_target();
+                snap.session_camera.iso_target[0] = iso.x;
+                snap.session_camera.iso_target[1] = iso.y;
+                snap.session_camera.iso_target[2] = iso.z;
                 snap.session_camera.yaw_deg = doc.camera.yaw_deg();
                 snap.session_camera.pitch_deg = doc.camera.pitch_deg();
                 snap.session_camera.ortho_height = doc.camera.ortho_height();
                 snap.session_viewport.selection_min = doc.selection_min;
                 snap.session_viewport.selection_max = doc.selection_max;
+                snap.session_viewport.has_loaded_3d_scene = doc.has_loaded_3d_scene;
+                snap.session_viewport.active_scene_whole_world = doc.active_scene_whole_world;
                 (void)mmep::world::save_mmep_project_file(quit_dir / "session.mmepbak", snap);
             }
         }
@@ -1743,7 +1774,7 @@ void AppState::open_structure_as_workspace(const std::filesystem::path& file_pat
     // Освобождаем временный VoxelClipboard до рендера 3D, чтобы сразу вернуть ОЗУ
     clip = mmep::world::VoxelClipboard{};
 
-    if (!open_world(tmp_dir, "minecraft:overworld", false)) {
+    if (!open_world(tmp_dir, "minecraft:overworld", false, false)) {
         std::filesystem::remove_all(tmp_dir, ec);
         return;
     }
@@ -1771,10 +1802,18 @@ void AppState::open_structure_as_workspace(const std::filesystem::path& file_pat
             ", BE: " + std::to_string(be_cnt) + ", " + std::to_string(ms) + " мс).");
 }
 
+bool AppState::is_active_doc_temp_structure() const noexcept {
+    if (active_doc_idx < 0 || active_doc_idx >= static_cast<int>(open_docs.size())) {
+        return false;
+    }
+    return !open_docs[static_cast<std::size_t>(active_doc_idx)]->temp_workspace_dir.empty();
+}
+
 bool AppState::open_world(
     const std::filesystem::path& world_dir,
     std::string_view preferred_dimension_id,
-    bool reuse_active_tab) {
+    bool reuse_active_tab,
+    bool record_recent) {
     if (is_streaming_3d_running()) {
         cancel_and_join_worker();
     } else if (is_job_running()) {
@@ -1914,7 +1953,9 @@ bool AppState::open_world(
             mmep::io::path_to_utf8(world_dir.filename());
         open_docs[static_cast<std::size_t>(active_doc_idx)]->world_dir = world_dir;
     }
-    record_recent_world(settings, world_dir);
+    if (record_recent) {
+        record_recent_world(settings, world_dir);
+    }
 
     const int fmt = infer_pack_format(session->world_data_version());
     asset_profile.target_pack_format = fmt;
@@ -1979,8 +2020,12 @@ bool AppState::open_world(
     last_autosaved_revision = 0;
     session_state_revision = 0;
     last_autosaved_session_revision = 0;
+    last_autosave_view_hash_ = 0;
+    autosave_view_dirty_ = false;
     autosave_had_dirty_chunks = false;
     last_autosave_time = std::chrono::steady_clock::now();
+    active_world_gen_.fetch_add(1, std::memory_order_relaxed);
+    current_gpu_geometry_bytes.store(0, std::memory_order_relaxed);
     request_clear_gpu_scene = true;
     request_clear_map_2d = true;
 
@@ -2504,6 +2549,13 @@ void AppState::save_world_changes(bool confirm_direct_overwrite) {
     if (session == nullptr || is_job_running()) {
         return;
     }
+    if (is_active_doc_temp_structure()) {
+        log_status(
+            StatusSeverity::Warning,
+            "Это временное рабочее пространство структуры (.litematic/.schem). "
+            "Используйте «Экспорт» или «Файл → Сохранить копию мира...» вместо прямого сохранения.");
+        return;
+    }
     if (session->is_read_only()) {
         log_status(StatusSeverity::Warning, "Мир открыт в режиме Read-Only, сохранение недоступно.");
         return;
@@ -2644,12 +2696,12 @@ void AppState::cancel_background_job() {
 }
 
 void AppState::join_worker_if_needed() {
-    bool finished = false;
+    bool can_join = false;
     {
         std::lock_guard lock(job.mutex);
-        finished = job.worker_finished;
+        can_join = (!job.running || job.worker_finished);
     }
-    if (finished && worker_thread_.joinable()) {
+    if (can_join && worker_thread_.joinable()) {
         worker_thread_.join();
         std::lock_guard lock(job.mutex);
         job.worker_finished = false;
@@ -2662,6 +2714,15 @@ void AppState::cancel_and_join_worker() {
         worker_thread_.join();
     }
     std::lock_guard lock(job.mutex);
+    // КРИТИЧНО (P0-2): до очистки отложенных батчей возвращаем их dirty-строки обратно в DynamicTextureAtlas,
+    // иначе следующие инкрементальные патчи потеряют текстуры, и блоки на GPU станут навсегда чёрными!
+    if (streaming_atlas_ != nullptr) {
+        for (const auto& b : job.stream_batches) {
+            if (!b.reset_scene && b.dirty_y_height > 0) {
+                streaming_atlas_->mark_dirty_rows(b.dirty_y_start, b.dirty_y_start + b.dirty_y_height);
+            }
+        }
+    }
     job.running = false;
     job.worker_finished = false;
     job.is_streaming_3d = false;
@@ -2678,12 +2739,12 @@ void AppState::cancel_and_join_worker() {
 }
 
 void AppState::join_map_worker_if_needed() {
-    bool finished = false;
+    bool can_join = false;
     {
         std::lock_guard lock(map_job.mutex);
-        finished = map_job.worker_finished;
+        can_join = (!map_job.running || map_job.worker_finished);
     }
-    if (finished && map_worker_thread_.joinable()) {
+    if (can_join && map_worker_thread_.joinable()) {
         map_worker_thread_.join();
         std::lock_guard lock(map_job.mutex);
         map_job.worker_finished = false;
@@ -2708,6 +2769,8 @@ void AppState::poll_background_job() {
     join_worker_if_needed();
     join_map_worker_if_needed();
     join_modrinth_worker_if_needed();
+    join_modrinth_icon_worker_if_needed();
+    join_player_lookup_worker_if_needed();
     join_mojang_worker_if_needed();
 
     bool has_notice = false;
@@ -2804,7 +2867,6 @@ void AppState::poll_background_job() {
     std::optional<std::pair<std::string, std::vector<mmep::net::ModrinthVersion>>> ready_versions;
     std::vector<std::filesystem::path> mount_mods;
     std::vector<std::filesystem::path> mount_rps;
-    std::unordered_map<std::string, std::string> resolved_players;
     {
         std::lock_guard lock(modrinth.mutex);
         if (modrinth.has_completion_notice) {
@@ -2829,27 +2891,94 @@ void AppState::poll_background_job() {
             mount_rps = std::move(modrinth.ready_mount_resource_packs);
             modrinth.ready_mount_resource_packs.clear();
         }
-        if (!modrinth.ready_resolved_player_names.empty()) {
-            resolved_players = std::move(modrinth.ready_resolved_player_names);
-            modrinth.ready_resolved_player_names.clear();
+    }
+
+    // Дренаж готовых иконок проектов Modrinth -> загрузка текстур на GPU
+    {
+        std::vector<std::pair<std::string, std::vector<std::uint8_t>>> ready_icons;
+        {
+            std::lock_guard ilock(modrinth.icon_mutex);
+            if (!modrinth.ready_icons.empty()) {
+                ready_icons = std::move(modrinth.ready_icons);
+                modrinth.ready_icons.clear();
+            }
+        }
+        for (const auto& [url, bytes] : ready_icons) {
+            if (bytes.empty()) {
+                thumbnails.mark_remote_icon_failed(url);
+            } else {
+                thumbnails.store_remote_icon_bytes(url, bytes);
+            }
         }
     }
 
-    if (!resolved_players.empty()) {
-        auto norm_u = [](std::string_view s) {
-            std::string out;
-            out.reserve(32);
-            for (unsigned char c : s) {
-                if (c != '-' && c != ' ') out.push_back(static_cast<char>(std::tolower(c)));
+    // Дренаж выделенного фонового потока скана игроков и Mojang/PlayerDB резолва (с проверкой active_world_gen_)
+    {
+        bool has_pl_notice = false;
+        StatusSeverity pl_sev = StatusSeverity::Info;
+        std::string pl_msg;
+        std::uint64_t pl_gen = 0;
+        std::optional<std::vector<mmep::world::WorldPlayerInfo>> scanned_players;
+        bool trigger_online = false;
+        std::unordered_map<std::string, std::string> resolved_players;
+        {
+            std::lock_guard plock(player_lookup.mutex);
+            pl_gen = player_lookup.world_gen;
+            if (player_lookup.has_completion_notice) {
+                has_pl_notice = true;
+                pl_sev = player_lookup.completion_severity;
+                pl_msg = std::move(player_lookup.completion_message);
+                player_lookup.has_completion_notice = false;
             }
-            return out;
-        };
-        for (auto& p : world_players) {
-            const std::string key = norm_u(p.uuid);
-            if (auto it = resolved_players.find(key); it != resolved_players.end() && !it->second.empty()) {
-                p.name = it->second;
-                p.original_name = it->second;
-                p.name_resolved = true;
+            if (player_lookup.ready_scanned_players.has_value()) {
+                scanned_players = std::move(player_lookup.ready_scanned_players);
+                player_lookup.ready_scanned_players.reset();
+                trigger_online = player_lookup.trigger_online_lookup_after_scan;
+                player_lookup.trigger_online_lookup_after_scan = false;
+            }
+            if (!player_lookup.ready_resolved_names.empty()) {
+                resolved_players = std::move(player_lookup.ready_resolved_names);
+                player_lookup.ready_resolved_names.clear();
+            }
+        }
+        const std::uint64_t cur_gen = active_world_gen_.load(std::memory_order_relaxed);
+        if (pl_gen == cur_gen) {
+            if (scanned_players.has_value()) {
+                world_players = std::move(*scanned_players);
+                if (trigger_online && settings.auto_lookup_online_player_names) {
+                    bool has_unresolved_online = false;
+                    for (const auto& p : world_players) {
+                        if (!p.name_resolved && p.is_online_license() &&
+                            !p.is_offline_pirate() && !p.is_bedrock_floodgate()) {
+                            has_unresolved_online = true;
+                            break;
+                        }
+                    }
+                    if (has_unresolved_online) {
+                        start_resolve_player_names_online();
+                    }
+                }
+            }
+            if (!resolved_players.empty()) {
+                auto norm_u = [](std::string_view s) {
+                    std::string out;
+                    out.reserve(32);
+                    for (unsigned char c : s) {
+                        if (c != '-' && c != ' ') out.push_back(static_cast<char>(std::tolower(c)));
+                    }
+                    return out;
+                };
+                for (auto& p : world_players) {
+                    const std::string key = norm_u(p.uuid);
+                    if (auto it = resolved_players.find(key); it != resolved_players.end() && !it->second.empty()) {
+                        p.name = it->second;
+                        p.original_name = it->second;
+                        p.name_resolved = true;
+                    }
+                }
+            }
+            if (has_pl_notice) {
+                log_status(pl_sev, std::move(pl_msg));
             }
         }
     }
@@ -2879,6 +3008,16 @@ void AppState::poll_background_job() {
             if (modrinth.hits.size() == 1 && !is_modrinth_job_running()) {
                 start_modrinth_fetch_versions(0);
             }
+        }
+        std::vector<std::string> icon_urls;
+        icon_urls.reserve(modrinth.hits.size());
+        for (const auto& h : modrinth.hits) {
+            if (!h.icon_url.empty()) {
+                icon_urls.push_back(h.icon_url);
+            }
+        }
+        if (!icon_urls.empty()) {
+            queue_modrinth_icon_downloads(icon_urls);
         }
     }
     if (ready_versions.has_value()) {
@@ -3030,20 +3169,42 @@ void AppState::refresh_world_players() {
         world_players.clear();
         return;
     }
-    world_players = mmep::world::scan_world_players(current_world_dir);
+    // Сканируем игроков в выделенном фоновом потоке, чтобы мега-мир на 1000+ игроков
+    // никогда не фризил UI при открытии!
+    cancel_and_join_player_lookup_worker();
+    const std::filesystem::path wdir = current_world_dir;
+    const std::uint64_t gen = active_world_gen_.load(std::memory_order_relaxed);
+    const bool auto_online = settings.auto_lookup_online_player_names;
 
-    if (settings.auto_lookup_online_player_names && !is_modrinth_job_running()) {
-        bool has_unresolved_v4 = false;
-        for (const auto& p : world_players) {
-            if (!p.name_resolved && p.uuid_version == 4) {
-                has_unresolved_v4 = true;
-                break;
-            }
-        }
-        if (has_unresolved_v4) {
-            start_resolve_player_names_online();
-        }
+    {
+        std::lock_guard lock(player_lookup.mutex);
+        player_lookup.running = true;
+        player_lookup.worker_finished = false;
+        player_lookup.cancel_requested.store(false, std::memory_order_relaxed);
+        player_lookup.world_gen = gen;
+        player_lookup.stage = "Сканирование игроков мира...";
+        player_lookup.progress_now = 0;
+        player_lookup.progress_total = 0;
+        player_lookup.ready_scanned_players.reset();
+        player_lookup.trigger_online_lookup_after_scan = false;
     }
+
+    player_lookup_worker_thread_ = std::thread([this, wdir, gen, auto_online]() {
+        auto players = mmep::world::scan_world_players(wdir);
+        {
+            std::lock_guard lock(player_lookup.mutex);
+            if (!player_lookup.cancel_requested.load(std::memory_order_relaxed) &&
+                gen == active_world_gen_.load(std::memory_order_relaxed)) {
+                player_lookup.ready_scanned_players = std::move(players);
+                player_lookup.trigger_online_lookup_after_scan = auto_online;
+                player_lookup.world_gen = gen;
+            }
+            player_lookup.running = false;
+            player_lookup.worker_finished = true;
+            player_lookup.stage.clear();
+        }
+        wake_ui_loop();
+    });
 }
 
 void AppState::apply_world_border_to_disk() {
@@ -3102,6 +3263,7 @@ void AppState::teleport_to_player(std::size_t player_index) {
     const double ty = p.y + 2.2;
     const double tz = mmep::world::clamp_to_packed_pos_limit_d(p.z);
     camera.set_position(glm::dvec3(tx, ty, tz));
+    camera.set_iso_target(glm::dvec3(tx, p.y, tz));
     map_2d_view.center_x = tx;
     map_2d_view.center_z = tz;
     ensure_regions_indexed_around(
@@ -3585,6 +3747,7 @@ void AppState::apply_mmep_session_state(
         }
 
         if (session != nullptr && !world_existing_chunks.empty()) {
+            clear_ram_mesh_cache();
             if (sv.was_map_2d_loaded || viewport_mode == ViewportMode::Map2D) {
                 start_map_2d_job();
             }
@@ -3710,6 +3873,10 @@ void AppState::execute_console_command(std::string_view raw_cmd) {
                 static_cast<double>(world_spawn->y) + 2.0,
                 static_cast<double>(world_spawn->z) + 0.5);
             camera.set_position(p);
+            camera.set_iso_target(glm::dvec3(
+                static_cast<double>(world_spawn->x) + 0.5,
+                static_cast<double>(world_spawn->y),
+                static_cast<double>(world_spawn->z) + 0.5));
             map_2d_view.center_x = p.x;
             map_2d_view.center_z = p.z;
             cursor_block = *world_spawn;
@@ -3790,6 +3957,7 @@ void AppState::execute_console_command(std::string_view raw_cmd) {
             }
 
             camera.set_position(glm::dvec3(tx, ty, tz));
+            camera.set_iso_target(glm::dvec3(tx, ty - 2.0, tz));
             map_2d_view.center_x = tx;
             map_2d_view.center_z = tz;
             ensure_regions_indexed_around(

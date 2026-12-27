@@ -34,7 +34,16 @@ struct WorldBorderInfo {
     }
 };
 
-// Позиция и данные игрока мира (одиночная игра level.dat/Data/Player и серверные playerdata/*.dat).
+// Классификация типа аккаунта игрока по UUID (без путаницы между v4 лицензией, v3 offline/пираткой и Floodgate Bedrock).
+enum class PlayerAccountKind : std::uint8_t {
+    Unknown = 0,
+    Singleplayer,
+    Online,   // UUID v4 (лицензионный аккаунт Mojang/Microsoft)
+    Offline,  // UUID v3 (MD5 "OfflinePlayer:<name>" — оффлайн-сервер / пиратка)
+    Bedrock,  // Floodgate / Geyser (00000000-0000-0000-xxxx-xxxxxxxxxxxx)
+};
+
+// Позиция и данные игрока мира (одиночная игра level.dat/Data/Player и серверные playerdata/*.dat / 26.1+ players/data/*.dat).
 // Оригинальное имя игрока (original_name / name) никогда не изменяется в сохранениях мира;
 // custom_alias хранит опциональную локальную метку только для отображения в интерфейсе MMEP.
 struct WorldPlayerInfo {
@@ -43,8 +52,9 @@ struct WorldPlayerInfo {
     std::string original_name; // Дубликат оригинального имени для гарантированной сохранности
     std::string custom_alias;  // Опциональная UI-метка (не влияет на сохран мира)
     bool is_singleplayer = false;
-    bool name_resolved = false; // true если ник найден в кэше/bukkit/scoreboard/Essentials/PlayerDB
+    bool name_resolved = false; // true если ник найден в кэше/bukkit/scoreboard/Essentials/Mojang/PlayerDB
     int uuid_version = 0;       // 3 = offline/пиратский (MD5 "OfflinePlayer:<name>"), 4 = лицензионный
+    PlayerAccountKind account_kind = PlayerAccountKind::Unknown;
     double x = 0.0;
     double y = 64.0;
     double z = 0.0;
@@ -59,6 +69,15 @@ struct WorldPlayerInfo {
             return custom_alias;
         }
         return !original_name.empty() ? original_name : name;
+    }
+    [[nodiscard]] bool is_online_license() const noexcept {
+        return account_kind == PlayerAccountKind::Online || (account_kind == PlayerAccountKind::Unknown && uuid_version == 4);
+    }
+    [[nodiscard]] bool is_offline_pirate() const noexcept {
+        return account_kind == PlayerAccountKind::Offline || (account_kind == PlayerAccountKind::Unknown && uuid_version == 3);
+    }
+    [[nodiscard]] bool is_bedrock_floodgate() const noexcept {
+        return account_kind == PlayerAccountKind::Bedrock;
     }
 };
 

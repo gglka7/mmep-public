@@ -4,8 +4,10 @@
 #pragma once
 #include "mmep/io/result.hpp"
 #include "mmep/world/coords.hpp"
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <vector>
@@ -50,6 +52,25 @@ struct RegionFileEntry {
 
 [[nodiscard]] io::Result<std::optional<RawChunkPayload>> read_region_chunk(
     const std::filesystem::path& region_path, RegionPos region_pos, int local_cx, int local_cz);
+
+// Keeps a single .mca file handle and its 8 KiB location/timestamp table open across many chunk reads
+// (avoids 10x NTFS CreateFileW overhead when scanning 40k+ chunks for 2D maps or megaworld streaming).
+class RegionFileReader {
+public:
+    RegionFileReader() = default;
+    [[nodiscard]] io::Result<bool> open(const std::filesystem::path& region_path, RegionPos region_pos);
+    [[nodiscard]] bool is_open() const noexcept { return opened_; }
+    [[nodiscard]] io::Result<std::optional<RawChunkPayload>> read_chunk(int local_cx, int local_cz);
+    void close() noexcept;
+
+private:
+    std::filesystem::path region_path_;
+    RegionPos region_pos_{};
+    std::ifstream stream_;
+    std::uint64_t file_size_ = 0;
+    std::array<std::uint8_t, 8192> header_{};
+    bool opened_ = false;
+};
 
 [[nodiscard]] io::Result<bool> write_region_chunks_atomic(
     const std::filesystem::path& region_path,

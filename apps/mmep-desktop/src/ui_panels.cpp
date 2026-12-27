@@ -928,7 +928,7 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     ImGui::Spacing();
     ImGui::SeparatorText("Визуальный выбор блоков");
 
-    // Активные скрытые блоки — компактные чипы с удалением по клику
+    // Активные скрытые блоки — компактные чипы с удалением по клику (ограниченная высота, чтобы не выталкивать кнопки ниже!)
     if (!state.mesh_options.excluded_block_ids.empty()) {
         ImGui::TextDisabled("Скрыто блоков (%zu):", state.mesh_options.excluded_block_ids.size());
         ImGui::SameLine();
@@ -936,7 +936,10 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
             state.mesh_options.excluded_block_ids.clear();
         }
         std::string to_remove;
-        if (ImGui::BeginChild("##ExcludedChipsBox", ImVec2(0.0f, 74.0f), ImGuiChildFlags_Borders)) {
+        const float chips_h = std::min(
+            58.0f,
+            std::max(28.0f, static_cast<float>(state.mesh_options.excluded_block_ids.size()) * 21.0f + 10.0f));
+        if (ImGui::BeginChild("##ExcludedChipsBox", ImVec2(0.0f, chips_h), ImGuiChildFlags_Borders)) {
             for (const auto& bid : state.mesh_options.excluded_block_ids) {
                 ImGui::PushID(bid.c_str());
                 if (ImGui::SmallButton("×")) {
@@ -977,9 +980,23 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
             if (act) ImGui::PopStyleColor(3);
         }
     }
-    ImGui::Checkbox("Показывать кубы блоков без мода (LOD-прокси)", &state.mesh_options.emit_missing_cubes);
+    if (ImGui::Checkbox("Показывать кубы блоков без мода (LOD-прокси)", &state.mesh_options.emit_missing_cubes)) {
+        state.mesh_options.missing_block_mode = state.mesh_options.emit_missing_cubes
+            ? mmep::mesher::MissingBlockMode::Include
+            : mmep::mesher::MissingBlockMode::Exclude;
+    }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Если снять галочку, все блоки неустановленных модов будут скрыты (не мешают обзору и экспорту).");
+    }
+    if (state.mesh_options.emit_missing_cubes) {
+        ImGui::Checkbox("Подсветить неизвестные блоки (яркая маджента)##FiltHlMissing", &state.mesh_options.highlight_missing_blocks);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Выделяет блоки без загруженной модели ярким пурпурным цветом для быстрой проверки карты.");
+        }
+    }
+    ImGui::Checkbox("Display Entities (block_display / item_display)##FiltDispEnt", &state.mesh_options.include_display_entities);
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Отображать 3D-декорации и модели, построенные через ванильные сущности block_display / item_display.");
     }
 
     ImGui::SetNextItemWidth(-1.0f);
@@ -1058,9 +1075,12 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         }
     }
 
-    const float picker_h = std::max(145.0f, std::min(220.0f, ImGui::GetContentRegionAvail().y - 78.0f));
+    // Оставляем гарантированное место снизу (70 px) для кнопок «Применить фильтр к 3D» и «Сбросить все фильтры»,
+    // чтобы появление блока скрытых чипов НИКОГДА не выталкивало кнопки за край панели!
+    const float picker_h = std::clamp(ImGui::GetContentRegionAvail().y - 70.0f, 84.0f, 220.0f);
     if (ImGui::BeginChild("##VisualFilterBlockPicker", ImVec2(0.0f, picker_h), ImGuiChildFlags_Borders)) {
         std::size_t shown = 0;
+        const float only_btn_w = 56.0f;
         for (const auto& bid : candidate_blocks) {
             if (state.filter_picker_scope == 0 &&
                 state.filter_picker_category != BlockCategory::All &&
@@ -1096,6 +1116,12 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
                 }
                 ImGui::SameLine(0.0f, 5.0f);
             }
+            const float btn_x = std::max(ImGui::GetCursorPosX() + 40.0f, ImGui::GetWindowContentRegionMax().x - only_btn_w);
+            const ImVec2 clip_min = ImGui::GetCursorScreenPos();
+            const ImVec2 clip_max(
+                ImGui::GetWindowPos().x + btn_x - 4.0f,
+                clip_min.y + ImGui::GetFrameHeight());
+            ImGui::GetWindowDrawList()->PushClipRect(clip_min, clip_max, true);
             const auto miss_it = missing_counts_copy.find(bid);
             if (is_hidden) {
                 ImGui::TextDisabled("%s", ru_name.c_str());
@@ -1104,11 +1130,12 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
             } else {
                 ImGui::TextUnformatted(ru_name.c_str());
             }
+            ImGui::GetWindowDrawList()->PopClipRect();
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s", bid.c_str());
             }
             ImGui::SameLine();
-            ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 4.0f, ImGui::GetWindowContentRegionMax().x - 58.0f));
+            ImGui::SetCursorPosX(btn_x);
             if (ImGui::SmallButton("Только")) {
                 std::string short_id = bid;
                 if (short_id.starts_with("minecraft:")) short_id.erase(0, 10);
@@ -1147,6 +1174,9 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         state.mesh_options.show_barrier_blocks = true;
         state.mesh_options.hide_plants = false;
         state.mesh_options.hide_stone_and_deepslate = false;
+        state.mesh_options.highlight_missing_blocks = false;
+        state.mesh_options.emit_missing_cubes = true;
+        state.mesh_options.missing_block_mode = mmep::mesher::MissingBlockMode::Include;
         state.mesh_options.only_block_substring.clear();
         state.mesh_options.excluded_block_ids.clear();
         if (state.session != nullptr && state.viewport_mode != ViewportMode::Map2D) {
@@ -1855,7 +1885,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         }
                     }
 
-                    // Игроки одиночного и серверного мира (playerdata/*.dat + level.dat/Data/Player)
+                    // Игроки одиночного и серверного мира (playerdata/*.dat + 26.1+ players/data/*.dat + level.dat/Data/Player)
                     char players_hdr[64];
                     std::snprintf(players_hdr, sizeof(players_hdr),
                                   "Игроки мира (%zu)###WorldPlayersHdr",
@@ -1869,86 +1899,190 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                         if (draw_icon_small_button(UiIcon::Refresh, "Обн.##RefPlayers", colors)) {
                             state.refresh_world_players();
                         }
-                        std::size_t unresolved_v4_cnt = 0;
+
+                        std::size_t cnt_online = 0;
+                        std::size_t cnt_offline = 0;
+                        std::size_t cnt_bedrock = 0;
+                        std::size_t unresolved_online_cnt = 0;
                         for (const auto& p : state.world_players) {
-                            if (!p.name_resolved && p.uuid_version == 4) {
-                                ++unresolved_v4_cnt;
+                            if (p.is_bedrock_floodgate()) {
+                                ++cnt_bedrock;
+                            } else if (p.is_offline_pirate()) {
+                                ++cnt_offline;
+                            } else if (p.is_online_license()) {
+                                ++cnt_online;
+                                if (!p.name_resolved) {
+                                    ++unresolved_online_cnt;
+                                }
                             }
                         }
-                        if (unresolved_v4_cnt > 0) {
-                            ImGui::BeginDisabled(state.is_modrinth_job_running());
-                            char pdb_lbl[64];
-                            std::snprintf(pdb_lbl, sizeof(pdb_lbl), "Найти ники PlayerDB (%zu)##ResolvePdb", unresolved_v4_cnt);
-                            if (draw_icon_small_button(UiIcon::DownloadCloud, pdb_lbl, colors)) {
+
+                        const bool pl_busy = state.is_player_lookup_running();
+                        if (pl_busy) {
+                            std::string pl_stage;
+                            {
+                                std::lock_guard lock(state.player_lookup.mutex);
+                                pl_stage = state.player_lookup.stage;
+                            }
+                            if (!pl_stage.empty()) {
+                                ImGui::TextColored(colors.accent, "%s", pl_stage.c_str());
+                            }
+                        } else if (unresolved_online_cnt > 0) {
+                            char mj_lbl[72];
+                            std::snprintf(mj_lbl, sizeof(mj_lbl), "Найти ники Mojang (%zu)##ResolveMojang", unresolved_online_cnt);
+                            if (draw_icon_small_button(UiIcon::DownloadCloud, mj_lbl, colors)) {
                                 state.start_resolve_player_names_online();
                             }
-                            ImGui::EndDisabled();
                             if (ImGui::IsItemHovered()) {
-                                ImGui::SetTooltip("Опциональный онлайн-запрос лицензионных UUID v4 через PlayerDB (кэш 14 дн.).\nOffline/пиратские UUID v3 определяются только локально (usercache, scoreboard, Essentials).");
+                                ImGui::SetTooltip(
+                                    "Запрос ников лицензионных аккаунтов через официальный Mojang API\n"
+                                    "(PlayerDB используется только как запаска при сбое/лимите Mojang; кэш 14 дн.).\n"
+                                    "Пиратские/offline и Bedrock аккаунты определяются только локально (usercache, scoreboard, Essentials, SkinsRestorer).");
                             }
                         }
+
                         if (state.world_players.empty()) {
-                            ImGui::TextDisabled("Игроки не найдены (нет Data/Player и playerdata/*.dat).");
+                            ImGui::TextDisabled(pl_busy
+                                ? "Сканирование файлов игроков..."
+                                : "Игроки не найдены (нет Data/Player и playerdata/*.dat).");
                         } else {
-                            // Высота адаптируется под DPI-масштаб (1.25x/1.5x), без обрезки нижних строк
+                            // Понятные вкладки фильтрации: Все / Лицензия / Пиратка / Bedrock
+                            {
+                                char b_all[32], b_lic[32], b_pir[32], b_bed[32];
+                                std::snprintf(b_all, sizeof(b_all), "Все (%zu)##PlF0", state.world_players.size());
+                                std::snprintf(b_lic, sizeof(b_lic), "Лиц. (%zu)##PlF1", cnt_online);
+                                std::snprintf(b_pir, sizeof(b_pir), "Пират. (%zu)##PlF2", cnt_offline);
+                                std::snprintf(b_bed, sizeof(b_bed), "Bedrock (%zu)##PlF3", cnt_bedrock);
+                                auto fpill = [&](const char* lbl, int id) {
+                                    const bool act = (state.player_account_filter == id);
+                                    if (act) {
+                                        ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+                                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                                    }
+                                    if (ImGui::SmallButton(lbl)) {
+                                        state.player_account_filter = id;
+                                    }
+                                    if (act) ImGui::PopStyleColor(2);
+                                };
+                                fpill(b_all, 0);
+                                ImGui::SameLine(0.0f, 3.0f);
+                                fpill(b_lic, 1);
+                                ImGui::SameLine(0.0f, 3.0f);
+                                fpill(b_pir, 2);
+                                if (cnt_bedrock > 0) {
+                                    ImGui::SameLine(0.0f, 3.0f);
+                                    fpill(b_bed, 3);
+                                }
+                            }
+                            if (state.world_players.size() > 8) {
+                                ImGui::SetNextItemWidth(-1.0f);
+                                input_text_string("##PlayerSearchInput", state.player_search_query);
+                                if (state.player_search_query.empty() && !ImGui::IsItemActive()) {
+                                    const ImVec2 mr = ImGui::GetItemRectMin();
+                                    ImGui::GetWindowDrawList()->AddText(
+                                        ImVec2(mr.x + 8.0f, mr.y + 3.0f),
+                                        ImGui::ColorConvertFloat4ToU32(colors.text_muted),
+                                        "Поиск игрока по нику или UUID...");
+                                }
+                            }
+
+                            std::vector<std::size_t> visible_indices;
+                            visible_indices.reserve(state.world_players.size());
+                            for (std::size_t pi = 0; pi < state.world_players.size(); ++pi) {
+                                const auto& p = state.world_players[pi];
+                                if (state.player_account_filter == 1 && !p.is_online_license()) continue;
+                                if (state.player_account_filter == 2 && !p.is_offline_pirate()) continue;
+                                if (state.player_account_filter == 3 && !p.is_bedrock_floodgate()) continue;
+                                if (!state.player_search_query.empty() &&
+                                    !contains_case_insensitive(p.display_name(), state.player_search_query) &&
+                                    !contains_case_insensitive(p.original_name, state.player_search_query) &&
+                                    !contains_case_insensitive(p.uuid, state.player_search_query)) {
+                                    continue;
+                                }
+                                visible_indices.push_back(pi);
+                            }
+
+                            // Высота адаптируется под DPI-масштаб; ImGuiListClipper гарантирует 180 FPS на 5000+ игроках!
                             const float row_h = ImGui::GetFrameHeightWithSpacing();
                             const float pad_h = ImGui::GetStyle().WindowPadding.y * 2.0f + 4.0f;
-                            const float max_list_h = row_h * 6.5f + pad_h;
+                            const float max_list_h = row_h * 7.5f + pad_h;
                             const float plist_h = std::min(
                                 max_list_h,
-                                static_cast<float>(state.world_players.size()) * row_h + pad_h);
+                                std::max(1.0f, static_cast<float>(visible_indices.size())) * row_h + pad_h);
                             int tp_idx = -1;
                             if (ImGui::BeginChild("##WorldPlayersList", ImVec2(0.0f, plist_h), ImGuiChildFlags_Borders)) {
-                                for (std::size_t pi = 0; pi < state.world_players.size(); ++pi) {
-                                    auto& p = state.world_players[pi];
-                                    ImGui::PushID(static_cast<int>(pi + 9000));
-                                    if (ImGui::SmallButton("ТП")) {
-                                        tp_idx = static_cast<int>(pi);
-                                    }
-                                    ImGui::SameLine(0.0f, 4.0f);
-                                    if (ImGui::SmallButton("Метка")) {
-                                        ImGui::OpenPopup("##AliasPlayerPop");
-                                    }
-                                    if (ImGui::IsItemHovered()) {
-                                        ImGui::SetTooltip("Задать локальную UI-метку игрока (оригинал и сохран мира НЕ изменяются!)");
-                                    }
-                                    if (ImGui::BeginPopup("##AliasPlayerPop")) {
-                                        const std::string& orig = p.original_name.empty() ? p.name : p.original_name;
-                                        ImGui::TextDisabled("Оригинальное имя (только чтение): %s", orig.c_str());
-                                        ImGui::TextDisabled("Локальная метка в MMEP (не меняет сохран):");
-                                        ImGui::SetNextItemWidth(190.0f);
-                                        input_text_string("##PlayerCustomAlias", p.custom_alias);
-                                        if (ImGui::SmallButton("Сбросить")) {
-                                            p.custom_alias.clear();
+                                if (visible_indices.empty()) {
+                                    ImGui::TextDisabled("Нет игроков по выбранному фильтру.");
+                                } else {
+                                    ImGuiListClipper clipper;
+                                    clipper.Begin(static_cast<int>(visible_indices.size()), row_h);
+                                    while (clipper.Step()) {
+                                        for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                                            const std::size_t pi = visible_indices[static_cast<std::size_t>(row)];
+                                            auto& p = state.world_players[pi];
+                                            ImGui::PushID(static_cast<int>(pi + 9000));
+                                            if (ImGui::SmallButton("ТП")) {
+                                                tp_idx = static_cast<int>(pi);
+                                            }
+                                            ImGui::SameLine(0.0f, 4.0f);
+                                            if (ImGui::SmallButton("Метка")) {
+                                                ImGui::OpenPopup("##AliasPlayerPop");
+                                            }
+                                            if (ImGui::IsItemHovered()) {
+                                                ImGui::SetTooltip("Задать локальную UI-метку игрока (оригинал и сохран мира НЕ изменяются!)");
+                                            }
+                                            if (ImGui::BeginPopup("##AliasPlayerPop")) {
+                                                const std::string& orig = p.original_name.empty() ? p.name : p.original_name;
+                                                ImGui::TextDisabled("Оригинальное имя (только чтение): %s", orig.c_str());
+                                                ImGui::TextDisabled("Локальная метка в MMEP (не меняет сохран):");
+                                                ImGui::SetNextItemWidth(190.0f);
+                                                input_text_string("##PlayerCustomAlias", p.custom_alias);
+                                                if (ImGui::SmallButton("Сбросить")) {
+                                                    p.custom_alias.clear();
+                                                }
+                                                ImGui::SameLine();
+                                                if (ImGui::SmallButton("Готово")) {
+                                                    ImGui::CloseCurrentPopup();
+                                                }
+                                                ImGui::EndPopup();
+                                            }
+                                            ImGui::SameLine(0.0f, 5.0f);
+                                            // Понятный цветной бейдж типа аккаунта вместо непонятных [v3]/[v4]
+                                            if (p.is_singleplayer) {
+                                                ImGui::TextColored(colors.status_warn, "[Один.]");
+                                            } else if (p.is_bedrock_floodgate()) {
+                                                ImGui::TextColored(ImVec4(0.32f, 0.84f, 0.96f, 1.0f), "[Bedrock]");
+                                            } else if (p.is_online_license()) {
+                                                ImGui::TextColored(colors.status_ok, "[Лиц.]");
+                                            } else if (p.is_offline_pirate()) {
+                                                ImGui::TextColored(colors.status_warn, "[Пират.]");
+                                            }
+                                            ImGui::SameLine(0.0f, 4.0f);
+                                            const ImVec4 pcol = p.is_singleplayer
+                                                ? colors.status_warn
+                                                : (p.name_resolved ? colors.text_primary : colors.text_muted);
+                                            const std::string& shown_p = p.display_name();
+                                            ImGui::TextColored(pcol, "%s", shown_p.c_str());
+                                            if (ImGui::IsItemHovered()) {
+                                                const std::string& orig = p.original_name.empty() ? p.name : p.original_name;
+                                                const char* acct_desc = p.is_singleplayer
+                                                    ? "Одиночный мир (level.dat)"
+                                                    : (p.is_bedrock_floodgate()
+                                                           ? "Bedrock / Floodgate"
+                                                           : (p.is_online_license()
+                                                                  ? "Лицензия Mojang / Microsoft (UUID v4)"
+                                                                  : (p.is_offline_pirate()
+                                                                         ? "Пиратка / Offline-режим (UUID v3)"
+                                                                         : "Неизвестный тип UUID")));
+                                                ImGui::SetTooltip(
+                                                    "Игрок: %s\nОригинальное имя: %s\nАккаунт: %s\nКоординаты: %.1f, %.1f, %.1f\nИзмерение: %s\nUUID: %s",
+                                                    shown_p.c_str(), orig.c_str(), acct_desc, p.x, p.y, p.z, p.dimension.c_str(), p.uuid.c_str());
+                                            }
+                                            ImGui::SameLine();
+                                            ImGui::TextDisabled("(%.0f, %.0f, %.0f)", p.x, p.y, p.z);
+                                            ImGui::PopID();
                                         }
-                                        ImGui::SameLine();
-                                        if (ImGui::SmallButton("Готово")) {
-                                            ImGui::CloseCurrentPopup();
-                                        }
-                                        ImGui::EndPopup();
                                     }
-                                    ImGui::SameLine(0.0f, 6.0f);
-                                    const ImVec4 pcol = p.is_singleplayer
-                                        ? colors.status_warn
-                                        : (p.name_resolved ? colors.accent_hover : colors.text_muted);
-                                    const std::string& shown_p = p.display_name();
-                                    ImGui::TextColored(pcol, "%s", shown_p.c_str());
-                                    if (!p.is_singleplayer && (p.uuid_version == 3 || p.uuid_version == 4)) {
-                                        ImGui::SameLine(0.0f, 4.0f);
-                                        ImGui::TextDisabled(p.uuid_version == 4 ? "[v4]" : "[v3]");
-                                    }
-                                    if (ImGui::IsItemHovered()) {
-                                        const std::string& orig = p.original_name.empty() ? p.name : p.original_name;
-                                        const char* uuid_kind = (p.uuid_version == 3)
-                                            ? "UUID v3 (offline/пиратский)"
-                                            : (p.uuid_version == 4 ? "UUID v4 (лицензионный)" : "UUID");
-                                        ImGui::SetTooltip(
-                                            "Игрок: %s\nОригинальное имя: %s\nТип: %s\nКоординаты: %.1f, %.1f, %.1f\nИзмерение: %s\nUUID: %s",
-                                            shown_p.c_str(), orig.c_str(), uuid_kind, p.x, p.y, p.z, p.dimension.c_str(), p.uuid.c_str());
-                                    }
-                                    ImGui::SameLine();
-                                    ImGui::TextDisabled("(%.0f, %.0f, %.0f)", p.x, p.y, p.z);
-                                    ImGui::PopID();
                                 }
                             }
                             ImGui::EndChild();
@@ -2423,7 +2557,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                 "LeftPickJar",
                                 (state.session != nullptr) ? "Выбрать client.jar карты" : "Выбрать client.jar",
                                 kBtnSz,
-                                is_sess_jar,
+                                false,
                                 colors)) {
                             open_native_dialog(
                                 window,

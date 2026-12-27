@@ -104,6 +104,14 @@ io::Result<PackedAtlas> build_texture_atlas(
             used[batch.texture_index] = true;
         }
     }
+    // Include textures referenced exclusively by separated objects (doors, chests, missing blocks, display entities!)
+    for (const auto& sep : mesh.separated_objects) {
+        for (const auto& batch : sep.batches) {
+            if (!batch.vertices.empty() && !batch.indices.empty() && batch.texture_index < used.size()) {
+                used[batch.texture_index] = true;
+            }
+        }
+    }
 
     std::vector<AtlasTile> tiles;
     std::uint64_t total_area = 0;
@@ -118,7 +126,12 @@ io::Result<PackedAtlas> build_texture_atlas(
 
         const std::string& tex_id = mesh.texture_ids[idx];
         bool loaded_ok = false;
-        if (!tex_id.empty() && tex_id != "mmep:missing") {
+        if (tex_id == "mmep:solid_fallback") {
+            tile.width = 16;
+            tile.height = 16;
+            tile.rgba.assign(16ULL * 16ULL * 4ULL, 255U);
+            loaded_ok = true;
+        } else if (!tex_id.empty() && tex_id != "mmep:missing") {
             if (auto loaded = textures.load_texture(tex_id)) {
                 const auto& t = *loaded.value();
                 if (t.frame_width > 0 && t.frame_height > 0 && !t.rgba_first_frame.empty()) {
@@ -610,17 +623,30 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             meshes.push_back({{"name", sep.name}, {"primitives", std::move(primitives)}});
             const auto piv = transform_vec(sep.pivot_local[0] * sc, sep.pivot_local[1] * sc, sep.pivot_local[2] * sc);
             const std::size_t node_idx = nodes.size();
+            const bool is_missing_grp = (sep.category == "MissingBlocks");
+            const bool is_display_grp = (sep.category == "DisplayEntities");
+            nlohmann::json extras = {
+                {"mmep_category", sep.category},
+                {"block_pos", {sep.block_pos.x, sep.block_pos.y, sep.block_pos.z}}
+            };
+            if (is_missing_grp) {
+                extras["mmep_missing_blocks"] = true;
+            } else if (is_display_grp) {
+                extras["mmep_display_entities"] = true;
+            } else {
+                extras["mmep_animatable"] = true;
+            }
             nodes.push_back({
                 {"name", sep.name},
                 {"mesh", mesh_idx},
                 {"translation", {piv[0], piv[1], piv[2]}},
-                {"extras", {
-                    {"mmep_animatable", true},
-                    {"mmep_category", sep.category},
-                    {"block_pos", {sep.block_pos.x, sep.block_pos.y, sep.block_pos.z}}
-                }}
+                {"extras", std::move(extras)}
             });
-            anim_children.push_back(node_idx);
+            if (is_missing_grp || is_display_grp) {
+                child_node_indices.push_back(node_idx);
+            } else {
+                anim_children.push_back(node_idx);
+            }
         }
         if (!anim_children.empty()) {
             const std::size_t anim_root_idx = nodes.size();
@@ -629,6 +655,13 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         }
     }
 
+    if (options.root_translation[0] != 0.0f || options.root_translation[1] != 0.0f || options.root_translation[2] != 0.0f) {
+        const auto rt = transform_vec(
+            options.root_translation[0] * sc,
+            options.root_translation[1] * sc,
+            options.root_translation[2] * sc);
+        nodes[0]["translation"] = {rt[0], rt[1], rt[2]};
+    }
     if (!child_node_indices.empty()) {
         nodes[0]["children"] = std::move(child_node_indices);
     }

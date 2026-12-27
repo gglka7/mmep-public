@@ -140,6 +140,7 @@ public:
 
     // Возвращает и сбрасывает диапазон строк атласа, изменённых с последнего вызова.
     [[nodiscard]] DirtyRows take_dirty_rows() noexcept;
+    void mark_dirty_rows(int y0, int y1) noexcept;
 
     [[nodiscard]] int width() const noexcept { return width_; }
     [[nodiscard]] int height() const noexcept { return height_; }
@@ -157,7 +158,6 @@ private:
     };
 
     AtlasUvRect allocate_and_blit(int tile_w, int tile_h, const std::uint8_t* tile_rgba);
-    void mark_dirty_rows(int y0, int y1) noexcept;
 
     int width_ = 2048;
     int height_ = 2048;

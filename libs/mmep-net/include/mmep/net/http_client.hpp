@@ -28,9 +28,20 @@ struct HttpOptions {
 void set_global_http_cancel(bool cancelled) noexcept;
 [[nodiscard]] bool is_global_http_cancelled() noexcept;
 
+struct HttpResponse {
+    long status_code = 0;
+    std::string body;
+};
+
 [[nodiscard]] io::Result<std::string> http_get_string(
     std::string_view url,
     const HttpOptions& options = {});
+
+// Performs HTTP GET without FAILONERROR so callers can distinguish 200 / 204 / 404 / 429 / 5xx.
+[[nodiscard]] io::Result<HttpResponse> http_get_response(
+    std::string_view url,
+    const HttpOptions& options = {},
+    std::size_t max_bytes = 16ULL * 1024ULL * 1024ULL);
 
 // Downloads a file atomically via <target>.mmep.tmp -> rename.
 [[nodiscard]] io::Result<std::uint64_t> http_download_file(

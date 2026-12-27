@@ -7,6 +7,7 @@
 #include "mmep/io/result.hpp"
 #include "mmep/mesher/mesh_data.hpp"
 
+#include <array>
 #include <cstddef>
 #include <filesystem>
 
@@ -19,6 +20,7 @@ struct ObjExportOptions {
     bool split_groups_by_material = true;
     int rotate_y_turns = 0;           // 0..3 quarter turns CW around +Y (0/90/180/270 deg)
     bool up_axis_z = false;           // false = Y-up (Blender); true = Z-up (CAD/Unreal)
+    std::array<float, 3> world_offset = {0.0f, 0.0f, 0.0f}; // Global tile offset in unscaled blocks
 };
 
 struct ObjExportStats {

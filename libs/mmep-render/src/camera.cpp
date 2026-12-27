@@ -48,10 +48,21 @@ void Camera::set_mode(CameraMode new_mode) noexcept {
         const double existing_dist = glm::length(to_existing);
         // Если камера по-прежнему смотрит на текущий iso_target_ (например после focus_box), сохраняем его точно
         if (existing_dist > 0.5 && existing_dist < 1024.0 &&
-            glm::dot(to_existing / existing_dist, fwd) > 0.995) {
+            glm::dot(to_existing / existing_dist, fwd) > 0.995 &&
+            iso_target_.y >= -64.0 && iso_target_.y <= 320.0) {
+            return;
+        }
+        // Пересекаем луч взгляда с рабочей плоскостью рельефа (не даём iso_target_ зависать на Y=1300+,
+        // иначе в 2.5D-изометрии координаты X/Z разъезжаются на +1280 блоков от видимого центра карты!)
+        const double ground_y = std::clamp(iso_target_.y, -32.0, 160.0);
+        if (fwd.y < -0.05 && eye_.y > ground_y + 1.0) {
+            const double t = std::clamp((ground_y - eye_.y) / fwd.y, 4.0, 8192.0);
+            iso_target_ = eye_ + fwd * t;
+            iso_target_.y = ground_y;
             return;
         }
         iso_target_ = eye_ + fwd * std::clamp(ortho_height_ * 0.75, 4.0, 128.0);
+        iso_target_.y = std::clamp(iso_target_.y, -64.0, 320.0);
     };
 
     if (new_mode == CameraMode::IsometricOrtho) {

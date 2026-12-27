@@ -434,10 +434,17 @@ void draw_map_2d_canvas(
         }
     }
 
-    // 2.56 Маркеры игроков мира на 2D-карте (мини-головы + направление взгляда)
+    // 2.56 Маркеры игроков мира на 2D-карте (ближайшие к центру экрана 128 голов + до 64 неперекрывающихся подписей)
     if (view.show_players && state.session != nullptr && !state.world_players.empty()) {
         const std::string& active_dim = state.session->dimension().id;
         constexpr double kPi = 3.14159265358979323846;
+
+        struct VisPlayer2D {
+            const mmep::world::WorldPlayerInfo* p = nullptr;
+            double dist2 = 0.0;
+        };
+        std::vector<VisPlayer2D> vis_players;
+        vis_players.reserve(std::min<std::size_t>(state.world_players.size(), 256ULL));
         for (const auto& p : state.world_players) {
             if (p.dimension != active_dim) {
                 continue;
@@ -445,6 +452,27 @@ void draw_map_2d_canvas(
             if (p.x < vis_x0 - 64.0 || p.x > vis_x1 + 64.0 || p.z < vis_z0 - 64.0 || p.z > vis_z1 + 64.0) {
                 continue;
             }
+            const double dx = p.x - view.center_x;
+            const double dz = p.z - view.center_z;
+            vis_players.push_back(VisPlayer2D{&p, dx * dx + dz * dz});
+        }
+        constexpr std::size_t kMax2DPlayerMarkers = 128ULL;
+        if (vis_players.size() > kMax2DPlayerMarkers) {
+            std::nth_element(
+                vis_players.begin(),
+                vis_players.begin() + static_cast<std::ptrdiff_t>(kMax2DPlayerMarkers),
+                vis_players.end(),
+                [](const auto& a, const auto& b) { return a.dist2 < b.dist2; });
+            vis_players.resize(kMax2DPlayerMarkers);
+        }
+        std::sort(vis_players.begin(), vis_players.end(), [](const auto& a, const auto& b) {
+            return a.dist2 < b.dist2;
+        });
+
+        std::vector<ImVec4> placed_labels;
+        placed_labels.reserve(64);
+        for (const auto& item : vis_players) {
+            const auto& p = *item.p;
             const ImVec2 pp = world_to_screen(p.x, p.z);
             const ImU32 col_p = p.is_singleplayer ? IM_COL32(255, 212, 74, 255) : IM_COL32(86, 226, 255, 255);
             // Стрелка направления взгляда MC yaw (0=+Z, 90=-X, 180=-Z, -90=+X)
@@ -458,14 +486,24 @@ void draw_map_2d_canvas(
             dl->AddRectFilled(h0, h1, IM_COL32(204, 158, 122, 255));
             dl->AddRectFilled(h0, ImVec2(h1.x, h0.y + 3.0f), p.is_singleplayer ? IM_COL32(88, 56, 36, 255) : IM_COL32(52, 78, 112, 255));
             dl->AddRect(h0, h1, col_p, 0.0f, 0, 1.5f);
-            if (view.pixels_per_block >= 0.04) {
+            if (view.pixels_per_block >= 0.04 && placed_labels.size() < 64ULL) {
                 const std::string& p_disp = p.display_name();
                 const ImVec2 ts = ImGui::CalcTextSize(p_disp.c_str());
                 const ImVec2 tp0(h1.x + 4.0f, pp.y - ts.y * 0.5f - 2.0f);
                 const ImVec2 tp1(tp0.x + ts.x + 8.0f, tp0.y + ts.y + 4.0f);
-                dl->AddRectFilled(tp0, tp1, IM_COL32(14, 17, 24, 205), 3.0f);
-                dl->AddRect(tp0, tp1, col_p, 3.0f, 0, 1.0f);
-                dl->AddText(ImVec2(tp0.x + 4.0f, tp0.y + 2.0f), IM_COL32(242, 246, 252, 255), p_disp.c_str());
+                bool overlaps = false;
+                for (const auto& r : placed_labels) {
+                    if (tp0.x < r.z && tp1.x > r.x && tp0.y < r.w && tp1.y > r.y) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                if (!overlaps) {
+                    placed_labels.emplace_back(tp0.x - 2.0f, tp0.y - 2.0f, tp1.x + 2.0f, tp1.y + 2.0f);
+                    dl->AddRectFilled(tp0, tp1, IM_COL32(14, 17, 24, 205), 3.0f);
+                    dl->AddRect(tp0, tp1, col_p, 3.0f, 0, 1.0f);
+                    dl->AddText(ImVec2(tp0.x + 4.0f, tp0.y + 2.0f), IM_COL32(242, 246, 252, 255), p_disp.c_str());
+                }
             }
         }
     }
