@@ -29,12 +29,14 @@ SDL_GPUShader* create_shader_from_embedded(
     SDL_GPUShaderStage stage,
     std::span<const std::uint8_t> spv,
     std::span<const std::uint8_t> dxil,
+    std::span<const std::uint8_t> msl,
     std::uint32_t num_samplers,
     std::uint32_t num_uniform_buffers) {
     const SDL_GPUShaderFormat supported = SDL_GetGPUShaderFormats(device);
 
     SDL_GPUShaderFormat chosen_format = SDL_GPU_SHADERFORMAT_INVALID;
     std::span<const std::uint8_t> code{};
+    const char* entrypoint = "main";
 
     if ((supported & SDL_GPU_SHADERFORMAT_SPIRV) != 0 && !spv.empty()) {
         chosen_format = SDL_GPU_SHADERFORMAT_SPIRV;
@@ -42,6 +44,10 @@ SDL_GPUShader* create_shader_from_embedded(
     } else if ((supported & SDL_GPU_SHADERFORMAT_DXIL) != 0 && !dxil.empty()) {
         chosen_format = SDL_GPU_SHADERFORMAT_DXIL;
         code = dxil;
+    } else if ((supported & SDL_GPU_SHADERFORMAT_MSL) != 0 && !msl.empty()) {
+        chosen_format = SDL_GPU_SHADERFORMAT_MSL;
+        code = msl;
+        entrypoint = "main0";
     } else {
         return nullptr;
     }
@@ -49,7 +55,7 @@ SDL_GPUShader* create_shader_from_embedded(
     SDL_GPUShaderCreateInfo info{};
     info.code_size = code.size();
     info.code = code.data();
-    info.entrypoint = "main";
+    info.entrypoint = entrypoint;
     info.format = chosen_format;
     info.stage = stage;
     info.num_samplers = num_samplers;
@@ -72,6 +78,10 @@ SDL_GPUShaderFormat VoxelRenderer::embedded_shader_formats() noexcept {
         !shaders::kLinesVertDxil.empty() && !shaders::kLinesFragDxil.empty()) {
         // Include DXBC alongside DXIL because Dear ImGui's SDL_GPU3 backend submits DXBC shaders on Direct3D 12.
         formats |= SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_DXBC;
+    }
+    if (!shaders::kVoxelVertMsl.empty() && !shaders::kVoxelFragMsl.empty() &&
+        !shaders::kLinesVertMsl.empty() && !shaders::kLinesFragMsl.empty()) {
+        formats |= SDL_GPU_SHADERFORMAT_MSL;
     }
     return formats;
 }
@@ -102,6 +112,7 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
         SDL_GPU_SHADERSTAGE_VERTEX,
         shaders::kVoxelVertSpv,
         shaders::kVoxelVertDxil,
+        shaders::kVoxelVertMsl,
         0,
         1);
     SDL_GPUShader* voxel_fs = create_shader_from_embedded(
@@ -109,6 +120,7 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         shaders::kVoxelFragSpv,
         shaders::kVoxelFragDxil,
+        shaders::kVoxelFragMsl,
         1,
         1);
     SDL_GPUShader* lines_vs = create_shader_from_embedded(
@@ -116,6 +128,7 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
         SDL_GPU_SHADERSTAGE_VERTEX,
         shaders::kLinesVertSpv,
         shaders::kLinesVertDxil,
+        shaders::kLinesVertMsl,
         0,
         1);
     SDL_GPUShader* lines_fs = create_shader_from_embedded(
@@ -123,6 +136,7 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         shaders::kLinesFragSpv,
         shaders::kLinesFragDxil,
+        shaders::kLinesFragMsl,
         0,
         0);
 

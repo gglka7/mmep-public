@@ -25,6 +25,8 @@
 #include <sys/stat.h>
 #ifdef __linux__
 #include <linux/fs.h>
+#elif defined(__APPLE__)
+#include <sys/clonefile.h>
 #endif
 #include <unistd.h>
 #endif
@@ -335,6 +337,24 @@ Result<bool> clone_or_link_file(
                 ::close(src_fd);
             }
         }
+    }
+#elif defined(__APPLE__)
+    // Try true APFS zero-write CoW clonefile() first
+    if (::clonefile(src.c_str(), dst.c_str(), 0) == 0) {
+        if (used_zero_copy != nullptr) {
+            *used_zero_copy = true;
+        }
+        return true;
+    }
+    if (allow_hardlink) {
+        std::filesystem::create_hard_link(src, dst, ec);
+        if (!ec) {
+            if (used_zero_copy != nullptr) {
+                *used_zero_copy = true;
+            }
+            return true;
+        }
+        ec.clear();
     }
 #else
     if (allow_hardlink) {

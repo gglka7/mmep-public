@@ -33,6 +33,8 @@
 #elif defined(__linux__)
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 
 #include "mmep_version_gen.hpp"
@@ -163,6 +165,13 @@ std::string detect_cpu_model_name() {
         }
     }
     return "Unknown";
+#elif defined(__APPLE__)
+    char brand[256]{};
+    std::size_t blen = sizeof(brand);
+    if (::sysctlbyname("machdep.cpu.brand_string", brand, &blen, nullptr, 0) == 0 && brand[0] != '\0') {
+        return std::string(brand);
+    }
+    return "Apple Silicon";
 #else
     return "Unknown";
 #endif
@@ -245,20 +254,36 @@ std::string detect_storage_media_type(const std::filesystem::path& probe_path) {
         cur = cur.parent_path();
     }
     return "Unknown";
+#elif defined(__APPLE__)
+    return "Apple SSD / APFS";
 #else
     return "Unknown";
 #endif
 }
 
+std::string cpu_arch_name() {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "arm64";
+#elif defined(__x86_64__) || defined(_M_X64) || defined(_M_AMD64)
+    return "x86_64";
+#elif defined(__i386__) || defined(_M_IX86)
+    return "x86";
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    return "riscv64";
+#else
+    return "unknown";
+#endif
+}
+
 std::string platform_name() {
 #ifdef _WIN32
-    return "Windows";
+    return "Windows (" + cpu_arch_name() + ")";
 #elif defined(__linux__)
-    return "Linux";
+    return "Linux (" + cpu_arch_name() + ")";
 #elif defined(__APPLE__)
-    return "macOS";
+    return "macOS (" + cpu_arch_name() + ")";
 #else
-    return "Unknown";
+    return "Unknown (" + cpu_arch_name() + ")";
 #endif
 }
 

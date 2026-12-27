@@ -42,6 +42,11 @@ mmep_append_shader_array(HEADER_CONTENT "kVoxelFragDxil" "${VOXEL_FRAG_DXIL}")
 mmep_append_shader_array(HEADER_CONTENT "kLinesVertDxil" "${LINES_VERT_DXIL}")
 mmep_append_shader_array(HEADER_CONTENT "kLinesFragDxil" "${LINES_FRAG_DXIL}")
 
+mmep_append_shader_array(HEADER_CONTENT "kVoxelVertMsl"  "${VOXEL_VERT_MSL}")
+mmep_append_shader_array(HEADER_CONTENT "kVoxelFragMsl"  "${VOXEL_FRAG_MSL}")
+mmep_append_shader_array(HEADER_CONTENT "kLinesVertMsl"  "${LINES_VERT_MSL}")
+mmep_append_shader_array(HEADER_CONTENT "kLinesFragMsl"  "${LINES_FRAG_MSL}")
+
 string(APPEND HEADER_CONTENT "} // namespace mmep::render::shaders\n")
 
 file(WRITE "${OUTPUT_HEADER}" "${HEADER_CONTENT}")

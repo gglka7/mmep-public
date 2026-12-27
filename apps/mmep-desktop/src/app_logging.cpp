@@ -32,6 +32,10 @@
 #include <psapi.h>
 #else
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -102,6 +106,10 @@ std::filesystem::path resolve_default_log_path() {
 #ifdef _WIN32
     if (const std::string local_app = read_env_utf8("LOCALAPPDATA"); !local_app.empty()) {
         return mmep::io::path_from_utf8(local_app) / "mmep" / "logs" / "mmep-desktop.log";
+    }
+#elif defined(__APPLE__)
+    if (const std::string home = read_env_utf8("HOME"); !home.empty()) {
+        return mmep::io::path_from_utf8(home) / "Library" / "Logs" / "MMEP" / "mmep-desktop.log";
     }
 #else
     if (const std::string xdg_state = read_env_utf8("XDG_STATE_HOME"); !xdg_state.empty()) {
@@ -191,6 +199,13 @@ std::uint64_t get_process_rss_bytes() noexcept {
         return static_cast<std::uint64_t>(pmc.WorkingSetSize);
     }
     return 0ULL;
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        return static_cast<std::uint64_t>(info.resident_size);
+    }
+    return 0ULL;
 #else
     std::ifstream f("/proc/self/statm");
     if (!f) {
@@ -215,6 +230,13 @@ std::uint64_t get_system_total_ram_bytes() noexcept {
     st.dwLength = sizeof(st);
     if (GlobalMemoryStatusEx(&st)) {
         return static_cast<std::uint64_t>(st.ullTotalPhys);
+    }
+    return 0ULL;
+#elif defined(__APPLE__)
+    std::uint64_t mem_bytes = 0;
+    std::size_t len = sizeof(mem_bytes);
+    if (::sysctlbyname("hw.memsize", &mem_bytes, &len, nullptr, 0) == 0) {
+        return mem_bytes;
     }
     return 0ULL;
 #else

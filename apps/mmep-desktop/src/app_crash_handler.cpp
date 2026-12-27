@@ -26,7 +26,7 @@
 #include <windows.h>
 #include <dbghelp.h>
 #include <cstdlib>
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
 #include <csignal>
 #include <fcntl.h>
 #include <unistd.h>
@@ -173,7 +173,7 @@ void mmep_purecall_handler() noexcept {
     std::abort();
 }
 
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
 char g_crash_log_path[1024]{};
 alignas(16) unsigned char g_alt_signal_stack[65536]{};
 std::atomic_flag g_posix_crash_entered = ATOMIC_FLAG_INIT;
@@ -283,7 +283,7 @@ void install_crash_handlers(const std::filesystem::path& log_dir) {
     SetUnhandledExceptionFilter(mmep_unhandled_exception_filter);
     std::set_terminate(mmep_terminate_handler);
     _set_purecall_handler(mmep_purecall_handler);
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__APPLE__)
     const std::string log_utf8 = mmep::io::path_to_utf8(resolved_dir / "crash.log");
     if (log_utf8.size() + 1 < sizeof(g_crash_log_path)) {
         std::memcpy(g_crash_log_path, log_utf8.c_str(), log_utf8.size() + 1);

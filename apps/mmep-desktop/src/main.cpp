@@ -362,7 +362,7 @@ int main(int argc, char** argv) {
     }
 
     const SDL_GPUShaderFormat shader_formats =
-        mmep::render::VoxelRenderer::embedded_shader_formats() | SDL_GPU_SHADERFORMAT_MSL;
+        mmep::render::VoxelRenderer::embedded_shader_formats();
 
     auto create_gpu_device = [&](const char* forced_driver, bool require_hw_vulkan) -> SDL_GPUDevice* {
         const SDL_PropertiesID gpu_props = SDL_CreateProperties();
