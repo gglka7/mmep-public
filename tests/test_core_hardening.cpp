@@ -12,6 +12,7 @@
 #include "mmep/io/zip_archive.hpp"
 #include "mmep/mesher/world_mesher.hpp"
 #include "mmep/nbt/nbt_io.hpp"
+#include "mmep/render/texture_atlas.hpp"
 #include "mmep/world/block_state.hpp"
 #include "mmep/world/brush_ops.hpp"
 #include "mmep/world/clipboard.hpp"
@@ -21,6 +22,7 @@
 #include "mmep/world/world_session.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <stb_image_write.h>
 
 #include <atomic>
 #include <cstdint>
@@ -1540,4 +1542,462 @@ TEST_CASE("Step 4: AssetVfs cascades set_source_enabled/remove_source to Jar-in-
     REQUIRE(vfs.remove_source("parent"));
     CHECK_FALSE(vfs.exists("assets/nested/textures/block/x.png"));
     CHECK(vfs.list_sources().empty());
+}
+
+TEST_CASE("Step 6: Castano coverage-preserving mipmaps keep cutout foliage coverage across mip levels", "[render][atlas][step6]") {
+    using namespace mmep::render;
+    constexpr int W = 16;
+    constexpr int H = 16;
+    std::vector<std::uint8_t> mip0(W * H * 4, 0);
+    // Realistic foliage-like leaf clusters (~56% opaque green leaves with varied gaps, like oak_leaves.png)
+    static constexpr const char* kLeafRows[16] = {
+        ".##.##...##.##..",
+        "###.###.###.###.",
+        ".##..#..##...##.",
+        "..#.##...#..##..",
+        ".###..#####.###.",
+        "##..##.###.##...",
+        ".#...#..#...##..",
+        "..###..###..###.",
+        ".###.##..##..##.",
+        "##..###.###.###.",
+        ".##..#...##..#..",
+        "..#.##..###.##..",
+        ".###..####..###.",
+        "###.##.##..##...",
+        ".##..#..##..##..",
+        "..#..#...#...#..",
+    };
+    for (int y = 0; y < H; ++y) {
+        for (int x = 0; x < W; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * W + static_cast<std::size_t>(x)) * 4ULL;
+            const bool leaf = (kLeafRows[y][x] == '#');
+            mip0[off + 0] = 64;
+            mip0[off + 1] = 160;
+            mip0[off + 2] = 48;
+            mip0[off + 3] = leaf ? 255 : 0;
+        }
+    }
+    const float cov0 = compute_alpha_coverage(mip0.data(), W, H, 128);
+    REQUIRE(cov0 > 0.45f);
+    REQUIRE(cov0 < 0.70f);
+
+    const auto mip1 = downsample_atlas_mip_rgba(mip0.data(), W, H);
+    const float cov1 = compute_alpha_coverage(mip1.data(), W / 2, H / 2, 128);
+    CHECK(std::fabs(cov1 - cov0) < 0.18f);
+    CHECK(cov1 >= 0.40f);
+
+    const auto mip2 = downsample_atlas_mip_rgba(mip1.data(), W / 2, H / 2);
+    const float cov2 = compute_alpha_coverage(mip2.data(), W / 4, H / 4, 128);
+    CHECK(cov2 >= 0.35f);
+}
+
+TEST_CASE("Step 6: 256-bit face occlusion culls adjacent slabs/carpets without holes and sets lava emissive", "[mesher][step6]") {
+    using namespace mmep::assets;
+    using namespace mmep::world;
+    using namespace mmep::mesher;
+    using namespace mmep::render;
+
+    auto make_png = [](int w, int h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
+        std::vector<std::uint8_t> px(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4ULL);
+        for (std::size_t i = 0; i < px.size(); i += 4) {
+            px[i + 0] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = a;
+        }
+        std::vector<std::uint8_t> out;
+        auto cb = [](void* ctx, void* data, int size) {
+            auto* v = static_cast<std::vector<std::uint8_t>*>(ctx);
+            const auto* p = static_cast<const std::uint8_t*>(data);
+            v->insert(v->end(), p, p + size);
+        };
+        REQUIRE(stbi_write_png_to_func(cb, &out, w, h, 4, px.data(), w * 4) != 0);
+        return out;
+    };
+    auto str_b = [](std::string_view s) { return std::vector<std::uint8_t>(s.begin(), s.end()); };
+
+    const auto solid_png = make_png(16, 16, 200, 200, 200, 255);
+    const auto lava_png = make_png(16, 16, 240, 110, 20, 255);
+    const std::string slab_bs = R"({"variants":{"type=bottom":{"model":"minecraft:block/smooth_quartz_slab"},"type=top":{"model":"minecraft:block/smooth_quartz_slab_top"}}})";
+    const std::string slab_bot_m = R"({"elements":[{"from":[0,0,0],"to":[16,8,16],"faces":{"down":{"texture":"#all"},"up":{"texture":"#all"},"north":{"texture":"#all"},"south":{"texture":"#all"},"west":{"texture":"#all"},"east":{"texture":"#all"}}}],"textures":{"all":"minecraft:block/quartz"}})";
+    const std::string slab_top_m = R"({"elements":[{"from":[0,8,0],"to":[16,16,16],"faces":{"down":{"texture":"#all"},"up":{"texture":"#all"},"north":{"texture":"#all"},"south":{"texture":"#all"},"west":{"texture":"#all"},"east":{"texture":"#all"}}}],"textures":{"all":"minecraft:block/quartz"}})";
+    const std::string carpet_bs = R"({"variants":{"":{"model":"minecraft:block/black_carpet"}}})";
+    const std::string carpet_m = R"({"elements":[{"from":[0,0,0],"to":[16,1,16],"faces":{"down":{"texture":"#wool"},"up":{"texture":"#wool"},"north":{"texture":"#wool"},"south":{"texture":"#wool"},"west":{"texture":"#wool"},"east":{"texture":"#wool"}}}],"textures":{"wool":"minecraft:block/black_wool"}})";
+
+    auto zip = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/quartz.png", solid_png},
+        {"assets/minecraft/textures/block/black_wool.png", solid_png},
+        {"assets/minecraft/textures/block/lava_still.png", lava_png},
+        {"assets/minecraft/blockstates/smooth_quartz_slab.json", str_b(slab_bs)},
+        {"assets/minecraft/models/block/smooth_quartz_slab.json", str_b(slab_bot_m)},
+        {"assets/minecraft/models/block/smooth_quartz_slab_top.json", str_b(slab_top_m)},
+        {"assets/minecraft/blockstates/black_carpet.json", str_b(carpet_bs)},
+        {"assets/minecraft/models/block/black_carpet.json", str_b(carpet_m)},
+    });
+    REQUIRE(zip.ok());
+    TempHardeningDir tmp("mesher_256occ");
+    const auto jar = tmp.dir / "assets.jar";
+    REQUIRE(mmep::io::write_file_atomic_durable(jar, zip.value()).ok());
+
+    AssetVfs vfs;
+    REQUIRE(vfs.add_path_source({"v", "v", SourceLayer::VanillaBase, jar, true, 0}).ok());
+    ModelResolver models(vfs);
+    TextureRegistry textures(vfs);
+    BiomeColorRegistry biomes(vfs);
+
+    BlockStateInterner b_int;
+    BiomeInterner bm_int;
+    auto ch = std::make_shared<ChunkData>();
+    ch->pos = {0, 0};
+
+    BlockState bot_slab{"minecraft:smooth_quartz_slab", {{"type", "bottom"}}, {}};
+    BlockState top_slab{"minecraft:smooth_quartz_slab", {{"type", "top"}}, {}};
+    BlockState carpet{"minecraft:black_carpet", {}, {}};
+    BlockState lava{"minecraft:lava", {{"level", "0"}}, {}};
+    const auto s_bot = b_int.intern(bot_slab);
+    const auto s_top = b_int.intern(top_slab);
+    const auto s_crp = b_int.intern(carpet);
+    const auto s_lav = b_int.intern(lava);
+
+    // 4x1x4 grid of adjacent bottom slabs: without 256-bit culling = 16*6 = 96 faces;
+    // with 256-bit culling = 32 (up+down) + 16 (perimeter sides) = 48 faces (all 48 internal sides culled!).
+    for (int z = 0; z < 4; ++z) {
+        for (int x = 0; x < 4; ++x) {
+            ch->set_block(x, 64, z, s_bot);
+        }
+    }
+    // Place a top slab at (4, 64, 0) next to bottom slab (3, 64, 0): must NOT cull the touching side (zero holes!)
+    ch->set_block(4, 64, 0, s_top);
+
+    // 2x1x2 carpets at y=66
+    for (int z = 6; z < 8; ++z) {
+        for (int x = 0; x < 2; ++x) {
+            ch->set_block(x, 66, z, s_crp);
+        }
+    }
+    // Single lava source at (8, 64, 8)
+    ch->set_block(8, 64, 8, s_lav);
+
+    ChunkGridSnapshot snap;
+    snap.block_interner = &b_int;
+    snap.biome_interner = &bm_int;
+    snap.chunks.emplace(ChunkPos{0, 0}, ch);
+
+    MeshOptions mopts{};
+    mopts.face_culling = true;
+    mopts.cull_caves = false;
+    mopts.center_xz_origin = false;
+
+    auto slab_mesh = mesh_snapshot_box(snap, models, textures, biomes, {0, 64, 0}, {3, 64, 3}, mopts);
+    REQUIRE(slab_mesh.ok());
+    // 16 bottom slabs: 16 up + 16 down + 16 perimeter = 48 faces (48 internal faces culled!)
+    CHECK(slab_mesh.value().stats.faces_emitted == 48);
+    CHECK(slab_mesh.value().stats.faces_culled == 48);
+
+    // Verify bottom slab next to top slab keeps its +X face (6 faces on top slab, 48 on grid -> total 54)
+    auto mixed_mesh = mesh_snapshot_box(snap, models, textures, biomes, {0, 64, 0}, {4, 64, 3}, mopts);
+    REQUIRE(mixed_mesh.ok());
+    CHECK(mixed_mesh.value().stats.faces_emitted == 54);
+
+    // 2x2 carpets: 4 up + 4 down + 8 outer sides = 16 faces (8 internal sides culled!)
+    auto crp_mesh = mesh_snapshot_box(snap, models, textures, biomes, {0, 66, 6}, {1, 66, 7}, mopts);
+    REQUIRE(crp_mesh.ok());
+    CHECK(crp_mesh.value().stats.faces_emitted == 16);
+    CHECK(crp_mesh.value().stats.faces_culled == 8);
+
+    // Lava must carry emissive == 15 and pack into GPU normal length > 2.5
+    auto lav_mesh = mesh_snapshot_box(snap, models, textures, biomes, {8, 64, 8}, {8, 64, 8}, mopts);
+    REQUIRE(lav_mesh.ok());
+    REQUIRE_FALSE(lav_mesh.value().batches.empty());
+    bool found_emissive = false;
+    for (const auto& b : lav_mesh.value().batches) {
+        for (const auto& v : b.vertices) {
+            if (v.emissive == 15) found_emissive = true;
+        }
+    }
+    CHECK(found_emissive);
+    auto packed = pack_mesh_for_gpu(lav_mesh.value(), textures, 1);
+    REQUIRE(packed.ok());
+    REQUIRE_FALSE(packed.value().opaque.vertices.empty());
+    const auto& gv0 = packed.value().opaque.vertices.front();
+    const float nlen = std::sqrt(gv0.normal[0] * gv0.normal[0] + gv0.normal[1] * gv0.normal[1] + gv0.normal[2] * gv0.normal[2]);
+    CHECK(nlen > 2.8f);
+}
+
+TEST_CASE("Step 6: Banner tilt, Bed 64x64 V orientation, Sign 1.21.5+ SNBT Cyrillic, PlayerHead 1.21.9+ texture", "[mesher][step6]") {
+    using namespace mmep::assets;
+    using namespace mmep::world;
+    using namespace mmep::mesher;
+    using namespace mmep::nbt;
+
+    auto make_png = [](int w, int h, std::uint8_t r, std::uint8_t g, std::uint8_t b, std::uint8_t a) {
+        std::vector<std::uint8_t> px(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4ULL);
+        for (std::size_t i = 0; i < px.size(); i += 4) {
+            px[i + 0] = r; px[i + 1] = g; px[i + 2] = b; px[i + 3] = a;
+        }
+        std::vector<std::uint8_t> out;
+        auto cb = [](void* ctx, void* data, int size) {
+            auto* v = static_cast<std::vector<std::uint8_t>*>(ctx);
+            const auto* p = static_cast<const std::uint8_t*>(data);
+            v->insert(v->end(), p, p + size);
+        };
+        REQUIRE(stbi_write_png_to_func(cb, &out, w, h, 4, px.data(), w * 4) != 0);
+        return out;
+    };
+
+    const auto tex64 = make_png(64, 64, 200, 50, 50, 255);
+    const auto sign64x32 = make_png(64, 32, 160, 120, 70, 255);
+    auto zip = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/textures/entity/bed/red.png", tex64},
+        {"assets/minecraft/textures/entity/banner_base.png", tex64},
+        {"assets/minecraft/textures/entity/banner/base.png", tex64},
+        {"assets/minecraft/textures/entity/signs/oak.png", sign64x32},
+        {"assets/mypack/textures/entity/custom_knight.png", tex64},
+    });
+    REQUIRE(zip.ok());
+    TempHardeningDir tmp("mesher_entities_step6");
+    const auto jar = tmp.dir / "assets.jar";
+    REQUIRE(mmep::io::write_file_atomic_durable(jar, zip.value()).ok());
+
+    AssetVfs vfs;
+    REQUIRE(vfs.add_path_source({"v", "v", SourceLayer::VanillaBase, jar, true, 0}).ok());
+    ModelResolver models(vfs);
+    TextureRegistry textures(vfs);
+    BiomeColorRegistry biomes(vfs);
+
+    BlockStateInterner b_int;
+    BiomeInterner bm_int;
+    auto ch = std::make_shared<ChunkData>();
+    ch->pos = {0, 0};
+
+    // 1. Bed head & foot facing north
+    ch->set_block(1, 64, 1, b_int.intern(BlockState{"minecraft:red_bed", {{"facing", "north"}, {"part", "head"}}, {}}));
+    ch->set_block(1, 64, 2, b_int.intern(BlockState{"minecraft:red_bed", {{"facing", "north"}, {"part", "foot"}}, {}}));
+
+    // 2. Wall banner facing north (should tilt cloth outward so bottom Z < top Z)
+    ch->set_block(5, 65, 5, b_int.intern(BlockState{"minecraft:white_wall_banner", {{"facing", "north"}}, {}}));
+
+    // 3. Standing oak_sign with 1.21.5+ direct NBT compound message containing Cyrillic + glowing
+    ch->set_block(8, 64, 2, b_int.intern(BlockState{"minecraft:oak_sign", {{"rotation", "0"}}, {}}));
+    {
+        NbtCompound msg0;
+        msg0.set("text", NbtTag(std::string("Привет!")));
+        msg0.set("color", NbtTag(std::string("white")));
+        NbtList msgs;
+        msgs.element_type = TagType::Compound;
+        msgs.items.push_back(NbtTag(std::move(msg0)));
+        NbtCompound front;
+        front.set("color", NbtTag(std::string("yellow")));
+        front.set("has_glowing_text", NbtTag(std::int8_t{1}));
+        front.set("messages", NbtTag(std::move(msgs)));
+        NbtCompound sroot;
+        sroot.set("id", NbtTag(std::string("minecraft:sign")));
+        sroot.set("front_text", NbtTag(std::move(front)));
+        auto raw = serialize_nbt(NamedTag{"", NbtTag(std::move(sroot))});
+        REQUIRE(raw.ok());
+        ch->block_entities.push_back(RawBlockEntity{{8, 64, 2}, "minecraft:sign", std::move(raw.value())});
+    }
+
+    // 4. Player head with 1.21.9+ profile.texture direct VFS reference
+    ch->set_block(10, 64, 2, b_int.intern(BlockState{"minecraft:player_head", {{"rotation", "0"}}, {}}));
+    {
+        NbtCompound prof;
+        prof.set("texture", NbtTag(std::string("mypack:entity/custom_knight")));
+        NbtCompound hroot;
+        hroot.set("id", NbtTag(std::string("minecraft:skull")));
+        hroot.set("profile", NbtTag(std::move(prof)));
+        auto raw = serialize_nbt(NamedTag{"", NbtTag(std::move(hroot))});
+        REQUIRE(raw.ok());
+        ch->block_entities.push_back(RawBlockEntity{{10, 64, 2}, "minecraft:skull", std::move(raw.value())});
+    }
+
+    ChunkGridSnapshot snap;
+    snap.block_interner = &b_int;
+    snap.biome_interner = &bm_int;
+    snap.chunks.emplace(ChunkPos{0, 0}, ch);
+    MeshOptions mopts{};
+    mopts.cull_caves = false;
+    mopts.center_xz_origin = false;
+
+    // Verify bed headboard North face has inverted V (top hi.y -> v=6/64, bottom lo.y -> v=0)
+    auto bed_m = mesh_snapshot_box(snap, models, textures, biomes, {1, 64, 1}, {1, 64, 2}, mopts);
+    REQUIRE(bed_m.ok());
+    bool checked_head_north = false;
+    bool checked_foot_south = false;
+    for (const auto& b : bed_m.value().batches) {
+        for (std::size_t i = 0; i + 3 < b.vertices.size(); i += 4) {
+            const auto& v0 = b.vertices[i + 0];
+            const auto& v1 = b.vertices[i + 1];
+            // North face of headboard mattress at y=[3/16..9/16]
+            if (v0.normal[2] < -0.9f && std::fabs(v0.pos[1] - 9.0f / 16.0f) < 1e-3f &&
+                std::fabs(v1.pos[1] - 3.0f / 16.0f) < 1e-3f) {
+                CHECK(v0.uv[1] > v1.uv[1]); // Top (pillow) has v=6/64 > bottom (wood) v=0
+                checked_head_north = true;
+            }
+            // South face of footboard mattress at y=[3/16..9/16]
+            if (v0.normal[2] > 0.9f && std::fabs(v0.pos[1] - 9.0f / 16.0f) < 1e-3f &&
+                std::fabs(v1.pos[1] - 3.0f / 16.0f) < 1e-3f) {
+                CHECK(v0.uv[1] > v1.uv[1]); // Top (blanket) has v=28/64 > bottom (wood) v=22/64
+                checked_foot_south = true;
+            }
+        }
+    }
+    CHECK(checked_head_north);
+    CHECK(checked_foot_south);
+
+    // Verify wall banner cloth is tilted outward (bottom Z < top Z for facing=north)
+    auto ban_m = mesh_snapshot_box(snap, models, textures, biomes, {5, 65, 5}, {5, 65, 5}, mopts);
+    REQUIRE(ban_m.ok());
+    float top_cloth_z = 0.0f, bot_cloth_z = 0.0f;
+    bool found_cloth = false;
+    for (const auto& b : ban_m.value().batches) {
+        if (ban_m.value().texture_ids[b.texture_index].starts_with("mmep:banner/")) {
+            for (const auto& v : b.vertices) {
+                if (v.pos[1] > 0.9f) { top_cloth_z = v.pos[2]; found_cloth = true; }
+                if (v.pos[1] < -0.5f) { bot_cloth_z = v.pos[2]; }
+            }
+        }
+    }
+    REQUIRE(found_cloth);
+    CHECK(bot_cloth_z < top_cloth_z - 0.01f);
+
+    // Verify sign emitted procedural Cutout text overlay with emissive==15 and non-empty pixels
+    auto sign_m = mesh_snapshot_box(snap, models, textures, biomes, {8, 64, 2}, {8, 64, 2}, mopts);
+    REQUIRE(sign_m.ok());
+    std::string sign_tex_id;
+    bool sign_emissive = false;
+    for (const auto& b : sign_m.value().batches) {
+        const auto& tid = sign_m.value().texture_ids[b.texture_index];
+        if (tid.starts_with("mmep:signtext/")) {
+            sign_tex_id = tid;
+            CHECK(b.bucket == AlphaClass::Cutout);
+            for (const auto& v : b.vertices) {
+                if (v.emissive == 15) sign_emissive = true;
+            }
+        }
+    }
+    REQUIRE_FALSE(sign_tex_id.empty());
+    CHECK(sign_emissive);
+    auto stex = textures.find_cached_texture(sign_tex_id);
+    REQUIRE(stex != nullptr);
+    int non_zero_px = 0;
+    for (std::size_t i = 3; i < stex->rgba_first_frame.size(); i += 4) {
+        if (stex->rgba_first_frame[i] >= 128) ++non_zero_px;
+    }
+    CHECK(non_zero_px > 40);
+
+    // Verify player_head resolved 1.21.9+ profile.texture directly from VFS
+    auto head_m = mesh_snapshot_box(snap, models, textures, biomes, {10, 64, 2}, {10, 64, 2}, mopts);
+    REQUIRE(head_m.ok());
+    bool used_custom_head = false;
+    for (const auto& tid : head_m.value().texture_ids) {
+        if (tid == "mypack:entity/custom_knight") used_custom_head = true;
+    }
+    CHECK(used_custom_head);
+}
+
+TEST_CASE("Step 6: Pre-1.13 iron_door lower/upper sync and iron_door[half=upper] Cutout top texture", "[world][assets][step6]") {
+    using namespace mmep::world;
+    using namespace mmep::nbt;
+    using namespace mmep::assets;
+
+    // 1. Build a pre-1.13 chunk with iron_door (id=71) lower (meta=2 -> west, closed) at y=64 and upper (meta=9 -> hinge=right) at y=65
+    std::vector<std::int8_t> blocks(4096, 0);
+    std::vector<std::int8_t> data(2048, 0);
+    auto put_legacy = [&](int lx, int ly, int lz, std::uint8_t bid, std::uint8_t meta) {
+        const std::size_t idx = static_cast<std::size_t>((ly * 16 + lz) * 16 + lx);
+        blocks[idx] = static_cast<std::int8_t>(bid);
+        const std::size_t bi = idx >> 1U;
+        if (idx & 1U) {
+            data[bi] = static_cast<std::int8_t>((static_cast<std::uint8_t>(data[bi]) & 0x0FU) | ((meta & 0x0FU) << 4U));
+        } else {
+            data[bi] = static_cast<std::int8_t>((static_cast<std::uint8_t>(data[bi]) & 0xF0U) | (meta & 0x0FU));
+        }
+    };
+    put_legacy(3, 0, 3, 71, 2); // y=64 (sec 4, ly=0): lower, facing=west, open=false
+    put_legacy(3, 1, 3, 71, 9); // y=65 (sec 4, ly=1): upper, hinge=right
+
+    NbtCompound sec;
+    sec.set("Y", NbtTag(std::int8_t{4}));
+    sec.set("Blocks", NbtTag(std::move(blocks)));
+    sec.set("Data", NbtTag(std::move(data)));
+    NbtList secs;
+    secs.element_type = TagType::Compound;
+    secs.items.push_back(NbtTag(std::move(sec)));
+    NbtCompound level;
+    level.set("xPos", NbtTag(std::int32_t{0}));
+    level.set("zPos", NbtTag(std::int32_t{0}));
+    level.set("Sections", NbtTag(std::move(secs)));
+    NbtCompound root;
+    root.set("DataVersion", NbtTag(std::int32_t{1343})); // 1.12.2
+    root.set("Level", NbtTag(std::move(level)));
+
+    BlockStateInterner b_int;
+    BiomeInterner bm_int;
+    auto dec = decode_chunk_nbt(NamedTag{"", NbtTag(std::move(root))}, b_int, bm_int);
+    REQUIRE(dec.ok());
+
+    const auto& lo = b_int.get(dec.value().get_block(3, 64, 3));
+    const auto& hi = b_int.get(dec.value().get_block(3, 65, 3));
+    REQUIRE(lo.id == "minecraft:iron_door");
+    REQUIRE(hi.id == "minecraft:iron_door");
+    CHECK(lo.properties.at("half") == "lower");
+    CHECK(lo.properties.at("facing") == "west");
+    CHECK(lo.properties.at("hinge") == "right");
+    CHECK(hi.properties.at("half") == "upper");
+    CHECK(hi.properties.at("facing") == "west");
+    CHECK(hi.properties.at("open") == "false");
+    CHECK(hi.properties.at("hinge") == "right");
+
+    // 2. Verify ModelResolver maps iron_door[half=upper] to iron_door_top (Cutout), NOT iron_door_bottom
+    auto make_window_png = [](bool has_window) {
+        std::vector<std::uint8_t> px(16 * 16 * 4, 255);
+        if (has_window) {
+            for (int y = 3; y < 7; ++y) {
+                for (int x = 4; x < 12; ++x) {
+                    px[(static_cast<std::size_t>(y) * 16 + static_cast<std::size_t>(x)) * 4 + 3] = 0;
+                }
+            }
+        }
+        std::vector<std::uint8_t> out;
+        auto cb = [](void* ctx, void* d, int sz) {
+            auto* v = static_cast<std::vector<std::uint8_t>*>(ctx);
+            const auto* p = static_cast<const std::uint8_t*>(d);
+            v->insert(v->end(), p, p + sz);
+        };
+        REQUIRE(stbi_write_png_to_func(cb, &out, 16, 16, 4, px.data(), 64) != 0);
+        return out;
+    };
+    auto str_b = [](std::string_view s) { return std::vector<std::uint8_t>(s.begin(), s.end()); };
+    const std::string door_bs = R"({"variants":{
+        "facing=west,half=lower,hinge=right,open=false":{"model":"minecraft:block/iron_door_bottom"},
+        "facing=west,half=upper,hinge=right,open=false":{"model":"minecraft:block/iron_door_top"}
+    }})";
+    const std::string door_bot_m = R"({"elements":[{"from":[0,0,0],"to":[3,16,16],"faces":{"east":{"texture":"#bottom"}}}],"textures":{"bottom":"minecraft:block/iron_door_bottom"}})";
+    const std::string door_top_m = R"({"elements":[{"from":[0,0,0],"to":[3,16,16],"faces":{"east":{"texture":"#top"}}}],"textures":{"top":"minecraft:block/iron_door_top"}})";
+    auto zip = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/iron_door_bottom.png", make_window_png(false)},
+        {"assets/minecraft/textures/block/iron_door_top.png", make_window_png(true)},
+        {"assets/minecraft/blockstates/iron_door.json", str_b(door_bs)},
+        {"assets/minecraft/models/block/iron_door_bottom.json", str_b(door_bot_m)},
+        {"assets/minecraft/models/block/iron_door_top.json", str_b(door_top_m)},
+    });
+    REQUIRE(zip.ok());
+    TempHardeningDir tmp("iron_door_upper");
+    const auto jar = tmp.dir / "door.jar";
+    REQUIRE(mmep::io::write_file_atomic_durable(jar, zip.value()).ok());
+
+    AssetVfs vfs;
+    REQUIRE(vfs.add_path_source({"v", "v", SourceLayer::VanillaBase, jar, true, 0}).ok());
+    ModelResolver models(vfs);
+    TextureRegistry textures(vfs);
+
+    const auto app = models.resolve(hi.id, hi.properties, 0);
+    REQUIRE_FALSE(app.is_missing_fallback);
+    REQUIRE_FALSE(app.parts.empty());
+    REQUIRE_FALSE(app.parts.front().model->elements.empty());
+    const auto& east_face = app.parts.front().model->elements.front().faces[static_cast<std::size_t>(Direction::East)];
+    REQUIRE(east_face.has_value());
+    CHECK(east_face->texture == "minecraft:block/iron_door_top");
+    auto top_tex = textures.load_texture(east_face->texture);
+    REQUIRE(top_tex.ok());
+    CHECK(top_tex.value()->alpha_class == AlphaClass::Cutout);
 }

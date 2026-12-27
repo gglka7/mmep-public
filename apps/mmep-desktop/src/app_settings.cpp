@@ -409,6 +409,9 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
         if (j.contains("use_atlas_mipmaps") && j["use_atlas_mipmaps"].is_boolean()) {
             s.use_atlas_mipmaps = j["use_atlas_mipmaps"].get<bool>();
         }
+        if (j.contains("enable_msaa_4x") && j["enable_msaa_4x"].is_boolean()) {
+            s.enable_msaa_4x = j["enable_msaa_4x"].get<bool>();
+        }
         if (j.contains("enable_distant_lod") && j["enable_distant_lod"].is_boolean()) {
             s.enable_distant_lod = j["enable_distant_lod"].get<bool>();
         }
@@ -673,6 +676,7 @@ bool save_user_settings_to_path(const UserSettings& s, const std::filesystem::pa
     j["colorize_without_client_jar"] = s.colorize_without_client_jar;
     j["enable_fog"] = s.enable_fog;
     j["use_atlas_mipmaps"] = s.use_atlas_mipmaps;
+    j["enable_msaa_4x"] = s.enable_msaa_4x;
     j["enable_distant_lod"] = s.enable_distant_lod;
     j["lod_distance_chunks"] = s.lod_distance_chunks;
     j["raycast_select_fluids"] = s.raycast_select_fluids;

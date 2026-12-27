@@ -177,8 +177,15 @@ private:
     int dirty_y_max_ = 0;
 };
 
+// Вычисляет долю пикселей RGBA8 с alpha >= alpha_threshold (для тестов coverage-preserving мипмапов).
+[[nodiscard]] float compute_alpha_coverage(
+    const std::uint8_t* rgba,
+    int width,
+    int height,
+    std::uint8_t alpha_threshold = 128) noexcept;
+
 // Генерирует следующий мип-уровень (w/2 x h/2) с alpha-взвешенным усреднением цвета
-// (сохраняет насыщенный цвет листвы/растений Cutout без потемнения к чёрному фону).
+// и сохранением альфа-покрытия Игнасио Кастаньо (исключает потемнение и рябь листвы/растений Cutout).
 [[nodiscard]] std::vector<std::uint8_t> downsample_atlas_mip_rgba(
     const std::uint8_t* src_rgba,
     int src_w,

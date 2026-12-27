@@ -825,6 +825,81 @@ io::Result<ChunkData> decode_legacy_level_chunk(
             populate_section_biomes(*sec, *y_opt);
             chunk.sections.emplace(*y_opt, std::move(sec));
         }
+
+        // Pre-1.13 legacy doors store facing/open ONLY in the lower half and hinge ONLY in the upper half.
+        // Synchronize vertically adjacent halves within the chunk so ModelResolver gets complete states
+        // (and iron_door[half=upper] resolves its windowed top texture with the right facing/open/hinge!).
+        if (chunk.storage_format == ChunkStorageFormat::AnvilPreFlattening) {
+            auto is_legacy_door_id = [](std::string_view id) noexcept -> bool {
+                return id.ends_with("_door");
+            };
+            bool any_door = false;
+            for (const auto& [sy, sec_ptr] : chunk.sections) {
+                (void)sy;
+                if (!sec_ptr || !sec_ptr->has_block_states()) continue;
+                for (RuntimeStateId sid : sec_ptr->block_palette()) {
+                    if (is_legacy_door_id(block_interner.get(sid).id)) {
+                        any_door = true;
+                        break;
+                    }
+                }
+                if (any_door) break;
+            }
+            if (any_door) {
+                for (const auto& [sy, sec_ptr] : chunk.sections) {
+                    if (!sec_ptr || !sec_ptr->has_block_states()) continue;
+                    bool sec_has_door = false;
+                    for (RuntimeStateId sid : sec_ptr->block_palette()) {
+                        if (is_legacy_door_id(block_interner.get(sid).id)) {
+                            sec_has_door = true;
+                            break;
+                        }
+                    }
+                    if (!sec_has_door) continue;
+                    const std::int32_t base_y = static_cast<std::int32_t>(sy) * 16;
+                    for (int ly = 0; ly < 16; ++ly) {
+                        const std::int32_t wy = base_y + ly;
+                        for (int lz = 0; lz < 16; ++lz) {
+                            for (int lx = 0; lx < 16; ++lx) {
+                                const RuntimeStateId lo_sid = sec_ptr->get_block(lx, ly, lz);
+                                const BlockState& lo_st = block_interner.get(lo_sid);
+                                if (!is_legacy_door_id(lo_st.id)) continue;
+                                auto hit = lo_st.properties.find("half");
+                                if (hit == lo_st.properties.end() || hit->second != "lower") continue;
+
+                                const RuntimeStateId hi_sid = chunk.get_block(lx, wy + 1, lz);
+                                if (hi_sid == kAirStateId) continue;
+                                const BlockState& hi_st = block_interner.get(hi_sid);
+                                if (hi_st.id != lo_st.id) continue;
+                                auto uhit = hi_st.properties.find("half");
+                                if (uhit == hi_st.properties.end() || uhit->second != "upper") continue;
+
+                                BlockState new_hi = hi_st;
+                                if (auto fit = lo_st.properties.find("facing"); fit != lo_st.properties.end()) {
+                                    new_hi.properties["facing"] = fit->second;
+                                }
+                                if (auto oit = lo_st.properties.find("open"); oit != lo_st.properties.end()) {
+                                    new_hi.properties["open"] = oit->second;
+                                }
+                                const RuntimeStateId synced_hi = block_interner.intern(std::move(new_hi));
+                                if (synced_hi != hi_sid) {
+                                    (void)chunk.set_block(lx, wy + 1, lz, synced_hi);
+                                }
+
+                                if (auto hng = hi_st.properties.find("hinge"); hng != hi_st.properties.end()) {
+                                    BlockState new_lo = lo_st;
+                                    new_lo.properties["hinge"] = hng->second;
+                                    const RuntimeStateId synced_lo = block_interner.intern(std::move(new_lo));
+                                    if (synced_lo != lo_sid) {
+                                        (void)chunk.set_block(lx, wy, lz, synced_lo);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     if (const auto* te_list = level.get_list("TileEntities")) {

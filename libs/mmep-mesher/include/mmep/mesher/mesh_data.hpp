@@ -22,6 +22,7 @@ struct MeshVertex {
     std::array<float, 3> normal = {0.0f, 1.0f, 0.0f};
     std::array<float, 2> uv = {0.0f, 0.0f};
     std::array<std::uint8_t, 4> color = {255, 255, 255, 255}; // RGBA vertex tint (COLOR_0)
+    std::uint8_t emissive = 0; // Self-illumination level 0..15 (lava, glowstone, torches, MC 1.21.11+ light_emission)
 };
 
 // Geometry batch sharing one texture and one transparency bucket.

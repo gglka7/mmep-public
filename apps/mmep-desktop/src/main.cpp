@@ -1152,6 +1152,7 @@ int main(int argc, char** argv) {
                 frame_params.fog_end = std::max(1440.0f, view_blocks * 3.00f) + alt_bonus * 2.2f;
                 frame_params.enable_fog = state.viewport_enable_fog;
                 frame_params.use_mipmaps = state.settings.use_atlas_mipmaps;
+                frame_params.enable_msaa = state.settings.enable_msaa_4x;
                 frame_params.ghost_preview = state.ghost_preview;
                 frame_params.world_border_overlay.show = state.show_world_border_overlay;
                 frame_params.world_border_overlay.center_x = state.world_border.center_x;

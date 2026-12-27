@@ -265,6 +265,52 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     lines_info.depth_stencil_state.enable_depth_test = false;
     pipeline_lines_xray_ = SDL_CreateGPUGraphicsPipeline(device_, &lines_info);
 
+    // Опциональные MSAA 4x + Alpha-to-Coverage пайплайны (проверяем поддержку 4x для color + D32_FLOAT depth,
+    // что также безопасно обходит баг Intel Iris Xe D3D12 #16124 с D24S8 MSAA)
+    msaa_4x_supported_ =
+        SDL_GPUTextureSupportsSampleCount(device_, kColorTargetFormat, SDL_GPU_SAMPLECOUNT_4) &&
+        SDL_GPUTextureSupportsSampleCount(device_, depth_format_, SDL_GPU_SAMPLECOUNT_4);
+    if (msaa_4x_supported_) {
+        SDL_GPUGraphicsPipelineCreateInfo msaa_voxel = base_voxel;
+        msaa_voxel.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_4;
+        msaa_voxel.multisample_state.enable_alpha_to_coverage = false;
+
+        msaa_voxel.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
+        msaa_voxel.depth_stencil_state.enable_depth_write = true;
+        msaa_voxel.target_info.color_target_descriptions = &color_opaque_desc;
+        pipeline_opaque_msaa_ = SDL_CreateGPUGraphicsPipeline(device_, &msaa_voxel);
+
+        // Cutout MSAA 4x + Alpha-to-Coverage: антиалиасинг краёв листвы/травы без ряби и потемнения
+        msaa_voxel.multisample_state.enable_alpha_to_coverage = true;
+        pipeline_cutout_msaa_ = SDL_CreateGPUGraphicsPipeline(device_, &msaa_voxel);
+
+        msaa_voxel.multisample_state.enable_alpha_to_coverage = false;
+        msaa_voxel.depth_stencil_state.enable_depth_write = false;
+        msaa_voxel.target_info.color_target_descriptions = &color_blend_desc;
+        pipeline_translucent_msaa_ = SDL_CreateGPUGraphicsPipeline(device_, &msaa_voxel);
+
+        SDL_GPUGraphicsPipelineCreateInfo msaa_lines = lines_info;
+        msaa_lines.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_4;
+        msaa_lines.depth_stencil_state.enable_depth_test = true;
+        pipeline_lines_msaa_ = SDL_CreateGPUGraphicsPipeline(device_, &msaa_lines);
+
+        msaa_lines.depth_stencil_state.enable_depth_test = false;
+        pipeline_lines_xray_msaa_ = SDL_CreateGPUGraphicsPipeline(device_, &msaa_lines);
+
+        if (pipeline_opaque_msaa_ == nullptr ||
+            pipeline_cutout_msaa_ == nullptr ||
+            pipeline_translucent_msaa_ == nullptr ||
+            pipeline_lines_msaa_ == nullptr ||
+            pipeline_lines_xray_msaa_ == nullptr) {
+            if (pipeline_opaque_msaa_) { SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_opaque_msaa_); pipeline_opaque_msaa_ = nullptr; }
+            if (pipeline_cutout_msaa_) { SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_cutout_msaa_); pipeline_cutout_msaa_ = nullptr; }
+            if (pipeline_translucent_msaa_) { SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_translucent_msaa_); pipeline_translucent_msaa_ = nullptr; }
+            if (pipeline_lines_msaa_) { SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_lines_msaa_); pipeline_lines_msaa_ = nullptr; }
+            if (pipeline_lines_xray_msaa_) { SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_lines_xray_msaa_); pipeline_lines_xray_msaa_ = nullptr; }
+            msaa_4x_supported_ = false;
+        }
+    }
+
     release_temp_shaders();
 
     SDL_GPUSamplerCreateInfo sampler_info{};
@@ -360,9 +406,30 @@ void VoxelRenderer::shutdown() {
         SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_lines_xray_);
         pipeline_lines_xray_ = nullptr;
     }
+    if (pipeline_opaque_msaa_ != nullptr) {
+        SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_opaque_msaa_);
+        pipeline_opaque_msaa_ = nullptr;
+    }
+    if (pipeline_cutout_msaa_ != nullptr) {
+        SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_cutout_msaa_);
+        pipeline_cutout_msaa_ = nullptr;
+    }
+    if (pipeline_translucent_msaa_ != nullptr) {
+        SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_translucent_msaa_);
+        pipeline_translucent_msaa_ = nullptr;
+    }
+    if (pipeline_lines_msaa_ != nullptr) {
+        SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_lines_msaa_);
+        pipeline_lines_msaa_ = nullptr;
+    }
+    if (pipeline_lines_xray_msaa_ != nullptr) {
+        SDL_ReleaseGPUGraphicsPipeline(device_, pipeline_lines_xray_msaa_);
+        pipeline_lines_xray_msaa_ = nullptr;
+    }
 
     device_ = nullptr;
     initialized_ = false;
+    msaa_4x_supported_ = false;
 }
 
 void VoxelRenderer::release_bucket(GpuBucketBuffers& bucket) {
@@ -453,6 +520,14 @@ void VoxelRenderer::release_targets() {
         SDL_ReleaseGPUTexture(device_, depth_target_);
         depth_target_ = nullptr;
     }
+    if (msaa_color_target_ != nullptr) {
+        SDL_ReleaseGPUTexture(device_, msaa_color_target_);
+        msaa_color_target_ = nullptr;
+    }
+    if (msaa_depth_target_ != nullptr) {
+        SDL_ReleaseGPUTexture(device_, msaa_depth_target_);
+        msaa_depth_target_ = nullptr;
+    }
     target_w_ = 0;
     target_h_ = 0;
 }
@@ -495,6 +570,34 @@ void VoxelRenderer::resize_if_needed(std::uint32_t width, std::uint32_t height) 
     if (color_target_ == nullptr || depth_target_ == nullptr) {
         release_targets();
         return;
+    }
+
+    if (msaa_4x_supported_) {
+        SDL_GPUTextureCreateInfo msaa_c{};
+        msaa_c.type = SDL_GPU_TEXTURETYPE_2D;
+        msaa_c.format = kColorTargetFormat;
+        msaa_c.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        msaa_c.width = clamped_w;
+        msaa_c.height = clamped_h;
+        msaa_c.layer_count_or_depth = 1;
+        msaa_c.num_levels = 1;
+        msaa_c.sample_count = SDL_GPU_SAMPLECOUNT_4;
+        msaa_color_target_ = SDL_CreateGPUTexture(device_, &msaa_c);
+
+        SDL_GPUTextureCreateInfo msaa_d = depth_info;
+        msaa_d.sample_count = SDL_GPU_SAMPLECOUNT_4;
+        msaa_depth_target_ = SDL_CreateGPUTexture(device_, &msaa_d);
+
+        if (msaa_color_target_ == nullptr || msaa_depth_target_ == nullptr) {
+            if (msaa_color_target_ != nullptr) {
+                SDL_ReleaseGPUTexture(device_, msaa_color_target_);
+                msaa_color_target_ = nullptr;
+            }
+            if (msaa_depth_target_ != nullptr) {
+                SDL_ReleaseGPUTexture(device_, msaa_depth_target_);
+                msaa_depth_target_ = nullptr;
+            }
+        }
     }
 
     target_w_ = clamped_w;
@@ -1213,7 +1316,15 @@ void VoxelRenderer::append_sphere_circles(
 }
 
 void VoxelRenderer::render(SDL_GPUCommandBuffer* cmd, const RenderFrameParams& params) {
-    render_into_targets(cmd, color_target_, depth_target_, target_w_, target_h_, params);
+    render_into_targets(
+        cmd,
+        color_target_,
+        depth_target_,
+        target_w_,
+        target_h_,
+        params,
+        msaa_color_target_,
+        msaa_depth_target_);
 }
 
 io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
@@ -1338,7 +1449,9 @@ void VoxelRenderer::render_into_targets(
     SDL_GPUTexture* depth_tex,
     std::uint32_t width,
     std::uint32_t height,
-    const RenderFrameParams& params) {
+    const RenderFrameParams& params,
+    SDL_GPUTexture* msaa_color_tex,
+    SDL_GPUTexture* msaa_depth_tex) {
     if (!initialized_ || cmd == nullptr || params.camera == nullptr ||
         color_tex == nullptr || depth_tex == nullptr ||
         width == 0 || height == 0) {
@@ -1817,9 +1930,20 @@ void VoxelRenderer::render_into_targets(
         }
     }
 
-    // 2. Оффскрин RenderPass с Reverse-Z (очистка глубины в 0.0)
+    const bool use_msaa =
+        params.enable_msaa &&
+        msaa_4x_supported_ &&
+        msaa_color_tex != nullptr &&
+        msaa_depth_tex != nullptr &&
+        pipeline_opaque_msaa_ != nullptr &&
+        pipeline_cutout_msaa_ != nullptr &&
+        pipeline_translucent_msaa_ != nullptr &&
+        pipeline_lines_msaa_ != nullptr &&
+        pipeline_lines_xray_msaa_ != nullptr;
+
+    // 2. Оффскрин RenderPass с Reverse-Z (очистка глубины в 0.0) + опциональный MSAA 4x Resolve
     SDL_GPUColorTargetInfo color_target{};
-    color_target.texture = color_tex;
+    color_target.texture = use_msaa ? msaa_color_tex : color_tex;
     color_target.clear_color = SDL_FColor{
         params.clear_color[0],
         params.clear_color[1],
@@ -1827,10 +1951,15 @@ void VoxelRenderer::render_into_targets(
         params.clear_color[3],
     };
     color_target.load_op = SDL_GPU_LOADOP_CLEAR;
-    color_target.store_op = SDL_GPU_STOREOP_STORE;
+    if (use_msaa) {
+        color_target.resolve_texture = color_tex;
+        color_target.store_op = SDL_GPU_STOREOP_RESOLVE;
+    } else {
+        color_target.store_op = SDL_GPU_STOREOP_STORE;
+    }
 
     SDL_GPUDepthStencilTargetInfo depth_target{};
-    depth_target.texture = depth_tex;
+    depth_target.texture = use_msaa ? msaa_depth_tex : depth_tex;
     depth_target.clear_depth = 0.0f; // Reverse-Z: дальняя плоскость = 0.0
     depth_target.load_op = SDL_GPU_LOADOP_CLEAR;
     depth_target.store_op = SDL_GPU_STOREOP_DONT_CARE;
@@ -1966,7 +2095,7 @@ void VoxelRenderer::render_into_targets(
         const float fog_enabled =
             (params.enable_fog && cam.mode() == CameraMode::Perspective) ? 1.0f : 0.0f;
 
-        auto bind_pass_state = [&](SDL_GPUGraphicsPipeline* pipe, float alpha_cutoff, float force_opaque) {
+        auto bind_pass_state = [&](SDL_GPUGraphicsPipeline* pipe, float alpha_cutoff, float force_opaque, float a2c_sharpen = 0.0f) {
             SDL_BindGPUGraphicsPipeline(pass, pipe);
             VoxelFragUniforms fu{};
             fu.sun_dir = glm::vec4(0.45f, 0.82f, 0.35f, alpha_cutoff);
@@ -1979,7 +2108,7 @@ void VoxelRenderer::render_into_targets(
                 params.fog_start,
                 std::max(params.fog_start + 32.0f, params.fog_end),
                 force_opaque,
-                0.0f);
+                a2c_sharpen);
             if (params.clip_to_box) {
                 fu.clip_min = glm::vec4(
                     static_cast<float>(static_cast<double>(clip_lo.x) - ref_origin.x) - 0.002f,
@@ -2017,19 +2146,24 @@ void VoxelRenderer::render_into_targets(
         };
 
         if (!vis_opaque_.empty()) {
-            bind_pass_state(pipeline_opaque_, 0.0f, 1.0f);
+            bind_pass_state(use_msaa ? pipeline_opaque_msaa_ : pipeline_opaque_, 0.0f, 1.0f, 0.0f);
             for (const ChunkGpuBuckets* chunk_ptr : vis_opaque_) {
                 draw_chunk_bucket(*chunk_ptr, chunk_ptr->opaque);
             }
         }
         if (!vis_cutout_.empty()) {
-            bind_pass_state(pipeline_cutout_, 0.5f, 0.0f);
+            // При активном MSAA 4x используем Alpha-to-Coverage + sharpened alpha вместо жёсткого discard
+            bind_pass_state(
+                use_msaa ? pipeline_cutout_msaa_ : pipeline_cutout_,
+                use_msaa ? 0.0f : 0.5f,
+                0.0f,
+                use_msaa ? 1.0f : 0.0f);
             for (const ChunkGpuBuckets* chunk_ptr : vis_cutout_) {
                 draw_chunk_bucket(*chunk_ptr, chunk_ptr->cutout);
             }
         }
         if (!vis_translucent_.empty()) {
-            bind_pass_state(pipeline_translucent_, 0.0f, 0.0f);
+            bind_pass_state(use_msaa ? pipeline_translucent_msaa_ : pipeline_translucent_, 0.0f, 0.0f, 0.0f);
             for (const auto& [dist2, chunk_ptr] : vis_translucent_) {
                 (void)dist2;
                 draw_chunk_bucket(*chunk_ptr, chunk_ptr->translucent);
@@ -2048,11 +2182,11 @@ void VoxelRenderer::render_into_targets(
         SDL_BindGPUVertexBuffers(pass, 0, &vb_bind, 1);
 
         if (depth_count > 0) {
-            SDL_BindGPUGraphicsPipeline(pass, pipeline_lines_);
+            SDL_BindGPUGraphicsPipeline(pass, use_msaa ? pipeline_lines_msaa_ : pipeline_lines_);
             SDL_DrawGPUPrimitives(pass, static_cast<std::uint32_t>(depth_count), 1, 0, 0);
         }
         if (xray_count > 0) {
-            SDL_BindGPUGraphicsPipeline(pass, pipeline_lines_xray_);
+            SDL_BindGPUGraphicsPipeline(pass, use_msaa ? pipeline_lines_xray_msaa_ : pipeline_lines_xray_);
             SDL_DrawGPUPrimitives(
                 pass,
                 static_cast<std::uint32_t>(xray_count),

@@ -520,6 +520,10 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                     }
                     ImGui::EndDisabled();
                 });
+                pref_row("Сглаживание 3D (MSAA 4× + Alpha-to-Coverage)",
+                         "Устраняет рябь и лесенки на листве, пшенице и дальних гранях (автоматически отключается, если GPU не поддерживает 4× MSAA).", [&]() {
+                    ImGui::Checkbox("Включить MSAA 4× / A2C##PrefMsaa4x", &state.settings.enable_msaa_4x);
+                });
                 pref_row("Атмосферный туман в 3D",
                          "Выключен по умолчанию (редакторский режим без дымки). При включении автоматически подстраивается под высоту камеры.", [&]() {
                     if (ImGui::Checkbox("Включить туман##PrefFog", &state.settings.enable_fog)) {

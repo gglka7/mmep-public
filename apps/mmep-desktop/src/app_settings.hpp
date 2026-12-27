@@ -113,6 +113,7 @@ struct UserSettings {
     bool colorize_without_client_jar = true;
     bool enable_fog = false;                  // Атмосферный туман в 3D (по умолчанию выключен — это редактор)
     bool use_atlas_mipmaps = true;            // Мипмапы + анизотропная фильтрация для дальних текстур
+    bool enable_msaa_4x = true;               // Сглаживание MSAA 4x + Alpha-to-Coverage для листвы и травы (если поддерживает GPU)
     bool enable_distant_lod = true;           // Оптимизация дальних чанков (4x4 супер-чанки LOD для всей карты)
     int lod_distance_chunks = 20;             // Граница детальной прорисовки (дальше включается LOD, 8..64 ч.)
     bool raycast_select_fluids = false;       // Выделять воду/лаву лучом (выкл = луч проходит сквозь воду ко дну)

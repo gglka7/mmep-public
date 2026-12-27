@@ -35,7 +35,9 @@ float4 main(PSInput input) : SV_Target0 {
         discard;
     }
 
-    float3 n = normalize(input.normal);
+    float n_len = length(input.normal);
+    float emissive = saturate((n_len - 1.0) * 0.5);
+    float3 n = (n_len > 1e-5) ? (input.normal / n_len) : float3(0.0, 1.0, 0.0);
     float axis_shade = 0.72;
     if (n.y > 0.55) {
         axis_shade = 1.00;
@@ -49,6 +51,7 @@ float4 main(PSInput input) : SV_Target0 {
 
     float ndotl = max(dot(n, normalize(u_sun_dir.xyz)), 0.0);
     float light = lerp(axis_shade, 0.58 + 0.42 * ndotl, 0.30);
+    light = lerp(light, 1.0, emissive);
 
     float3 lit_rgb = texel.rgb * input.color.rgb * light;
     if (u_fog_color.w > 0.5) {
@@ -58,5 +61,8 @@ float4 main(PSInput input) : SV_Target0 {
     }
 
     float out_alpha = (u_fog_params.z > 0.5) ? 1.0 : (texel.a * input.color.a);
+    if (u_fog_params.w > 0.5) {
+        out_alpha = saturate((texel.a - 0.5) / max(fwidth(texel.a), 0.001) + 0.5);
+    }
     return float4(lit_rgb, out_alpha);
 }

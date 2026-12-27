@@ -34,7 +34,9 @@ void main() {
         discard;
     }
 
-    vec3 n = normalize(v_normal);
+    float n_len = length(v_normal);
+    float emissive = clamp((n_len - 1.0) * 0.5, 0.0, 1.0);
+    vec3 n = (n_len > 1e-5) ? (v_normal / n_len) : vec3(0.0, 1.0, 0.0);
     // Контрастное погранное затенение (читаемое как в перспективе, так и в изометрии Indev)
     float axis_shade = 0.72;
     if (n.y > 0.55) {
@@ -49,6 +51,7 @@ void main() {
 
     float ndotl = max(dot(n, normalize(u_sun_dir.xyz)), 0.0);
     float light = mix(axis_shade, 0.58 + 0.42 * ndotl, 0.30);
+    light = mix(light, 1.0, emissive);
 
     vec3 lit_rgb = texel.rgb * v_color.rgb * light;
     if (u_fog_color.w > 0.5) {
@@ -58,5 +61,9 @@ void main() {
     }
 
     float out_alpha = (u_fog_params.z > 0.5) ? 1.0 : (texel.a * v_color.a);
+    if (u_fog_params.w > 0.5) {
+        // Sharpened alpha for MSAA 4x Alpha-to-Coverage (anti-aliased foliage/grass edges without shimmer)
+        out_alpha = clamp((texel.a - 0.5) / max(fwidth(texel.a), 0.001) + 0.5, 0.0, 1.0);
+    }
     o_color = vec4(lit_rgb, out_alpha);
 }
