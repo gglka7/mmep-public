@@ -85,6 +85,12 @@ public:
         std::string_view vfs_path,
         std::size_t max_bytes = 32ULL * 1024ULL * 1024ULL) const;
 
+    // Reads all enabled layers that define vfs_path, ordered from lowest to highest priority.
+    // Useful for merging additive metadata files (such as mmep_adapter.json) across mods and packs.
+    [[nodiscard]] std::vector<std::pair<std::string, std::string>> read_all_strings(
+        std::string_view vfs_path,
+        std::size_t max_bytes = 4ULL * 1024ULL * 1024ULL) const;
+
     // Lists all active virtual paths matching prefix and optional suffix (sorted, deduplicated).
     [[nodiscard]] std::vector<std::string> list_paths(
         std::string_view prefix,

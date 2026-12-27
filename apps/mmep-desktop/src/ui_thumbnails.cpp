@@ -238,7 +238,7 @@ SDL_GPUTexture* UiThumbnailCache::upload_rgba_pixels(
     }
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
     if (copy_pass == nullptr) {
-        SDL_SubmitGPUCommandBuffer(cmd);
+        SDL_CancelGPUCommandBuffer(cmd);
         SDL_ReleaseGPUTransferBuffer(device_, tb);
         SDL_ReleaseGPUTexture(device_, tex);
         return nullptr;

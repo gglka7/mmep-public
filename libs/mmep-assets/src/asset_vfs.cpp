@@ -3,6 +3,7 @@
 
 #include "mmep/assets/asset_vfs.hpp"
 #include "mmep/io/hash.hpp"
+#include "mmep/io/path_utf8.hpp"
 #include "mmep/io/zip_archive.hpp"
 
 #include <nlohmann/json.hpp>
@@ -362,7 +363,7 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
     std::error_code ec;
     const bool is_dir = std::filesystem::is_directory(desc.path, ec);
     if (ec) {
-        return io::make_error("Cannot inspect asset source: " + desc.path.string() + " (" + ec.message() + ")");
+        return io::make_error("Cannot inspect asset source: " + io::path_to_utf8(desc.path) + " (" + ec.message() + ")");
     }
 
     auto src = std::make_shared<SourceEntry>();
@@ -370,18 +371,46 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
     src->is_directory = is_dir;
 
     if (is_dir) {
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(src->desc.path, ec)) {
-            if (ec) {
-                return io::make_error("Directory scan failed: " + ec.message());
+        std::error_code can_ec;
+        const auto root_canon = std::filesystem::weakly_canonical(src->desc.path, can_ec);
+        auto is_within_root = [&](const std::filesystem::path& target) -> bool {
+            if (can_ec || root_canon.empty()) {
+                return true;
             }
-            if (!entry.is_regular_file()) {
+            std::error_code tec;
+            const auto t_canon = std::filesystem::weakly_canonical(target, tec);
+            if (tec || t_canon.empty()) {
+                return false;
+            }
+            const auto rel_c = std::filesystem::relative(t_canon, root_canon, tec);
+            if (tec || rel_c.empty() || rel_c.is_absolute()) {
+                return false;
+            }
+            const std::string first = io::path_to_utf8(*rel_c.begin());
+            return first != "..";
+        };
+
+        std::error_code it_ec;
+        auto it = std::filesystem::recursive_directory_iterator(
+            src->desc.path,
+            std::filesystem::directory_options::skip_permission_denied,
+            it_ec);
+        const auto end = std::filesystem::recursive_directory_iterator();
+        for (; !it_ec && it != end; it.increment(it_ec)) {
+            std::error_code fec;
+            const bool is_sym = it->is_symlink(fec);
+            if (!fec && is_sym && !is_within_root(it->path())) {
                 continue;
             }
-            const auto rel = std::filesystem::relative(entry.path(), src->desc.path, ec);
-            if (ec) {
+            if (!it->is_regular_file(fec) || fec) {
                 continue;
             }
-            const std::string rel_str = rel.generic_string();
+            const auto rel = std::filesystem::relative(it->path(), src->desc.path, fec);
+            if (fec) {
+                continue;
+            }
+            std::string rel_str = io::path_to_utf8(rel);
+            std::replace(rel_str.begin(), rel_str.end(), '\\', '/');
             if (auto norm = normalize_vfs_path(rel_str)) {
                 src->entries.emplace_back(std::move(*norm), rel_str);
             }
@@ -742,6 +771,77 @@ io::Result<std::string> AssetVfs::read_string(
     return std::string(
         reinterpret_cast<const char*>(bytes.value().data()),
         bytes.value().size());
+}
+
+std::vector<std::pair<std::string, std::string>> AssetVfs::read_all_strings(
+    std::string_view vfs_path,
+    std::size_t max_bytes) const {
+    std::vector<std::pair<std::string, std::string>> out;
+    const auto norm = normalize_vfs_path(vfs_path);
+    if (!norm) {
+        return out;
+    }
+
+    struct LayerMatch {
+        std::shared_ptr<const SourceEntry> source;
+        std::string actual_path;
+    };
+    std::vector<LayerMatch> matches;
+    {
+        std::shared_lock lock(mutex_);
+        std::vector<std::shared_ptr<SourceEntry>> ordered;
+        ordered.reserve(sources_.size());
+        for (const auto& src : sources_) {
+            if (src && src->desc.enabled) {
+                ordered.push_back(src);
+            }
+        }
+        std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+            if (a->desc.layer != b->desc.layer) {
+                return static_cast<int>(a->desc.layer) < static_cast<int>(b->desc.layer);
+            }
+            if (a->desc.order_in_layer != b->desc.order_in_layer) {
+                return a->desc.order_in_layer < b->desc.order_in_layer;
+            }
+            return a->insertion_seq < b->insertion_seq;
+        });
+
+        for (const auto& src : ordered) {
+            std::optional<std::string> resolved_raw;
+            for (const auto& [entry_norm, entry_raw] : src->entries) {
+                if (entry_norm == *norm) {
+                    resolved_raw = entry_raw;
+                    break;
+                }
+            }
+            for (const auto& overlay : src->overlays) {
+                if (target_pack_format_ < overlay.min_format || target_pack_format_ > overlay.max_format) {
+                    continue;
+                }
+                const std::string target_ov = overlay.directory + "/" + *norm;
+                for (const auto& [entry_norm, entry_raw] : src->entries) {
+                    if (entry_norm == target_ov) {
+                        resolved_raw = entry_raw;
+                        break;
+                    }
+                }
+            }
+            if (resolved_raw.has_value()) {
+                matches.push_back(LayerMatch{src, std::move(*resolved_raw)});
+            }
+        }
+    }
+
+    for (const auto& m : matches) {
+        if (auto bytes = m.source->read_raw(m.actual_path, max_bytes)) {
+            out.emplace_back(
+                m.source->desc.id,
+                std::string(
+                    reinterpret_cast<const char*>(bytes.value().data()),
+                    bytes.value().size()));
+        }
+    }
+    return out;
 }
 
 std::vector<std::string> AssetVfs::list_paths(

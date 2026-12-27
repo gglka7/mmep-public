@@ -3157,62 +3157,104 @@ void AppState::poll_background_job() {
     }
 
     bool vfs_changed = false;
-    const bool mount_to_session = (modrinth.mount_into_session && session != nullptr);
-    auto& target_mods = mount_to_session ? local_mods : asset_profile.mods;
-    auto& target_rps = mount_to_session ? local_resource_packs : asset_profile.resource_packs;
+    bool target_is_active_tab = true;
+    const bool mount_to_session = modrinth.target_mount_into_session;
+    const std::uint64_t active_id =
+        (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
+
+    std::vector<mmep::assets::SourceDescriptor>* target_mods_ptr = nullptr;
+    std::vector<mmep::assets::SourceDescriptor>* target_rps_ptr = nullptr;
+    WorldDocument* stashed_target_doc = nullptr;
+
+    if (!mount_to_session) {
+        target_mods_ptr = &asset_profile.mods;
+        target_rps_ptr = &asset_profile.resource_packs;
+    } else if (session != nullptr && modrinth.target_doc_id != 0 && active_id == modrinth.target_doc_id) {
+        target_mods_ptr = &local_mods;
+        target_rps_ptr = &local_resource_packs;
+    } else if (modrinth.target_doc_id != 0) {
+        // User switched tabs while Modrinth download was running: route assets to the ORIGINAL tab!
+        for (auto& d : open_docs) {
+            if (d != nullptr && d->id == modrinth.target_doc_id) {
+                stashed_target_doc = d.get();
+                target_mods_ptr = &d->local_mods;
+                target_rps_ptr = &d->local_resource_packs;
+                target_is_active_tab = false;
+                break;
+            }
+        }
+    }
+
     const std::string_view mod_prefix = mount_to_session ? "lmod" : "mod";
     const std::string_view rp_prefix = mount_to_session ? "lrp" : "rp";
 
-    for (const auto& mod_path : mount_mods) {
-        const bool already_present = std::any_of(
-            target_mods.begin(),
-            target_mods.end(),
-            [&](const auto& existing) { return existing.path == mod_path; });
-        if (already_present) {
-            continue;
+    if (target_mods_ptr != nullptr && target_rps_ptr != nullptr) {
+        auto& target_mods = *target_mods_ptr;
+        auto& target_rps = *target_rps_ptr;
+        for (const auto& mod_path : mount_mods) {
+            const bool already_present = std::any_of(
+                target_mods.begin(),
+                target_mods.end(),
+                [&](const auto& existing) { return existing.path == mod_path; });
+            if (already_present) {
+                continue;
+            }
+            const std::string filename = mmep::io::path_to_utf8(mod_path.filename());
+            mmep::assets::SourceDescriptor desc{};
+            desc.id = make_unique_source_id(target_mods, mod_prefix, filename);
+            desc.display_name = filename;
+            desc.layer = mmep::assets::SourceLayer::Mod;
+            desc.path = mod_path;
+            desc.enabled = true;
+            desc.order_in_layer = static_cast<int>(target_mods.size());
+            target_mods.push_back(std::move(desc));
+            vfs_changed = true;
         }
-        const std::string filename = mmep::io::path_to_utf8(mod_path.filename());
-        mmep::assets::SourceDescriptor desc{};
-        desc.id = make_unique_source_id(target_mods, mod_prefix, filename);
-        desc.display_name = filename;
-        desc.layer = mmep::assets::SourceLayer::Mod;
-        desc.path = mod_path;
-        desc.enabled = true;
-        desc.order_in_layer = static_cast<int>(target_mods.size());
-        target_mods.push_back(std::move(desc));
-        vfs_changed = true;
-    }
-    for (const auto& rp_path : mount_rps) {
-        const bool already_present = std::any_of(
-            target_rps.begin(),
-            target_rps.end(),
-            [&](const auto& existing) { return existing.path == rp_path; });
-        if (already_present) {
-            continue;
+        for (const auto& rp_path : mount_rps) {
+            const bool already_present = std::any_of(
+                target_rps.begin(),
+                target_rps.end(),
+                [&](const auto& existing) { return existing.path == rp_path; });
+            if (already_present) {
+                continue;
+            }
+            const std::string filename = mmep::io::path_to_utf8(rp_path.filename());
+            mmep::assets::SourceDescriptor desc{};
+            desc.id = make_unique_source_id(target_rps, rp_prefix, filename);
+            desc.display_name = filename;
+            desc.layer = mmep::assets::SourceLayer::ResourcePack;
+            desc.path = rp_path;
+            desc.enabled = true;
+            // Вставляем в начало списка (наивысший приоритет, как в Minecraft)
+            target_rps.insert(target_rps.begin(), std::move(desc));
+            vfs_changed = true;
         }
-        const std::string filename = mmep::io::path_to_utf8(rp_path.filename());
-        mmep::assets::SourceDescriptor desc{};
-        desc.id = make_unique_source_id(target_rps, rp_prefix, filename);
-        desc.display_name = filename;
-        desc.layer = mmep::assets::SourceLayer::ResourcePack;
-        desc.path = rp_path;
-        desc.enabled = true;
-        // Вставляем в начало списка (наивысший приоритет, как в Minecraft)
-        target_rps.insert(target_rps.begin(), std::move(desc));
-        vfs_changed = true;
     }
     if (vfs_changed) {
-        if (mount_to_session) {
+        if (stashed_target_doc != nullptr) {
+            stashed_target_doc->session_modified = true;
+            ++stashed_target_doc->session_state_revision;
+        } else if (mount_to_session) {
             mark_session_modified();
         } else {
             persist_asset_stack_if_enabled();
         }
-        if (is_streaming_3d_running()) {
-            cancel_and_join_worker();
+        if (target_is_active_tab) {
+            if (is_streaming_3d_running()) {
+                cancel_and_join_worker();
+            }
+            if (!is_job_running()) {
+                rebuild_vfs();
+            } else {
+                deferred_vfs_rebuild_needed = true;
+            }
         }
-        if (!is_job_running()) {
-            rebuild_vfs();
-        }
+    } else if (deferred_vfs_rebuild_needed && !is_job_running()) {
+        deferred_vfs_rebuild_needed = false;
+        rebuild_vfs();
     }
 
     if (has_mr_notice) {

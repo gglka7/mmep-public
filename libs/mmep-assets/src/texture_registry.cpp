@@ -28,6 +28,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#include <memory>
 
 namespace mmep::assets {
 namespace {
@@ -112,18 +114,47 @@ io::Result<DecodedTexture> decode_png_texture(
     if (png_bytes.empty()) {
         return io::make_error("Empty PNG buffer for texture: " + id);
     }
+    if (png_bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return io::make_error("PNG buffer too large for texture: " + id);
+    }
+
+    int info_w = 0;
+    int info_h = 0;
+    int info_comp = 0;
+    if (!stbi_info_from_memory(
+            png_bytes.data(),
+            static_cast<int>(png_bytes.size()),
+            &info_w,
+            &info_h,
+            &info_comp)) {
+        return io::make_error("Invalid PNG header for texture: " + id);
+    }
+    // Guard against PNG decompression bombs (e.g. 65536x65536 = 16 GiB RGBA) BEFORE allocating pixels!
+    // Allows large HD textures and tall animated strips (up to 16384 wide, 65536 tall, 64M total pixels = 256 MiB).
+    constexpr int kMaxPngWidth = 16384;
+    constexpr int kMaxPngHeight = 65536;
+    constexpr std::uint64_t kMaxPngPixels = 64ULL * 1024ULL * 1024ULL;
+    if (info_w <= 0 || info_h <= 0 || info_w > kMaxPngWidth || info_h > kMaxPngHeight ||
+        static_cast<std::uint64_t>(info_w) * static_cast<std::uint64_t>(info_h) > kMaxPngPixels) {
+        return io::make_error(
+            "PNG dimensions exceed safety limits (" + std::to_string(info_w) + "x" +
+            std::to_string(info_h) + ") for texture: " + id);
+    }
 
     int w = 0;
     int h = 0;
     int channels = 0;
-    unsigned char* raw = stbi_load_from_memory(
-        png_bytes.data(),
-        static_cast<int>(png_bytes.size()),
-        &w,
-        &h,
-        &channels,
-        4);
-    if (raw == nullptr || w <= 0 || h <= 0) {
+    std::unique_ptr<unsigned char, decltype(&stbi_image_free)> raw(
+        stbi_load_from_memory(
+            png_bytes.data(),
+            static_cast<int>(png_bytes.size()),
+            &w,
+            &h,
+            &channels,
+            4),
+        &stbi_image_free);
+    if (!raw || w <= 0 || h <= 0 || w > kMaxPngWidth || h > kMaxPngHeight ||
+        static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h) > kMaxPngPixels) {
         return io::make_error("Failed to decode PNG texture: " + id);
     }
 
@@ -165,9 +196,9 @@ io::Result<DecodedTexture> decode_png_texture(
     for (int y = 0; y < tex.frame_height; ++y) {
         const std::size_t src_off = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) * 4;
         const std::size_t dst_off = static_cast<std::size_t>(y) * row_bytes;
-        std::memcpy(tex.rgba_first_frame.data() + dst_off, raw + src_off, row_bytes);
+        std::memcpy(tex.rgba_first_frame.data() + dst_off, raw.get() + src_off, row_bytes);
     }
-    stbi_image_free(raw);
+    raw.reset();
 
     analyze_pixels(tex);
     return tex;

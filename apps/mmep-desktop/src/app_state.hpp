@@ -308,6 +308,8 @@ struct ModrinthBrowserState {
     std::uint32_t offset = 0;
     bool append_next_results = false;
     bool mount_into_session = false; // Подключать скачанное напрямую в текущую карту (сессию)
+    bool target_mount_into_session = false; // Зафиксированный режим монтирования на момент старта загрузки
+    std::uint64_t target_doc_id = 0;        // Зафиксированный ID вкладки-получателя (защита от переключения вкладки)
     bool download_required_deps = true; // Автоматически докачивать обязательные зависимости (как в Prism Launcher)
     bool focus_tab_requested = false;
 
@@ -563,6 +565,7 @@ public:
     std::uint64_t pending_close_doc_id = 0;
     int active_open_mode_override = 0; // Per-doc safe-copy / open mode override (never downgraded by global settings)
     std::string mounted_vfs_session_sig_;
+    bool deferred_vfs_rebuild_needed = false;
     bool session_modified = false;
     bool map_2d_radius_mode = false;
     int map_2d_radius_chunks = 32;

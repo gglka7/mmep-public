@@ -159,6 +159,17 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
     if (j.is_discarded() || !j.is_object()) {
         return io::make_error("Invalid JSON in mmep_adapter: " + std::string(source_name));
     }
+    if (j.contains("schema_version")) {
+        if (!j["schema_version"].is_number_integer()) {
+            return io::make_error("Invalid schema_version type in mmep_adapter: " + std::string(source_name));
+        }
+        const int sv = j["schema_version"].get<int>();
+        if (sv < 1 || sv > 1) {
+            return io::make_error(
+                "Unsupported mmep_adapter schema_version " + std::to_string(sv) +
+                " in " + std::string(source_name));
+        }
+    }
 
     std::size_t added = 0;
 
@@ -249,26 +260,35 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
 
 std::size_t ModAdapterRegistry::load_from_vfs(const AssetVfs& vfs) {
     std::size_t total = 0;
-    auto files = vfs.list_paths("assets", "/mmep_adapter.json");
-    std::vector<std::string> adapter_paths;
-    if (vfs.exists("mmep_adapter.json")) {
-        adapter_paths.push_back("mmep_adapter.json");
-    }
+
+    // 1. Load per-namespace adapters (`assets/<namespace>/mmep_adapter.json`) across ALL layers
+    //    ordered from lowest to highest priority so resource packs override mods cleanly.
+    auto files = vfs.list_paths("assets/", "/mmep_adapter.json");
+    std::vector<std::string> ns_paths;
     for (const auto& f : files) {
-        // Only direct assets/<namespace>/mmep_adapter.json
+        // Only direct assets/<namespace>/mmep_adapter.json (exactly two slashes)
         const std::size_t slash_count = static_cast<std::size_t>(std::count(f.begin(), f.end(), '/'));
         if (slash_count == 2) {
-            adapter_paths.push_back(f);
+            ns_paths.push_back(f);
         }
     }
-    std::sort(adapter_paths.begin(), adapter_paths.end());
-    adapter_paths.erase(std::unique(adapter_paths.begin(), adapter_paths.end()), adapter_paths.end());
+    std::sort(ns_paths.begin(), ns_paths.end());
+    ns_paths.erase(std::unique(ns_paths.begin(), ns_paths.end()), ns_paths.end());
 
-    for (const auto& p : adapter_paths) {
-        if (auto txt = vfs.read_string(p)) {
-            if (auto cnt = load_from_json(txt.value(), "vfs:" + p)) {
+    for (const auto& p : ns_paths) {
+        const auto layered = vfs.read_all_strings(p);
+        for (const auto& [src_id, txt] : layered) {
+            if (auto cnt = load_from_json(txt, "vfs:" + src_id + ":" + p)) {
                 total += cnt.value();
             }
+        }
+    }
+
+    // 2. Load ALL root `mmep_adapter.json` files from every enabled layer (lowest -> highest priority)
+    //    so multiple mods/packs shipping a root adapter are ALL merged in proper override order.
+    for (const auto& [src_id, txt] : vfs.read_all_strings("mmep_adapter.json")) {
+        if (auto cnt = load_from_json(txt, "vfs:" + src_id + ":mmep_adapter.json")) {
+            total += cnt.value();
         }
     }
     return total;
@@ -280,11 +300,14 @@ std::size_t ModAdapterRegistry::load_from_directory(const std::filesystem::path&
         return 0;
     }
     std::vector<std::filesystem::path> json_files;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        if (ec) break;
+    std::error_code it_ec;
+    auto it = std::filesystem::directory_iterator(
+        dir, std::filesystem::directory_options::skip_permission_denied, it_ec);
+    const auto end = std::filesystem::directory_iterator();
+    for (; !it_ec && it != end; it.increment(it_ec)) {
         std::error_code fec;
-        if (entry.is_regular_file(fec) && !fec && entry.path().extension() == ".json") {
-            json_files.push_back(entry.path());
+        if (it->is_regular_file(fec) && !fec && it->path().extension() == ".json") {
+            json_files.push_back(it->path());
         }
     }
     std::sort(json_files.begin(), json_files.end());

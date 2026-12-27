@@ -158,10 +158,12 @@ void scan_mods_folder(const std::filesystem::path& mods_dir, std::vector<Discove
         return;
     }
 
-    for (const auto& entry : std::filesystem::directory_iterator(mods_dir, ec)) {
-        if (ec) {
-            break;
-        }
+    std::error_code it_ec;
+    auto it = std::filesystem::directory_iterator(
+        mods_dir, std::filesystem::directory_options::skip_permission_denied, it_ec);
+    const auto end = std::filesystem::directory_iterator();
+    for (; !it_ec && it != end; it.increment(it_ec)) {
+        const auto& entry = *it;
         std::error_code fec;
         if (!entry.is_regular_file(fec) || fec) {
             continue;
@@ -213,10 +215,12 @@ void scan_resourcepacks_folder(
         return;
     }
 
-    for (const auto& entry : std::filesystem::directory_iterator(rp_dir, ec)) {
-        if (ec) {
-            break;
-        }
+    std::error_code it_ec;
+    auto it = std::filesystem::directory_iterator(
+        rp_dir, std::filesystem::directory_options::skip_permission_denied, it_ec);
+    const auto end = std::filesystem::directory_iterator();
+    for (; !it_ec && it != end; it.increment(it_ec)) {
+        const auto& entry = *it;
         std::error_code fec;
         const std::string fname = io::path_to_utf8(entry.path().filename());
         if (entry.is_regular_file(fec) && !fec && fname.ends_with(".zip")) {
@@ -238,10 +242,12 @@ void scan_saves_folder(const std::filesystem::path& saves_dir, std::vector<Disco
         return;
     }
 
-    for (const auto& entry : std::filesystem::directory_iterator(saves_dir, ec)) {
-        if (ec) {
-            break;
-        }
+    std::error_code it_ec;
+    auto it = std::filesystem::directory_iterator(
+        saves_dir, std::filesystem::directory_options::skip_permission_denied, it_ec);
+    const auto end = std::filesystem::directory_iterator();
+    for (; !it_ec && it != end; it.increment(it_ec)) {
+        const auto& entry = *it;
         std::error_code fec;
         if (!entry.is_directory(fec) || fec) {
             continue;
@@ -264,18 +270,80 @@ void scan_saves_folder(const std::filesystem::path& saves_dir, std::vector<Disco
 
 std::optional<std::filesystem::path> find_vanilla_jar_in_versions(
     const std::filesystem::path& versions_dir,
-    const std::optional<std::string>& preferred_version) {
+    std::optional<std::string>& version_in_out) {
     std::error_code ec;
     if (!std::filesystem::is_directory(versions_dir, ec) || ec) {
         return std::nullopt;
     }
-    if (preferred_version.has_value()) {
-        const auto exact = versions_dir / *preferred_version / (*preferred_version + ".jar");
+    if (version_in_out.has_value() && !version_in_out->empty()) {
+        const auto vdir = io::path_from_utf8(*version_in_out);
+        const auto exact = versions_dir / vdir / io::path_from_utf8(*version_in_out + ".jar");
         if (std::filesystem::is_regular_file(exact, ec) && !ec) {
             return exact;
         }
     }
-    return std::nullopt;
+
+    // Auto-detect best available vanilla client JAR under .minecraft/versions/<ver>/<ver>.jar
+    struct Candidate {
+        std::string version;
+        std::filesystem::path jar_path;
+        std::array<int, 3> semver{0, 0, 0};
+        bool is_clean_release = false;
+    };
+    auto parse_ver = [](std::string_view s, std::array<int, 3>& out_v) -> bool {
+        out_v = {0, 0, 0};
+        int part = 0;
+        std::size_t i = 0;
+        while (i < s.size() && part < 3) {
+            if (s[i] < '0' || s[i] > '9') return false;
+            int val = 0;
+            while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
+                val = val * 10 + (s[i] - '0');
+                ++i;
+            }
+            out_v[static_cast<std::size_t>(part++)] = val;
+            if (i < s.size()) {
+                if (s[i] == '.') ++i;
+                else return false;
+            }
+        }
+        return part >= 2;
+    };
+
+    std::vector<Candidate> candidates;
+    std::error_code it_ec;
+    auto it = std::filesystem::directory_iterator(
+        versions_dir, std::filesystem::directory_options::skip_permission_denied, it_ec);
+    const auto end = std::filesystem::directory_iterator();
+    for (; !it_ec && it != end; it.increment(it_ec)) {
+        std::error_code fec;
+        if (!it->is_directory(fec) || fec) {
+            continue;
+        }
+        const std::string ver_name = io::path_to_utf8(it->path().filename());
+        if (ver_name.empty()) continue;
+        const auto jar = it->path() / io::path_from_utf8(ver_name + ".jar");
+        if (!std::filesystem::is_regular_file(jar, fec) || fec) {
+            continue;
+        }
+        Candidate c;
+        c.version = ver_name;
+        c.jar_path = jar;
+        c.is_clean_release = parse_ver(ver_name, c.semver);
+        candidates.push_back(std::move(c));
+    }
+    if (candidates.empty()) {
+        return std::nullopt;
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.is_clean_release != b.is_clean_release) return a.is_clean_release > b.is_clean_release;
+        if (a.semver != b.semver) return a.semver > b.semver;
+        return a.version > b.version;
+    });
+    if (!version_in_out.has_value() || version_in_out->empty()) {
+        version_in_out = candidates.front().version;
+    }
+    return candidates.front().jar_path;
 }
 
 } // namespace
@@ -322,10 +390,11 @@ io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::pa
 
         // Check Prism shared libraries cache for vanilla client jar
         if (inst.minecraft_version) {
+            const auto ver_p = io::path_from_utf8(*inst.minecraft_version);
             const auto shared_dir = instance_dir.parent_path().parent_path() /
-                "libraries" / "com" / "mojang" / "minecraft" / *inst.minecraft_version;
-            const auto shared_jar = shared_dir / ("minecraft-" + *inst.minecraft_version + "-client.jar");
-            const auto alt_jar = shared_dir / (*inst.minecraft_version + ".jar");
+                "libraries" / "com" / "mojang" / "minecraft" / ver_p;
+            const auto shared_jar = shared_dir / io::path_from_utf8("minecraft-" + *inst.minecraft_version + "-client.jar");
+            const auto alt_jar = shared_dir / io::path_from_utf8(*inst.minecraft_version + ".jar");
             if (std::filesystem::is_regular_file(shared_jar, ec)) {
                 inst.vanilla_client_jar = shared_jar;
             } else if (std::filesystem::is_regular_file(alt_jar, ec)) {
@@ -337,8 +406,9 @@ io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::pa
         inst.launcher = LauncherKind::ModrinthApp;
         parse_modrinth_profile_json(instance_dir / "profile.json", inst);
         if (inst.minecraft_version) {
+            const auto ver_p = io::path_from_utf8(*inst.minecraft_version);
             const auto shared_jar = instance_dir.parent_path().parent_path() /
-                "meta" / "versions" / *inst.minecraft_version / (*inst.minecraft_version + ".jar");
+                "meta" / "versions" / ver_p / io::path_from_utf8(*inst.minecraft_version + ".jar");
             if (std::filesystem::is_regular_file(shared_jar, ec)) {
                 inst.vanilla_client_jar = shared_jar;
             }
@@ -348,8 +418,9 @@ io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::pa
         inst.launcher = LauncherKind::CurseForge;
         parse_curseforge_instance_json(instance_dir / "minecraftinstance.json", inst);
         if (inst.minecraft_version) {
+            const auto ver_p = io::path_from_utf8(*inst.minecraft_version);
             const auto shared_jar = instance_dir.parent_path().parent_path() /
-                "Install" / "versions" / *inst.minecraft_version / (*inst.minecraft_version + ".jar");
+                "Install" / "versions" / ver_p / io::path_from_utf8(*inst.minecraft_version + ".jar");
             if (std::filesystem::is_regular_file(shared_jar, ec)) {
                 inst.vanilla_client_jar = shared_jar;
             }
@@ -416,10 +487,12 @@ std::vector<DiscoveredInstance> discover_local_instances(
         if (!std::filesystem::is_directory(parent_dir, ec) || ec) {
             return;
         }
-        for (const auto& entry : std::filesystem::directory_iterator(parent_dir, ec)) {
-            if (ec) {
-                break;
-            }
+        std::error_code it_ec;
+        auto it = std::filesystem::directory_iterator(
+            parent_dir, std::filesystem::directory_options::skip_permission_denied, it_ec);
+        const auto end = std::filesystem::directory_iterator();
+        for (; !it_ec && it != end; it.increment(it_ec)) {
+            const auto& entry = *it;
             std::error_code fec;
             if (!entry.is_directory(fec) || fec) {
                 continue;
@@ -454,8 +527,12 @@ std::vector<DiscoveredInstance> discover_local_instances(
         // Isolated versions inside .minecraft/versions/<ver>/ (TLauncher / SKlauncher)
         const auto mc_vers = *appdata / ".minecraft" / "versions";
         if (std::filesystem::is_directory(mc_vers, ec) && !ec) {
-            for (const auto& entry : std::filesystem::directory_iterator(mc_vers, ec)) {
-                if (ec) break;
+            std::error_code it_ec;
+            auto it = std::filesystem::directory_iterator(
+                mc_vers, std::filesystem::directory_options::skip_permission_denied, it_ec);
+            const auto end = std::filesystem::directory_iterator();
+            for (; !it_ec && it != end; it.increment(it_ec)) {
+                const auto& entry = *it;
                 std::error_code fec;
                 if (entry.is_directory(fec) && !fec &&
                     (std::filesystem::is_directory(entry.path() / "saves", fec) ||
@@ -528,8 +605,12 @@ std::vector<DiscoveredInstance> discover_local_instances(
         // Isolated versions inside ~/.minecraft/versions/<ver>/
         const auto mc_vers = *home / ".minecraft" / "versions";
         if (std::filesystem::is_directory(mc_vers, ec) && !ec) {
-            for (const auto& entry : std::filesystem::directory_iterator(mc_vers, ec)) {
-                if (ec) break;
+            std::error_code it_ec;
+            auto it = std::filesystem::directory_iterator(
+                mc_vers, std::filesystem::directory_options::skip_permission_denied, it_ec);
+            const auto end = std::filesystem::directory_iterator();
+            for (; !it_ec && it != end; it.increment(it_ec)) {
+                const auto& entry = *it;
                 std::error_code fec;
                 if (entry.is_directory(fec) && !fec &&
                     (std::filesystem::is_directory(entry.path() / "saves", fec) ||
@@ -661,6 +742,8 @@ io::Result<AssetProfile> parse_asset_profile(std::string_view json_text) {
 io::Result<std::size_t> apply_profile_to_vfs(const AssetProfile& profile, AssetVfs& vfs) {
     vfs.set_target_pack_format(profile.target_pack_format);
     std::size_t mounted = 0;
+    std::string first_nonfatal_error;
+    std::size_t failed_count = 0;
 
     if (!profile.vanilla_client_jar.empty()) {
         SourceDescriptor vanilla;
@@ -671,15 +754,21 @@ io::Result<std::size_t> apply_profile_to_vfs(const AssetProfile& profile, AssetV
         vanilla.enabled = true;
         auto res = vfs.add_path_source(std::move(vanilla));
         if (!res) {
-            return res.error();
+            ++failed_count;
+            if (first_nonfatal_error.empty()) first_nonfatal_error = res.error().message;
+        } else {
+            ++mounted;
         }
-        ++mounted;
     }
 
+    // Isolate per-mod / per-resource-pack failures so a single broken or missing JAR
+    // (including a broken disabled mod) NEVER prevents mounting remaining mods and resource packs.
     for (const auto& m : profile.mods) {
         auto res = vfs.add_path_source(m);
         if (!res) {
-            return res.error();
+            ++failed_count;
+            if (first_nonfatal_error.empty()) first_nonfatal_error = res.error().message;
+            continue;
         }
         ++mounted;
     }
@@ -687,11 +776,16 @@ io::Result<std::size_t> apply_profile_to_vfs(const AssetProfile& profile, AssetV
     for (const auto& rp : profile.resource_packs) {
         auto res = vfs.add_path_source(rp);
         if (!res) {
-            return res.error();
+            ++failed_count;
+            if (first_nonfatal_error.empty()) first_nonfatal_error = res.error().message;
+            continue;
         }
         ++mounted;
     }
 
+    if (mounted == 0 && failed_count > 0) {
+        return io::make_error(first_nonfatal_error);
+    }
     return mounted;
 }
 

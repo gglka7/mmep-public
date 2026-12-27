@@ -265,9 +265,17 @@ void AppState::start_modrinth_download_and_mount(int version_index) {
         ? std::string(loader_index_to_slug(modrinth.loader_idx))
         : (!ver.loaders.empty() ? ver.loaders.front() : std::string{});
     const std::filesystem::path cache_root = modrinth_cache_dir();
+    const bool snap_mount_session = (modrinth.mount_into_session && session != nullptr);
+    const std::uint64_t snap_doc_id =
+        (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
 
     {
         std::lock_guard lock(modrinth.mutex);
+        modrinth.target_mount_into_session = snap_mount_session;
+        modrinth.target_doc_id = snap_doc_id;
         modrinth.running = true;
         modrinth.worker_finished = false;
         modrinth.stage = "Скачивание " + file.filename + "...";
@@ -521,9 +529,16 @@ void AppState::start_modrinth_batch_download_missing(std::vector<std::string> mo
     const std::string loader = std::string(loader_index_to_slug(modrinth.loader_idx));
     const std::filesystem::path cache_root = modrinth_cache_dir();
     modrinth.mount_into_session = (session != nullptr);
+    const std::uint64_t snap_doc_id =
+        (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
 
     {
         std::lock_guard lock(modrinth.mutex);
+        modrinth.target_mount_into_session = (session != nullptr);
+        modrinth.target_doc_id = snap_doc_id;
         modrinth.running = true;
         modrinth.worker_finished = false;
         modrinth.stage = "Пакетный поиск Modrinth (0/" + std::to_string(mod_namespaces.size()) + ")...";

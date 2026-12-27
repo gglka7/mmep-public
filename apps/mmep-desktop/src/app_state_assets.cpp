@@ -399,10 +399,14 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
                     return true;
                 }
                 std::size_t sub_checked = 0;
-                for (const auto& sub : std::filesystem::directory_iterator(p, pec)) {
-                    if (pec || ++sub_checked > 32) break;
-                    if (sub.is_directory(pec) && !pec &&
-                        std::filesystem::is_directory(sub.path() / "assets", pec) && !pec) {
+                auto sub_it = std::filesystem::directory_iterator(
+                    p, std::filesystem::directory_options::skip_permission_denied, pec);
+                const auto sub_end = std::filesystem::directory_iterator();
+                for (; !pec && sub_it != sub_end; sub_it.increment(pec)) {
+                    if (++sub_checked > 32) break;
+                    std::error_code fec;
+                    if (sub_it->is_directory(fec) && !fec &&
+                        std::filesystem::is_directory(sub_it->path() / "assets", fec) && !fec) {
                         return true;
                     }
                 }
@@ -434,9 +438,13 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
             const auto scan_dir = world_dir / subdir_name;
             if (!std::filesystem::is_directory(scan_dir, ec) || ec) continue;
             std::vector<std::filesystem::path> entries;
-            for (const auto& e : std::filesystem::directory_iterator(scan_dir, ec)) {
-                if (ec || entries.size() >= 64) break;
-                entries.push_back(e.path());
+            std::error_code it_ec;
+            auto it = std::filesystem::directory_iterator(
+                scan_dir, std::filesystem::directory_options::skip_permission_denied, it_ec);
+            const auto end = std::filesystem::directory_iterator();
+            for (; !it_ec && it != end; it.increment(it_ec)) {
+                if (entries.size() >= 64) break;
+                entries.push_back(it->path());
             }
             std::sort(entries.begin(), entries.end());
             for (const auto& p : entries) {
@@ -713,16 +721,18 @@ void AppState::add_mods_from_directory(const std::filesystem::path& dir_path) {
         if (!std::filesystem::is_directory(scan_dir, scan_ec) || scan_ec) {
             return found;
         }
-        for (const auto& entry : std::filesystem::directory_iterator(scan_dir, scan_ec)) {
-            if (scan_ec) {
-                break;
-            }
-            if (!entry.is_regular_file(scan_ec) || scan_ec) {
+        std::error_code it_ec;
+        auto it = std::filesystem::directory_iterator(
+            scan_dir, std::filesystem::directory_options::skip_permission_denied, it_ec);
+        const auto end = std::filesystem::directory_iterator();
+        for (; !it_ec && it != end; it.increment(it_ec)) {
+            std::error_code fec;
+            if (!it->is_regular_file(fec) || fec) {
                 continue;
             }
-            const std::string lower = to_lower_ascii(mmep::io::path_to_utf8(entry.path().filename()));
+            const std::string lower = to_lower_ascii(mmep::io::path_to_utf8(it->path().filename()));
             if (lower.ends_with(".jar") || lower.ends_with(".zip") || lower.ends_with(".jar.disabled")) {
-                found.push_back(entry.path());
+                found.push_back(it->path());
             }
         }
         std::sort(found.begin(), found.end());
@@ -1421,11 +1431,14 @@ void AppState::add_local_mods_from_directory(const std::filesystem::path& dir_pa
         return;
     }
     std::size_t added = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(dir_path, ec)) {
-        if (ec) {
-            break;
-        }
-        if (!entry.is_regular_file(ec) || ec) {
+    std::error_code it_ec;
+    auto it = std::filesystem::directory_iterator(
+        dir_path, std::filesystem::directory_options::skip_permission_denied, it_ec);
+    const auto end = std::filesystem::directory_iterator();
+    for (; !it_ec && it != end; it.increment(it_ec)) {
+        const auto& entry = *it;
+        std::error_code fec;
+        if (!entry.is_regular_file(fec) || fec) {
             continue;
         }
         const std::string fname = mmep::io::path_to_utf8(entry.path().filename());
