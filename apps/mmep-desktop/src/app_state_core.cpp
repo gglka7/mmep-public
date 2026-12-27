@@ -11,6 +11,7 @@
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
+#include "mmep/net/http_client.hpp"
 #include "mmep/world/region_file.hpp"
 #include "mmep/world/world_generator.hpp"
 
@@ -1045,6 +1046,7 @@ void AppState::refresh_views_after_vfs_change() {
 }
 
 AppState::~AppState() {
+    mmep::net::set_global_http_cancel(true);
     cancel_and_join_map_worker();
     cancel_and_join_worker();
     if (modrinth_worker_thread_.joinable()) {
@@ -1226,6 +1228,14 @@ void AppState::clear_active_world_fields() {
     camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
     camera_on_ground = false;
     camera_smooth_step_y = 0.0;
+    walk_physics_frozen_loading = false;
+    walk_physics_over_void = false;
+    ui_goto_xz[0] = 0;
+    ui_goto_xz[1] = 0;
+    ui_bookmark_name_draft.clear();
+    hover_reload_last_time = 0.0;
+    hover_reload_last_mouse_x = -1e6f;
+    hover_reload_last_mouse_y = -1e6f;
     hovered_selection_face = -1;
     dragging_selection_face = -1;
     viewport_brush_dragging = false;
@@ -1244,6 +1254,8 @@ void AppState::clear_active_world_fields() {
     pending_autosave_recovery.reset();
     last_autosave_label.clear();
     last_autosaved_revision = 0;
+    session_state_revision = 0;
+    last_autosaved_session_revision = 0;
     autosave_had_dirty_chunks = false;
     last_autosave_time = std::chrono::steady_clock::now();
     session_modified = false;
@@ -1293,6 +1305,8 @@ void AppState::stash_active_doc() {
     doc.selection_min = selection_min;
     doc.selection_max = selection_max;
     doc.last_autosaved_revision = last_autosaved_revision;
+    doc.session_state_revision = session_state_revision;
+    doc.last_autosaved_session_revision = last_autosaved_session_revision;
     doc.last_autosave_time = last_autosave_time;
     doc.autosave_had_dirty_chunks = autosave_had_dirty_chunks;
     doc.last_autosave_label = last_autosave_label;
@@ -1301,6 +1315,9 @@ void AppState::stash_active_doc() {
     doc.map_2d_radius_mode = map_2d_radius_mode;
     doc.map_2d_radius_chunks = map_2d_radius_chunks;
     doc.huge_world_banner_dismissed = huge_world_banner_dismissed;
+    doc.ui_goto_xz[0] = ui_goto_xz[0];
+    doc.ui_goto_xz[1] = ui_goto_xz[1];
+    doc.ui_bookmark_name_draft = ui_bookmark_name_draft;
 }
 
 void AppState::restore_doc_to_active(int doc_index) {
@@ -1348,6 +1365,8 @@ void AppState::restore_doc_to_active(int doc_index) {
     selection_min = doc.selection_min;
     selection_max = doc.selection_max;
     last_autosaved_revision = doc.last_autosaved_revision;
+    session_state_revision = doc.session_state_revision;
+    last_autosaved_session_revision = doc.last_autosaved_session_revision;
     last_autosave_time = doc.last_autosave_time;
     autosave_had_dirty_chunks = doc.autosave_had_dirty_chunks;
     last_autosave_label = doc.last_autosave_label;
@@ -1356,6 +1375,9 @@ void AppState::restore_doc_to_active(int doc_index) {
     map_2d_radius_mode = doc.map_2d_radius_mode;
     map_2d_radius_chunks = doc.map_2d_radius_chunks;
     huge_world_banner_dismissed = doc.huge_world_banner_dismissed;
+    ui_goto_xz[0] = doc.ui_goto_xz[0];
+    ui_goto_xz[1] = doc.ui_goto_xz[1];
+    ui_bookmark_name_draft = doc.ui_bookmark_name_draft;
 
     const bool has_session_assets =
         !local_mods.empty() || !local_resource_packs.empty() ||
@@ -1406,6 +1428,26 @@ std::size_t AppState::doc_dirty_chunk_count(int doc_index) const noexcept {
         return 0;
     }
     return s->dirty_chunk_count();
+}
+
+bool AppState::doc_is_safe_copy_mode(int doc_index) const noexcept {
+    if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
+        return false;
+    }
+    const mmep::world::WorldSession* s =
+        (doc_index == active_doc_idx)
+            ? session.get()
+            : open_docs[static_cast<std::size_t>(doc_index)]->session.get();
+    return s != nullptr && s->is_safe_copy_mode();
+}
+
+bool AppState::any_dirty_doc_is_safe_copy_mode() const noexcept {
+    for (int i = 0; i < static_cast<int>(open_docs.size()); ++i) {
+        if (doc_dirty_chunk_count(i) > 0 && doc_is_safe_copy_mode(i)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool AppState::doc_has_unsaved_session(int doc_index) const noexcept {
@@ -1475,7 +1517,7 @@ void AppState::request_close_doc_tab(int doc_index) {
     close_doc_tab(doc_index);
 }
 
-void AppState::save_doc_tab_and_close(int doc_index) {
+void AppState::save_doc_tab_and_close(int doc_index, bool allow_overwrite_in_safe_mode) {
     if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
         return;
     }
@@ -1486,7 +1528,7 @@ void AppState::save_doc_tab_and_close(int doc_index) {
             log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед сохранением.");
             return;
         }
-        save_world_changes(true);
+        save_world_changes(allow_overwrite_in_safe_mode);
         if (session != nullptr && session->dirty_chunk_count() > 0) {
             return;
         }
@@ -1496,7 +1538,7 @@ void AppState::save_doc_tab_and_close(int doc_index) {
 
     auto& doc = *open_docs[static_cast<std::size_t>(doc_index)];
     if (doc.session != nullptr && !doc.session->is_read_only() && doc.session->dirty_chunk_count() > 0) {
-        auto res = doc.session->save_dirty_chunks(true);
+        auto res = doc.session->save_dirty_chunks(allow_overwrite_in_safe_mode);
         if (!res) {
             log_status(
                 StatusSeverity::Error,
@@ -1518,7 +1560,7 @@ void AppState::save_doc_tab_and_close(int doc_index) {
     close_doc_tab(doc_index);
 }
 
-bool AppState::save_all_unsaved_docs() {
+bool AppState::save_all_unsaved_docs(bool allow_overwrite_in_safe_mode) {
     if (is_streaming_3d_running()) {
         cancel_and_join_worker();
     } else if (is_job_running()) {
@@ -1531,14 +1573,14 @@ bool AppState::save_all_unsaved_docs() {
             continue;
         }
         if (i == active_doc_idx) {
-            save_world_changes(true);
+            save_world_changes(allow_overwrite_in_safe_mode);
             if (session != nullptr && session->dirty_chunk_count() > 0) {
                 all_ok = false;
             }
         } else {
             auto& doc = *open_docs[static_cast<std::size_t>(i)];
             if (doc.session != nullptr && !doc.session->is_read_only()) {
-                auto res = doc.session->save_dirty_chunks(true);
+                auto res = doc.session->save_dirty_chunks(allow_overwrite_in_safe_mode);
                 if (!res) {
                     log_status(
                         StatusSeverity::Error,
@@ -1692,6 +1734,18 @@ bool AppState::open_world(
     mmep::world::WorldSessionOptions opts{};
     opts.read_only = open_read_only;
     opts.safe_copy_mode = settings.safe_world_copy_mode && !open_read_only;
+    if (const auto* wbind = find_world_asset_binding(world_dir); wbind != nullptr) {
+        if (wbind->open_mode_override == 1) {
+            opts.read_only = true;
+            opts.safe_copy_mode = false;
+        } else if (wbind->open_mode_override == 2) {
+            opts.read_only = false;
+            opts.safe_copy_mode = true;
+        } else if (wbind->open_mode_override == 3) {
+            opts.read_only = false;
+            opts.safe_copy_mode = false;
+        }
+    }
     opts.create_region_backup_on_save = true;
     opts.reuse_existing_region_backup = settings.reuse_existing_region_backup;
     opts.incremental_autosave = settings.incremental_autosave;
@@ -1779,6 +1833,14 @@ bool AppState::open_world(
     camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
     camera_on_ground = false;
     camera_smooth_step_y = 0.0;
+    walk_physics_frozen_loading = false;
+    walk_physics_over_void = false;
+    ui_goto_xz[0] = 0;
+    ui_goto_xz[1] = 0;
+    ui_bookmark_name_draft.clear();
+    hover_reload_last_time = 0.0;
+    hover_reload_last_mouse_x = -1e6f;
+    hover_reload_last_mouse_y = -1e6f;
     hovered_selection_face = -1;
     dragging_selection_face = -1;
     viewport_brush_dragging = false;
@@ -1788,6 +1850,8 @@ bool AppState::open_world(
     pending_autosave_recovery.reset();
     last_autosave_label.clear();
     last_autosaved_revision = 0;
+    session_state_revision = 0;
+    last_autosaved_session_revision = 0;
     autosave_had_dirty_chunks = false;
     last_autosave_time = std::chrono::steady_clock::now();
     request_clear_gpu_scene = true;
@@ -2349,14 +2413,20 @@ void AppState::save_world_changes(bool confirm_direct_overwrite) {
 
 void AppState::save_world_as_copy(const std::filesystem::path& dest_world_dir) {
     if (session == nullptr || is_job_running()) {
+        close_tab_after_copy_save = false;
+        exit_after_copy_save = false;
         return;
     }
     if (dest_world_dir.empty()) {
+        close_tab_after_copy_save = false;
+        exit_after_copy_save = false;
         return;
     }
     auto res = session->save_as_world_copy(dest_world_dir);
     if (!res) {
         log_status(StatusSeverity::Error, "Ошибка сохранения копии мира: " + res.error().message);
+        close_tab_after_copy_save = false;
+        exit_after_copy_save = false;
         return;
     }
     if (world_border_modified) {
@@ -2375,6 +2445,22 @@ void AppState::save_world_as_copy(const std::filesystem::path& dest_world_dir) {
         << "\" (регионов: " << s.regions_written << ", чанков: " << s.chunks_written
         << "). Исходный мир не изменён!";
     log_status(StatusSeverity::Success, oss.str());
+
+    if (close_tab_after_copy_save) {
+        close_tab_after_copy_save = false;
+        const int idx = (pending_close_doc_idx >= 0) ? pending_close_doc_idx : active_doc_idx;
+        pending_close_doc_idx = -1;
+        if (idx >= 0 && idx < static_cast<int>(open_docs.size())) {
+            close_doc_tab(idx);
+        }
+    }
+    if (exit_after_copy_save) {
+        exit_after_copy_save = false;
+        force_exit_confirmed = true;
+        SDL_Event qe{};
+        qe.type = SDL_EVENT_QUIT;
+        SDL_PushEvent(&qe);
+    }
 }
 
 std::optional<std::int32_t> AppState::probe_surface_y_at(std::int32_t world_x, std::int32_t world_z) {
@@ -2585,6 +2671,7 @@ void AppState::poll_background_job() {
     std::optional<std::pair<std::string, std::vector<mmep::net::ModrinthVersion>>> ready_versions;
     std::vector<std::filesystem::path> mount_mods;
     std::vector<std::filesystem::path> mount_rps;
+    std::unordered_map<std::string, std::string> resolved_players;
     {
         std::lock_guard lock(modrinth.mutex);
         if (modrinth.has_completion_notice) {
@@ -2608,6 +2695,29 @@ void AppState::poll_background_job() {
         if (!modrinth.ready_mount_resource_packs.empty()) {
             mount_rps = std::move(modrinth.ready_mount_resource_packs);
             modrinth.ready_mount_resource_packs.clear();
+        }
+        if (!modrinth.ready_resolved_player_names.empty()) {
+            resolved_players = std::move(modrinth.ready_resolved_player_names);
+            modrinth.ready_resolved_player_names.clear();
+        }
+    }
+
+    if (!resolved_players.empty()) {
+        auto norm_u = [](std::string_view s) {
+            std::string out;
+            out.reserve(32);
+            for (unsigned char c : s) {
+                if (c != '-' && c != ' ') out.push_back(static_cast<char>(std::tolower(c)));
+            }
+            return out;
+        };
+        for (auto& p : world_players) {
+            const std::string key = norm_u(p.uuid);
+            if (auto it = resolved_players.find(key); it != resolved_players.end() && !it->second.empty()) {
+                p.name = it->second;
+                p.original_name = it->second;
+                p.name_resolved = true;
+            }
         }
     }
 
@@ -2901,28 +3011,38 @@ void AppState::record_world_history(
     }
 }
 
-void AppState::save_mmep_project(const std::filesystem::path& mmep_path) {
-    if (session == nullptr || mmep_path.empty()) {
-        return;
+mmep::world::MmepProjectMetadata AppState::build_mmep_metadata_snapshot(
+    bool include_edit_layers) const {
+    mmep::world::MmepProjectMetadata meta = mmep_metadata;
+    if (session == nullptr) {
+        return meta;
     }
-    mmep_metadata.format_version = 2;
-    mmep_metadata.world_path = mmep::io::path_to_utf8(current_world_dir);
-    mmep_metadata.dimension_id = session->dimension().id;
-    mmep_metadata.data_version = session->world_data_version();
-    mmep_metadata.safe_copy_mode = session->is_safe_copy_mode();
-    mmep_metadata.local_mods.clear();
+    const std::int64_t now_unix = static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    if (meta.created_unix == 0) {
+        meta.created_unix = now_unix;
+    }
+    meta.updated_unix = now_unix;
+    meta.format_version = 2;
+    meta.world_path = mmep::io::path_to_utf8(current_world_dir);
+    meta.dimension_id = session->dimension().id;
+    meta.data_version = session->world_data_version();
+    meta.safe_copy_mode = session->is_safe_copy_mode();
+    meta.local_mods.clear();
     for (const auto& m : local_mods) {
-        mmep_metadata.local_mods.push_back({mmep::io::path_to_utf8(m.path), m.enabled});
+        meta.local_mods.push_back({mmep::io::path_to_utf8(m.path), m.enabled});
     }
-    mmep_metadata.local_resource_packs.clear();
+    meta.local_resource_packs.clear();
     for (const auto& rp : local_resource_packs) {
-        mmep_metadata.local_resource_packs.push_back({mmep::io::path_to_utf8(rp.path), rp.enabled});
+        meta.local_resource_packs.push_back({mmep::io::path_to_utf8(rp.path), rp.enabled});
     }
 
     // Полный снимок рабочей сессии (.mmep v2)
-    mmep_metadata.has_session_state = true;
+    meta.has_session_state = true;
     {
-        auto& sc = mmep_metadata.session_camera;
+        auto& sc = meta.session_camera;
         sc.viewport_mode = static_cast<int>(viewport_mode);
         const glm::dvec3 p = camera.position();
         sc.pos[0] = p.x;
@@ -2944,7 +3064,7 @@ void AppState::save_mmep_project(const std::filesystem::path& mmep_path) {
         sc.map_pixels_per_block = map_2d_view.pixels_per_block;
     }
     {
-        auto& sv = mmep_metadata.session_viewport;
+        auto& sv = meta.session_viewport;
         sv.selection_min = selection_min;
         sv.selection_max = selection_max;
         sv.cursor_block = cursor_block;
@@ -2970,9 +3090,12 @@ void AppState::save_mmep_project(const std::filesystem::path& mmep_path) {
             mesh_options.excluded_block_ids.end());
     }
     {
-        auto& sa = mmep_metadata.session_assets;
-        sa.vanilla_client_jar = mmep::io::path_to_utf8(asset_profile.vanilla_client_jar);
-        sa.use_programmer_art = use_programmer_art;
+        auto& sa = meta.session_assets;
+        const auto& effective_jar = !session_client_jar.empty()
+            ? session_client_jar
+            : asset_profile.vanilla_client_jar;
+        sa.vanilla_client_jar = mmep::io::path_to_utf8(effective_jar);
+        sa.use_programmer_art = session_use_programmer_art.value_or(use_programmer_art);
         sa.programmer_art_path = mmep::io::path_to_utf8(programmer_art_path);
         sa.global_mods.clear();
         for (const auto& m : asset_profile.mods) {
@@ -2984,7 +3107,7 @@ void AppState::save_mmep_project(const std::filesystem::path& mmep_path) {
         }
     }
     {
-        auto& se = mmep_metadata.session_export;
+        auto& se = meta.session_export;
         se.export_format = static_cast<int>(export_format);
         se.export_preset = static_cast<int>(export_preset);
         se.glb_scale = glb_options.scale;
@@ -3007,52 +3130,61 @@ void AppState::save_mmep_project(const std::filesystem::path& mmep_path) {
     }
 
     // Сохраняем слои правок пользователя (с палитрой BlockState, до 500k блоков на слой)
-    mmep_metadata.active_edit_layer_id = edit_layers.active_layer_id();
-    mmep_metadata.edit_layers.clear();
-    const auto& interner = session->block_interner();
-    constexpr std::size_t kMaxSavedDeltasPerLayer = 500'000ULL;
-    for (const auto& layer : edit_layers.layers()) {
-        mmep::world::MmepSavedEditLayer sl{};
-        sl.id = layer.id;
-        sl.name = layer.name;
-        sl.visible = layer.visible;
-        sl.locked = layer.locked;
-        sl.has_clip_box = layer.has_clip_box;
-        sl.clip_min = layer.clip_min;
-        sl.clip_max = layer.clip_max;
+    meta.active_edit_layer_id = edit_layers.active_layer_id();
+    meta.edit_layers.clear();
+    if (include_edit_layers) {
+        const auto& interner = session->block_interner();
+        constexpr std::size_t kMaxSavedDeltasPerLayer = 500'000ULL;
+        for (const auto& layer : edit_layers.layers()) {
+            mmep::world::MmepSavedEditLayer sl{};
+            sl.id = layer.id;
+            sl.name = layer.name;
+            sl.visible = layer.visible;
+            sl.locked = layer.locked;
+            sl.has_clip_box = layer.has_clip_box;
+            sl.clip_min = layer.clip_min;
+            sl.clip_max = layer.clip_max;
 
-        std::unordered_map<mmep::world::RuntimeStateId, std::uint32_t> sid_to_idx;
-        auto get_pal_idx = [&](mmep::world::RuntimeStateId sid) -> std::uint32_t {
-            if (auto it = sid_to_idx.find(sid); it != sid_to_idx.end()) {
-                return it->second;
-            }
-            const auto idx = static_cast<std::uint32_t>(sl.state_palette.size());
-            sl.state_palette.push_back(interner.get(sid).canonical_key());
-            sid_to_idx.emplace(sid, idx);
-            return idx;
-        };
+            std::unordered_map<mmep::world::RuntimeStateId, std::uint32_t> sid_to_idx;
+            auto get_pal_idx = [&](mmep::world::RuntimeStateId sid) -> std::uint32_t {
+                if (auto it = sid_to_idx.find(sid); it != sid_to_idx.end()) {
+                    return it->second;
+                }
+                const auto idx = static_cast<std::uint32_t>(sl.state_palette.size());
+                sl.state_palette.push_back(interner.get(sid).canonical_key());
+                sid_to_idx.emplace(sid, idx);
+                return idx;
+            };
 
-        sl.deltas.reserve(std::min<std::size_t>(layer.delta_count(), kMaxSavedDeltasPerLayer));
-        for (const auto& [cp, cmap] : layer.chunk_deltas) {
-            for (const auto& [packed, delta] : cmap) {
+            sl.deltas.reserve(std::min<std::size_t>(layer.delta_count(), kMaxSavedDeltasPerLayer));
+            for (const auto& [cp, cmap] : layer.chunk_deltas) {
+                for (const auto& [packed, delta] : cmap) {
+                    if (sl.deltas.size() >= kMaxSavedDeltasPerLayer) {
+                        break;
+                    }
+                    const mmep::world::BlockPos bp = mmep::world::unpack_layer_local_pos(cp, packed);
+                    sl.deltas.push_back(mmep::world::MmepSavedLayerDelta{
+                        bp.x, bp.y, bp.z,
+                        get_pal_idx(delta.base_state),
+                        get_pal_idx(delta.layer_state),
+                    });
+                }
                 if (sl.deltas.size() >= kMaxSavedDeltasPerLayer) {
                     break;
                 }
-                const mmep::world::BlockPos bp = mmep::world::unpack_layer_local_pos(cp, packed);
-                sl.deltas.push_back(mmep::world::MmepSavedLayerDelta{
-                    bp.x, bp.y, bp.z,
-                    get_pal_idx(delta.base_state),
-                    get_pal_idx(delta.layer_state),
-                });
             }
-            if (sl.deltas.size() >= kMaxSavedDeltasPerLayer) {
-                break;
-            }
+            meta.edit_layers.push_back(std::move(sl));
         }
-        mmep_metadata.edit_layers.push_back(std::move(sl));
     }
+    return meta;
+}
 
+void AppState::save_mmep_project(const std::filesystem::path& mmep_path) {
+    if (session == nullptr || mmep_path.empty()) {
+        return;
+    }
     record_world_history("Сохранение сессии .mmep", mmep::io::path_to_utf8(mmep_path.filename()));
+    mmep_metadata = build_mmep_metadata_snapshot(true);
 
     auto res = mmep::world::save_mmep_project_file(mmep_path, mmep_metadata);
     if (!res) {
@@ -3062,6 +3194,7 @@ void AppState::save_mmep_project(const std::filesystem::path& mmep_path) {
         return;
     }
     session_modified = false;
+    last_autosaved_session_revision = session_state_revision;
     log_status(
         StatusSeverity::Success,
         "Полная сессия проекта сохранена: " + mmep::io::path_to_utf8(mmep_path) +
@@ -3084,127 +3217,107 @@ void AppState::save_mmep_project(const std::filesystem::path& mmep_path) {
     }
 }
 
-void AppState::load_mmep_project(const std::filesystem::path& mmep_path) {
-    auto res = mmep::world::load_mmep_project_file(mmep_path);
-    if (!res) {
-        log_status(StatusSeverity::Error, "Ошибка чтения .mmep: " + res.error().message);
-        return;
-    }
-    const auto loaded = std::move(res.value());
-    if (!loaded.world_path.empty()) {
-        const auto wpath = mmep::io::path_from_utf8(loaded.world_path);
-        std::error_code ec;
-        if (std::filesystem::is_directory(wpath, ec) && !ec) {
-            if (!open_world(wpath, loaded.dimension_id)) {
-                return;
-            }
-        }
-    }
+void AppState::apply_mmep_session_state(
+    const mmep::world::MmepProjectMetadata& loaded,
+    bool restore_assets,
+    bool restore_edit_layers) {
     mmep_metadata = loaded;
 
     std::error_code ec;
     bool need_vfs_rebuild = false;
 
-    // 1. Восстанавливаем глобальные и базовые ассеты (client.jar, Programmer Art, порядок паков)
-    if (loaded.has_session_state) {
-        const auto& sa = loaded.session_assets;
-        if (!sa.vanilla_client_jar.empty()) {
-            const auto jp = mmep::io::path_from_utf8(sa.vanilla_client_jar);
-            if (std::filesystem::is_regular_file(jp, ec) && !ec) {
-                asset_profile.vanilla_client_jar = jp;
-                settings.default_vanilla_client_jar = sa.vanilla_client_jar;
+    // 1. Восстанавливаем ассеты СТРОГО в контексте вкладки (session_client_jar / local_mods / local_resource_packs),
+    // НЕ перезаписывая глобальный asset_profile и settings.default_vanilla_client_jar других вкладок!
+    if (restore_assets) {
+        auto has_path_in = [](const std::vector<mmep::assets::SourceDescriptor>& vec,
+                              const std::filesystem::path& p) -> bool {
+            for (const auto& d : vec) {
+                if (d.path == p) return true;
+            }
+            return false;
+        };
+
+        if (loaded.has_session_state) {
+            const auto& sa = loaded.session_assets;
+            if (!sa.vanilla_client_jar.empty()) {
+                const auto jp = mmep::io::path_from_utf8(sa.vanilla_client_jar);
+                if (std::filesystem::is_regular_file(jp, ec) && !ec && jp != asset_profile.vanilla_client_jar) {
+                    session_client_jar = jp;
+                    need_vfs_rebuild = true;
+                }
+            }
+            if (!sa.programmer_art_path.empty() && programmer_art_path.empty()) {
+                const auto pap = mmep::io::path_from_utf8(sa.programmer_art_path);
+                if (std::filesystem::is_regular_file(pap, ec) && !ec) {
+                    programmer_art_path = pap;
+                }
+            }
+            if (programmer_art_path.empty() && !discovered_programmer_art_packs.empty()) {
+                programmer_art_path = discovered_programmer_art_packs.front();
+            }
+            const bool next_pa = sa.use_programmer_art && !programmer_art_path.empty();
+            if (next_pa != use_programmer_art) {
+                session_use_programmer_art = next_pa;
                 need_vfs_rebuild = true;
             }
         }
-        if (!sa.programmer_art_path.empty()) {
-            const auto pap = mmep::io::path_from_utf8(sa.programmer_art_path);
-            if (std::filesystem::is_regular_file(pap, ec) && !ec) {
-                programmer_art_path = pap;
-                settings.programmer_art_path = sa.programmer_art_path;
+
+        local_mods.clear();
+        local_resource_packs.clear();
+        auto add_local_mod = [&](const std::string& pstr, bool enabled) {
+            const auto p = mmep::io::path_from_utf8(pstr);
+            if (!p.empty() && std::filesystem::exists(p, ec) && !ec && !has_path_in(local_mods, p)) {
+                mmep::assets::SourceDescriptor d{};
+                const std::string fname = mmep::io::path_to_utf8(p.filename());
+                d.id = make_unique_source_id(local_mods, "lmod", fname);
+                d.display_name = fname;
+                d.layer = mmep::assets::SourceLayer::Mod;
+                d.path = p;
+                d.enabled = enabled;
+                local_mods.push_back(std::move(d));
+                need_vfs_rebuild = true;
             }
+        };
+        auto add_local_rp = [&](const std::string& pstr, bool enabled) {
+            const auto p = mmep::io::path_from_utf8(pstr);
+            if (!p.empty() && std::filesystem::exists(p, ec) && !ec && !has_path_in(local_resource_packs, p)) {
+                mmep::assets::SourceDescriptor d{};
+                const std::string fname = mmep::io::path_to_utf8(p.filename());
+                d.id = make_unique_source_id(local_resource_packs, "lrp", fname);
+                d.display_name = fname;
+                d.layer = mmep::assets::SourceLayer::ResourcePack;
+                d.path = p;
+                d.enabled = enabled;
+                local_resource_packs.push_back(std::move(d));
+                need_vfs_rebuild = true;
+            }
+        };
+        for (const auto& m : loaded.local_mods) {
+            add_local_mod(m.path, m.enabled);
         }
-        if (programmer_art_path.empty() && !discovered_programmer_art_packs.empty()) {
-            programmer_art_path = discovered_programmer_art_packs.front();
+        for (const auto& rp : loaded.local_resource_packs) {
+            add_local_rp(rp.path, rp.enabled);
         }
-        const bool next_pa = sa.use_programmer_art && !programmer_art_path.empty();
-        if (use_programmer_art != next_pa) {
-            use_programmer_art = next_pa;
-            settings.use_programmer_art = next_pa;
-            need_vfs_rebuild = true;
-        }
-        if (!sa.global_mods.empty()) {
-            asset_profile.mods.clear();
-            for (const auto& m : sa.global_mods) {
+        if (loaded.has_session_state) {
+            for (const auto& m : loaded.session_assets.global_mods) {
                 const auto p = mmep::io::path_from_utf8(m.path);
-                if (!p.empty() && std::filesystem::exists(p, ec) && !ec) {
-                    mmep::assets::SourceDescriptor d{};
-                    const std::string fname = mmep::io::path_to_utf8(p.filename());
-                    d.id = make_unique_source_id(asset_profile.mods, "mod", fname);
-                    d.display_name = fname;
-                    d.layer = mmep::assets::SourceLayer::Mod;
-                    d.path = p;
-                    d.enabled = m.enabled;
-                    d.order_in_layer = static_cast<int>(asset_profile.mods.size());
-                    asset_profile.mods.push_back(std::move(d));
+                if (m.enabled && !has_path_in(asset_profile.mods, p)) {
+                    add_local_mod(m.path, true);
                 }
             }
-            need_vfs_rebuild = true;
-        }
-        if (!sa.global_resource_packs.empty()) {
-            asset_profile.resource_packs.clear();
-            for (const auto& rp : sa.global_resource_packs) {
+            for (const auto& rp : loaded.session_assets.global_resource_packs) {
                 const auto p = mmep::io::path_from_utf8(rp.path);
-                if (!p.empty() && std::filesystem::exists(p, ec) && !ec) {
-                    mmep::assets::SourceDescriptor d{};
-                    const std::string fname = mmep::io::path_to_utf8(p.filename());
-                    d.id = make_unique_source_id(asset_profile.resource_packs, "rp", fname);
-                    d.display_name = fname;
-                    d.layer = mmep::assets::SourceLayer::ResourcePack;
-                    d.path = p;
-                    d.enabled = rp.enabled;
-                    asset_profile.resource_packs.push_back(std::move(d));
+                if (rp.enabled && !has_path_in(asset_profile.resource_packs, p)) {
+                    add_local_rp(rp.path, true);
                 }
             }
-            need_vfs_rebuild = true;
+        }
+        if (need_vfs_rebuild) {
+            rebuild_vfs();
         }
     }
 
-    // 2. Восстанавливаем локальные моды и ресурспаки карты
-    local_mods.clear();
-    local_resource_packs.clear();
-    for (const auto& m : loaded.local_mods) {
-        const auto p = mmep::io::path_from_utf8(m.path);
-        if (!p.empty() && std::filesystem::exists(p, ec) && !ec) {
-            mmep::assets::SourceDescriptor d{};
-            const std::string fname = mmep::io::path_to_utf8(p.filename());
-            d.id = make_unique_source_id(local_mods, "lmod", fname);
-            d.display_name = fname;
-            d.layer = mmep::assets::SourceLayer::Mod;
-            d.path = p;
-            d.enabled = m.enabled;
-            local_mods.push_back(std::move(d));
-            need_vfs_rebuild = true;
-        }
-    }
-    for (const auto& rp : loaded.local_resource_packs) {
-        const auto p = mmep::io::path_from_utf8(rp.path);
-        if (!p.empty() && std::filesystem::exists(p, ec) && !ec) {
-            mmep::assets::SourceDescriptor d{};
-            const std::string fname = mmep::io::path_to_utf8(p.filename());
-            d.id = make_unique_source_id(local_resource_packs, "lrp", fname);
-            d.display_name = fname;
-            d.layer = mmep::assets::SourceLayer::ResourcePack;
-            d.path = p;
-            d.enabled = rp.enabled;
-            local_resource_packs.push_back(std::move(d));
-            need_vfs_rebuild = true;
-        }
-    }
-    if (need_vfs_rebuild) {
-        rebuild_vfs();
-    }
-
-    // 3. Восстанавливаем камеру, выделение, фильтры 3D, настройки экспорта и слои правок
+    // 2. Восстанавливаем камеру, выделение, фильтры 3D, настройки экспорта и слои правок
     if (loaded.has_session_state) {
         const auto& sc = loaded.session_camera;
         const int vm = std::clamp(sc.viewport_mode, 0, 3);
@@ -3278,8 +3391,7 @@ void AppState::load_mmep_project(const std::filesystem::path& mmep_path) {
         hd_screenshot.ind_quarter_turn = std::clamp(se.hd_quarter_turn, 0, 3);
         hd_screenshot.transparent_bg = se.hd_transparent_bg;
 
-        // 4. Восстанавливаем слои правок и применяем видимые дельты в сессию
-        if (session != nullptr && !loaded.edit_layers.empty()) {
+        if (restore_edit_layers && session != nullptr && !loaded.edit_layers.empty()) {
             edit_layers.clear();
             auto& interner = session->block_interner();
             const bool can_write = !session->is_read_only();
@@ -3326,7 +3438,6 @@ void AppState::load_mmep_project(const std::filesystem::path& mmep_path) {
             edit_layers.set_active_layer(loaded.active_edit_layer_id);
         }
 
-        // 5. Автоматически восстанавливаем 2D-карту и/или 3D-сцену, как было на момент сохранения!
         if (session != nullptr && !world_existing_chunks.empty()) {
             if (sv.was_map_2d_loaded || viewport_mode == ViewportMode::Map2D) {
                 start_map_2d_job();
@@ -3340,6 +3451,25 @@ void AppState::load_mmep_project(const std::filesystem::path& mmep_path) {
             }
         }
     }
+}
+
+void AppState::load_mmep_project(const std::filesystem::path& mmep_path) {
+    auto res = mmep::world::load_mmep_project_file(mmep_path);
+    if (!res) {
+        log_status(StatusSeverity::Error, "Ошибка чтения .mmep: " + res.error().message);
+        return;
+    }
+    const auto loaded = std::move(res.value());
+    if (!loaded.world_path.empty()) {
+        const auto wpath = mmep::io::path_from_utf8(loaded.world_path);
+        std::error_code ec;
+        if (std::filesystem::is_directory(wpath, ec) && !ec) {
+            if (!open_world(wpath, loaded.dimension_id)) {
+                return;
+            }
+        }
+    }
+    apply_mmep_session_state(loaded, true, true);
 
     log_status(
         StatusSeverity::Success,

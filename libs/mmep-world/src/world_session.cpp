@@ -13,6 +13,7 @@
 #include <fstream>
 #include <set>
 #include <thread>
+#include <mutex>
 #include <unordered_set>
 #include <utility>
 
@@ -296,16 +297,106 @@ void WorldSession::expand_valid_y_from_chunk(const ChunkData& chunk) noexcept {
         }
         const std::int32_t base_y = static_cast<std::int32_t>(sy) * 16;
         // Guard against corrupt out-of-spec section indices while supporting Terralith / tall datapacks
-        if (base_y >= -2032 && base_y < min_valid_y_) {
-            min_valid_y_ = base_y;
+        if (base_y >= -2032) {
+            std::int32_t cur_min = min_valid_y_.load(std::memory_order_relaxed);
+            while (base_y < cur_min &&
+                   !min_valid_y_.compare_exchange_weak(cur_min, base_y, std::memory_order_relaxed)) {
+            }
         }
-        if (base_y + 15 <= 2031 && base_y + 15 > max_valid_y_) {
-            max_valid_y_ = base_y + 15;
+        const std::int32_t top_y = base_y + 15;
+        if (top_y <= 2031) {
+            std::int32_t cur_max = max_valid_y_.load(std::memory_order_relaxed);
+            while (top_y > cur_max &&
+                   !max_valid_y_.compare_exchange_weak(cur_max, top_y, std::memory_order_relaxed)) {
+            }
         }
     }
 }
 
-void WorldSession::touch_lru(ChunkPos pos) {
+void WorldSession::load_chunk_entities_if_missing(ChunkData& chunk, RegionPos rpos) const {
+    if (!chunk.entities.empty() || dimension_.entities_dir.empty()) {
+        return;
+    }
+    const auto epath = region_file_path(dimension_.entities_dir, rpos);
+    std::error_code eec;
+    if (std::filesystem::is_regular_file(epath, eec) && !eec) {
+        if (auto eraw = read_region_chunk(
+                epath, rpos, chunk_local_in_region(chunk.pos.x), chunk_local_in_region(chunk.pos.z));
+            eraw && eraw.value().has_value()) {
+            if (auto eparsed = nbt::parse_nbt_raw(eraw.value()->uncompressed_nbt)) {
+                if (const auto* eroot = eparsed.value().tag.as_compound()) {
+                    const std::int32_t edv = eroot->get_int("DataVersion").value_or(chunk.data_version);
+                    if (const auto* elist = eroot->get_list("Entities")) {
+                        chunk.entities = parse_entities_nbt_list(*elist, edv);
+                    }
+                }
+            }
+        }
+    }
+}
+
+std::vector<ChunkPos> WorldSession::collect_box_target_chunks(
+    std::int32_t cx0,
+    std::int32_t cx1,
+    std::int32_t cz0,
+    std::int32_t cz1,
+    const std::vector<ChunkPos>* existing_chunks_filter) const {
+    std::vector<ChunkPos> targets;
+    if (existing_chunks_filter != nullptr) {
+        for (const auto& c : *existing_chunks_filter) {
+            if (c.x >= cx0 && c.x <= cx1 && c.z >= cz0 && c.z <= cz1) {
+                targets.push_back(c);
+            }
+        }
+        return targets;
+    }
+
+    const std::int64_t span_x = static_cast<std::int64_t>(cx1) - static_cast<std::int64_t>(cx0) + 1;
+    const std::int64_t span_z = static_cast<std::int64_t>(cz1) - static_cast<std::int64_t>(cz0) + 1;
+    if (span_x <= 0 || span_z <= 0) {
+        return targets;
+    }
+
+    // Guard against huge boxes (e.g. +-30M blocks): never allocate billions of ChunkPos entries!
+    // When the box exceeds 65,536 candidate chunks, intersect only with actual region files on disk.
+    constexpr std::int64_t kMaxDirectGridChunks = 65536;
+    const bool exceeds_grid_cap =
+        (span_x > kMaxDirectGridChunks) || (span_z > kMaxDirectGridChunks) ||
+        (span_x > (kMaxDirectGridChunks / span_z));
+    if (!exceeds_grid_cap) {
+        targets.reserve(static_cast<std::size_t>(span_x * span_z));
+        for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+            for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+                targets.push_back(ChunkPos{cx, cz});
+            }
+        }
+        return targets;
+    }
+
+    const std::int32_t rx0 = chunk_to_region(cx0);
+    const std::int32_t rx1 = chunk_to_region(cx1);
+    const std::int32_t rz0 = chunk_to_region(cz0);
+    const std::int32_t rz1 = chunk_to_region(cz1);
+    const auto rfiles = list_region_files(dimension_.region_dir);
+    for (const auto& rf : rfiles) {
+        if (rf.pos.x < rx0 || rf.pos.x > rx1 || rf.pos.z < rz0 || rf.pos.z > rz1) {
+            continue;
+        }
+        auto keys = list_region_chunks(rf.path);
+        if (!keys) {
+            continue;
+        }
+        for (const auto& k : keys.value()) {
+            const ChunkPos cp{rf.pos.x * 32 + k.local_x, rf.pos.z * 32 + k.local_z};
+            if (cp.x >= cx0 && cp.x <= cx1 && cp.z >= cz0 && cp.z <= cz1) {
+                targets.push_back(cp);
+            }
+        }
+    }
+    return targets;
+}
+
+void WorldSession::touch_lru_locked(ChunkPos pos) {
     auto it = chunks_.find(pos);
     if (it == chunks_.end()) {
         return;
@@ -313,7 +404,7 @@ void WorldSession::touch_lru(ChunkPos pos) {
     lru_order_.splice(lru_order_.begin(), lru_order_, it->second.lru_it);
 }
 
-void WorldSession::sync_dirty_tracking(CacheEntry& entry) noexcept {
+void WorldSession::sync_dirty_tracking_locked(CacheEntry& entry) noexcept {
     const bool now_dirty = entry.chunk && entry.chunk->dirty;
     if (now_dirty == entry.tracked_dirty) {
         return;
@@ -329,7 +420,7 @@ void WorldSession::sync_dirty_tracking(CacheEntry& entry) noexcept {
     entry.tracked_dirty = now_dirty;
 }
 
-void WorldSession::update_cached_bytes(CacheEntry& entry) {
+void WorldSession::update_cached_bytes_locked(CacheEntry& entry) {
     const std::size_t fresh = entry.chunk ? entry.chunk->approximate_memory_bytes() : 0;
     std::size_t cur = cached_bytes_.load(std::memory_order_relaxed);
     if (cur >= entry.tracked_bytes) {
@@ -339,17 +430,17 @@ void WorldSession::update_cached_bytes(CacheEntry& entry) {
     }
     entry.tracked_bytes = fresh;
     cached_bytes_.store(cur + fresh, std::memory_order_relaxed);
-    sync_dirty_tracking(entry);
+    sync_dirty_tracking_locked(entry);
 }
 
-void WorldSession::ensure_chunk_cached(ChunkPos pos, const std::shared_ptr<ChunkData>& chunk) {
+void WorldSession::ensure_chunk_cached_locked(ChunkPos pos, const std::shared_ptr<ChunkData>& chunk) {
     if (!chunk) {
         return;
     }
     if (auto it = chunks_.find(pos); it != chunks_.end()) {
         it->second.chunk = chunk;
-        touch_lru(pos);
-        update_cached_bytes(it->second);
+        touch_lru_locked(pos);
+        update_cached_bytes_locked(it->second);
         return;
     }
     lru_order_.push_front(pos);
@@ -361,10 +452,10 @@ void WorldSession::ensure_chunk_cached(ChunkPos pos, const std::shared_ptr<Chunk
     auto [ins_it, inserted] = chunks_.emplace(pos, std::move(entry));
     (void)inserted;
     loaded_chunk_count_.store(chunks_.size(), std::memory_order_relaxed);
-    update_cached_bytes(ins_it->second);
+    update_cached_bytes_locked(ins_it->second);
 }
 
-void WorldSession::evict_lru_if_needed(std::optional<ChunkPos> pinned_pos) {
+void WorldSession::evict_lru_if_needed_locked(std::optional<ChunkPos> pinned_pos) {
     if (cached_bytes_.load(std::memory_order_relaxed) <= options_.max_cache_bytes) {
         return;
     }
@@ -410,9 +501,12 @@ void WorldSession::evict_lru_if_needed(std::optional<ChunkPos> pinned_pos) {
 }
 
 io::Result<std::shared_ptr<ChunkData>> WorldSession::get_chunk_shared(ChunkPos pos) {
-    if (auto it = chunks_.find(pos); it != chunks_.end()) {
-        touch_lru(pos);
-        return it->second.chunk;
+    {
+        std::unique_lock lock(cache_mutex_);
+        if (auto it = chunks_.find(pos); it != chunks_.end()) {
+            touch_lru_locked(pos);
+            return it->second.chunk;
+        }
     }
 
     const RegionPos rpos{chunk_to_region(pos.x), chunk_to_region(pos.z)};
@@ -469,28 +563,16 @@ io::Result<std::shared_ptr<ChunkData>> WorldSession::get_chunk_shared(ChunkPos p
     }
 
     // Load MC 1.17+ world entities from entities/r.X.Z.mca (read-only, non-fatal if absent)
-    if (chunk_ptr->entities.empty() && !dimension_.entities_dir.empty()) {
-        const auto epath = region_file_path(dimension_.entities_dir, rpos);
-        std::error_code eec;
-        if (std::filesystem::is_regular_file(epath, eec) && !eec) {
-            if (auto eraw = read_region_chunk(
-                    epath, rpos, chunk_local_in_region(pos.x), chunk_local_in_region(pos.z));
-                eraw && eraw.value().has_value()) {
-                if (auto eparsed = nbt::parse_nbt_raw(eraw.value()->uncompressed_nbt)) {
-                    if (const auto* eroot = eparsed.value().tag.as_compound()) {
-                        const std::int32_t edv = eroot->get_int("DataVersion").value_or(chunk_ptr->data_version);
-                        if (const auto* elist = eroot->get_list("Entities")) {
-                            chunk_ptr->entities = parse_entities_nbt_list(*elist, edv);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    load_chunk_entities_if_missing(*chunk_ptr, rpos);
 
     expand_valid_y_from_chunk(*chunk_ptr);
     const std::size_t bytes = chunk_ptr->approximate_memory_bytes();
 
+    std::unique_lock lock(cache_mutex_);
+    if (auto it = chunks_.find(pos); it != chunks_.end()) {
+        touch_lru_locked(pos);
+        return it->second.chunk;
+    }
     lru_order_.push_front(pos);
     CacheEntry entry;
     entry.chunk = chunk_ptr;
@@ -502,9 +584,9 @@ io::Result<std::shared_ptr<ChunkData>> WorldSession::get_chunk_shared(ChunkPos p
     auto [ins_it, inserted] = chunks_.emplace(pos, std::move(entry));
     (void)inserted;
     loaded_chunk_count_.store(chunks_.size(), std::memory_order_relaxed);
-    sync_dirty_tracking(ins_it->second);
+    sync_dirty_tracking_locked(ins_it->second);
 
-    evict_lru_if_needed(pos);
+    evict_lru_if_needed_locked(pos);
     return chunk_ptr;
 }
 
@@ -517,6 +599,7 @@ io::Result<ChunkData*> WorldSession::get_chunk(ChunkPos pos) {
 }
 
 std::shared_ptr<const ChunkData> WorldSession::find_loaded_chunk_shared(ChunkPos pos) const noexcept {
+    std::shared_lock lock(cache_mutex_);
     if (auto it = chunks_.find(pos); it != chunks_.end()) {
         return it->second.chunk;
     }
@@ -538,11 +621,13 @@ std::shared_ptr<const ChunkSection> WorldSession::get_section_snapshot(
 }
 
 void WorldSession::set_max_cache_bytes(std::size_t bytes) {
+    std::unique_lock lock(cache_mutex_);
     options_.max_cache_bytes = std::max<std::size_t>(bytes, 32ULL * 1024ULL * 1024ULL);
-    evict_lru_if_needed(std::nullopt);
+    evict_lru_if_needed_locked(std::nullopt);
 }
 
 void WorldSession::clear_clean_cache() {
+    std::unique_lock lock(cache_mutex_);
     for (auto it = chunks_.begin(); it != chunks_.end();) {
         const ChunkPos pos = it->first;
         const bool is_dirty = it->second.chunk && it->second.chunk->dirty;
@@ -625,8 +710,11 @@ void WorldSession::record_chunk_for_transaction(ChunkPos pos, const ChunkData& c
 }
 
 void WorldSession::notify_chunk_mutated(ChunkPos pos) {
-    if (auto it = chunks_.find(pos); it != chunks_.end()) {
-        update_cached_bytes(it->second);
+    {
+        std::unique_lock lock(cache_mutex_);
+        if (auto it = chunks_.find(pos); it != chunks_.end()) {
+            update_cached_bytes_locked(it->second);
+        }
     }
     ++edit_revision_;
 }
@@ -700,11 +788,14 @@ void WorldSession::commit_transaction() {
         return;
     }
 
-    for (const auto& [cpos, before_snap] : tx.before) {
-        (void)before_snap;
-        if (auto it = chunks_.find(cpos); it != chunks_.end() && it->second.chunk) {
-            tx.after.emplace(cpos, capture_snapshot(*it->second.chunk));
-            update_cached_bytes(it->second);
+    {
+        std::unique_lock lock(cache_mutex_);
+        for (const auto& [cpos, before_snap] : tx.before) {
+            (void)before_snap;
+            if (auto it = chunks_.find(cpos); it != chunks_.end() && it->second.chunk) {
+                tx.after.emplace(cpos, capture_snapshot(*it->second.chunk));
+                update_cached_bytes_locked(it->second);
+            }
         }
     }
 
@@ -721,10 +812,11 @@ void WorldSession::rollback_transaction() {
     TransactionRecord tx = std::move(*active_tx_);
     active_tx_.reset();
 
+    std::unique_lock lock(cache_mutex_);
     for (const auto& [cpos, before_snap] : tx.before) {
         if (auto it = chunks_.find(cpos); it != chunks_.end() && it->second.chunk) {
             apply_snapshot(*it->second.chunk, before_snap);
-            update_cached_bytes(it->second);
+            update_cached_bytes_locked(it->second);
         }
     }
 }
@@ -778,8 +870,11 @@ io::Result<bool> WorldSession::set_block(BlockPos pos, RuntimeStateId state) {
     record_chunk_before_mutation(cpos, *chunk);
     chunk->set_block(lx, pos.y, lz, state);
     chunk->remove_block_entity_at(pos);
-    if (auto it = chunks_.find(cpos); it != chunks_.end()) {
-        sync_dirty_tracking(it->second);
+    {
+        std::unique_lock lock(cache_mutex_);
+        if (auto it = chunks_.find(cpos); it != chunks_.end()) {
+            sync_dirty_tracking_locked(it->second);
+        }
     }
     ++edit_revision_;
 
@@ -832,8 +927,11 @@ io::Result<bool> WorldSession::set_block_entity(const RawBlockEntity& be) {
     chunk->remove_block_entity_at(be.pos);
     chunk->block_entities.push_back(be);
     chunk->dirty = true;
-    if (auto it = chunks_.find(cpos); it != chunks_.end()) {
-        sync_dirty_tracking(it->second);
+    {
+        std::unique_lock lock(cache_mutex_);
+        if (auto it = chunks_.find(cpos); it != chunks_.end()) {
+            sync_dirty_tracking_locked(it->second);
+        }
     }
     ++edit_revision_;
 
@@ -883,8 +981,11 @@ io::Result<bool> WorldSession::set_biome(BlockPos pos, BiomeId biome) {
 
     record_chunk_before_mutation(cpos, *chunk);
     chunk->set_biome(lx, pos.y, lz, biome);
-    if (auto it = chunks_.find(cpos); it != chunks_.end()) {
-        sync_dirty_tracking(it->second);
+    {
+        std::unique_lock lock(cache_mutex_);
+        if (auto it = chunks_.find(cpos); it != chunks_.end()) {
+            sync_dirty_tracking_locked(it->second);
+        }
     }
     ++edit_revision_;
 
@@ -938,23 +1039,8 @@ io::Result<EditStats> WorldSession::fill_box_parallel(
     const std::int32_t cz0 = block_to_chunk(z0);
     const std::int32_t cz1 = block_to_chunk(z1);
 
-    std::vector<ChunkPos> targets;
-    if (opts.existing_chunks_filter != nullptr) {
-        for (const auto& c : *opts.existing_chunks_filter) {
-            if (c.x >= cx0 && c.x <= cx1 && c.z >= cz0 && c.z <= cz1) {
-                targets.push_back(c);
-            }
-        }
-    } else {
-        const std::int64_t span_x = static_cast<std::int64_t>(cx1) - cx0 + 1;
-        const std::int64_t span_z = static_cast<std::int64_t>(cz1) - cz0 + 1;
-        targets.reserve(static_cast<std::size_t>(std::max<std::int64_t>(0, span_x * span_z)));
-        for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
-            for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
-                targets.push_back(ChunkPos{cx, cz});
-            }
-        }
-    }
+    std::vector<ChunkPos> targets =
+        collect_box_target_chunks(cx0, cx1, cz0, cz1, opts.existing_chunks_filter);
 
     const bool auto_tx = opts.record_undo && !active_tx_.has_value();
     if (auto_tx) {
@@ -1069,7 +1155,10 @@ io::Result<EditStats> WorldSession::fill_box_parallel(
                 total_stats.blocks_changed += item.result.blocks_changed;
                 total_stats.block_entities_removed += item.result.block_entities_removed;
                 ++total_stats.chunks_touched;
-                ensure_chunk_cached(item.cpos, item.chunk);
+                {
+                    std::unique_lock lock(cache_mutex_);
+                    ensure_chunk_cached_locked(item.cpos, item.chunk);
+                }
             } else if (opts.record_undo && active_tx_.has_value() && !item.had_before_tx) {
                 active_tx_->before.erase(item.cpos);
             }
@@ -1122,23 +1211,8 @@ io::Result<EditStats> WorldSession::replace_matching_box_parallel(
     const std::int32_t cz0 = block_to_chunk(z0);
     const std::int32_t cz1 = block_to_chunk(z1);
 
-    std::vector<ChunkPos> targets;
-    if (opts.existing_chunks_filter != nullptr) {
-        for (const auto& c : *opts.existing_chunks_filter) {
-            if (c.x >= cx0 && c.x <= cx1 && c.z >= cz0 && c.z <= cz1) {
-                targets.push_back(c);
-            }
-        }
-    } else {
-        const std::int64_t span_x = static_cast<std::int64_t>(cx1) - cx0 + 1;
-        const std::int64_t span_z = static_cast<std::int64_t>(cz1) - cz0 + 1;
-        targets.reserve(static_cast<std::size_t>(std::max<std::int64_t>(0, span_x * span_z)));
-        for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
-            for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
-                targets.push_back(ChunkPos{cx, cz});
-            }
-        }
-    }
+    std::vector<ChunkPos> targets =
+        collect_box_target_chunks(cx0, cx1, cz0, cz1, opts.existing_chunks_filter);
 
     const bool auto_tx = opts.record_undo && !active_tx_.has_value();
     if (auto_tx) {
@@ -1253,7 +1327,10 @@ io::Result<EditStats> WorldSession::replace_matching_box_parallel(
                 total_stats.blocks_changed += item.result.blocks_changed;
                 total_stats.block_entities_removed += item.result.block_entities_removed;
                 ++total_stats.chunks_touched;
-                ensure_chunk_cached(item.cpos, item.chunk);
+                {
+                    std::unique_lock lock(cache_mutex_);
+                    ensure_chunk_cached_locked(item.cpos, item.chunk);
+                }
             } else if (opts.record_undo && active_tx_.has_value() && !item.had_before_tx) {
                 active_tx_->before.erase(item.cpos);
             }
@@ -1302,23 +1379,8 @@ io::Result<EditStats> WorldSession::set_biome_box_parallel(
     const std::int32_t cz0 = block_to_chunk(z0);
     const std::int32_t cz1 = block_to_chunk(z1);
 
-    std::vector<ChunkPos> targets;
-    if (opts.existing_chunks_filter != nullptr) {
-        for (const auto& c : *opts.existing_chunks_filter) {
-            if (c.x >= cx0 && c.x <= cx1 && c.z >= cz0 && c.z <= cz1) {
-                targets.push_back(c);
-            }
-        }
-    } else {
-        const std::int64_t span_x = static_cast<std::int64_t>(cx1) - cx0 + 1;
-        const std::int64_t span_z = static_cast<std::int64_t>(cz1) - cz0 + 1;
-        targets.reserve(static_cast<std::size_t>(std::max<std::int64_t>(0, span_x * span_z)));
-        for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
-            for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
-                targets.push_back(ChunkPos{cx, cz});
-            }
-        }
-    }
+    std::vector<ChunkPos> targets =
+        collect_box_target_chunks(cx0, cx1, cz0, cz1, opts.existing_chunks_filter);
 
     const bool auto_tx = opts.record_undo && !active_tx_.has_value();
     if (auto_tx) {
@@ -1432,7 +1494,10 @@ io::Result<EditStats> WorldSession::set_biome_box_parallel(
             if (item.changed > 0) {
                 total_stats.blocks_changed += item.changed;
                 ++total_stats.chunks_touched;
-                ensure_chunk_cached(item.cpos, item.chunk);
+                {
+                    std::unique_lock lock(cache_mutex_);
+                    ensure_chunk_cached_locked(item.cpos, item.chunk);
+                }
             } else if (opts.record_undo && active_tx_.has_value() && !item.had_before_tx) {
                 active_tx_->before.erase(item.cpos);
             }
@@ -1490,7 +1555,10 @@ io::Result<bool> WorldSession::undo() {
     for (const auto& [cpos, chunk_ptr] : loaded) {
         apply_snapshot(*chunk_ptr, tx.before.at(cpos));
         chunk_ptr->dirty = true;
-        ensure_chunk_cached(cpos, chunk_ptr);
+        {
+            std::unique_lock lock(cache_mutex_);
+            ensure_chunk_cached_locked(cpos, chunk_ptr);
+        }
         last_undo_redo_chunks_.push_back(cpos);
     }
 
@@ -1529,7 +1597,10 @@ io::Result<bool> WorldSession::redo() {
     for (const auto& [cpos, chunk_ptr] : loaded) {
         apply_snapshot(*chunk_ptr, tx.after.at(cpos));
         chunk_ptr->dirty = true;
-        ensure_chunk_cached(cpos, chunk_ptr);
+        {
+            std::unique_lock lock(cache_mutex_);
+            ensure_chunk_cached_locked(cpos, chunk_ptr);
+        }
         last_undo_redo_chunks_.push_back(cpos);
     }
 
@@ -1548,19 +1619,22 @@ void WorldSession::collect_neighbor_light_invalidations(
 
     std::set<ChunkPos> dirty_set;
     std::set<ChunkPos> candidate_neighbors;
-    for (const auto& [rpos, clist] : dirty_by_region) {
-        (void)rpos;
-        for (const ChunkPos cpos : clist) {
-            dirty_set.insert(cpos);
-            auto it = chunks_.find(cpos);
-            if (it == chunks_.end() || !it->second.chunk) {
-                continue;
+    {
+        std::shared_lock lock(cache_mutex_);
+        for (const auto& [rpos, clist] : dirty_by_region) {
+            (void)rpos;
+            for (const ChunkPos cpos : clist) {
+                dirty_set.insert(cpos);
+                auto it = chunks_.find(cpos);
+                if (it == chunks_.end() || !it->second.chunk) {
+                    continue;
+                }
+                const std::uint8_t mask = it->second.chunk->border_dirty_mask;
+                if ((mask & kChunkBorderWest) != 0U)  candidate_neighbors.insert(ChunkPos{cpos.x - 1, cpos.z});
+                if ((mask & kChunkBorderEast) != 0U)  candidate_neighbors.insert(ChunkPos{cpos.x + 1, cpos.z});
+                if ((mask & kChunkBorderNorth) != 0U) candidate_neighbors.insert(ChunkPos{cpos.x, cpos.z - 1});
+                if ((mask & kChunkBorderSouth) != 0U) candidate_neighbors.insert(ChunkPos{cpos.x, cpos.z + 1});
             }
-            const std::uint8_t mask = it->second.chunk->border_dirty_mask;
-            if ((mask & kChunkBorderWest) != 0U)  candidate_neighbors.insert(ChunkPos{cpos.x - 1, cpos.z});
-            if ((mask & kChunkBorderEast) != 0U)  candidate_neighbors.insert(ChunkPos{cpos.x + 1, cpos.z});
-            if ((mask & kChunkBorderNorth) != 0U) candidate_neighbors.insert(ChunkPos{cpos.x, cpos.z - 1});
-            if ((mask & kChunkBorderSouth) != 0U) candidate_neighbors.insert(ChunkPos{cpos.x, cpos.z + 1});
         }
     }
 
@@ -1608,10 +1682,15 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
     }
 
     std::map<RegionPos, std::vector<ChunkPos>> dirty_by_region;
-    for (const auto& [cpos, entry] : chunks_) {
-        if (entry.chunk && entry.chunk->dirty) {
-            const RegionPos rpos{chunk_to_region(cpos.x), chunk_to_region(cpos.z)};
-            dirty_by_region[rpos].push_back(cpos);
+    std::map<ChunkPos, std::shared_ptr<ChunkData>> dirty_chunks_snap;
+    {
+        std::shared_lock lock(cache_mutex_);
+        for (const auto& [cpos, entry] : chunks_) {
+            if (entry.chunk && entry.chunk->dirty) {
+                const RegionPos rpos{chunk_to_region(cpos.x), chunk_to_region(cpos.z)};
+                dirty_by_region[rpos].push_back(cpos);
+                dirty_chunks_snap.emplace(cpos, entry.chunk);
+            }
         }
     }
 
@@ -1622,28 +1701,60 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
     for (const auto& [rpos, _] : dirty_by_region) affected_regions.insert(rpos);
     for (const auto& [rpos, _] : light_neighbors_by_region) affected_regions.insert(rpos);
 
+    auto create_atomic_backup_file = [&](const std::filesystem::path& src_file,
+                                         bool& created_flag) -> io::Result<bool> {
+        created_flag = false;
+        std::error_code bec;
+        if (!std::filesystem::is_regular_file(src_file, bec) || bec) {
+            return true;
+        }
+        auto bak = src_file;
+        bak += ".mmep.bak";
+        const bool bak_exists = std::filesystem::is_regular_file(bak, bec) && !bec;
+        if (options_.reuse_existing_region_backup && bak_exists) {
+            return true;
+        }
+        auto bak_tmp = bak;
+        bak_tmp += ".tmp";
+        auto cl = io::clone_or_link_file(src_file, bak_tmp, false);
+        if (!cl) {
+            std::filesystem::remove(bak_tmp, bec);
+            return io::make_error("Failed creating atomic region backup: " + cl.error().message);
+        }
+        std::filesystem::rename(bak_tmp, bak, bec);
+        if (bec) {
+            std::error_code rm_ec;
+            std::filesystem::remove(bak_tmp, rm_ec);
+            return io::make_error("Failed finalizing atomic region backup: " + bec.message());
+        }
+        created_flag = true;
+        return true;
+    };
+
     SaveStats stats;
     for (const RegionPos rpos : affected_regions) {
         const auto rpath = region_file_path(dimension_.region_dir, rpos);
 
-        // One-time region backup before first overwrite (avoids SSD double-writes when .mmep.bak already exists)
+        // One-time atomic region backup before first overwrite (also backs up matching .mcc and poi/.mca)
         if (options_.create_region_backup_on_save && !backed_up_regions_.contains(rpos)) {
-            std::error_code ec;
-            if (std::filesystem::is_regular_file(rpath, ec) && !ec) {
-                auto bak = rpath;
-                bak += ".mmep.bak";
-                const bool bak_exists = std::filesystem::is_regular_file(bak, ec) && !ec;
-                if (!(options_.reuse_existing_region_backup && bak_exists)) {
-                    std::filesystem::copy_file(
-                        rpath, bak, std::filesystem::copy_options::overwrite_existing, ec);
-                    if (ec) {
-                        return io::make_error("Failed creating region backup: " + ec.message());
-                    }
-                    const auto bsz = std::filesystem::file_size(bak, ec);
-                    if (!ec) {
-                        io::add_session_bytes_written(bsz);
-                    }
-                    ++stats.backups_created;
+            bool created = false;
+            if (auto br = create_atomic_backup_file(rpath, created); !br) {
+                return br.error();
+            }
+            if (created) {
+                ++stats.backups_created;
+            }
+            // Also back up POI region file if it will be invalidated
+            const auto poi_path = region_file_path(dimension_.poi_dir, rpos);
+            bool poi_created = false;
+            (void)create_atomic_backup_file(poi_path, poi_created);
+            // Also back up external .mcc chunk files belonging to dirty chunks in this region
+            if (const auto dit_bak = dirty_by_region.find(rpos); dit_bak != dirty_by_region.end()) {
+                for (ChunkPos cpos : dit_bak->second) {
+                    const auto mcc_path = dimension_.region_dir /
+                        ("c." + std::to_string(cpos.x) + "." + std::to_string(cpos.z) + ".mcc");
+                    bool mcc_created = false;
+                    (void)create_atomic_backup_file(mcc_path, mcc_created);
                 }
             }
             backed_up_regions_.insert(rpos);
@@ -1653,8 +1764,9 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
         const auto dit = dirty_by_region.find(rpos);
         if (dit != dirty_by_region.end()) {
             for (ChunkPos cpos : dit->second) {
-                const ChunkData& chunk = *chunks_.at(cpos).chunk;
-                auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
+                const ChunkData& chunk = *dirty_chunks_snap.at(cpos);
+                auto nbt_res = encode_chunk_nbt(
+                    chunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
                 if (!nbt_res) {
                     return nbt_res.error();
                 }
@@ -1676,7 +1788,8 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
             for (const auto& nchunk : nit->second) {
                 const bool prev_flag = nchunk->light_invalidation_only;
                 nchunk->light_invalidation_only = true;
-                auto nbt_res = encode_chunk_nbt(*nchunk, block_interner_, biome_interner_);
+                auto nbt_res = encode_chunk_nbt(
+                    *nchunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
                 nchunk->light_invalidation_only = prev_flag;
                 if (!nbt_res) {
                     return nbt_res.error();
@@ -1702,11 +1815,15 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
         ++stats.regions_written;
         if (dit != dirty_by_region.end()) {
             stats.chunks_written += dit->second.size();
-            for (ChunkPos cpos : dit->second) {
-                auto& ce = chunks_.at(cpos);
-                ce.chunk->dirty = false;
-                ce.chunk->border_dirty_mask = 0;
-                sync_dirty_tracking(ce);
+            {
+                std::unique_lock lock(cache_mutex_);
+                for (ChunkPos cpos : dit->second) {
+                    if (auto it = chunks_.find(cpos); it != chunks_.end() && it->second.chunk) {
+                        it->second.chunk->dirty = false;
+                        it->second.chunk->border_dirty_mask = 0;
+                        sync_dirty_tracking_locked(it->second);
+                    }
+                }
             }
             const auto poi_path = region_file_path(dimension_.poi_dir, rpos);
             auto poi_res = invalidate_poi_region(poi_path, rpos, dit->second);
@@ -1716,7 +1833,10 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
         }
     }
 
-    evict_lru_if_needed();
+    {
+        std::unique_lock lock(cache_mutex_);
+        evict_lru_if_needed_locked();
+    }
     return stats;
 }
 
@@ -1733,16 +1853,28 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
     std::error_code ec;
     const auto src_norm = std::filesystem::weakly_canonical(world_dir_, ec);
     const auto dst_norm = std::filesystem::weakly_canonical(dest_world_dir, ec);
+    auto is_strictly_inside_or_same = [](const std::filesystem::path& child,
+                                         const std::filesystem::path& parent) -> bool {
+        if (child.empty() || parent.empty()) {
+            return false;
+        }
+        std::error_code rec;
+        const auto rel = std::filesystem::relative(child, parent, rec);
+        if (rec || rel.empty() || rel.is_absolute()) {
+            return false;
+        }
+        if (rel == ".") {
+            return true;
+        }
+        const auto first = io::path_to_utf8(*rel.begin());
+        return first != "..";
+    };
     if (!src_norm.empty() && !dst_norm.empty()) {
         if (src_norm == dst_norm) {
             return io::make_error("Destination world copy path must differ from source world directory");
         }
-        auto rel = std::filesystem::relative(dst_norm, src_norm, ec);
-        if (!ec && !rel.empty()) {
-            const std::string rel_utf8 = io::path_to_utf8(rel);
-            if (!rel_utf8.starts_with("..") && rel_utf8 != ".") {
-                return io::make_error("Destination world copy path cannot be inside the source world directory");
-            }
+        if (is_strictly_inside_or_same(dst_norm, src_norm)) {
+            return io::make_error("Destination world copy path cannot be inside the source world directory");
         }
     }
 
@@ -1754,72 +1886,145 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
     const WorldCopyMode copy_mode = mode_override.value_or(options_.world_copy_mode);
     SaveStats stats;
 
-    // Clone source world files safely (skip session.lock and backup files).
+    // Clone source tree safely (skip session.lock and backup files).
     // ReflinkOrCopy uses true CoW reflinks (FICLONE on Btrfs/XFS, 0 SSD bytes & isolated from Minecraft's
     // in-place RandomAccessFile writes) and falls back to an independent copy on ext4/NTFS.
     // HardlinkOrReflink is only used when explicitly requested for archive-only copies.
-    for (auto it = std::filesystem::recursive_directory_iterator(
-             world_dir_, std::filesystem::directory_options::skip_permission_denied, ec);
-         !ec && it != std::filesystem::recursive_directory_iterator();
-         it.increment(ec)) {
-        const auto rel_path = std::filesystem::relative(it->path(), world_dir_, ec);
-        if (ec || rel_path.empty()) {
-            continue;
+    auto clone_tree = [&](const std::filesystem::path& src_root,
+                          const std::filesystem::path& dst_root) -> io::Result<bool> {
+        std::error_code tec;
+        std::filesystem::create_directories(dst_root, tec);
+        if (tec) {
+            return io::make_error("Failed creating directory in world copy: " + tec.message());
         }
-        const std::string fname = io::path_to_utf8(it->path().filename());
-        if (fname == "session.lock" || fname.ends_with(".mmep.bak")) {
-            continue;
-        }
+        for (auto it = std::filesystem::recursive_directory_iterator(
+                 src_root, std::filesystem::directory_options::skip_permission_denied, tec);
+             !tec && it != std::filesystem::recursive_directory_iterator();
+             it.increment(tec)) {
+            const auto rel_path = std::filesystem::relative(it->path(), src_root, tec);
+            if (tec || rel_path.empty()) {
+                continue;
+            }
+            const std::string fname = io::path_to_utf8(it->path().filename());
+            if (fname == "session.lock" || fname.ends_with(".mmep.bak")) {
+                continue;
+            }
 
-        const auto dst_path = dest_world_dir / rel_path;
-        if (it->is_directory(ec)) {
-            std::filesystem::create_directories(dst_path, ec);
-            if (ec) {
-                return io::make_error("Failed creating directory in world copy: " + ec.message());
+            const auto dst_path = dst_root / rel_path;
+            if (it->is_directory(tec)) {
+                std::filesystem::create_directories(dst_path, tec);
+                if (tec) {
+                    return io::make_error("Failed creating directory in world copy: " + tec.message());
+                }
+            } else if (it->is_regular_file(tec)) {
+                if (copy_mode == WorldCopyMode::ReflinkOrCopy ||
+                    copy_mode == WorldCopyMode::HardlinkOrReflink) {
+                    const bool allow_hardlink = (copy_mode == WorldCopyMode::HardlinkOrReflink);
+                    bool zero_copy = false;
+                    auto cl = io::clone_or_link_file(it->path(), dst_path, allow_hardlink, &zero_copy);
+                    if (!cl) {
+                        return cl.error();
+                    }
+                    if (zero_copy) {
+                        ++stats.zero_copy_files_linked;
+                    }
+                } else {
+                    std::filesystem::create_directories(dst_path.parent_path(), tec);
+                    std::filesystem::copy_file(
+                        it->path(), dst_path, std::filesystem::copy_options::overwrite_existing, tec);
+                    if (tec) {
+                        return io::make_error("Failed copying file '" + fname + "': " + tec.message());
+                    }
+                    const auto fsz = std::filesystem::file_size(dst_path, tec);
+                    if (!tec) {
+                        io::add_session_bytes_written(fsz);
+                    }
+                }
             }
-        } else if (it->is_regular_file(ec)) {
-            if (copy_mode == WorldCopyMode::ReflinkOrCopy ||
-                copy_mode == WorldCopyMode::HardlinkOrReflink) {
-                const bool allow_hardlink = (copy_mode == WorldCopyMode::HardlinkOrReflink);
-                bool zero_copy = false;
-                auto cl = io::clone_or_link_file(it->path(), dst_path, allow_hardlink, &zero_copy);
-                if (!cl) {
-                    return cl.error();
+        }
+        return true;
+    };
+
+    if (auto main_copy = clone_tree(world_dir_, dest_world_dir); !main_copy) {
+        return main_copy.error();
+    }
+
+    // Compute destination dimension region & poi paths without EVER escaping dest_world_dir.
+    // Paper/Spigot/Bukkit store Nether/End in sibling folders (../<world>_nether/DIM-1),
+    // so relative(dimension_.root_dir, world_dir_) starts with ".." and MUST NOT be joined onto dest_world_dir!
+    const auto src_dim_norm = std::filesystem::weakly_canonical(dimension_.root_dir, ec);
+    const auto src_region_norm = std::filesystem::weakly_canonical(dimension_.region_dir, ec);
+    const auto dst_root_norm = std::filesystem::weakly_canonical(dest_world_dir, ec);
+
+    std::filesystem::path dest_dim_root;
+    bool copied_external_dim = false;
+    if (!src_dim_norm.empty() && !src_norm.empty() && is_strictly_inside_or_same(src_dim_norm, src_norm)) {
+        const auto rel_dim = std::filesystem::relative(src_dim_norm, src_norm, ec);
+        dest_dim_root = (!ec && !rel_dim.empty() && rel_dim != ".")
+            ? (dest_world_dir / rel_dim)
+            : dest_world_dir;
+    } else {
+        // Sibling / external dimension: fold cleanly inside dest_world_dir as a self-contained world copy.
+        if (dimension_.id == "minecraft:the_nether") {
+            dest_dim_root = dest_world_dir / "DIM-1";
+        } else if (dimension_.id == "minecraft:the_end") {
+            dest_dim_root = dest_world_dir / "DIM1";
+        } else {
+            auto sanitize_part = [](std::string_view sv) {
+                std::string out;
+                out.reserve(sv.size());
+                for (char ch : sv) {
+                    const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                                    (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+                    out.push_back(ok ? ch : '_');
                 }
-                if (zero_copy) {
-                    ++stats.zero_copy_files_linked;
-                }
-            } else {
-                std::filesystem::create_directories(dst_path.parent_path(), ec);
-                std::filesystem::copy_file(
-                    it->path(), dst_path, std::filesystem::copy_options::overwrite_existing, ec);
-                if (ec) {
-                    return io::make_error("Failed copying file '" + fname + "': " + ec.message());
-                }
-                const auto fsz = std::filesystem::file_size(dst_path, ec);
-                if (!ec) {
-                    io::add_session_bytes_written(fsz);
-                }
-            }
+                return out.empty() ? std::string("custom") : out;
+            };
+            const auto colon = dimension_.id.find(':');
+            const std::string ns = (colon != std::string::npos)
+                ? sanitize_part(std::string_view(dimension_.id).substr(0, colon))
+                : std::string("minecraft");
+            const std::string nm = (colon != std::string::npos)
+                ? sanitize_part(std::string_view(dimension_.id).substr(colon + 1))
+                : sanitize_part(dimension_.id);
+            dest_dim_root = dest_world_dir / "dimensions" / ns / nm;
+        }
+        copied_external_dim = true;
+    }
+
+    const auto dest_dim_norm = std::filesystem::weakly_canonical(dest_dim_root, ec);
+    const auto dest_region_dir = dest_dim_root / "region";
+    const auto dest_poi_dir = dest_dim_root / "poi";
+    const auto dest_region_norm = std::filesystem::weakly_canonical(dest_region_dir, ec);
+
+    if (!is_strictly_inside_or_same(dest_dim_norm, dst_root_norm) ||
+        (!src_dim_norm.empty() && dest_dim_norm == src_dim_norm) ||
+        (!src_region_norm.empty() && dest_region_norm == src_region_norm)) {
+        return io::make_error(
+            "Safety abort: world copy destination dimension path escapes copy directory or aliases source dimension");
+    }
+
+    if (copied_external_dim) {
+        if (auto dim_copy = clone_tree(dimension_.root_dir, dest_dim_root); !dim_copy) {
+            return dim_copy.error();
         }
     }
 
-    // Compute destination dimension region & poi paths
-    std::filesystem::path rel_dim = std::filesystem::relative(dimension_.root_dir, world_dir_, ec);
-    std::filesystem::path dest_dim_root =
-        (!ec && !rel_dim.empty() && rel_dim != ".") ? (dest_world_dir / rel_dim) : dest_world_dir;
-    const auto dest_region_dir = dest_dim_root / "region";
-    const auto dest_poi_dir = dest_dim_root / "poi";
     std::filesystem::create_directories(dest_region_dir, ec);
     if (ec) {
         return io::make_error("Failed creating region directory in world copy: " + ec.message());
     }
 
     std::map<RegionPos, std::vector<ChunkPos>> dirty_by_region;
-    for (const auto& [cpos, entry] : chunks_) {
-        if (entry.chunk && entry.chunk->dirty) {
-            const RegionPos rpos{chunk_to_region(cpos.x), chunk_to_region(cpos.z)};
-            dirty_by_region[rpos].push_back(cpos);
+    std::map<ChunkPos, std::shared_ptr<ChunkData>> dirty_chunks_snap;
+    {
+        std::shared_lock lock(cache_mutex_);
+        for (const auto& [cpos, entry] : chunks_) {
+            if (entry.chunk && entry.chunk->dirty) {
+                const RegionPos rpos{chunk_to_region(cpos.x), chunk_to_region(cpos.z)};
+                dirty_by_region[rpos].push_back(cpos);
+                dirty_chunks_snap.emplace(cpos, entry.chunk);
+            }
         }
     }
 
@@ -1837,8 +2042,9 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
         const auto dit = dirty_by_region.find(rpos);
         if (dit != dirty_by_region.end()) {
             for (ChunkPos cpos : dit->second) {
-                const ChunkData& chunk = *chunks_.at(cpos).chunk;
-                auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
+                const ChunkData& chunk = *dirty_chunks_snap.at(cpos);
+                auto nbt_res = encode_chunk_nbt(
+                    chunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
                 if (!nbt_res) {
                     return nbt_res.error();
                 }
@@ -1860,7 +2066,8 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
             for (const auto& nchunk : nit->second) {
                 const bool prev_flag = nchunk->light_invalidation_only;
                 nchunk->light_invalidation_only = true;
-                auto nbt_res = encode_chunk_nbt(*nchunk, block_interner_, biome_interner_);
+                auto nbt_res = encode_chunk_nbt(
+                    *nchunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
                 nchunk->light_invalidation_only = prev_flag;
                 if (!nbt_res) {
                     return nbt_res.error();
@@ -1975,10 +2182,13 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
         return io::make_error("Cannot write autosave snapshot while a transaction is active");
     }
 
-    std::vector<ChunkPos> dirty_list;
-    for (const auto& [cpos, entry] : chunks_) {
-        if (entry.chunk && entry.chunk->dirty) {
-            dirty_list.push_back(cpos);
+    std::vector<std::pair<ChunkPos, std::shared_ptr<ChunkData>>> dirty_list;
+    {
+        std::shared_lock lock(cache_mutex_);
+        for (const auto& [cpos, entry] : chunks_) {
+            if (entry.chunk && entry.chunk->dirty) {
+                dirty_list.emplace_back(cpos, entry.chunk);
+            }
         }
     }
     if (dirty_list.empty()) {
@@ -2015,13 +2225,15 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
     std::vector<std::int32_t> xs;
     std::vector<std::int32_t> zs;
     nbt::LongArray revs;
+    nbt::ByteArray comps;
     xs.reserve(dirty_list.size());
     zs.reserve(dirty_list.size());
     revs.reserve(dirty_list.size());
+    comps.reserve(dirty_list.size());
 
     std::set<std::string> active_chunk_filenames;
-    for (const ChunkPos cpos : dirty_list) {
-        const ChunkData& chunk = *chunks_.at(cpos).chunk;
+    for (const auto& [cpos, chunk_ptr] : dirty_list) {
+        const ChunkData& chunk = *chunk_ptr;
         const std::int64_t cur_rev = static_cast<std::int64_t>(chunk.edit_revision);
         const auto dst_file = autosave_chunk_file(snapshot_dir, cpos);
         active_chunk_filenames.insert(io::path_to_utf8(dst_file.filename()));
@@ -2043,7 +2255,8 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
         }
 
         if (!reused) {
-            auto nbt_res = encode_chunk_nbt(chunk, block_interner_, biome_interner_);
+            auto nbt_res = encode_chunk_nbt(
+                chunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
             if (!nbt_res) {
                 return nbt_res.error();
             }
@@ -2060,6 +2273,7 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
         xs.push_back(cpos.x);
         zs.push_back(cpos.z);
         revs.push_back(cur_rev);
+        comps.push_back(static_cast<std::int8_t>(chunk.source_compression_id));
     }
 
     // Prune stale chunk files that are no longer dirty
@@ -2087,6 +2301,7 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
     manifest_compound.set("chunk_x", nbt::NbtTag(std::move(xs)));
     manifest_compound.set("chunk_z", nbt::NbtTag(std::move(zs)));
     manifest_compound.set("chunk_rev", nbt::NbtTag(std::move(revs)));
+    manifest_compound.set("chunk_comp", nbt::NbtTag(std::move(comps)));
 
     nbt::NamedTag manifest_root{"MMEPAutosave", nbt::NbtTag(std::move(manifest_compound))};
     auto m_wire = nbt::serialize_nbt(manifest_root, w_opts);
@@ -2124,6 +2339,20 @@ io::Result<std::size_t> WorldSession::restore_autosave_snapshot(
             "', active dimension is '" + dimension_.id + "'");
     }
 
+    std::map<ChunkPos, std::uint8_t> saved_comp_ids;
+    if (auto mp = nbt::read_nbt_file(snapshot_dir / "manifest.nbt")) {
+        if (const auto* mroot = mp.value().tag.as_compound()) {
+            const auto* mxs = mroot->get("chunk_x") ? mroot->get("chunk_x")->as_int_array() : nullptr;
+            const auto* mzs = mroot->get("chunk_z") ? mroot->get("chunk_z")->as_int_array() : nullptr;
+            const auto* mcs = mroot->get("chunk_comp") ? mroot->get("chunk_comp")->as_byte_array() : nullptr;
+            if (mxs && mzs && mcs && mxs->size() == mzs->size() && mxs->size() == mcs->size()) {
+                for (std::size_t i = 0; i < mxs->size(); ++i) {
+                    saved_comp_ids[ChunkPos{(*mxs)[i], (*mzs)[i]}] = static_cast<std::uint8_t>((*mcs)[i]);
+                }
+            }
+        }
+    }
+
     std::size_t restored = 0;
     for (const ChunkPos cpos : info.chunks) {
         const auto cpath = autosave_chunk_file(snapshot_dir, cpos);
@@ -2131,7 +2360,12 @@ io::Result<std::size_t> WorldSession::restore_autosave_snapshot(
         if (!parsed) {
             return io::make_error("Failed reading autosave chunk: " + parsed.error().message);
         }
-        auto decoded = decode_chunk_nbt(parsed.value(), block_interner_, biome_interner_);
+        std::uint8_t comp_id = 2;
+        if (auto cit = saved_comp_ids.find(cpos); cit != saved_comp_ids.end() && cit->second != 0) {
+            comp_id = cit->second;
+        }
+        auto decoded = decode_chunk_nbt(
+            parsed.value(), block_interner_, biome_interner_, comp_id, &legacy_fml_block_ids_);
         if (!decoded) {
             return io::make_error("Failed decoding autosave chunk: " + decoded.error().message);
         }
@@ -2139,7 +2373,11 @@ io::Result<std::size_t> WorldSession::restore_autosave_snapshot(
         auto chunk_ptr = std::make_shared<ChunkData>(std::move(decoded.value()));
         chunk_ptr->pos = cpos;
         chunk_ptr->dirty = true;
-        ensure_chunk_cached(cpos, chunk_ptr);
+        load_chunk_entities_if_missing(*chunk_ptr, RegionPos{chunk_to_region(cpos.x), chunk_to_region(cpos.z)});
+        {
+            std::unique_lock lock(cache_mutex_);
+            ensure_chunk_cached_locked(cpos, chunk_ptr);
+        }
         ++restored;
     }
 

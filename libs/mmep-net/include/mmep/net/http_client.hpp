@@ -5,6 +5,7 @@
 
 #include "mmep/io/result.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -19,7 +20,13 @@ struct HttpOptions {
     std::string user_agent = "MMEP/0.0.1 (Minecraft World Editor & Exporter)";
     long timeout_seconds = 120;
     long connect_timeout_seconds = 15;
+    bool force_ipv4 = false;
+    const std::atomic<bool>* cancel_flag = nullptr;
 };
+
+// Requests immediate cancellation of all in-flight libcurl transfers (e.g. during application shutdown).
+void set_global_http_cancel(bool cancelled) noexcept;
+[[nodiscard]] bool is_global_http_cancelled() noexcept;
 
 [[nodiscard]] io::Result<std::string> http_get_string(
     std::string_view url,

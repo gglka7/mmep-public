@@ -231,11 +231,25 @@ io::Result<bool> write_region_chunks_atomic(
             const std::uint32_t loc = read_be32(buf.data() + s * 4);
             const std::uint32_t ts = read_be32(buf.data() + kSectorBytes + s * 4);
             if ((loc >> 8U) < 2 || (loc & 0xFFU) == 0) continue;
+            const RegionChunkKey skey{static_cast<int>(s % 32), static_cast<int>(s / 32)};
+            const bool will_overwrite = updates.contains(skey);
             const std::size_t off = static_cast<std::size_t>(loc >> 8U) * kSectorBytes;
-            if (off + 5 > buf.size()) continue;
+            if (off + 5 > buf.size()) {
+                if (will_overwrite) continue;
+                return io::make_error(
+                    "Corrupt region slot (" + std::to_string(skey.local_x) + "," +
+                    std::to_string(skey.local_z) + ") points past EOF in " + region_path.string() +
+                    " — refusing to silently drop untouched chunks");
+            }
             const std::uint32_t plen = read_be32(buf.data() + off);
             const std::uint8_t raw_c = buf[off + 4];
-            if (plen < 1 || off + 4 + static_cast<std::size_t>(plen) > buf.size()) continue;
+            if (plen < 1 || off + 4 + static_cast<std::size_t>(plen) > buf.size()) {
+                if (will_overwrite) continue;
+                return io::make_error(
+                    "Corrupt region slot (" + std::to_string(skey.local_x) + "," +
+                    std::to_string(skey.local_z) + ") has truncated payload in " + region_path.string() +
+                    " — refusing to silently drop untouched chunks");
+            }
             slots[s].present = true;
             slots[s].ts = ts;
             slots[s].wire_c = raw_c;
@@ -247,6 +261,7 @@ io::Result<bool> write_region_chunks_atomic(
 
     const auto now_ts = static_cast<std::uint32_t>(std::time(nullptr));
     std::vector<std::filesystem::path> stale_mccs;
+    std::vector<std::filesystem::path> newly_created_mccs;
 
     for (const auto& [key, payload_opt] : updates) {
         if (key.local_x < 0 || key.local_x >= 32 || key.local_z < 0 || key.local_z >= 32) {
@@ -270,8 +285,12 @@ io::Result<bool> write_region_chunks_atomic(
         sc.present = true;
         sc.ts = (p.timestamp != 0) ? p.timestamp : now_ts;
         if (comp.value().size() > kMaxInlineChunkCompressedBytes) {
+            const bool existed_before = std::filesystem::exists(mcc, ec) && !ec;
             auto mw = write_file_atomic(mcc, comp.value());
             if (!mw) return mw.error();
+            if (!existed_before) {
+                newly_created_mccs.push_back(mcc);
+            }
             sc.wire_c = static_cast<std::uint8_t>(base_c | kChunkCompExternalFlag);
         } else {
             sc.wire_c = base_c;
@@ -301,7 +320,13 @@ io::Result<bool> write_region_chunks_atomic(
     }
 
     auto wr = write_file_atomic(region_path, out);
-    if (!wr) return wr.error();
+    if (!wr) {
+        for (const auto& created : newly_created_mccs) {
+            std::error_code rm_ec;
+            std::filesystem::remove(created, rm_ec);
+        }
+        return wr.error();
+    }
     for (const auto& stale : stale_mccs) {
         std::error_code rm_ec;
         std::filesystem::remove(stale, rm_ec);

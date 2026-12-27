@@ -43,6 +43,8 @@ struct WorldPlayerInfo {
     std::string original_name; // Дубликат оригинального имени для гарантированной сохранности
     std::string custom_alias;  // Опциональная UI-метка (не влияет на сохран мира)
     bool is_singleplayer = false;
+    bool name_resolved = false; // true если ник найден в кэше/bukkit/scoreboard/Essentials/PlayerDB
+    int uuid_version = 0;       // 3 = offline/пиратский (MD5 "OfflinePlayer:<name>"), 4 = лицензионный
     double x = 0.0;
     double y = 64.0;
     double z = 0.0;
@@ -228,6 +230,12 @@ struct MmepProjectMetadata {
 [[nodiscard]] io::Result<bool> write_world_border(
     const std::filesystem::path& world_dir,
     const WorldBorderInfo& border);
+
+// Определяет, является ли папка миром мультиплеерного сервера (два контура: внутри world и в родителе).
+[[nodiscard]] bool is_server_world(const std::filesystem::path& world_dir);
+
+// Вычисляет Minecraft offline UUID v3 (RFC 4122 MD5 от UTF-8 "OfflinePlayer:<name>", без дефисов, нижний регистр).
+[[nodiscard]] std::string compute_offline_player_uuid_v3_nodash(std::string_view player_name);
 
 // Сканирует игроков одиночного и серверного мира (level.dat/Data/Player, playerdata/*.dat, usercache.json). Read-only!
 [[nodiscard]] std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& world_dir);

@@ -158,6 +158,7 @@ struct ChunkData {
 [[nodiscard]] io::Result<nbt::NamedTag> encode_chunk_nbt(
     const ChunkData& chunk,
     const BlockStateInterner& block_interner,
-    const BiomeInterner& biome_interner);
+    const BiomeInterner& biome_interner,
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids = nullptr);
 
 } // namespace mmep::world

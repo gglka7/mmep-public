@@ -768,6 +768,17 @@ void draw_export_studio_workspace(
                         ? HdScreenshotTargetBounds::LoadedScene
                         : HdScreenshotTargetBounds::SelectionBox;
                 }
+                if (!frame_all) {
+                    ImGui::Checkbox("Обрезать рендер по рамке выделения##HdClipBox", &state.hd_screenshot.clip_to_selection);
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Отсекает соседние чанки и случайные блоки за пределами рамки выделения");
+                    }
+                    ImGui::SameLine(0.0f, 10.0f);
+                    ImGui::Checkbox("Авто-Y по блокам##HdAutoY", &state.hd_screenshot.auto_fit_y);
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("Поджимает высоту кадра по фактическим невоздушным блокам внутри выделения");
+                    }
+                }
                 ImGui::Checkbox("Включать сетку##HdGrid", &state.hd_screenshot.include_grid);
                 ImGui::SameLine(0.0f, 10.0f);
                 ImGui::Checkbox("Рамка кадра##HdPassp", &state.hd_screenshot.show_frame_overlay);
@@ -808,6 +819,8 @@ void draw_export_studio_workspace(
                 {1, "3D Вид##ExpP3d",    UiIcon::Cube3D},
                 {2, "2.5D Изо##ExpP25d", UiIcon::Isometric},
             };
+            const float hd_aspect = static_cast<float>(std::clamp<std::uint32_t>(state.hd_screenshot.width, 64U, 8192U)) /
+                                    static_cast<float>(std::clamp<std::uint32_t>(state.hd_screenshot.height, 64U, 8192U));
             for (int i = 0; i < 3; ++i) {
                 if (i > 0) ImGui::SameLine(0.0f, 4.0f);
                 const bool act = (state.export_preview_mode == kPrevTabs[i].id);
@@ -818,8 +831,8 @@ void draw_export_studio_workspace(
                         state.focus_camera_on_selection();
                     } else if (state.export_preview_mode == 2) {
                         state.set_viewport_mode(ViewportMode::IsometricIndev);
-                        const auto [lo, hi] = state.normalized_selection();
-                        state.camera.fit_box_ortho(lo, hi, 1.5f, 1.15);
+                        const auto [lo, hi] = state.resolve_hd_screenshot_bounds(renderer);
+                        state.camera.fit_box_ortho(lo, hi, hd_aspect, 1.08);
                     }
                     state.camera_interaction_active = true;
                 }
@@ -827,9 +840,9 @@ void draw_export_studio_workspace(
             if (state.export_preview_mode != 0 && state.session != nullptr) {
                 ImGui::SameLine(0.0f, 6.0f);
                 if (ImGui::SmallButton("Кадр##ExpFitSel")) {
-                    const auto [lo, hi] = state.normalized_selection();
+                    const auto [lo, hi] = state.resolve_hd_screenshot_bounds(renderer);
                     if (state.export_preview_mode == 2) {
-                        state.camera.fit_box_ortho(lo, hi, 1.5f, 1.15);
+                        state.camera.fit_box_ortho(lo, hi, hd_aspect, 1.08);
                     } else {
                         state.focus_camera_on_selection();
                     }

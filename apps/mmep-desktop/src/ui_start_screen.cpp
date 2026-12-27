@@ -83,9 +83,6 @@ std::string format_world_size(std::uint64_t bytes) {
     return buf;
 }
 
-std::filesystem::path g_world_opts_target_dir;
-bool g_world_opts_open_req = false;
-
 // Унифицированная карточка мира (icon.png 44x44 + название + бейдж версии MC + размер + кнопка папки)
 bool draw_world_card(
     AppState& state,
@@ -161,9 +158,37 @@ bool draw_world_card(
 
         ImGui::SameLine(0.0f, 4.0f);
         ImGui::SetCursorPosY(row_top_y + 1.0f);
-        if (draw_icon_tool_button(UiIcon::SettingsGear, "wopts_gear", "Параметры открытия (JAR, моды, Programmer Art)", 22.0f, false, colors)) {
-            g_world_opts_target_dir = world_dir;
-            g_world_opts_open_req = true;
+        {
+            const auto* wbind = state.find_world_asset_binding(world_dir);
+            std::error_code rec;
+            const bool has_bundled_rp = std::filesystem::is_regular_file(world_dir / "resources.zip", rec) && !rec;
+            bool missing_jar = false;
+            if (wbind != nullptr && !wbind->client_jar.empty()) {
+                std::error_code jec;
+                missing_jar = !std::filesystem::is_regular_file(mmep::io::path_from_utf8(wbind->client_jar), jec) || jec;
+            } else if (!state.has_vanilla_client_loaded()) {
+                missing_jar = true;
+            }
+            const bool has_custom_cfg =
+                (wbind != nullptr &&
+                 (!wbind->client_jar.empty() || wbind->has_programmer_art_override ||
+                  wbind->isolate_global_assets || wbind->open_mode_override != 0 ||
+                  !wbind->mods.empty() || !wbind->resource_packs.empty())) ||
+                has_bundled_rp;
+            const ImU32 gear_tint = missing_jar
+                ? ImGui::ColorConvertFloat4ToU32(colors.status_warn)
+                : (has_custom_cfg
+                       ? ImGui::ColorConvertFloat4ToU32(colors.accent)
+                       : ImGui::ColorConvertFloat4ToU32(colors.text_muted));
+            const char* gear_tip = missing_jar
+                ? "Параметры открытия мира (не выбран или не найден client.jar!)"
+                : (has_custom_cfg
+                       ? "Параметры открытия мира (индивидуальные настройки / resources.zip)"
+                       : "Параметры открытия мира (режим, client.jar, моды, ресурспаки)");
+            if (draw_icon_tool_button(UiIcon::SettingsGear, "wopts_gear", gear_tip, 22.0f, false, colors, gear_tint)) {
+                state.world_opts_target_dir = world_dir;
+                state.world_opts_open_req = true;
+            }
         }
         ImGui::SameLine(0.0f, 3.0f);
         ImGui::SetCursorPosY(row_top_y + 1.0f);
@@ -464,12 +489,11 @@ void draw_start_home_workspace(
             const float card_w = std::max(220.0f, (inner_w - card_gap * static_cast<float>(card_cols - 1)) / static_cast<float>(card_cols));
 
             // 4.1 Недавние миры — сворачиваемая секция с карточками!
-            static bool s_recent_open = true;
             char rec_hdr[64];
             std::snprintf(rec_hdr, sizeof(rec_hdr), "Недавние миры (%zu)###StartRecentSec",
                           state.settings.recent_worlds.size());
-            if (ImGui::CollapsingHeader(rec_hdr, s_recent_open ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
-                s_recent_open = true;
+            if (ImGui::CollapsingHeader(rec_hdr, state.start_recent_expanded ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+                state.start_recent_expanded = true;
                 if (state.settings.recent_worlds.empty()) {
                     ImGui::TextDisabled("История открытых миров пока пуста. Нажмите «Открыть мир...» выше.");
                 } else {
@@ -486,11 +510,16 @@ void draw_start_home_workspace(
                         }
                     }
                     if (!pending_open.empty()) {
-                        state.open_world(pending_open);
+                        if (state.settings.prompt_open_options_on_world_click) {
+                            state.world_opts_target_dir = pending_open;
+                            state.world_opts_open_req = true;
+                        } else {
+                            state.open_world(pending_open);
+                        }
                     }
                 }
             } else {
-                s_recent_open = false;
+                state.start_recent_expanded = false;
             }
 
             ImGui::Spacing();
@@ -504,17 +533,16 @@ void draw_start_home_workspace(
                 open_native_dialog(window, state, DialogAction::ScanInstanceFolder);
             }
 
-            static std::unordered_map<std::string, bool> s_inst_expanded;
             ImGui::SameLine(0.0f, 10.0f);
             if (ImGui::SmallButton("Развернуть все")) {
                 for (const auto& inst : state.local_instances) {
-                    s_inst_expanded[mmep::io::path_to_utf8(inst.root_dir)] = true;
+                    state.start_instances_expanded[mmep::io::path_to_utf8(inst.root_dir)] = true;
                 }
             }
             ImGui::SameLine(0.0f, 4.0f);
             if (ImGui::SmallButton("Свернуть все")) {
                 for (const auto& inst : state.local_instances) {
-                    s_inst_expanded[mmep::io::path_to_utf8(inst.root_dir)] = false;
+                    state.start_instances_expanded[mmep::io::path_to_utf8(inst.root_dir)] = false;
                 }
             }
 
@@ -529,7 +557,7 @@ void draw_start_home_workspace(
                 for (std::size_t i = 0; i < state.local_instances.size(); ++i) {
                     const auto& inst = state.local_instances[i];
                     const std::string key = mmep::io::path_to_utf8(inst.root_dir);
-                    auto [eit, inserted] = s_inst_expanded.emplace(key, !inst.worlds.empty() && i < 4);
+                    auto [eit, inserted] = state.start_instances_expanded.emplace(key, !inst.worlds.empty() && i < 4);
                     bool& expanded = eit->second;
 
                     ImGui::PushID(static_cast<int>(i + 1000));
@@ -609,10 +637,15 @@ void draw_start_home_workspace(
                                     }
                                 }
                                 if (!pending_w.empty()) {
-                                    if (state.vfs_indexed_files == 0) {
-                                        state.apply_instance_assets(inst);
+                                    if (state.settings.prompt_open_options_on_world_click) {
+                                        state.world_opts_target_dir = pending_w;
+                                        state.world_opts_open_req = true;
+                                    } else {
+                                        if (state.vfs_indexed_files == 0) {
+                                            state.apply_instance_assets(inst);
+                                        }
+                                        state.open_world(pending_w);
                                     }
-                                    state.open_world(pending_w);
                                 }
                             }
                         }
@@ -711,25 +744,54 @@ void draw_start_home_workspace(
         ImGui::PopStyleColor();
     }
 
-    // Модальное окно индивидуальных параметров открытия мира (кнопка ⚙ на карточке)
-    if (g_world_opts_open_req) {
+    // Модальное окно индивидуальных параметров открытия мира (строго per-world, кнопка ⚙ на карточке)
+    if (state.world_opts_open_req) {
         ImGui::OpenPopup("Параметры открытия мира##WorldOpenOptsModal");
-        g_world_opts_open_req = false;
+        state.world_opts_open_req = false;
     }
-    ImGui::SetNextWindowSize(ImVec2(560.0f, 0.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(580.0f, 0.0f), ImGuiCond_Appearing);
     if (ImGui::BeginPopupModal("Параметры открытия мира##WorldOpenOptsModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        ImGui::TextColored(colors.accent_hover, "%s", mmep::io::path_to_utf8(g_world_opts_target_dir.filename()).c_str());
-        ImGui::TextDisabled("%s", mmep::io::path_to_utf8(g_world_opts_target_dir).c_str());
+        const auto& target_dir = state.world_opts_target_dir;
+        ImGui::TextColored(colors.accent_hover, "%s", mmep::io::path_to_utf8(target_dir.filename()).c_str());
+        ImGui::TextDisabled("%s", mmep::io::path_to_utf8(target_dir).c_str());
+
+        std::error_code rp_ec;
+        const bool has_bundled_rp =
+            std::filesystem::is_regular_file(target_dir / "resources.zip", rp_ec) && !rp_ec;
+        if (has_bundled_rp) {
+            ImGui::TextColored(colors.status_ok, "Встроенный resources.zip: найден (подключится автоматически)");
+        } else {
+            ImGui::TextDisabled("Встроенный resources.zip: отсутствует");
+        }
         ImGui::Separator();
 
         WorldAssetBinding cur{};
-        const bool had_binding = (state.find_world_asset_binding(g_world_opts_target_dir) != nullptr);
-        if (const auto* existing = state.find_world_asset_binding(g_world_opts_target_dir)) {
+        const bool had_binding = (state.find_world_asset_binding(target_dir) != nullptr);
+        if (const auto* existing = state.find_world_asset_binding(target_dir)) {
             cur = *existing;
         } else {
-            cur.world_path = mmep::io::path_to_utf8(g_world_opts_target_dir);
+            cur.world_path = mmep::io::path_to_utf8(target_dir);
         }
 
+        const char* mode_items[] = {
+            "По умолчанию (как на стартовом экране)",
+            "Только чтение (Read-Only)",
+            "Безопасная копия (Safe Copy Mode)",
+            "Прямая запись в оригинальный мир",
+        };
+        int mode_idx = std::clamp(cur.open_mode_override, 0, 3);
+        ImGui::TextUnformatted("Режим открытия этого мира:");
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("##WOModeCombo", &mode_idx, mode_items, 4)) {
+            cur.open_mode_override = mode_idx;
+            state.upsert_world_asset_binding(target_dir, cur);
+            state.save_settings();
+        }
+        if (mode_idx == 3) {
+            ImGui::TextColored(colors.status_warn, "Внимание: правки будут сохраняться напрямую в исходную папку мира.");
+        }
+
+        ImGui::Spacing();
         ImGui::TextUnformatted("client.jar для этого мира:");
         ImGui::SetNextItemWidth(-1.0f);
         const std::string cur_jar_lbl = cur.client_jar.empty()
@@ -738,7 +800,7 @@ void draw_start_home_workspace(
         if (ImGui::BeginCombo("##WOJarCombo", cur_jar_lbl.c_str())) {
             if (ImGui::Selectable("Авто / по умолчанию", cur.client_jar.empty())) {
                 cur.client_jar.clear();
-                state.upsert_world_asset_binding(g_world_opts_target_dir, cur);
+                state.upsert_world_asset_binding(target_dir, cur);
                 state.save_settings();
             }
             for (const auto& j : state.discovered_client_jars) {
@@ -746,7 +808,7 @@ void draw_start_home_workspace(
                 const std::string jl = std::string(is_mmep_cached_client_jar(j) ? "[Кэш] " : "[Лаунчер] ") + format_client_jar_label(j);
                 if (ImGui::Selectable(jl.c_str(), cur.client_jar == jp)) {
                     cur.client_jar = jp;
-                    state.upsert_world_asset_binding(g_world_opts_target_dir, cur);
+                    state.upsert_world_asset_binding(target_dir, cur);
                     state.save_settings();
                 }
             }
@@ -760,27 +822,74 @@ void draw_start_home_workspace(
         if (ImGui::Combo("Текстуры##WOPaCombo", &pa_idx, pa_items, 3)) {
             cur.has_programmer_art_override = (pa_idx != 0);
             cur.use_programmer_art = (pa_idx == 2);
-            state.upsert_world_asset_binding(g_world_opts_target_dir, cur);
+            state.upsert_world_asset_binding(target_dir, cur);
             state.save_settings();
         }
-        if (ImGui::Checkbox("Авто-подхват модов и JAR из сборки лаунчера", &state.settings.auto_mount_instance_mods)) {
+
+        if (ImGui::Checkbox("Изолировать от общего стека модов и ресурспаков##WOIsolate",
+                            &cur.isolate_global_assets)) {
+            state.upsert_world_asset_binding(target_dir, cur);
             state.save_settings();
         }
-        if (ImGui::Checkbox("Предпочитать старый client.jar для миров < 1.13", &state.settings.prefer_legacy_jar_for_old_worlds)) {
-            state.save_settings();
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("Локальные моды мира: %zu  |  Локальные ресурспаки: %zu",
+                            cur.mods.size(), cur.resource_packs.size());
+        if (!cur.mods.empty() || !cur.resource_packs.empty()) {
+            if (ImGui::BeginChild("##WOLocalList", ImVec2(-1.0f, 110.0f), ImGuiChildFlags_Borders)) {
+                int rm_mod = -1;
+                for (std::size_t mi = 0; mi < cur.mods.size(); ++mi) {
+                    ImGui::PushID(static_cast<int>(mi + 100));
+                    if (ImGui::Checkbox("##en", &cur.mods[mi].enabled)) {
+                        state.upsert_world_asset_binding(target_dir, cur);
+                        state.save_settings();
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ImGui::SmallButton("×")) rm_mod = static_cast<int>(mi);
+                    ImGui::SameLine(0.0f, 6.0f);
+                    const auto mp = mmep::io::path_from_utf8(cur.mods[mi].path);
+                    ImGui::Text("[Мод] %s", mmep::io::path_to_utf8(mp.filename()).c_str());
+                    ImGui::PopID();
+                }
+                if (rm_mod >= 0) {
+                    cur.mods.erase(cur.mods.begin() + rm_mod);
+                    state.upsert_world_asset_binding(target_dir, cur);
+                    state.save_settings();
+                }
+                int rm_rp = -1;
+                for (std::size_t ri = 0; ri < cur.resource_packs.size(); ++ri) {
+                    ImGui::PushID(static_cast<int>(ri + 1000));
+                    if (ImGui::Checkbox("##en", &cur.resource_packs[ri].enabled)) {
+                        state.upsert_world_asset_binding(target_dir, cur);
+                        state.save_settings();
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    if (ImGui::SmallButton("×")) rm_rp = static_cast<int>(ri);
+                    ImGui::SameLine(0.0f, 6.0f);
+                    const auto rpp = mmep::io::path_from_utf8(cur.resource_packs[ri].path);
+                    ImGui::Text("[Пак] %s", mmep::io::path_to_utf8(rpp.filename()).c_str());
+                    ImGui::PopID();
+                }
+                if (rm_rp >= 0) {
+                    cur.resource_packs.erase(cur.resource_packs.begin() + rm_rp);
+                    state.upsert_world_asset_binding(target_dir, cur);
+                    state.save_settings();
+                }
+            }
+            ImGui::EndChild();
         }
 
         ImGui::Spacing();
         ImGui::Separator();
         if (draw_icon_button(UiIcon::Folder, "Открыть мир", colors, true, ImVec2(150.0f, 28.0f))) {
-            const auto target = g_world_opts_target_dir;
+            const auto target = target_dir;
             ImGui::CloseCurrentPopup();
             state.open_world(target);
         }
         if (had_binding) {
             ImGui::SameLine(0.0f, 8.0f);
             if (draw_icon_button(UiIcon::Trash, "Сбросить привязку", colors, false, ImVec2(160.0f, 28.0f))) {
-                state.remove_world_asset_binding(g_world_opts_target_dir);
+                state.remove_world_asset_binding(target_dir);
                 state.save_settings();
             }
         }

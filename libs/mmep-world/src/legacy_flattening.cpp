@@ -150,13 +150,36 @@ BlockState make_door(std::string id, std::uint8_t meta) {
     if (meta & 0x08U) {
         st.properties.emplace("half", "upper");
         st.properties.emplace("hinge", (meta & 0x01U) ? "right" : "left");
+        st.properties.emplace("facing", "north");
+        st.properties.emplace("open", "false");
     } else {
         st.properties.emplace("half", "lower");
         static constexpr std::array<std::string_view, 4> kDoorFacing = {"east", "south", "west", "north"};
         st.properties.emplace("facing", std::string(kDoorFacing[meta & 0x03U]));
         st.properties.emplace("open", (meta & 0x04U) ? "true" : "false");
+        st.properties.emplace("hinge", "left");
     }
     return st;
+}
+
+std::uint8_t door_meta_from_state(const BlockState& st) noexcept {
+    if (auto it = st.properties.find("half"); it != st.properties.end() && it->second == "upper") {
+        std::uint8_t m = 0x08U;
+        if (auto hit = st.properties.find("hinge"); hit != st.properties.end() && hit->second == "right") {
+            m |= 0x01U;
+        }
+        return m;
+    }
+    std::uint8_t m = 0U;
+    if (auto fit = st.properties.find("facing"); fit != st.properties.end()) {
+        if (fit->second == "south") m = 1U;
+        else if (fit->second == "west") m = 2U;
+        else if (fit->second == "north") m = 3U;
+    }
+    if (auto oit = st.properties.find("open"); oit != st.properties.end() && oit->second == "true") {
+        m |= 0x04U;
+    }
+    return m;
 }
 
 BlockState make_trapdoor(std::string id, std::uint8_t meta) {
@@ -730,6 +753,13 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
         return LegacyBlockIdMeta{fid, facing_to_2345(it_f != st.properties.end() ? std::string_view(it_f->second) : "north")};
     }
     if (id == "minecraft:cobblestone_stairs") return LegacyBlockIdMeta{67, stairs_meta_from_state(st)};
+    if (id == "minecraft:oak_door") return LegacyBlockIdMeta{64, door_meta_from_state(st)};
+    if (id == "minecraft:iron_door") return LegacyBlockIdMeta{71, door_meta_from_state(st)};
+    if (id == "minecraft:spruce_door") return LegacyBlockIdMeta{193, door_meta_from_state(st)};
+    if (id == "minecraft:birch_door") return LegacyBlockIdMeta{194, door_meta_from_state(st)};
+    if (id == "minecraft:jungle_door") return LegacyBlockIdMeta{195, door_meta_from_state(st)};
+    if (id == "minecraft:acacia_door") return LegacyBlockIdMeta{196, door_meta_from_state(st)};
+    if (id == "minecraft:dark_oak_door") return LegacyBlockIdMeta{197, door_meta_from_state(st)};
     if (id == "minecraft:redstone_ore") return LegacyBlockIdMeta{73, 0};
     if (id == "minecraft:snow") {
         const int layers = parse_prop_int(st, "layers", 1);

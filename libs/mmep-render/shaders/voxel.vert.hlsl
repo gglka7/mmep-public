@@ -14,11 +14,12 @@ struct VSInput {
 };
 
 struct VSOutput {
-    float4 sv_pos : SV_Position;
-    float3 normal : TEXCOORD0;
-    float2 uv     : TEXCOORD1;
-    float4 color  : TEXCOORD2;
-    float  dist   : TEXCOORD3;
+    float4 sv_pos  : SV_Position;
+    float3 normal  : TEXCOORD0;
+    float2 uv      : TEXCOORD1;
+    float4 color   : TEXCOORD2;
+    float  dist    : TEXCOORD3;
+    float3 rel_pos : TEXCOORD4;
 };
 
 VSOutput main(VSInput input) {
@@ -29,5 +30,6 @@ VSOutput main(VSInput input) {
     o.uv     = input.uv;
     o.color  = input.color;
     o.dist   = length(rel_pos);
+    o.rel_pos = rel_pos;
     return o;
 }

@@ -182,6 +182,8 @@ struct HdScreenshotConfig {
     int ind_quarter_turn = 0; // 0..3 (поворот Indev на 90°)
     bool transparent_bg = true;
     bool include_grid = false;
+    bool clip_to_selection = true; // Обрезать 3D-рендер строго по рамке SelectionBox
+    bool auto_fit_y = true;        // Автоматически поджимать Y по невоздушным блокам выделения
     bool show_frame_overlay = false; // Паспарту-рамка точного соотношения сторон HD PNG во вьюпорте
     std::filesystem::path pending_output_path;
     bool exit_after_export = false;
@@ -285,6 +287,10 @@ struct MissingModReport {
     std::vector<std::string> sample_blocks;
     bool declared_in_level_dat = false;
     bool mounted_in_vfs = false;
+
+    [[nodiscard]] bool is_datapack_or_server_only() const noexcept {
+        return missing_blocks == 0 && unique_ids == 0 && declared_in_level_dat;
+    }
 };
 
 struct ModrinthBrowserState {
@@ -325,6 +331,8 @@ struct ModrinthBrowserState {
     std::optional<std::pair<std::string, std::vector<mmep::net::ModrinthVersion>>> ready_versions;
     std::vector<std::filesystem::path> ready_mount_mods;
     std::vector<std::filesystem::path> ready_mount_resource_packs;
+    std::unordered_map<std::string, std::string> ready_resolved_player_names;
+    std::set<std::string> selected_missing_mods;
 };
 
 struct MojangDownloaderState {
@@ -376,6 +384,7 @@ struct AutosaveVersionEntry {
     std::filesystem::path dir;
     std::string kind_label;
     mmep::world::AutosaveSnapshotInfo info;
+    bool has_session_snapshot = false;
 };
 
 struct GlobalAutosaveEntry {
@@ -388,6 +397,7 @@ struct GlobalAutosaveEntry {
     std::size_t chunk_count = 0;
     std::size_t version_count = 0;
     std::int64_t saved_at_unix = 0;
+    bool has_session_snapshot = false;
 };
 
 struct WorldDocument {
@@ -427,6 +437,8 @@ struct WorldDocument {
     mmep::world::BlockPos selection_max{16, 96, 16};
 
     std::uint64_t last_autosaved_revision = 0;
+    std::uint64_t session_state_revision = 0;
+    std::uint64_t last_autosaved_session_revision = 0;
     std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
     bool autosave_had_dirty_chunks = false;
     std::string last_autosave_label;
@@ -436,6 +448,8 @@ struct WorldDocument {
     bool map_2d_radius_mode = false;
     int map_2d_radius_chunks = 32;
     bool huge_world_banner_dismissed = false;
+    int ui_goto_xz[2] = {0, 0};
+    std::string ui_bookmark_name_draft;
 };
 
 struct ActiveMap2DMetadata {
@@ -504,6 +518,10 @@ public:
     bool force_exit_confirmed = false;
     bool close_tab_after_mmep_save = false;
     bool exit_after_mmep_save = false;
+    bool close_tab_after_copy_save = false;
+    bool exit_after_copy_save = false;
+    bool confirm_overwrite_safe_copy_on_close = false;
+    bool confirm_overwrite_safe_copy_on_exit = false;
     int pending_close_doc_idx = -1;
     bool session_modified = false;
     bool map_2d_radius_mode = false;
@@ -512,6 +530,16 @@ public:
     bool show_preferences_modal = false;
     int preferences_tab = 0;
     int rebinding_key_action = -1; // -1 = не ждём клавишу; 0..11 = индекс привязки в KeyBindings
+    std::string pref_new_launcher_dir_draft;
+    std::filesystem::path world_opts_target_dir;
+    bool world_opts_open_req = false;
+    bool start_recent_expanded = true;
+    std::unordered_map<std::string, bool> start_instances_expanded;
+    int ui_goto_xz[2] = {0, 0};
+    std::string ui_bookmark_name_draft;
+    double hover_reload_last_time = 0.0;
+    float hover_reload_last_mouse_x = -1e6f;
+    float hover_reload_last_mouse_y = -1e6f;
     bool show_mods_manager_modal = false;
     int mods_manager_tab = 0; // 0=Общие моды, 1=Локальные для мира, 2=Ресурспаки, 3=Клиент JAR, 4=Modrinth, 5=Сборки
     int selected_mod_idx = -1;
@@ -561,6 +589,8 @@ public:
     int autosave_max_versions = 5;
     bool autosave_write_directly_to_world = false;
     std::uint64_t last_autosaved_revision = 0;
+    std::uint64_t session_state_revision = 0;
+    std::uint64_t last_autosaved_session_revision = 0;
     std::chrono::steady_clock::time_point last_autosave_time = std::chrono::steady_clock::now();
     bool autosave_had_dirty_chunks = false;
     std::string last_autosave_label;
@@ -696,6 +726,7 @@ public:
     float camera_speed = 24.0f;
     bool camera_walk_physics = false;
     bool walk_physics_frozen_loading = false;
+    bool walk_physics_over_void = false;
     bool viewport_show_hud = true;
     glm::dvec3 camera_velocity{0.0, 0.0, 0.0};
     bool camera_on_ground = false;
@@ -778,20 +809,31 @@ public:
     bool switch_dimension(int dimension_index);
     void activate_doc_tab(int doc_index);
     void request_close_doc_tab(int doc_index);
-    void save_doc_tab_and_close(int doc_index);
+    void save_doc_tab_and_close(int doc_index, bool allow_overwrite_in_safe_mode = false);
     void close_doc_tab(int doc_index);
     void close_world();
     [[nodiscard]] std::size_t doc_dirty_chunk_count(int doc_index) const noexcept;
+    [[nodiscard]] bool doc_is_safe_copy_mode(int doc_index) const noexcept;
+    [[nodiscard]] bool any_dirty_doc_is_safe_copy_mode() const noexcept;
     [[nodiscard]] bool doc_has_unsaved_session(int doc_index) const noexcept;
     [[nodiscard]] std::size_t total_dirty_chunk_count() const noexcept;
     [[nodiscard]] bool has_any_unsaved_docs() const noexcept;
-    void mark_session_modified() noexcept { session_modified = true; }
+    void mark_session_modified() noexcept {
+        session_modified = true;
+        ++session_state_revision;
+    }
+    [[nodiscard]] mmep::world::MmepProjectMetadata build_mmep_metadata_snapshot(
+        bool include_edit_layers = true) const;
+    void apply_mmep_session_state(
+        const mmep::world::MmepProjectMetadata& loaded,
+        bool restore_assets,
+        bool restore_edit_layers);
     void set_studio_workspace(StudioWorkspace ws, int preferred_resources_tab = -1) noexcept;
     [[nodiscard]] bool is_huge_world() const noexcept {
         return world_existing_chunks.size() > 2048 || world_region_files.size() > 32;
     }
     [[nodiscard]] ExportEstimate estimate_current_export() const noexcept;
-    bool save_all_unsaved_docs();
+    bool save_all_unsaved_docs(bool allow_overwrite_in_safe_mode = false);
     [[nodiscard]] bool has_vanilla_client_loaded() const noexcept;
     void apply_settings_to_runtime();
     void save_settings();
@@ -974,6 +1016,8 @@ public:
     void start_modrinth_search();
     void start_modrinth_fetch_versions(int hit_index);
     void start_modrinth_download_and_mount(int version_index);
+    void start_modrinth_batch_download_missing(std::vector<std::string> mod_namespaces);
+    void start_resolve_player_names_online();
     void start_mrpack_install_and_mount(const std::filesystem::path& mrpack_path);
     [[nodiscard]] bool is_mojang_job_running() const;
     [[nodiscard]] std::filesystem::path mojang_data_dir() const;

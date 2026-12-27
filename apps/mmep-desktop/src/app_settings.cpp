@@ -307,6 +307,7 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
         if (!j.is_object()) {
             return s;
         }
+        const int format_version = j.value("format_version", 1);
 
         if (j.contains("theme") && j["theme"].is_number_integer()) {
             s.theme = static_cast<ThemePreset>(std::clamp(j["theme"].get<int>(), 0, 7));
@@ -348,6 +349,9 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
         if (j.contains("walk_speed") && j["walk_speed"].is_number()) {
             s.walk_speed = std::clamp(j["walk_speed"].get<float>(), 2.0f, 30.0f);
         }
+        if (j.contains("walk_through_doors") && j["walk_through_doors"].is_boolean()) {
+            s.walk_through_doors = j["walk_through_doors"].get<bool>();
+        }
 
         if (j.contains("default_stream_radius") && j["default_stream_radius"].is_number_integer()) {
             s.default_stream_radius = std::clamp(j["default_stream_radius"].get<int>(), 4, 128);
@@ -382,6 +386,14 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
         if (j.contains("ram_budget_percent") && j["ram_budget_percent"].is_number_integer()) {
             s.ram_budget_percent = std::clamp(j["ram_budget_percent"].get<int>(), 10, 100);
         }
+        if (!s.auto_ram_budget && s.ram_budget_mb <= 0 &&
+            j.contains("ram_budget_percent") && j["ram_budget_percent"].is_number_integer()) {
+            const std::uint64_t total_mb = query_total_system_ram_bytes() / (1024ULL * 1024ULL);
+            if (total_mb > 0) {
+                s.ram_budget_mb = static_cast<int>(
+                    std::max<std::uint64_t>(512ULL, (total_mb * static_cast<std::uint64_t>(s.ram_budget_percent)) / 100ULL));
+            }
+        }
         if (j.contains("auto_surface_threshold_chunks") && j["auto_surface_threshold_chunks"].is_number_integer()) {
             s.auto_surface_threshold_chunks = std::clamp(j["auto_surface_threshold_chunks"].get<int>(), 0, 16384);
         }
@@ -396,6 +408,9 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
         }
         if (j.contains("use_atlas_mipmaps") && j["use_atlas_mipmaps"].is_boolean()) {
             s.use_atlas_mipmaps = j["use_atlas_mipmaps"].get<bool>();
+        }
+        if (j.contains("enable_msaa_4x") && j["enable_msaa_4x"].is_boolean()) {
+            s.enable_msaa_4x = j["enable_msaa_4x"].get<bool>();
         }
         if (j.contains("enable_distant_lod") && j["enable_distant_lod"].is_boolean()) {
             s.enable_distant_lod = j["enable_distant_lod"].get<bool>();
@@ -433,6 +448,9 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
         }
         if (j.contains("reuse_existing_region_backup") && j["reuse_existing_region_backup"].is_boolean()) {
             s.reuse_existing_region_backup = j["reuse_existing_region_backup"].get<bool>();
+        }
+        if (j.contains("show_ssd_write_indicator") && j["show_ssd_write_indicator"].is_boolean()) {
+            s.show_ssd_write_indicator = j["show_ssd_write_indicator"].get<bool>();
         }
         if (j.contains("verbose_debug_logs") && j["verbose_debug_logs"].is_boolean()) {
             s.verbose_debug_logs = j["verbose_debug_logs"].get<bool>();
@@ -493,6 +511,7 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
                 b.has_programmer_art_override = item.value("has_programmer_art_override", false);
                 b.use_programmer_art = item.value("use_programmer_art", false);
                 b.isolate_global_assets = item.value("isolate_global_assets", false);
+                b.open_mode_override = std::clamp(item.value("open_mode_override", 0), 0, 3);
                 auto read_list = [&](const char* k, std::vector<SavedSourceEntry>& dst, std::size_t max_n) {
                     if (!item.contains(k) || !item[k].is_array()) return;
                     for (const auto& se : item[k]) {
@@ -554,6 +573,10 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
             read_key("open_command_bar", s.keys.open_command_bar);
             read_key("toggle_hd_frame", s.keys.toggle_hd_frame);
             read_key("delete_selection", s.keys.delete_selection);
+            // Миграция format_version 1 -> 2: клавиша фокуса перенесена с F на Z
+            if (format_version < 2 && s.keys.focus_selection == static_cast<int>(ImGuiKey_F)) {
+                s.keys.focus_selection = static_cast<int>(ImGuiKey_Z);
+            }
         }
 
         if (j.contains("recent_worlds") && j["recent_worlds"].is_array()) {
@@ -616,7 +639,7 @@ bool save_user_settings_to_path(const UserSettings& s, const std::filesystem::pa
     }
 
     nlohmann::json j = nlohmann::json::object();
-    j["format_version"] = 1;
+    j["format_version"] = 2;
     j["theme"] = static_cast<int>(s.theme);
     j["accent"] = static_cast<int>(s.accent);
     j["ui_rounding"] = s.ui_rounding;
@@ -632,6 +655,7 @@ bool save_user_settings_to_path(const UserSettings& s, const std::filesystem::pa
     j["swap_qe_vertical"] = s.swap_qe_vertical;
     j["infinite_mouse_drag"] = s.infinite_mouse_drag;
     j["walk_speed"] = s.walk_speed;
+    j["walk_through_doors"] = s.walk_through_doors;
 
     j["vsync_mode"] = s.vsync_mode;
     j["max_fps"] = s.max_fps;
@@ -652,6 +676,7 @@ bool save_user_settings_to_path(const UserSettings& s, const std::filesystem::pa
     j["colorize_without_client_jar"] = s.colorize_without_client_jar;
     j["enable_fog"] = s.enable_fog;
     j["use_atlas_mipmaps"] = s.use_atlas_mipmaps;
+    j["enable_msaa_4x"] = s.enable_msaa_4x;
     j["enable_distant_lod"] = s.enable_distant_lod;
     j["lod_distance_chunks"] = s.lod_distance_chunks;
     j["raycast_select_fluids"] = s.raycast_select_fluids;
@@ -661,6 +686,7 @@ bool save_user_settings_to_path(const UserSettings& s, const std::filesystem::pa
     j["world_copy_zero_write"] = s.world_copy_zero_write;
     j["incremental_autosave"] = s.incremental_autosave;
     j["reuse_existing_region_backup"] = s.reuse_existing_region_backup;
+    j["show_ssd_write_indicator"] = s.show_ssd_write_indicator;
     j["verbose_debug_logs"] = s.verbose_debug_logs;
     j["autosave_enabled"] = s.autosave_enabled;
     j["autosave_interval_min"] = s.autosave_interval_min;
@@ -683,6 +709,7 @@ bool save_user_settings_to_path(const UserSettings& s, const std::filesystem::pa
             {"has_programmer_art_override", b.has_programmer_art_override},
             {"use_programmer_art", b.use_programmer_art},
             {"isolate_global_assets", b.isolate_global_assets},
+            {"open_mode_override", b.open_mode_override},
         };
         nlohmann::json bm = nlohmann::json::array();
         for (const auto& m : b.mods) {

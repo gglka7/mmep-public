@@ -9,19 +9,20 @@
 bl_info = {
     "name": "MMEP World Importer (Minecraft GLB / OBJ)",
     "author": "MMEP Contributors",
-    "version": (0, 5, 0),
+    "version": (0, 6, 0),
     "blender": (3, 6, 0),
     "location": "File > Import > MMEP World (.glb / .obj) & 3D View > N-Panel > MMEP",
     "description": (
         "Imports MMEP .glb/.obj Minecraft world exports with crisp Closest pixel filtering, "
-        "biome vertex tinting, alpha-clipped foliage, and matte/water PBR shading."
+        "linear biome vertex tinting, opaque backface culling, EEVEE shadow pool tuning, "
+        "alpha-clipped foliage, and matte/water PBR shading."
     ),
     "category": "Import-Export",
 }
 
 import os
 import bpy
-from bpy.props import BoolProperty, FloatProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 
 
@@ -205,10 +206,48 @@ def tune_mmep_objects(
                     nt.links.new(tex_nodes[0].outputs["Alpha"], bsdf.inputs["Alpha"])
 
             else:
+                mat.use_backface_culling = True
                 _set_input_if_exists(bsdf, ("Roughness",), matte_roughness)
                 _set_input_if_exists(bsdf, ("Specular IOR Level", "Specular"), specular_level)
 
     return len(tuned_materials), len(tuned_images)
+
+
+def configure_eevee_shadow_pool(context, target_mb_str):
+    if target_mb_str == "KEEP":
+        return None
+    scene = context.scene
+    eevee = getattr(scene, "eevee", None)
+    if eevee is None or not hasattr(eevee, "shadow_pool_size"):
+        return None
+    prop = eevee.bl_rna.properties.get("shadow_pool_size")
+    if prop is None:
+        return None
+    try:
+        target_mb = int(target_mb_str)
+    except ValueError:
+        return None
+    if prop.type == "ENUM":
+        numeric_items = []
+        for item in prop.enum_items:
+            digits = "".join(ch for ch in item.identifier if ch.isdigit())
+            if digits:
+                numeric_items.append((int(digits), item.identifier))
+        if not numeric_items:
+            return None
+        numeric_items.sort(key=lambda pair: pair[0])
+        chosen = numeric_items[-1][1]
+        for val, ident in numeric_items:
+            if val >= target_mb:
+                chosen = ident
+                break
+        eevee.shadow_pool_size = chosen
+        return chosen
+    if prop.type == "INT":
+        clamped = max(prop.hard_min, min(prop.hard_max, target_mb))
+        eevee.shadow_pool_size = clamped
+        return str(clamped)
+    return None
 
 
 def setup_mmep_daylight_sky(context):
@@ -291,6 +330,17 @@ class MMEP_OT_import_world(bpy.types.Operator, ImportHelper):
         description="Configure a clean procedural daylight sky world shader",
         default=False,
     )
+    eevee_shadow_pool: EnumProperty(
+        name="EEVEE Shadow Pool",
+        description="Raise Blender 4.2/5.x EEVEE virtual shadow pool to avoid shadow flicker on large worlds",
+        items=(
+            ("KEEP", "Keep Current", "Do not modify scene EEVEE shadow pool size"),
+            ("1024", "1 GB (1024 MB)", "Set EEVEE shadow pool to 1024 MB (or max supported)"),
+            ("1536", "1.5 GB (1536 MB)", "Set EEVEE shadow pool to 1536 MB (or max supported)"),
+            ("2048", "2 GB (2048 MB)", "Set EEVEE shadow pool to 2048 MB (or max supported)"),
+        ),
+        default="1536",
+    )
 
     def execute(self, context):
         ext = os.path.splitext(self.filepath)[1].lower()
@@ -319,9 +369,12 @@ class MMEP_OT_import_world(bpy.types.Operator, ImportHelper):
         if self.setup_sky:
             setup_mmep_daylight_sky(context)
 
+        pool_applied = configure_eevee_shadow_pool(context, self.eevee_shadow_pool)
+        pool_note = f", EEVEE shadow pool={pool_applied}" if pool_applied else ""
+
         self.report(
             {"INFO"},
-            f"MMEP imported {len(imported)} object(s): tuned {mat_count} material(s), {img_count} pixel texture(s).",
+            f"MMEP imported {len(imported)} object(s): tuned {mat_count} material(s), {img_count} pixel texture(s){pool_note}.",
         )
         return {"FINISHED"}
 

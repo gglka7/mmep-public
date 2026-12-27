@@ -221,7 +221,7 @@ void blit_tile_with_gutter(
     int gutter_px) {
     std::vector<std::uint8_t> dilated;
     const std::uint8_t* effective_rgba =
-        dilate_transparent_rgb_if_needed(src.rgba, src.width, src.height, 3, dilated)
+        dilate_transparent_rgb_if_needed(src.rgba, src.width, src.height, 4, dilated)
             ? dilated.data()
             : src.rgba;
     auto sample_src = [&](int sx, int sy) -> const std::uint8_t* {
@@ -446,9 +446,12 @@ void remap_batches_into_buckets(
             gv.pos[0] = v.pos[0];
             gv.pos[1] = v.pos[1];
             gv.pos[2] = v.pos[2];
-            gv.normal[0] = v.normal[0];
-            gv.normal[1] = v.normal[1];
-            gv.normal[2] = v.normal[2];
+            const float em_scale = (v.emissive > 0)
+                ? (1.0f + 2.0f * (static_cast<float>(std::min<std::uint8_t>(v.emissive, 15)) / 15.0f))
+                : 1.0f;
+            gv.normal[0] = v.normal[0] * em_scale;
+            gv.normal[1] = v.normal[1] * em_scale;
+            gv.normal[2] = v.normal[2] * em_scale;
             gv.uv[0] = rect.u0 + wrap_uv_unit(v.uv[0]) * rect.du;
             gv.uv[1] = rect.v0 + wrap_uv_unit(v.uv[1]) * rect.dv;
             gv.color[0] = v.color[0];
@@ -697,7 +700,7 @@ AtlasUvRect DynamicTextureAtlas::allocate_and_blit(
 
     std::vector<std::uint8_t> dilated_tile;
     const std::uint8_t* effective_rgba =
-        dilate_transparent_rgb_if_needed(tile_rgba, tile_w, tile_h, 3, dilated_tile)
+        dilate_transparent_rgb_if_needed(tile_rgba, tile_w, tile_h, 4, dilated_tile)
             ? dilated_tile.data()
             : tile_rgba;
     const TileSource src{0, tile_w, tile_h, effective_rgba};
@@ -812,6 +815,24 @@ DynamicTextureAtlas::DirtyRows DynamicTextureAtlas::take_dirty_rows() noexcept {
     return res;
 }
 
+float compute_alpha_coverage(
+    const std::uint8_t* rgba,
+    int width,
+    int height,
+    std::uint8_t alpha_threshold) noexcept {
+    if (rgba == nullptr || width <= 0 || height <= 0) {
+        return 0.0f;
+    }
+    const std::size_t n = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
+    std::size_t passing = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (rgba[i * 4ULL + 3ULL] >= alpha_threshold) {
+            ++passing;
+        }
+    }
+    return static_cast<float>(passing) / static_cast<float>(n);
+}
+
 std::vector<std::uint8_t> downsample_atlas_mip_rgba(
     const std::uint8_t* src_rgba,
     int src_w,
@@ -823,6 +844,9 @@ std::vector<std::uint8_t> downsample_atlas_mip_rgba(
     if (src_rgba == nullptr || src_w <= 0 || src_h <= 0) {
         return dst;
     }
+
+    // Сохраняем точные float-альфы до масштабирования Игнасио Кастаньо
+    std::vector<float> dst_alpha_f(static_cast<std::size_t>(dst_w) * static_cast<std::size_t>(dst_h), 0.0f);
 
     for (int y = 0; y < dst_h; ++y) {
         const int sy0 = std::min(src_h - 1, y * 2);
@@ -854,17 +878,15 @@ std::vector<std::uint8_t> downsample_atlas_mip_rgba(
                 }
             }
 
-            std::uint8_t* out = dst.data() +
-                (static_cast<std::size_t>(y) * static_cast<std::size_t>(dst_w) + static_cast<std::size_t>(x)) * 4ULL;
+            const std::size_t pidx = static_cast<std::size_t>(y) * static_cast<std::size_t>(dst_w) + static_cast<std::size_t>(x);
+            std::uint8_t* out = dst.data() + pidx * 4ULL;
+            const float avg_af = static_cast<float>(sum_a) / (4.0f * 255.0f);
+            dst_alpha_f[pidx] = avg_af;
             if (w_sum > 0) {
                 out[0] = static_cast<std::uint8_t>((sum_r + w_sum / 2U) / w_sum);
                 out[1] = static_cast<std::uint8_t>((sum_g + w_sum / 2U) / w_sum);
                 out[2] = static_cast<std::uint8_t>((sum_b + w_sum / 2U) / w_sum);
-                // Лёгкое сохранение альфа-покрытия для листвы/растений Cutout на дальних мипах
-                const std::uint32_t avg_a = (sum_a + 2U) / 4U;
-                out[3] = (avg_a > 0 && avg_a < 255)
-                    ? static_cast<std::uint8_t>(std::min<std::uint32_t>(255U, (avg_a * 290U) / 256U))
-                    : static_cast<std::uint8_t>(avg_a);
+                out[3] = static_cast<std::uint8_t>(std::clamp(std::lround(avg_af * 255.0f), 0L, 255L));
             } else {
                 // Сохраняем средний предзаполненный RGB даже при alpha==0, чтобы билинейная фильтрация
                 // между мип-уровнями не подмешивала чистый чёрный (0,0,0) к листве и траве!
@@ -881,6 +903,117 @@ std::vector<std::uint8_t> downsample_atlas_mip_rgba(
             }
         }
     }
+
+    // Алгоритм Игнасио Кастаньо (Coverage-Preserving Alpha Mipmaps):
+    // Выравнивание ячеек DynamicTextureAtlas кратно 8 px (в dst кратно 4 px на mip1),
+    // поэтому обрабатываем выровненные блоки (8x8 в dst, или весь тайл если меньше),
+    // подбирая бисекцией множитель альфы так, чтобы доля пикселей >= 0.5 совпадала с исходным мипом!
+    const int blk_w = (dst_w <= 16) ? dst_w : 4;
+    const int blk_h = (dst_h <= 16) ? dst_h : 4;
+    for (int by = 0; by < dst_h; by += blk_h) {
+        const int dy1 = std::min(dst_h, by + blk_h);
+        const int sy0 = by * 2;
+        const int sy1 = std::min(src_h, dy1 * 2);
+        for (int bx = 0; bx < dst_w; bx += blk_w) {
+            const int dx1 = std::min(dst_w, bx + blk_w);
+            const int sx0 = bx * 2;
+            const int sx1 = std::min(src_w, dx1 * 2);
+
+            std::uint8_t min_a = 255U;
+            std::uint8_t max_a = 0U;
+            int src_pass = 0;
+            int src_total = 0;
+            for (int sy = sy0; sy < sy1; ++sy) {
+                for (int sx = sx0; sx < sx1; ++sx) {
+                    const std::uint8_t a = src_rgba[(static_cast<std::size_t>(sy) * static_cast<std::size_t>(src_w) +
+                                                     static_cast<std::size_t>(sx)) * 4ULL + 3ULL];
+                    min_a = std::min(min_a, a);
+                    max_a = std::max(max_a, a);
+                    if (a >= 128U) ++src_pass;
+                    ++src_total;
+                }
+            }
+            // Применяем сохранение покрытия строго к Cutout-блокам на всех мип-уровнях (mip0->1->2->3),
+            // не затрагивая Opaque (min_a==255) и равномерную полупрозрачную воду/стекло (малый разброс альфы)!
+            if (src_total <= 0 || min_a >= 128U || max_a < 128U ||
+                (static_cast<int>(max_a) - static_cast<int>(min_a)) < 32) {
+                continue;
+            }
+            const float target_cov = static_cast<float>(src_pass) / static_cast<float>(src_total);
+            if (target_cov <= 0.02f || target_cov >= 0.98f) {
+                continue;
+            }
+
+            const int bw = dx1 - bx;
+            const int bh = dy1 - by;
+            constexpr float kAlphaCutoff = 128.0f / 255.0f;
+            auto eval_cov = [&](float scale) noexcept -> float {
+                // 2x2 субпиксельная билинейная выборка по клампнутым в [0..1] текселям (точный алгоритм Игнасио Кастаньо)
+                int hits = 0;
+                const int samples_x = bw * 2;
+                const int samples_y = bh * 2;
+                for (int py = 0; py < samples_y; ++py) {
+                    const float fy = (static_cast<float>(py) + 0.5f) * 0.5f - 0.5f;
+                    const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, bh - 1);
+                    const int y1 = std::clamp(y0 + 1, 0, bh - 1);
+                    const float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+                    for (int px = 0; px < samples_x; ++px) {
+                        const float fx = (static_cast<float>(px) + 0.5f) * 0.5f - 0.5f;
+                        const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, bw - 1);
+                        const int x1 = std::clamp(x0 + 1, 0, bw - 1);
+                        const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+
+                        auto sample_clamped = [&](int ox, int oy) noexcept -> float {
+                            const float a0 = dst_alpha_f[static_cast<std::size_t>(by + oy) * static_cast<std::size_t>(dst_w) + static_cast<std::size_t>(bx + ox)];
+                            if (a0 <= 0.002f) return 0.0f;
+                            if (a0 >= 0.996f) return 1.0f;
+                            return std::clamp(a0 * scale, 0.0f, 1.0f);
+                        };
+                        const float a00 = sample_clamped(x0, y0);
+                        const float a10 = sample_clamped(x1, y0);
+                        const float a01 = sample_clamped(x0, y1);
+                        const float a11 = sample_clamped(x1, y1);
+                        const float a_top = a00 + (a10 - a00) * tx;
+                        const float a_bot = a01 + (a11 - a01) * tx;
+                        const float a_val = a_top + (a_bot - a_top) * ty;
+                        if (a_val >= kAlphaCutoff) {
+                            ++hits;
+                        }
+                    }
+                }
+                return static_cast<float>(hits) / static_cast<float>(samples_x * samples_y);
+            };
+
+            const float cov_at_1 = eval_cov(1.0f);
+            if (std::fabs(cov_at_1 - target_cov) <= 0.02f) {
+                continue;
+            }
+
+            float lo_s = (cov_at_1 < target_cov) ? 1.0f : 0.5f;
+            float hi_s = (cov_at_1 < target_cov) ? 4.0f : 1.0f;
+            for (int iter = 0; iter < 10; ++iter) {
+                const float mid = 0.5f * (lo_s + hi_s);
+                if (eval_cov(mid) < target_cov) {
+                    lo_s = mid;
+                } else {
+                    hi_s = mid;
+                }
+            }
+            const float best_scale = hi_s;
+            for (int y = by; y < dy1; ++y) {
+                for (int x = bx; x < dx1; ++x) {
+                    const std::size_t pidx = static_cast<std::size_t>(y) * static_cast<std::size_t>(dst_w) + static_cast<std::size_t>(x);
+                    const float a0 = dst_alpha_f[pidx];
+                    if (a0 <= 0.002f || a0 >= 0.996f) {
+                        continue; // Сохраняем 100%-непрозрачные и 100%-прозрачные тексели без искажений
+                    }
+                    const float scaled = std::clamp(a0 * best_scale, 0.0f, 1.0f);
+                    dst[pidx * 4ULL + 3ULL] = static_cast<std::uint8_t>(std::clamp(std::lround(scaled * 255.0f), 0L, 255L));
+                }
+            }
+        }
+    }
+
     return dst;
 }
 

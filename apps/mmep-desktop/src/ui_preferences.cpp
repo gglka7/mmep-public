@@ -216,6 +216,10 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 pref_row("Базовая скорость ходьбы", "Скорость перемещения при включённой физике с коллизией.", [&]() {
                     ImGui::SliderFloat("##PrefWalkSpd", &state.settings.walk_speed, 2.0f, 30.0f, "%.1f бл/с");
                 });
+                pref_row("Проход сквозь двери в режиме ходьбы",
+                         "Позволяет проходить сквозь закрытые двери, калитки и люки (нижние люки сохраняют опору под ногами). Также доступно по ПКМ на кнопке «Ходьба».", [&]() {
+                    ImGui::Checkbox("Проходить сквозь двери и калитки##PrefWalkDoors", &state.settings.walk_through_doors);
+                });
                 ImGui::EndTable();
             }
         } else if (state.preferences_tab == 2) {
@@ -516,6 +520,10 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                     }
                     ImGui::EndDisabled();
                 });
+                pref_row("Сглаживание 3D (MSAA 4× + Alpha-to-Coverage)",
+                         "Устраняет рябь и лесенки на листве, пшенице и дальних гранях (автоматически отключается, если GPU не поддерживает 4× MSAA).", [&]() {
+                    ImGui::Checkbox("Включить MSAA 4× / A2C##PrefMsaa4x", &state.settings.enable_msaa_4x);
+                });
                 pref_row("Атмосферный туман в 3D",
                          "Выключен по умолчанию (редакторский режим без дымки). При включении автоматически подстраивается под высоту камеры.", [&]() {
                     if (ImGui::Checkbox("Включить туман##PrefFog", &state.settings.enable_fog)) {
@@ -619,6 +627,13 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                     if (ImGui::SmallButton("Сбросить счётчик##ResetSsd")) {
                         mmep::io::reset_session_bytes_written();
                     }
+                    ImGui::Checkbox("Показывать индикатор SSD в нижней строке статуса##PrefShowSsd",
+                                    &state.settings.show_ssd_write_indicator);
+                });
+                pref_row("Окно параметров при открытии мира",
+                         "Открывать окно выбора режима, JAR и модов перед загрузкой мира при клике по карточке на стартовом экране.", [&]() {
+                    ImGui::Checkbox("Спрашивать параметры перед открытием##PrefPromptOpts",
+                                    &state.settings.prompt_open_options_on_world_click);
                 });
                 ImGui::EndTable();
             }
@@ -681,14 +696,13 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 });
                 pref_row("Свои папки лаунчеров",
                          "Дополнительные каталоги со сборками, инстансами или versions/ (помимо стандартных).", [&]() {
-                    static std::string s_new_launcher_dir;
                     const float add_w = 96.0f;
                     ImGui::SetNextItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x - add_w - 6.0f));
-                    input_text_std("##PrefCustomLauncherInput", s_new_launcher_dir);
+                    input_text_std("##PrefCustomLauncherInput", state.pref_new_launcher_dir_draft);
                     ImGui::SameLine(0.0f, 4.0f);
-                    if (ImGui::Button("Добавить##PrefAddLDir", ImVec2(add_w, 0.0f)) && !s_new_launcher_dir.empty()) {
-                        state.settings.custom_launcher_dirs.push_back(s_new_launcher_dir);
-                        s_new_launcher_dir.clear();
+                    if (ImGui::Button("Добавить##PrefAddLDir", ImVec2(add_w, 0.0f)) && !state.pref_new_launcher_dir_draft.empty()) {
+                        state.settings.custom_launcher_dirs.push_back(state.pref_new_launcher_dir_draft);
+                        state.pref_new_launcher_dir_draft.clear();
                         state.save_settings();
                     }
                     int rm_idx = -1;

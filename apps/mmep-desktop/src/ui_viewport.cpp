@@ -97,11 +97,37 @@ bool is_fluid_walk_block(std::string_view id) noexcept {
            id == "minecraft:kelp_plant";
 }
 
-bool is_passable_walk_block(const mmep::world::BlockState& st) noexcept {
+bool is_passable_walk_block(
+    const mmep::world::BlockState& st,
+    bool walk_through_doors,
+    bool checking_ground_support) noexcept {
     if (st.is_air()) {
         return true;
     }
+    auto prop_eq = [&](const char* k, std::string_view v) noexcept -> bool {
+        auto it = st.properties.find(k);
+        return it != st.properties.end() && it->second == v;
+    };
     const std::string_view id = st.id;
+    if (id.ends_with("_door") || id.ends_with("_fence_gate")) {
+        if (walk_through_doors || prop_eq("open", "true")) {
+            return true;
+        }
+        return false;
+    }
+    if (id.ends_with("_trapdoor")) {
+        if (prop_eq("open", "true")) {
+            return true;
+        }
+        if (walk_through_doors) {
+            // Сохраняем опору под ногами на закрытом нижнем люке (half=bottom)
+            if (checking_ground_support && !prop_eq("half", "top")) {
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
     if (is_fluid_walk_block(id) ||
         id == "minecraft:light" ||
         id == "minecraft:structure_void" ||
@@ -141,12 +167,21 @@ bool is_passable_walk_block(const mmep::world::BlockState& st) noexcept {
     return false;
 }
 
-bool is_solid_world_block(mmep::world::WorldSession& session, std::int32_t x, std::int32_t y, std::int32_t z) {
+bool is_solid_world_block(
+    mmep::world::WorldSession& session,
+    std::int32_t x,
+    std::int32_t y,
+    std::int32_t z,
+    bool walk_through_doors,
+    bool checking_ground_support) {
     auto res = session.get_block(mmep::world::BlockPos{x, y, z});
     if (!res || res.value() == mmep::world::kAirStateId) {
         return false;
     }
-    return !is_passable_walk_block(session.block_interner().get(res.value()));
+    return !is_passable_walk_block(
+        session.block_interner().get(res.value()),
+        walk_through_doors,
+        checking_ground_support);
 }
 
 bool is_fluid_world_block(mmep::world::WorldSession& session, std::int32_t x, std::int32_t y, std::int32_t z) {
@@ -162,7 +197,11 @@ constexpr double kWalkRadius = 0.28;
 constexpr double kWalkHeight = 1.80;
 constexpr double kWalkSkin = 0.0005;
 
-bool aabb_collides_world(mmep::world::WorldSession& session, const glm::dvec3& feet) {
+bool aabb_collides_world(
+    mmep::world::WorldSession& session,
+    const glm::dvec3& feet,
+    bool walk_through_doors,
+    bool checking_ground_support = false) {
     const auto x0 = static_cast<std::int32_t>(std::floor(feet.x - kWalkRadius));
     const auto x1 = static_cast<std::int32_t>(std::floor(feet.x + kWalkRadius));
     const auto y0 = static_cast<std::int32_t>(std::floor(feet.y + kWalkSkin));
@@ -173,7 +212,7 @@ bool aabb_collides_world(mmep::world::WorldSession& session, const glm::dvec3& f
     for (std::int32_t y = y0; y <= y1; ++y) {
         for (std::int32_t z = z0; z <= z1; ++z) {
             for (std::int32_t x = x0; x <= x1; ++x) {
-                if (is_solid_world_block(session, x, y, z)) {
+                if (is_solid_world_block(session, x, y, z, walk_through_doors, checking_ground_support)) {
                     return true;
                 }
             }
@@ -182,8 +221,11 @@ bool aabb_collides_world(mmep::world::WorldSession& session, const glm::dvec3& f
     return false;
 }
 
-bool has_ground_support(mmep::world::WorldSession& session, const glm::dvec3& feet) {
-    return aabb_collides_world(session, glm::dvec3(feet.x, feet.y - 0.02, feet.z));
+bool has_ground_support(
+    mmep::world::WorldSession& session,
+    const glm::dvec3& feet,
+    bool walk_through_doors) {
+    return aabb_collides_world(session, glm::dvec3(feet.x, feet.y - 0.02, feet.z), walk_through_doors, true);
 }
 
 void step_camera_walk_physics(
@@ -199,6 +241,7 @@ void step_camera_walk_physics(
         return;
     }
     auto& session = *state.session;
+    const bool pass_doors = state.settings.walk_through_doors;
 
     const double total_dt = std::clamp(static_cast<double>(dt_seconds), 0.001, 0.05);
     const int substeps = (total_dt > 0.018) ? 2 : 1;
@@ -208,31 +251,20 @@ void step_camera_walk_physics(
     glm::dvec3 feet = state.camera.position() -
                       glm::dvec3(0.0, kWalkEyeHeight + state.camera_smooth_step_y, 0.0);
 
-    // Замораживаем гравитацию, если чанк под игроком ещё не загружен — чтобы игрок никогда не падал в пустоту!
+    // Не зависим от loaded_3d_chunks (VRAM-лимит больше не замораживает ходьбу!):
+    // подгружаем физический чанк под ногами напрямую в кэш WorldSession.
     const mmep::world::ChunkPos foot_chunk{
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(feet.x))),
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(feet.z))),
     };
-    const bool chunk_ready =
-        (session.find_loaded_chunk_shared(foot_chunk) != nullptr) &&
-        (state.loaded_3d_chunks.empty() || state.loaded_3d_chunks.contains(foot_chunk));
-    if (!chunk_ready) {
-        state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
-        state.walk_physics_frozen_loading = true;
-        return;
-    }
-    state.walk_physics_frozen_loading = false;
-
-    // Если игрок включил физику внутри твёрдого блока — мягко поднимаем его до 4 блоков вверх
-    if (aabb_collides_world(session, feet)) {
-        for (int lift = 1; lift <= 4; ++lift) {
-            const glm::dvec3 candidate(feet.x, std::floor(feet.y) + static_cast<double>(lift), feet.z);
-            if (!aabb_collides_world(session, candidate)) {
-                feet = candidate;
-                break;
-            }
+    auto foot_ptr = session.find_loaded_chunk_shared(foot_chunk);
+    if (foot_ptr == nullptr) {
+        auto loaded = session.get_chunk_shared(foot_chunk);
+        if (loaded && loaded.value() != nullptr) {
+            foot_ptr = loaded.value();
         }
     }
+    state.walk_physics_frozen_loading = false;
 
     const glm::dvec3 h_fwd = state.camera.horizontal_forward();
     const glm::dvec3 r_dir = state.camera.right();
@@ -245,6 +277,32 @@ void step_camera_walk_physics(
     const double base_walk = std::clamp(static_cast<double>(state.settings.walk_speed), 2.0, 20.0);
     const double walk_speed = slow ? (base_walk * 0.42) : (sprint ? (base_walk * 1.85) : base_walk);
 
+    if (foot_ptr == nullptr) {
+        // Над пустотой (чанк ещё не сгенерирован в .mca): ставим гравитацию на паузу, но не морозим камеру!
+        state.walk_physics_over_void = true;
+        state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
+        const double dy = (jump_or_up ? 1.0 : 0.0) - (crouch_or_down ? 1.0 : 0.0);
+        if (wish_len > 1e-6 || std::fabs(dy) > 1e-6) {
+            feet += wish * (walk_speed * total_dt);
+            feet.y += dy * (walk_speed * 0.75 * total_dt);
+            state.camera.set_position(feet + glm::dvec3(0.0, kWalkEyeHeight + state.camera_smooth_step_y, 0.0));
+            state.camera_interaction_active = true;
+        }
+        return;
+    }
+    state.walk_physics_over_void = false;
+
+    // Если игрок включил физику внутри твёрдого блока — мягко поднимаем его до 4 блоков вверх
+    if (aabb_collides_world(session, feet, pass_doors)) {
+        for (int lift = 1; lift <= 4; ++lift) {
+            const glm::dvec3 candidate(feet.x, std::floor(feet.y) + static_cast<double>(lift), feet.z);
+            if (!aabb_collides_world(session, candidate, pass_doors)) {
+                feet = candidate;
+                break;
+            }
+        }
+    }
+
     for (int step = 0; step < substeps; ++step) {
         const auto bx = static_cast<std::int32_t>(std::floor(feet.x));
         const auto by_feet = static_cast<std::int32_t>(std::floor(feet.y + 0.25));
@@ -253,7 +311,7 @@ void step_camera_walk_physics(
 
         // Проверяем реальную опору под ногами (устраняет 1-кадровое дребезжание Y!)
         if (!in_fluid && state.camera_velocity.y <= 0.0) {
-            state.camera_on_ground = has_ground_support(session, feet);
+            state.camera_on_ground = has_ground_support(session, feet, pass_doors);
             if (state.camera_on_ground) {
                 state.camera_velocity.y = 0.0;
             }
@@ -285,13 +343,13 @@ void step_camera_walk_physics(
         // Ось X (с плавным авто-подъёмом на 1 блок)
         if (std::fabs(state.camera_velocity.x) > 1e-5) {
             const glm::dvec3 try_x(feet.x + state.camera_velocity.x * dt, feet.y, feet.z);
-            if (!aabb_collides_world(session, try_x)) {
+            if (!aabb_collides_world(session, try_x, pass_doors)) {
                 feet.x = try_x.x;
             } else if (state.camera_on_ground || in_fluid) {
                 const double lifted_y = std::floor(feet.y + kWalkSkin) + 1.0;
                 const glm::dvec3 step_up(try_x.x, lifted_y, feet.z);
                 const glm::dvec3 head_clear(feet.x, lifted_y, feet.z);
-                if (!aabb_collides_world(session, head_clear) && !aabb_collides_world(session, step_up)) {
+                if (!aabb_collides_world(session, head_clear, pass_doors) && !aabb_collides_world(session, step_up, pass_doors)) {
                     const double dy = lifted_y - feet.y;
                     feet.x = step_up.x;
                     feet.y = lifted_y;
@@ -307,13 +365,13 @@ void step_camera_walk_physics(
         // Ось Z (с плавным авто-подъёмом на 1 блок)
         if (std::fabs(state.camera_velocity.z) > 1e-5) {
             const glm::dvec3 try_z(feet.x, feet.y, feet.z + state.camera_velocity.z * dt);
-            if (!aabb_collides_world(session, try_z)) {
+            if (!aabb_collides_world(session, try_z, pass_doors)) {
                 feet.z = try_z.z;
             } else if (state.camera_on_ground || in_fluid) {
                 const double lifted_y = std::floor(feet.y + kWalkSkin) + 1.0;
                 const glm::dvec3 step_up(feet.x, lifted_y, try_z.z);
                 const glm::dvec3 head_clear(feet.x, lifted_y, feet.z);
-                if (!aabb_collides_world(session, head_clear) && !aabb_collides_world(session, step_up)) {
+                if (!aabb_collides_world(session, head_clear, pass_doors) && !aabb_collides_world(session, step_up, pass_doors)) {
                     const double dy = lifted_y - feet.y;
                     feet.z = step_up.z;
                     feet.y = lifted_y;
@@ -330,7 +388,8 @@ void step_camera_walk_physics(
         if (std::fabs(state.camera_velocity.y) > 1e-6) {
             const double next_y = feet.y + state.camera_velocity.y * dt;
             const glm::dvec3 try_y(feet.x, next_y, feet.z);
-            if (!aabb_collides_world(session, try_y)) {
+            const bool moving_down = (state.camera_velocity.y < 0.0);
+            if (!aabb_collides_world(session, try_y, pass_doors, moving_down)) {
                 feet.y = next_y;
                 state.camera_on_ground = false;
                 const double floor_guard = static_cast<double>(state.world_bounds_min_y) - 24.0;
@@ -339,14 +398,14 @@ void step_camera_walk_physics(
                     state.camera_velocity.y = 0.0;
                     state.camera_on_ground = true;
                 }
-            } else if (state.camera_velocity.y < 0.0) {
+            } else if (moving_down) {
                 feet.y = std::floor(next_y + kWalkSkin) + 1.0;
                 state.camera_velocity.y = 0.0;
                 state.camera_on_ground = true;
             } else {
                 state.camera_velocity.y = 0.0;
             }
-        } else if (!in_fluid && !has_ground_support(session, feet)) {
+        } else if (!in_fluid && !has_ground_support(session, feet, pass_doors)) {
             state.camera_on_ground = false;
         }
     }
@@ -584,9 +643,10 @@ void handle_viewport_camera_input(
     }
 
     if (!is_ortho && state.camera_walk_physics && state.session != nullptr) {
-        if (state.is_job_running() || state.has_pending_stream_batches()) {
+        if (state.is_bulk_edit_running() || state.is_streaming_3d_running()) {
             state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
             state.walk_physics_frozen_loading = true;
+            state.walk_physics_over_void = false;
             return;
         }
         step_camera_walk_physics(
@@ -601,6 +661,7 @@ void handle_viewport_camera_input(
         return;
     }
     state.walk_physics_frozen_loading = false;
+    state.walk_physics_over_void = false;
 
     if (move_fwd != 0.0 || move_right != 0.0 || move_up != 0.0) {
         state.camera_interaction_active = true;
@@ -830,6 +891,13 @@ void handle_viewport_3d_editing(
     if (!canvas_hovered) {
         return;
     }
+    // Не читаем ChunkData во время массового редактирования в воркере (мутация секций)
+    if (state.is_bulk_edit_running()) {
+        state.hover_hit_3d.reset();
+        state.hover_block_label.clear();
+        state.hover_biome_label.clear();
+        return;
+    }
 
     mmep::render::RaycastOptions ray_opts{};
     ray_opts.max_distance = state.camera.is_ortho() ? 32768.0 : 512.0;
@@ -871,15 +939,14 @@ void handle_viewport_3d_editing(
     // Аккуратно подгружаем 1–2 пересечённых чанка (<=12 Гц и только при сдвиге мыши >2 px), когда воркеры свободны.
     if (!hit.has_value() && !state.loaded_3d_chunks.empty() &&
         !state.is_streaming_3d_running() && !state.is_job_running()) {
-        static double s_last_reload_t = 0.0;
-        static ImVec2 s_last_reload_mouse(-1e6f, -1e6f);
         const ImVec2 mp = ImGui::GetIO().MousePos;
         const double now_t = ImGui::GetTime();
-        const float mdx = mp.x - s_last_reload_mouse.x;
-        const float mdy = mp.y - s_last_reload_mouse.y;
-        if ((now_t - s_last_reload_t) >= (1.0 / 12.0) && (mdx * mdx + mdy * mdy) >= 4.0f) {
-            s_last_reload_t = now_t;
-            s_last_reload_mouse = mp;
+        const float mdx = mp.x - state.hover_reload_last_mouse_x;
+        const float mdy = mp.y - state.hover_reload_last_mouse_y;
+        if ((now_t - state.hover_reload_last_time) >= (1.0 / 12.0) && (mdx * mdx + mdy * mdy) >= 4.0f) {
+            state.hover_reload_last_time = now_t;
+            state.hover_reload_last_mouse_x = mp.x;
+            state.hover_reload_last_mouse_y = mp.y;
             const double dir_len = glm::length(ray.direction);
             if (std::isfinite(dir_len) && dir_len > 1e-9) {
                 const glm::dvec3 dir = ray.direction / dir_len;
@@ -1464,11 +1531,23 @@ void draw_center_viewport(
                         state.camera_walk_physics = !state.camera_walk_physics;
                         state.camera_velocity = glm::dvec3(0.0, 0.0, 0.0);
                         state.camera_on_ground = false;
+                        state.walk_physics_over_void = false;
+                    }
+                    if (ImGui::BeginPopupContextItem("##WalkBtnCtx")) {
+                        ImGui::TextDisabled("Параметры режима ходьбы");
+                        ImGui::Separator();
+                        if (ImGui::Checkbox("Проходить сквозь двери / калитки / люки##WalkDoors",
+                                            &state.settings.walk_through_doors)) {
+                            state.save_settings();
+                        }
+                        ImGui::TextDisabled("Закрытые нижние люки сохраняют опору под ногами.");
+                        ImGui::EndPopup();
                     }
                     if (ImGui::IsItemHovered()) {
                         ImGui::SetTooltip(
-                            "Ходьба с гравитацией и коллизией (%s) или /gm walk | /gm fly",
-                            key_display_name(state.settings.keys.toggle_walk_physics));
+                            "Ходьба с гравитацией и коллизией (%s) или /gm walk | /gm fly\nПКМ: настройки прохода сквозь двери (%s)",
+                            key_display_name(state.settings.keys.toggle_walk_physics),
+                            state.settings.walk_through_doors ? "вкл" : "выкл");
                     }
                 }
 
@@ -2131,6 +2210,11 @@ void draw_center_viewport(
                     static constexpr const char* kDirs[8] = {"С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"};
                     const char* cardinal = kDirs[static_cast<int>(std::floor((heading_deg + 22.5) / 45.0)) & 7];
                     if (!is_ortho && state.camera_walk_physics) {
+                        const char* walk_tag = state.walk_physics_frozen_loading
+                            ? "[ХОДЬБА • ЗАГРУЗКА]"
+                            : (state.walk_physics_over_void
+                                   ? "[ХОДЬБА • ПУСТОТА]"
+                                   : (state.settings.walk_through_doors ? "[ХОДЬБА • ДВЕРИ]" : "[ХОДЬБА]"));
                         ImGui::Text(
                             "X:%.0f  Y:%.0f  Z:%.0f  |  %s %.0f°  |  Чанк (%d, %d)  |  %s",
                             ref_pt.x,
@@ -2140,7 +2224,7 @@ void draw_center_viewport(
                             heading_deg,
                             mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.x))),
                             mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))),
-                            state.walk_physics_frozen_loading ? "[ХОДЬБА • ЗАГРУЗКА]" : "[ХОДЬБА]");
+                            walk_tag);
                     } else {
                         ImGui::Text(
                             "X:%.0f  Y:%.0f  Z:%.0f  |  %s %.0f°  |  Чанк (%d, %d)  |  %.0f бл/с",

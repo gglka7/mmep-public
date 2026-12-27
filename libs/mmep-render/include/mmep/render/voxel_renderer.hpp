@@ -54,8 +54,14 @@ struct RenderFrameParams {
     bool show_cursor_box = true;
     bool enable_fog = false;
     bool use_mipmaps = true;
+    bool enable_msaa = true;
     float fog_start = 280.0f;
     float fog_end = 1280.0f;
+
+    // Опциональная обрезка 3D-рендера строго по боксу [clip_min..clip_max] (для HD PNG SelectionBox)
+    bool clip_to_box = false;
+    world::BlockPos clip_min{0, 0, 0};
+    world::BlockPos clip_max{0, 0, 0};
 
     GhostPreviewParams ghost_preview{};
 
@@ -204,6 +210,8 @@ private:
         glm::vec4 sun_dir;
         glm::vec4 fog_color;
         glm::vec4 fog_params;
+        glm::vec4 clip_min;
+        glm::vec4 clip_max;
     };
 
     struct LinesVertUniforms {
@@ -229,7 +237,9 @@ private:
         SDL_GPUTexture* depth_tex,
         std::uint32_t width,
         std::uint32_t height,
-        const RenderFrameParams& params);
+        const RenderFrameParams& params,
+        SDL_GPUTexture* msaa_color_tex = nullptr,
+        SDL_GPUTexture* msaa_depth_tex = nullptr);
     static void append_box_edges(
         std::vector<LineVertex>& out,
         const glm::vec3& lo,
@@ -248,6 +258,7 @@ private:
 
     SDL_GPUDevice* device_ = nullptr;
     bool initialized_ = false;
+    bool msaa_4x_supported_ = false;
     SDL_GPUTextureFormat depth_format_ = SDL_GPU_TEXTUREFORMAT_D32_FLOAT;
 
     SDL_GPUGraphicsPipeline* pipeline_opaque_ = nullptr;
@@ -256,11 +267,19 @@ private:
     SDL_GPUGraphicsPipeline* pipeline_lines_ = nullptr;
     SDL_GPUGraphicsPipeline* pipeline_lines_xray_ = nullptr;
 
+    SDL_GPUGraphicsPipeline* pipeline_opaque_msaa_ = nullptr;
+    SDL_GPUGraphicsPipeline* pipeline_cutout_msaa_ = nullptr;
+    SDL_GPUGraphicsPipeline* pipeline_translucent_msaa_ = nullptr;
+    SDL_GPUGraphicsPipeline* pipeline_lines_msaa_ = nullptr;
+    SDL_GPUGraphicsPipeline* pipeline_lines_xray_msaa_ = nullptr;
+
     SDL_GPUSampler* nearest_sampler_ = nullptr;
     SDL_GPUSampler* mipmapped_sampler_ = nullptr;
 
     SDL_GPUTexture* color_target_ = nullptr;
     SDL_GPUTexture* depth_target_ = nullptr;
+    SDL_GPUTexture* msaa_color_target_ = nullptr;
+    SDL_GPUTexture* msaa_depth_target_ = nullptr;
     std::uint32_t target_w_ = 0;
     std::uint32_t target_h_ = 0;
 

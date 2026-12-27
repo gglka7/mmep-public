@@ -31,6 +31,132 @@
 namespace mmep::desktop {
 using namespace mmep::desktop::detail;
 
+namespace {
+
+mmep::world::MmepProjectMetadata build_stashed_doc_mmep_snapshot(
+    const WorldDocument& doc,
+    const AppState& state) {
+    mmep::world::MmepProjectMetadata meta = doc.mmep_metadata;
+    const std::int64_t now_unix = static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+    if (meta.created_unix == 0) {
+        meta.created_unix = now_unix;
+    }
+    meta.updated_unix = now_unix;
+    meta.format_version = 2;
+    meta.world_path = mmep::io::path_to_utf8(doc.world_dir);
+    if (doc.session != nullptr) {
+        meta.dimension_id = doc.session->dimension().id;
+        meta.data_version = doc.session->world_data_version();
+        meta.safe_copy_mode = doc.session->is_safe_copy_mode();
+    }
+    meta.local_mods.clear();
+    for (const auto& m : doc.local_mods) {
+        meta.local_mods.push_back({mmep::io::path_to_utf8(m.path), m.enabled});
+    }
+    meta.local_resource_packs.clear();
+    for (const auto& rp : doc.local_resource_packs) {
+        meta.local_resource_packs.push_back({mmep::io::path_to_utf8(rp.path), rp.enabled});
+    }
+    meta.has_session_state = true;
+    {
+        auto& sc = meta.session_camera;
+        sc.viewport_mode = static_cast<int>(doc.viewport_mode);
+        const glm::dvec3 p = doc.camera.position();
+        sc.pos[0] = p.x;
+        sc.pos[1] = p.y;
+        sc.pos[2] = p.z;
+        sc.yaw_deg = doc.camera.yaw_deg();
+        sc.pitch_deg = doc.camera.pitch_deg();
+        sc.top_down_yaw_deg = doc.camera.top_down_yaw_deg();
+        sc.fov_y_deg = doc.camera.fov_y_deg();
+        const glm::dvec3 it = doc.camera.iso_target();
+        sc.iso_target[0] = it.x;
+        sc.iso_target[1] = it.y;
+        sc.iso_target[2] = it.z;
+        sc.ortho_height = doc.camera.ortho_height();
+        sc.camera_speed = state.camera_speed;
+        sc.walk_physics = state.camera_walk_physics;
+        sc.map_center_x = doc.map_2d_view.center_x;
+        sc.map_center_z = doc.map_2d_view.center_z;
+        sc.map_pixels_per_block = doc.map_2d_view.pixels_per_block;
+    }
+    {
+        auto& sv = meta.session_viewport;
+        sv.selection_min = doc.selection_min;
+        sv.selection_max = doc.selection_max;
+        sv.cursor_block = doc.cursor_block;
+        sv.stream_radius_chunks = state.stream_radius_chunks;
+        sv.surface_render_mode = static_cast<int>(state.surface_render_mode);
+        sv.stream_auto_follow_camera = state.stream_auto_follow_camera;
+        sv.show_grid = state.viewport_show_grid;
+        sv.show_selection_box = state.viewport_show_selection_box;
+        sv.enable_fog = state.viewport_enable_fog;
+        sv.enable_distant_lod = state.settings.enable_distant_lod;
+        sv.lod_distance_chunks = state.settings.lod_distance_chunks;
+        sv.include_fluids = state.mesh_options.include_fluids;
+        sv.show_barrier_blocks = state.mesh_options.show_barrier_blocks;
+        sv.hide_plants = state.mesh_options.hide_plants;
+        sv.hide_stone_and_deepslate = state.mesh_options.hide_stone_and_deepslate;
+        sv.surface_margin_below = state.mesh_options.surface_margin_below;
+        sv.only_block_substring = state.mesh_options.only_block_substring;
+        sv.excluded_block_ids.assign(
+            state.mesh_options.excluded_block_ids.begin(),
+            state.mesh_options.excluded_block_ids.end());
+    }
+    {
+        auto& sa = meta.session_assets;
+        const auto& effective_jar = !doc.session_client_jar.empty()
+            ? doc.session_client_jar
+            : state.asset_profile.vanilla_client_jar;
+        sa.vanilla_client_jar = mmep::io::path_to_utf8(effective_jar);
+        sa.use_programmer_art = doc.session_use_programmer_art.value_or(state.use_programmer_art);
+        sa.programmer_art_path = mmep::io::path_to_utf8(state.programmer_art_path);
+    }
+    return meta;
+}
+
+bool inspect_autosave_entry(
+    const std::filesystem::path& dir,
+    std::string_view expected_dim_id,
+    std::string kind_label,
+    AutosaveVersionEntry& out_entry) {
+    std::error_code ec;
+    auto chunk_res = mmep::world::inspect_autosave_snapshot(dir);
+    const bool has_chunks = chunk_res && chunk_res.value().has_value() && !chunk_res.value()->chunks.empty();
+    const auto session_mmep = dir / "session.mmep";
+    const bool has_session = std::filesystem::is_regular_file(session_mmep, ec) && !ec;
+    if (!has_chunks && !has_session) {
+        return false;
+    }
+
+    mmep::world::AutosaveSnapshotInfo info{};
+    if (has_chunks) {
+        info = *chunk_res.value();
+    } else if (has_session) {
+        if (auto meta_res = mmep::world::load_mmep_project_file(session_mmep)) {
+            info.dimension_id = meta_res.value().dimension_id;
+            info.saved_at_unix = meta_res.value().updated_unix;
+        }
+        if (info.saved_at_unix <= 0) {
+            info.saved_at_unix = static_cast<std::int64_t>(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count());
+        }
+    }
+    if (!expected_dim_id.empty() && !info.dimension_id.empty() && info.dimension_id != expected_dim_id) {
+        return false;
+    }
+
+    out_entry = AutosaveVersionEntry{dir, std::move(kind_label), std::move(info), has_session};
+    return true;
+}
+
+} // namespace
+
 std::filesystem::path AppState::autosave_world_root_for(
     const std::filesystem::path& world_dir,
     std::string_view dim_id) const {
@@ -61,12 +187,9 @@ std::vector<AutosaveVersionEntry> AppState::scan_autosave_versions_for_active() 
     std::error_code ec;
 
     auto try_add = [&](const std::filesystem::path& dir, std::string kind_label) {
-        auto res = mmep::world::inspect_autosave_snapshot(dir);
-        if (res && res.value().has_value()) {
-            const auto& info = *res.value();
-            if ((info.dimension_id.empty() || info.dimension_id == dim_id) && !info.chunks.empty()) {
-                out.push_back(AutosaveVersionEntry{dir, std::move(kind_label), info});
-            }
+        AutosaveVersionEntry entry{};
+        if (inspect_autosave_entry(dir, dim_id, std::move(kind_label), entry)) {
+            out.push_back(std::move(entry));
         }
     };
 
@@ -106,22 +229,23 @@ void AppState::tick_autosave() {
         autosave_interval_sec <= 0 ||
         session == nullptr ||
         is_job_running() ||
-        session->is_read_only() ||
         pending_autosave_recovery.has_value()) {
         return;
     }
 
-    const std::size_t dirty = session->dirty_chunk_count();
+    const std::size_t dirty = session->is_read_only() ? 0ULL : session->dirty_chunk_count();
     const std::uint64_t rev = session->edit_revision();
+    const bool has_chunk_changes = (dirty > 0 && rev != last_autosaved_revision);
+    const bool has_session_changes =
+        (session_modified || world_border_modified) &&
+        (session_state_revision != last_autosaved_session_revision);
+
     const auto now = std::chrono::steady_clock::now();
-    if (dirty == 0) {
-        autosave_had_dirty_chunks = false;
-        last_autosaved_revision = rev;
-        last_autosave_time = now;
-        return;
-    }
-    // Как в Blender: если с прошлого снимка НЕ было новых правок — ничего лишнего на диск не пишем!
-    if (rev == last_autosaved_revision) {
+    if (!has_chunk_changes && !has_session_changes) {
+        if (dirty == 0) {
+            autosave_had_dirty_chunks = false;
+            last_autosaved_revision = rev;
+        }
         last_autosave_time = now;
         return;
     }
@@ -146,7 +270,7 @@ void AppState::tick_autosave() {
 }
 
 void AppState::run_manual_autosave_now(bool quiet) {
-    if (session == nullptr || session->is_read_only()) {
+    if (session == nullptr) {
         return;
     }
     if (session->has_active_transaction() || is_job_running()) {
@@ -155,12 +279,13 @@ void AppState::run_manual_autosave_now(bool quiet) {
         }
         return;
     }
-    if (session->dirty_chunk_count() == 0) {
+
+    const std::size_t dirty = session->is_read_only() ? 0ULL : session->dirty_chunk_count();
+    const bool has_session_changes = session_modified || world_border_modified;
+    if (dirty == 0 && !has_session_changes && quiet) {
         last_autosave_time = std::chrono::steady_clock::now();
         last_autosaved_revision = session->edit_revision();
-        if (!quiet) {
-            log_status(StatusSeverity::Info, "Автосохранение не требуется: нет несохранённых правок.");
-        }
+        last_autosaved_session_revision = session_state_revision;
         return;
     }
 
@@ -170,8 +295,8 @@ void AppState::run_manual_autosave_now(bool quiet) {
             std::chrono::system_clock::now().time_since_epoch())
             .count());
 
-    if (autosave_write_directly_to_world) {
-        save_world_changes(true);
+    if (dirty > 0 && autosave_write_directly_to_world && !session->is_safe_copy_mode() && !session->is_read_only()) {
+        save_world_changes(false);
         last_autosave_time = std::chrono::steady_clock::now();
         last_autosave_label = format_unix_time_hms(now_unix) + " (в мир)";
         return;
@@ -201,16 +326,34 @@ void AppState::run_manual_autosave_now(bool quiet) {
     }
 
     const std::filesystem::path snap_dir = root / ("autosave_" + std::to_string(now_unix));
+    std::size_t chunks_saved = 0;
 
-    auto res = session->write_autosave_snapshot(snap_dir, prev_snap_dir);
+    if (dirty > 0 && !session->is_read_only()) {
+        auto res = session->write_autosave_snapshot(snap_dir, prev_snap_dir);
+        if (!res) {
+            last_autosave_time = std::chrono::steady_clock::now();
+            log_status(StatusSeverity::Error, "Ошибка автосохранения чанков: " + res.error().message);
+            return;
+        }
+        chunks_saved = res.value();
+    }
+
+    // Всегда пишем лёгкий .mmep-снимок метаданных сессии (камера, выделение, фильтры, экспорт, ресурсы)
+    // даже при dirty == 0 и в режиме Read-Only!
+    {
+        const auto session_snap = build_mmep_metadata_snapshot(false);
+        auto sm_res = mmep::world::save_mmep_project_file(snap_dir / "session.mmep", session_snap);
+        if (!sm_res) {
+            last_autosave_time = std::chrono::steady_clock::now();
+            log_status(StatusSeverity::Error, "Ошибка автосохранения сессии: " + sm_res.error().message);
+            return;
+        }
+    }
+
     last_autosave_time = std::chrono::steady_clock::now();
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         last_autosave_time - t0)
                         .count();
-    if (!res) {
-        log_status(StatusSeverity::Error, "Ошибка автосохранения: " + res.error().message);
-        return;
-    }
 
     // Сохраняем метаданные мира рядом со снимком для списка автосейвов на Стартовом экране
     {
@@ -218,6 +361,9 @@ void AppState::run_manual_autosave_now(bool quiet) {
             {"world_name", mmep::io::path_to_utf8(current_world_dir.filename())},
             {"world_dir", mmep::io::path_to_utf8(current_world_dir)},
             {"dimension_id", session->dimension().id},
+            {"saved_at_unix", now_unix},
+            {"has_session_snapshot", true},
+            {"chunk_count", chunks_saved},
         };
         const std::string dumped = meta.dump(2);
         const std::span<const std::uint8_t> raw(
@@ -226,6 +372,7 @@ void AppState::run_manual_autosave_now(bool quiet) {
     }
 
     last_autosaved_revision = session->edit_revision();
+    last_autosaved_session_revision = session_state_revision;
     last_autosave_label = format_unix_time_hms(now_unix);
 
     // Кольцевая очистка старых автосохранений (оставляем не более autosave_max_versions, как в Blender)
@@ -251,15 +398,17 @@ void AppState::run_manual_autosave_now(bool quiet) {
     }
 
     spdlog::info(
-        "Автосохранение (Blender-версия {}): {} ч. за {} мс",
+        "Автосохранение ({}): {} ч. + session.mmep за {} мс",
         mmep::io::path_to_utf8(snap_dir.filename()),
-        res.value(),
+        chunks_saved,
         ms);
     if (!quiet) {
         log_status(
             StatusSeverity::Success,
-            "Снимок автосохранения записан: " + std::to_string(res.value()) + " ч. (" +
-                std::to_string(ms) + " мс)");
+            chunks_saved > 0
+                ? ("Снимок автосохранения записан: " + std::to_string(chunks_saved) +
+                   " ч. + состояние сессии (" + std::to_string(ms) + " мс)")
+                : ("Снимок сессии записан (камера, выделение, настройки) за " + std::to_string(ms) + " мс"));
     }
 }
 
@@ -273,23 +422,37 @@ void AppState::flush_emergency_autosave_on_exit() {
     }
 
     stash_active_doc();
+    const std::int64_t now_unix = static_cast<std::int64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+
     for (auto& doc_ptr : open_docs) {
         auto& doc = *doc_ptr;
         if (!autosave_enabled ||
-            autosave_write_directly_to_world ||
             doc.session == nullptr ||
-            doc.session->is_read_only() ||
             doc.pending_autosave_recovery.has_value()) {
             continue;
         }
-        if (doc.session->has_active_transaction()) {
+        if (!doc.session->is_read_only() && doc.session->has_active_transaction()) {
             doc.session->commit_transaction();
         }
         const auto root = autosave_world_root_for(doc.world_dir, doc.session->dimension().id);
         if (root.empty()) {
             continue;
         }
-        if (doc.session->dirty_chunk_count() > 0) {
+        const std::size_t dirty =
+            (!doc.session->is_read_only() && !autosave_write_directly_to_world)
+                ? doc.session->dirty_chunk_count()
+                : 0ULL;
+        const bool should_save_session = (dirty > 0) || doc.session_modified || doc.world_border_modified;
+        if (!should_save_session) {
+            continue;
+        }
+
+        const auto quit_dir = root / "quit";
+        std::size_t chunks_saved = 0;
+        if (dirty > 0) {
             std::filesystem::path latest_auto;
             std::error_code pec;
             if (std::filesystem::is_directory(root, pec) && !pec) {
@@ -304,28 +467,37 @@ void AppState::flush_emergency_autosave_on_exit() {
                     }
                 }
             }
-            auto res = doc.session->write_autosave_snapshot(root / "quit", latest_auto);
+            auto res = doc.session->write_autosave_snapshot(quit_dir, latest_auto);
             if (res) {
-                nlohmann::json meta = {
-                    {"world_name", doc.display_name},
-                    {"world_dir", mmep::io::path_to_utf8(doc.world_dir)},
-                    {"dimension_id", doc.session->dimension().id},
-                };
-                const std::string dumped = meta.dump(2);
-                const std::span<const std::uint8_t> raw(
-                    reinterpret_cast<const std::uint8_t*>(dumped.data()), dumped.size());
-                (void)mmep::io::write_file_atomic_durable(root / "world_meta.json", raw);
-                spdlog::info(
-                    "Quit-снимок при выходе ({}): {} чанков",
-                    doc.display_name,
-                    res.value());
+                chunks_saved = res.value();
             }
+        }
+
+        // Всегда сохраняем session.mmep (камера, выделение, фильтры, ресурсы), в т.ч. для Read-Only / dirty == 0
+        const auto doc_snap = build_stashed_doc_mmep_snapshot(doc, *this);
+        if (mmep::world::save_mmep_project_file(quit_dir / "session.mmep", doc_snap).ok()) {
+            nlohmann::json meta = {
+                {"world_name", doc.display_name},
+                {"world_dir", mmep::io::path_to_utf8(doc.world_dir)},
+                {"dimension_id", doc.session->dimension().id},
+                {"saved_at_unix", now_unix},
+                {"has_session_snapshot", true},
+                {"chunk_count", chunks_saved},
+            };
+            const std::string dumped = meta.dump(2);
+            const std::span<const std::uint8_t> raw(
+                reinterpret_cast<const std::uint8_t*>(dumped.data()), dumped.size());
+            (void)mmep::io::write_file_atomic_durable(root / "world_meta.json", raw);
+            spdlog::info(
+                "Quit-снимок при выходе ({}): {} чанков + session.mmep",
+                doc.display_name,
+                chunks_saved);
         }
     }
 }
 
 void AppState::restore_autosave_from_dir(const std::filesystem::path& snap_dir) {
-    if (session == nullptr || session->is_read_only() || snap_dir.empty()) {
+    if (session == nullptr || snap_dir.empty()) {
         return;
     }
     if (is_streaming_3d_running()) {
@@ -335,30 +507,63 @@ void AppState::restore_autosave_from_dir(const std::filesystem::path& snap_dir) 
         return;
     }
 
-    auto res = session->restore_autosave_snapshot(snap_dir);
     show_recovery_browser_modal = false;
-    if (!res) {
-        log_status(
-            StatusSeverity::Error,
-            "Не удалось восстановить автосохранение: " + res.error().message);
+    std::size_t restored_chunks = 0;
+    bool restored_session = false;
+
+    if (!session->is_read_only()) {
+        auto inspect = mmep::world::inspect_autosave_snapshot(snap_dir);
+        if (inspect && inspect.value().has_value() && !inspect.value()->chunks.empty()) {
+            auto res = session->restore_autosave_snapshot(snap_dir);
+            if (!res) {
+                log_status(
+                    StatusSeverity::Error,
+                    "Не удалось восстановить автосохранение чанков: " + res.error().message);
+                return;
+            }
+            restored_chunks = res.value();
+        }
+    }
+
+    std::error_code ec;
+    const auto session_mmep = snap_dir / "session.mmep";
+    if (std::filesystem::is_regular_file(session_mmep, ec) && !ec) {
+        if (auto mres = mmep::world::load_mmep_project_file(session_mmep)) {
+            apply_mmep_session_state(mres.value(), true, false);
+            restored_session = true;
+        }
+    }
+
+    if (restored_chunks == 0 && !restored_session) {
+        log_status(StatusSeverity::Warning, "В выбранном автосохранении нет данных для восстановления.");
         return;
     }
 
     pending_autosave_recovery.reset();
     autosave_had_dirty_chunks = (session->dirty_chunk_count() > 0);
     last_autosaved_revision = session->edit_revision();
+    last_autosaved_session_revision = session_state_revision;
     last_autosave_time = std::chrono::steady_clock::now();
-    log_status(
-        StatusSeverity::Success,
-        "Восстановлено из автосохранения: " + std::to_string(res.value()) +
-            " чанков. Нажмите «Сохранить» (Ctrl+S), чтобы записать их в мир.");
+    if (restored_chunks > 0) {
+        log_status(
+            StatusSeverity::Success,
+            "Восстановлено из автосохранения: " + std::to_string(restored_chunks) +
+                " чанков" + (restored_session ? " + состояние сессии" : "") +
+                ". Нажмите «Сохранить» (Ctrl+S), чтобы записать их в мир.");
+    } else {
+        log_status(
+            StatusSeverity::Success,
+            "Восстановлено состояние сессии (камера, выделение, настройки) из автосохранения.");
+    }
 
-    if (viewport_mode != ViewportMode::Map2D || has_loaded_3d_scene) {
-        map_2d_dirty_needs_refresh = true;
-        start_viewport_mesh_around_camera(false);
-    } else if (!world_existing_chunks.empty()) {
-        map_2d_dirty_needs_refresh = false;
-        start_map_2d_job();
+    if (!restored_session) {
+        if (viewport_mode != ViewportMode::Map2D || has_loaded_3d_scene) {
+            map_2d_dirty_needs_refresh = true;
+            start_viewport_mesh_around_camera(false);
+        } else if (!world_existing_chunks.empty()) {
+            map_2d_dirty_needs_refresh = false;
+            start_map_2d_job();
+        }
     }
 }
 
@@ -431,9 +636,9 @@ void AppState::refresh_global_autosaves() {
 
         std::vector<AutosaveVersionEntry> versions;
         auto try_inspect = [&](const std::filesystem::path& p, std::string kind) {
-            auto r = mmep::world::inspect_autosave_snapshot(p);
-            if (r && r.value().has_value() && !r.value()->chunks.empty()) {
-                versions.push_back(AutosaveVersionEntry{p, std::move(kind), *r.value()});
+            AutosaveVersionEntry ve{};
+            if (inspect_autosave_entry(p, {}, std::move(kind), ve)) {
+                versions.push_back(std::move(ve));
             }
         };
         try_inspect(world_root, "Автосохранение");
@@ -454,7 +659,7 @@ void AppState::refresh_global_autosaves() {
         if (versions.empty()) {
             continue;
         }
-        std::sort(versions.begin(), versions.end(), [](const auto& a, const auto& b) {
+        std::sort(versions.begin(), versions.end(), [](const AutosaveVersionEntry& a, const AutosaveVersionEntry& b) {
             return a.info.saved_at_unix > b.info.saved_at_unix;
         });
 
@@ -465,6 +670,7 @@ void AppState::refresh_global_autosaves() {
         item.chunk_count = versions.front().info.chunks.size();
         item.version_count = versions.size();
         item.saved_at_unix = versions.front().info.saved_at_unix;
+        item.has_session_snapshot = versions.front().has_session_snapshot;
         item.dimension_id = versions.front().info.dimension_id.empty()
             ? "minecraft:overworld"
             : versions.front().info.dimension_id;
@@ -499,7 +705,7 @@ void AppState::refresh_global_autosaves() {
         global_autosaves.push_back(std::move(item));
     }
 
-    std::sort(global_autosaves.begin(), global_autosaves.end(), [](const auto& a, const auto& b) {
+    std::sort(global_autosaves.begin(), global_autosaves.end(), [](const GlobalAutosaveEntry& a, const GlobalAutosaveEntry& b) {
         return a.saved_at_unix > b.saved_at_unix;
     });
 }
@@ -530,6 +736,5 @@ void AppState::discard_global_autosave(std::size_t index) {
     refresh_global_autosaves();
     log_status(StatusSeverity::Info, "Автосохранение удалено.");
 }
-
 
 } // namespace mmep::desktop

@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <span>
 #include <sstream>
@@ -81,6 +82,90 @@ void SDLCALL sdl_log_to_spdlog(
     } else if (verbose_gpu && category == SDL_LOG_CATEGORY_GPU) {
         spdlog::info("[{}] {}", cat_name, message);
     }
+}
+
+std::string format_shader_formats_mask(SDL_GPUShaderFormat fmt) {
+    std::string out;
+    auto add = [&](SDL_GPUShaderFormat bit, const char* name) {
+        if ((fmt & bit) != 0) {
+            if (!out.empty()) out += "|";
+            out += name;
+        }
+    };
+    add(SDL_GPU_SHADERFORMAT_SPIRV, "SPIRV");
+    add(SDL_GPU_SHADERFORMAT_DXBC, "DXBC");
+    add(SDL_GPU_SHADERFORMAT_DXIL, "DXIL");
+    add(SDL_GPU_SHADERFORMAT_MSL, "MSL");
+    add(SDL_GPU_SHADERFORMAT_METALLIB, "METALLIB");
+    add(SDL_GPU_SHADERFORMAT_PRIVATE, "PRIVATE");
+    return out.empty() ? std::string("NONE") : out;
+}
+
+std::string build_gpu_init_guidance(const char* video_driver) {
+    std::ostringstream msg;
+    const int num_gpu = SDL_GetNumGPUDrivers();
+    msg << "SDL_CreateGPUDeviceWithProperties failed: " << SDL_GetError()
+        << "\nVideo driver: " << (video_driver ? video_driver : "none")
+        << " | Available SDL_GPU drivers (" << num_gpu << "): ";
+    for (int i = 0; i < num_gpu; ++i) {
+        if (i > 0) msg << ", ";
+        const char* drv = SDL_GetGPUDriver(i);
+        msg << (drv ? drv : "?");
+    }
+#if defined(__linux__)
+    std::string os_id;
+    std::string os_like;
+    {
+        std::ifstream in("/etc/os-release");
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.starts_with("ID=")) {
+                os_id = line.substr(3);
+            } else if (line.starts_with("ID_LIKE=")) {
+                os_like = line.substr(8);
+            }
+        }
+    }
+    auto lower = [](std::string s) {
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        return s;
+    };
+    const std::string distro = lower(os_id + " " + os_like);
+    msg << "\n\nLinux Vulkan troubleshooting:";
+    if (distro.find("arch") != std::string::npos ||
+        distro.find("manjaro") != std::string::npos ||
+        distro.find("cachyos") != std::string::npos ||
+        distro.find("nyarch") != std::string::npos ||
+        distro.find("endeavour") != std::string::npos) {
+        msg << "\n  Arch / Nyarch / Manjaro:\n"
+            << "    Intel:  sudo pacman -S vulkan-icd-loader vulkan-intel\n"
+            << "    AMD:    sudo pacman -S vulkan-icd-loader vulkan-radeon\n"
+            << "    NVIDIA: sudo pacman -S vulkan-icd-loader nvidia-utils";
+    } else if (distro.find("fedora") != std::string::npos || distro.find("rhel") != std::string::npos) {
+        msg << "\n  Fedora:\n"
+            << "    Intel/AMD: sudo dnf install vulkan-loader mesa-vulkan-drivers";
+    } else if (distro.find("suse") != std::string::npos) {
+        msg << "\n  openSUSE:\n"
+            << "    Intel/AMD: sudo zypper install libvulkan1 libvulkan_intel libvulkan_radeon";
+    } else {
+        msg << "\n  Ubuntu / Debian / Mint:\n"
+            << "    Intel/AMD: sudo apt install libvulkan1 mesa-vulkan-drivers";
+    }
+    const std::string desktop = lower(mmep::io::get_env_utf8("XDG_CURRENT_DESKTOP"));
+    if (desktop.find("hyprland") != std::string::npos) {
+        msg << "\n  Hyprland Wayland hint:\n"
+            << "    SDL_VIDEO_DRIVER=wayland ./mmep-desktop";
+    }
+    msg << "\n  Note: Very old non-conformant Vulkan GPUs (e.g. Intel Haswell / AMD GCN 1.0) are rejected by SDL3 3.4+.";
+#elif defined(_WIN32)
+    msg << "\n\nWindows troubleshooting:\n"
+        << "  1. Try Vulkan backend: mmep-desktop.exe --backend=vulkan\n"
+        << "  2. Update GPU drivers (NVIDIA / AMD / Intel) and Windows 10/11.\n"
+        << "  3. For detailed logs, run: mmep-desktop.exe --gpu-debug";
+#endif
+    return msg.str();
 }
 
 LaunchOptions parse_launch_options(std::span<const std::string> args) {
@@ -222,29 +307,92 @@ int main(int argc, char** argv) {
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     SDL_ShowWindow(window);
 
+    const char* video_driver = SDL_GetCurrentVideoDriver();
+    {
+        int log_w = 0, log_h = 0, px_w = 0, px_h = 0;
+        SDL_GetWindowSize(window, &log_w, &log_h);
+        SDL_GetWindowSizeInPixels(window, &px_w, &px_h);
+        std::string avail_drivers;
+        const int num_gpu = SDL_GetNumGPUDrivers();
+        for (int i = 0; i < num_gpu; ++i) {
+            if (i > 0) avail_drivers += ", ";
+            const char* d = SDL_GetGPUDriver(i);
+            avail_drivers += d ? d : "?";
+        }
+        spdlog::info(
+            "Startup display/SDL3: video={}, window_logical={}x{}, window_px={}x{}, display_scale={:.2f}, gpu_drivers=[{}]",
+            video_driver ? video_driver : "none",
+            log_w,
+            log_h,
+            px_w,
+            px_h,
+            ui_scale,
+            avail_drivers);
+    }
+
     const SDL_GPUShaderFormat shader_formats =
         mmep::render::VoxelRenderer::embedded_shader_formats() | SDL_GPU_SHADERFORMAT_MSL;
-    const SDL_PropertiesID gpu_props = SDL_CreateProperties();
-    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, launch.gpu_debug);
-    if (launch.requested_driver != nullptr) {
-        SDL_SetStringProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, launch.requested_driver);
-    }
-    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN,
-                           (shader_formats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
-    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN,
-                           (shader_formats & SDL_GPU_SHADERFORMAT_DXIL) != 0);
-    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN,
-                           (shader_formats & SDL_GPU_SHADERFORMAT_DXBC) != 0);
-    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
-                           (shader_formats & SDL_GPU_SHADERFORMAT_MSL) != 0);
-#ifdef SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN
-    // Разрешаем D3D12 Resource Binding Tier 1 (Haswell/Broadwell), т.к. MMEP использует <= 1 сэмплера + 1 UBO.
-    SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN, true);
+
+    auto create_gpu_device = [&](bool require_hw_vulkan) -> SDL_GPUDevice* {
+        const SDL_PropertiesID gpu_props = SDL_CreateProperties();
+        SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, launch.gpu_debug);
+#ifdef SDL_PROP_GPU_DEVICE_CREATE_VERBOSE_BOOLEAN
+        // Explicitly disable verbose SDL3 GPU logging in release (SDL3 defaults to true, which costs D3D12 RAM #12717)
+        SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_VERBOSE_BOOLEAN, launch.gpu_debug);
 #endif
-    SDL_GPUDevice* gpu_device = SDL_CreateGPUDeviceWithProperties(gpu_props);
-    SDL_DestroyProperties(gpu_props);
+        if (launch.requested_driver != nullptr) {
+            SDL_SetStringProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, launch.requested_driver);
+        }
+        SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN,
+                               (shader_formats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
+        SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXIL_BOOLEAN,
+                               (shader_formats & SDL_GPU_SHADERFORMAT_DXIL) != 0);
+        SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_DXBC_BOOLEAN,
+                               (shader_formats & SDL_GPU_SHADERFORMAT_DXBC) != 0);
+        SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
+                               (shader_formats & SDL_GPU_SHADERFORMAT_MSL) != 0);
+#ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN
+        // Disable unused Vulkan optional features so older/mobile GPUs are not rejected needlessly
+        SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
+#endif
+#ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN
+        SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
+#endif
+#ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN
+        SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
+#endif
+#ifdef SDL_PROP_GPU_DEVICE_CREATE_VULKAN_REQUIRE_HARDWARE_ACCELERATION_BOOLEAN
+        if (require_hw_vulkan) {
+            SDL_SetBooleanProperty(
+                gpu_props, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_REQUIRE_HARDWARE_ACCELERATION_BOOLEAN, true);
+        }
+#else
+        (void)require_hw_vulkan;
+#endif
+#ifdef SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN
+        // Разрешаем D3D12 Resource Binding Tier 1 (Haswell/Broadwell), т.к. MMEP использует <= 1 сэмплера + 1 UBO.
+        SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_D3D12_ALLOW_FEWER_RESOURCE_SLOTS_BOOLEAN, true);
+#endif
+        SDL_GPUDevice* dev = SDL_CreateGPUDeviceWithProperties(gpu_props);
+        SDL_DestroyProperties(gpu_props);
+        return dev;
+    };
+
+    bool used_software_gpu_fallback = false;
+    SDL_GPUDevice* gpu_device = create_gpu_device(true);
     if (gpu_device == nullptr) {
-        report_fatal_error(window, "MMEP GPU Error", std::string("SDL_CreateGPUDeviceWithProperties failed: ") + SDL_GetError());
+        const std::string hw_err = SDL_GetError();
+        // Retry once without hardware-only constraint so we can detect software Vulkan (lavapipe) explicitly
+        gpu_device = create_gpu_device(false);
+        if (gpu_device != nullptr) {
+            used_software_gpu_fallback = true;
+            spdlog::warn(
+                "Hardware Vulkan GPU unavailable ({}); fell back to software/non-HW GPU device!",
+                hw_err);
+        }
+    }
+    if (gpu_device == nullptr) {
+        report_fatal_error(window, "MMEP GPU Error", build_gpu_init_guidance(video_driver));
         SDL_DestroyWindow(window);
         SDL_Quit();
         return 1;
@@ -259,7 +407,7 @@ int main(int argc, char** argv) {
     }
 
     const char* active_driver = SDL_GetGPUDeviceDriver(gpu_device);
-    const char* video_driver = SDL_GetCurrentVideoDriver();
+    const SDL_GPUShaderFormat supported_shader_formats = SDL_GetGPUShaderFormats(gpu_device);
     const bool is_d3d12 = (active_driver != nullptr && std::string_view(active_driver) == "direct3d12");
     const bool is_x11 = (video_driver != nullptr && std::string_view(video_driver) == "x11");
     SDL_GPUPresentMode current_present_mode = SDL_GPU_PRESENTMODE_VSYNC; // SDL_ClaimWindowForGPUDevice default
@@ -330,14 +478,38 @@ int main(int argc, char** argv) {
     };
 
     std::string gpu_driver_info;
-#ifdef SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING
+    std::string sdl_adapter_name;
+    std::string sdl_driver_name;
+    std::string sdl_driver_version;
     if (const SDL_PropertiesID dev_props = SDL_GetGPUDeviceProperties(gpu_device); dev_props != 0) {
-        const char* info = SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, "");
-        if (info != nullptr && info[0] != '\0') {
+#ifdef SDL_PROP_GPU_DEVICE_NAME_STRING
+        if (const char* n = SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_NAME_STRING, ""); n && n[0]) {
+            sdl_adapter_name = n;
+        }
+#endif
+#ifdef SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING
+        if (const char* dn = SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_DRIVER_NAME_STRING, ""); dn && dn[0]) {
+            sdl_driver_name = dn;
+        }
+#endif
+#ifdef SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING
+        if (const char* dv = SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_DRIVER_VERSION_STRING, ""); dv && dv[0]) {
+            sdl_driver_version = dv;
+        }
+#endif
+#ifdef SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING
+        if (const char* info = SDL_GetStringProperty(dev_props, SDL_PROP_GPU_DEVICE_DRIVER_INFO_STRING, ""); info && info[0]) {
             gpu_driver_info = info;
         }
-    }
 #endif
+    }
+    spdlog::info(
+        "SDL_GPU Device Props: adapter=\"{}\", driver_name=\"{}\", driver_ver=\"{}\", shader_formats=[{}], embedded=[{}]",
+        sdl_adapter_name.empty() ? "n/a" : sdl_adapter_name,
+        sdl_driver_name.empty() ? "n/a" : sdl_driver_name,
+        sdl_driver_version.empty() ? "n/a" : sdl_driver_version,
+        format_shader_formats_mask(supported_shader_formats),
+        format_shader_formats_mask(mmep::render::VoxelRenderer::embedded_shader_formats()));
     float refresh_hz = 0.0f;
     if (const SDL_DisplayMode* dm = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)); dm != nullptr) {
         refresh_hz = dm->refresh_rate;
@@ -401,6 +573,11 @@ int main(int argc, char** argv) {
             mmep::desktop::StatusSeverity::Warning,
             "Обнаружен файл сбоя предыдущей сессии (crash.log/crash.dmp). Вы можете собрать баг-репорт (.zip) в меню «Справка» или панели логов.");
     }
+    if (used_software_gpu_fallback) {
+        state.log_status(
+            mmep::desktop::StatusSeverity::Warning,
+            "Внимание: аппаратный Vulkan GPU не найден — запущен программный рендер (низкий FPS). Установите драйвер Vulkan (vulkan-intel / vulkan-radeon / nvidia-utils).");
+    }
     SDL_GPUPresentMode active_present_mode =
         apply_swapchain_present_mode(state.settings.vsync_mode, state.active_present_mode_label, false, false);
     state.request_swapchain_sync = false;
@@ -443,7 +620,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    ImGui_ImplSDL3_InitForSDLGPU(window);
+    const bool imgui_sdl_ok = ImGui_ImplSDL3_InitForSDLGPU(window);
     ImGui_ImplSDLGPU3_InitInfo gpu_init{};
     gpu_init.Device = gpu_device;
     gpu_init.ColorTargetFormat = SDL_GetGPUSwapchainTextureFormat(gpu_device, window);
@@ -452,18 +629,24 @@ int main(int argc, char** argv) {
     gpu_init.PresentMode = active_present_mode;
     const bool imgui_gpu_ok = ImGui_ImplSDLGPU3_Init(&gpu_init);
     spdlog::info(
-        "ImGui_ImplSDLGPU3_Init: ok={}, swapchain_fmt={}, window={}x{}, display_scale={:.2f}",
+        "ImGui init: sdl3_ok={}, sdlgpu3_ok={}, swapchain_fmt={}, window={}x{}, display_scale={:.2f}",
+        imgui_sdl_ok,
         imgui_gpu_ok,
         static_cast<int>(gpu_init.ColorTargetFormat),
         win_w,
         win_h,
         ui_scale);
+    if (!imgui_sdl_ok || !imgui_gpu_ok) {
+        spdlog::error("ImGui backend initialization failed! sdl3_ok={}, sdlgpu3_ok={}, SDL_GetError={}",
+                      imgui_sdl_ok, imgui_gpu_ok, SDL_GetError());
+    }
 
     bool running = true;
     bool first_frame_logged = false;
     bool first_imgui_device_check_done = false;
     int gpu_acquire_fail_logs = 0;
     int gpu_submit_fail_logs = 0;
+    int zero_display_size_frames = 0;
     int active_frames_remaining = 6; // Несколько кадров после каждого события, затем idle-сон
     const std::uint64_t perf_freq = SDL_GetPerformanceFrequency();
     std::uint64_t last_counter = SDL_GetPerformanceCounter();
@@ -715,16 +898,17 @@ int main(int argc, char** argv) {
 
             const auto [shot_lo, shot_hi] = state.resolve_hd_screenshot_bounds(voxel_renderer);
             mmep::render::Camera shot_cam = state.camera;
+            const int shot_turn = ((state.hd_screenshot.ind_quarter_turn % 4) + 4) % 4;
             if (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::IndevAutoFit) {
                 shot_cam.set_mode(mmep::render::CameraMode::IsometricOrtho);
-                shot_cam.snap_to_indev_isometric();
-                if (state.hd_screenshot.ind_quarter_turn != 0) {
-                    shot_cam.rotate_iso_90(state.hd_screenshot.ind_quarter_turn);
-                }
+                // Детерминированный базовый ракурс (никогда не зависит от текущего yaw и не двоится после превью)
+                shot_cam.set_yaw_pitch_deg(
+                    -135.0 + static_cast<double>(shot_turn) * 90.0,
+                    mmep::render::Camera::kTrueIsometricPitchDeg);
                 shot_cam.fit_box_ortho(shot_lo, shot_hi, aspect, 1.04);
             } else if (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::TopDownOrtho) {
                 shot_cam.set_mode(mmep::render::CameraMode::TopDownOrtho);
-                shot_cam.set_top_down_yaw_deg(static_cast<double>(state.hd_screenshot.ind_quarter_turn) * 90.0);
+                shot_cam.set_top_down_yaw_deg(static_cast<double>(shot_turn) * 90.0);
                 shot_cam.fit_box_ortho(shot_lo, shot_hi, aspect, 1.03);
             }
 
@@ -756,6 +940,12 @@ int main(int argc, char** argv) {
                 (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::CurrentView) &&
                 state.viewport_enable_fog;
             shot_params.use_mipmaps = state.settings.use_atlas_mipmaps;
+            if (state.hd_screenshot.target_bounds == mmep::desktop::HdScreenshotTargetBounds::SelectionBox &&
+                state.hd_screenshot.clip_to_selection) {
+                shot_params.clip_to_box = true;
+                shot_params.clip_min = shot_lo;
+                shot_params.clip_max = shot_hi;
+            }
             shot_params.clear_color = state.hd_screenshot.transparent_bg
                 ? std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}
                 : std::array<float, 4>{
@@ -857,6 +1047,19 @@ int main(int argc, char** argv) {
         ImDrawData* draw_data = ImGui::GetDrawData();
         const bool is_minimized =
             (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f);
+        if (is_minimized) {
+            ++zero_display_size_frames;
+            if (zero_display_size_frames == 1 || zero_display_size_frames == 10) {
+                int cw = 0, ch = 0, pw = 0, ph = 0;
+                SDL_GetWindowSize(window, &cw, &ch);
+                SDL_GetWindowSizeInPixels(window, &pw, &ph);
+                spdlog::warn(
+                    "Frame skipped: ImGui DisplaySize={:.0f}x{:.0f} (win_logical={}x{}, win_px={}x{}, count={})",
+                    draw_data->DisplaySize.x, draw_data->DisplaySize.y, cw, ch, pw, ph, zero_display_size_frames);
+            }
+        } else {
+            zero_display_size_frames = 0;
+        }
 
         SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(gpu_device);
         if (cmd == nullptr) {
@@ -876,10 +1079,10 @@ int main(int argc, char** argv) {
                 ++gpu_acquire_fail_logs;
                 spdlog::error("SDL_WaitAndAcquireGPUSwapchainTexture failed: {}", SDL_GetError());
             }
-        } else if (swapchain_tex == nullptr && !is_minimized) {
+        } else if (swapchain_tex == nullptr) {
             if (gpu_acquire_fail_logs < 5) {
                 ++gpu_acquire_fail_logs;
-                spdlog::warn("SDL_WaitAndAcquireGPUSwapchainTexture returned null texture (minimized/skipped)");
+                spdlog::warn("SDL_WaitAndAcquireGPUSwapchainTexture returned null texture (is_minimized={})", is_minimized);
             }
         }
         bool rendered_main_pass = false;
@@ -949,6 +1152,7 @@ int main(int argc, char** argv) {
                 frame_params.fog_end = std::max(1440.0f, view_blocks * 3.00f) + alt_bonus * 2.2f;
                 frame_params.enable_fog = state.viewport_enable_fog;
                 frame_params.use_mipmaps = state.settings.use_atlas_mipmaps;
+                frame_params.enable_msaa = state.settings.enable_msaa_4x;
                 frame_params.ghost_preview = state.ghost_preview;
                 frame_params.world_border_overlay.show = state.show_world_border_overlay;
                 frame_params.world_border_overlay.center_x = state.world_border.center_x;
@@ -1005,26 +1209,43 @@ int main(int argc, char** argv) {
                 rendered_main_pass = true;
             }
         }
+        SDL_ClearError();
         const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
         if (!submitted) {
             if (gpu_submit_fail_logs < 5) {
                 ++gpu_submit_fail_logs;
-                spdlog::error("SDL_SubmitGPUCommandBuffer failed: {}", SDL_GetError());
+                const char* serr = SDL_GetError();
+                spdlog::error(
+                    "SDL_SubmitGPUCommandBuffer failed: {}",
+                    (serr && serr[0]) ? serr : "(empty SDL_GetError — possible silent IDXGISwapChain::Present failure)");
+                if (auto lg = spdlog::default_logger(); lg != nullptr) {
+                    lg->flush();
+                }
             }
         } else if (rendered_main_pass && !first_frame_logged) {
             first_frame_logged = true;
+            int cur_w = 0, cur_h = 0, cur_px_w = 0, cur_px_h = 0;
+            SDL_GetWindowSize(window, &cur_w, &cur_h);
+            SDL_GetWindowSizeInPixels(window, &cur_px_w, &cur_px_h);
+            const ImTextureID font_tex_id = io.Fonts ? io.Fonts->TexRef.GetTexID() : ImTextureID_Invalid;
             spdlog::info(
-                "Frame #1 presented: driver={}, swapchain={}x{}, display={:.0f}x{:.0f}, fb_scale={:.2f}x{:.2f}, cmd_lists={}, vtx={}, idx={}",
+                "Frame #1 presented: driver={}, adapter=\"{}\", swapchain={}x{}, win_logical={}x{}, win_px={}x{}, display={:.0f}x{:.0f}, fb_scale={:.2f}x{:.2f}, cmd_lists={}, vtx={}, idx={}, font_tex={}",
                 active_driver ? active_driver : "unknown",
+                sdl_adapter_name.empty() ? "n/a" : sdl_adapter_name,
                 swapchain_w,
                 swapchain_h,
+                cur_w,
+                cur_h,
+                cur_px_w,
+                cur_px_h,
                 draw_data->DisplaySize.x,
                 draw_data->DisplaySize.y,
                 draw_data->FramebufferScale.x,
                 draw_data->FramebufferScale.y,
                 draw_data->CmdListsCount,
                 draw_data->TotalVtxCount,
-                draw_data->TotalIdxCount);
+                draw_data->TotalIdxCount,
+                font_tex_id != ImTextureID_Invalid ? "ok" : "INVALID");
             if (auto lg = spdlog::default_logger(); lg != nullptr) {
                 lg->flush();
             }

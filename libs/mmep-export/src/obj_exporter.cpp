@@ -3,6 +3,7 @@
 
 #include "mmep/export/obj_exporter.hpp"
 #include "mmep/export/png_encode.hpp"
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 
 #include <cctype>
@@ -322,6 +323,10 @@ io::Result<ObjExportStats> export_mesh_to_obj(
     if (!obj_out || !mtl_out) {
         return io::make_error("I/O error while finalizing OBJ/MTL export");
     }
+    const auto obj_pos = obj_out.tellp();
+    const auto mtl_pos = mtl_out.tellp();
+    if (obj_pos > 0) io::add_session_bytes_written(static_cast<std::uint64_t>(obj_pos));
+    if (mtl_pos > 0) io::add_session_bytes_written(static_cast<std::uint64_t>(mtl_pos));
     return stats;
 }
 
