@@ -305,6 +305,12 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
         }
         nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
         if (!j.is_object()) {
+            // Preserve the corrupt settings file as a backup instead of silently overwriting it on next save!
+            in.close();
+            std::filesystem::path bak = path;
+            bak += ".corrupt.bak";
+            std::error_code bec;
+            std::filesystem::copy_file(path, bak, std::filesystem::copy_options::overwrite_existing, bec);
             return s;
         }
         const int format_version = j.value("format_version", 1);

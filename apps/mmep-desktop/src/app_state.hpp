@@ -489,6 +489,18 @@ struct WorldDocument {
     bool huge_world_banner_dismissed = false;
     int ui_goto_xz[2] = {0, 0};
     std::string ui_bookmark_name_draft;
+
+    // Per-tab viewport, streaming & editor tool state (prevents cross-tab state leaks!)
+    bool has_saved_tab_options = false;
+    mmep::mesher::MeshOptions mesh_options{};
+    SurfaceRenderMode surface_render_mode = SurfaceRenderMode::Auto;
+    int stream_radius_chunks = 16;
+    bool stream_auto_follow_camera = true;
+    float camera_speed = 24.0f;
+    bool camera_walk_physics = false;
+    EditorTool editor_tool = EditorTool::SelectBox;
+    int brush_radius = 4;
+    bool brush_eraser_mode = false;
 };
 
 struct ActiveMap2DMetadata {
@@ -867,7 +879,7 @@ public:
     void activate_doc_tab(int doc_index);
     void request_close_doc_tab(int doc_index);
     void save_doc_tab_and_close(int doc_index, bool allow_overwrite_in_safe_mode = false);
-    void close_doc_tab(int doc_index);
+    void close_doc_tab(int doc_index, bool discard_unsaved = false);
     void close_world();
     [[nodiscard]] std::size_t doc_dirty_chunk_count(int doc_index) const noexcept;
     [[nodiscard]] bool doc_is_safe_copy_mode(int doc_index) const noexcept;

@@ -181,8 +181,18 @@ void AppState::upsert_world_asset_binding(
             return;
         }
     }
-    if (settings.world_asset_bindings.size() >= 64) {
-        settings.world_asset_bindings.erase(settings.world_asset_bindings.begin());
+    // Raise cap to 256 and never evict worlds carrying camera bookmarks or explicit open-mode overrides first!
+    constexpr std::size_t kMaxWorldBindings = 256;
+    if (settings.world_asset_bindings.size() >= kMaxWorldBindings) {
+        auto victim = std::find_if(
+            settings.world_asset_bindings.begin(),
+            settings.world_asset_bindings.end(),
+            [](const WorldAssetBinding& b) {
+                return b.camera_bookmarks.empty() && b.open_mode_override == 0;
+            });
+        if (victim != settings.world_asset_bindings.end()) {
+            settings.world_asset_bindings.erase(victim);
+        }
     }
     settings.world_asset_bindings.push_back(std::move(copy));
 }
@@ -890,6 +900,11 @@ void AppState::move_resource_pack(std::size_t idx, int delta) {
     std::swap(
         asset_profile.resource_packs[idx],
         asset_profile.resource_packs[static_cast<std::size_t>(target)]);
+    if (selected_rp_idx == static_cast<int>(idx)) {
+        selected_rp_idx = target;
+    } else if (selected_rp_idx == target) {
+        selected_rp_idx = static_cast<int>(idx);
+    }
     persist_asset_stack_if_enabled();
     rebuild_vfs();
 }

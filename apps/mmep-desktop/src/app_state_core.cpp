@@ -983,6 +983,10 @@ void AppState::apply_settings_to_runtime() {
 }
 
 void AppState::save_settings() {
+    if (safe_mode_active) {
+        // Never overwrite user's persistent settings.json with degraded --safe-mode runtime overrides!
+        return;
+    }
     settings.theme = theme;
     settings.accent = accent;
     settings.ui_rounding = ui_rounding;
@@ -1448,6 +1452,16 @@ void AppState::stash_active_doc() {
     doc.ui_goto_xz[0] = ui_goto_xz[0];
     doc.ui_goto_xz[1] = ui_goto_xz[1];
     doc.ui_bookmark_name_draft = ui_bookmark_name_draft;
+    doc.has_saved_tab_options = true;
+    doc.mesh_options = mesh_options;
+    doc.surface_render_mode = surface_render_mode;
+    doc.stream_radius_chunks = stream_radius_chunks;
+    doc.stream_auto_follow_camera = stream_auto_follow_camera;
+    doc.camera_speed = camera_speed;
+    doc.camera_walk_physics = camera_walk_physics;
+    doc.editor_tool = editor_tool;
+    doc.brush_radius = brush_radius;
+    doc.brush_eraser_mode = brush_eraser_mode;
 }
 
 void AppState::restore_doc_to_active(int doc_index) {
@@ -1484,7 +1498,7 @@ void AppState::restore_doc_to_active(int doc_index) {
     session_isolate_global_assets = doc.session_isolate_global_assets;
     session_client_jar = doc.session_client_jar;
     session_use_programmer_art = doc.session_use_programmer_art;
-    // При переключении вкладок не запускаем тяжёлый авто-рендер 3D сразу — безопасно возвращаем 2D-карту
+    const ViewportMode saved_vp_mode = doc.viewport_mode;
     viewport_mode = ViewportMode::Map2D;
     camera = doc.camera;
     map_2d_view = doc.map_2d_view;
@@ -1507,6 +1521,17 @@ void AppState::restore_doc_to_active(int doc_index) {
     ui_goto_xz[0] = doc.ui_goto_xz[0];
     ui_goto_xz[1] = doc.ui_goto_xz[1];
     ui_bookmark_name_draft = doc.ui_bookmark_name_draft;
+    if (doc.has_saved_tab_options) {
+        mesh_options = doc.mesh_options;
+        surface_render_mode = doc.surface_render_mode;
+        stream_radius_chunks = doc.stream_radius_chunks;
+        stream_auto_follow_camera = doc.stream_auto_follow_camera;
+        camera_speed = doc.camera_speed;
+        camera_walk_physics = doc.camera_walk_physics;
+        editor_tool = doc.editor_tool;
+        brush_radius = doc.brush_radius;
+        brush_eraser_mode = doc.brush_eraser_mode;
+    }
 
     const bool session_vfs_changed = (compute_active_session_vfs_sig() != mounted_vfs_session_sig_);
     if (session != nullptr) {
@@ -1518,7 +1543,10 @@ void AppState::restore_doc_to_active(int doc_index) {
             vfs->set_target_pack_format(fmt);
             vfs_indexed_files = vfs->indexed_file_count();
         }
-        if (settings.auto_load_view_on_open && !world_existing_chunks.empty()) {
+        if (saved_vp_mode != ViewportMode::Map2D) {
+            // Preserve the tab's 3D viewport mode instead of forcing it back to Map2D
+            set_viewport_mode(saved_vp_mode);
+        } else if (settings.auto_load_view_on_open && !world_existing_chunks.empty()) {
             start_map_2d_job();
         }
     } else if (session_vfs_changed) {
@@ -1698,24 +1726,57 @@ bool AppState::save_all_unsaved_docs(bool allow_overwrite_in_safe_mode) {
     }
     bool all_ok = true;
     for (int i = 0; i < static_cast<int>(open_docs.size()); ++i) {
-        if (doc_dirty_chunk_count(i) == 0) {
+        const bool has_border =
+            (i == active_doc_idx)
+                ? world_border_modified
+                : (open_docs[static_cast<std::size_t>(i)] && open_docs[static_cast<std::size_t>(i)]->world_border_modified);
+        if (doc_dirty_chunk_count(i) == 0 && !has_border) {
             continue;
         }
         if (i == active_doc_idx) {
             save_world_changes(allow_overwrite_in_safe_mode);
-            if (session != nullptr && session->dirty_chunk_count() > 0) {
+            if ((session != nullptr && session->dirty_chunk_count() > 0) || world_border_modified) {
                 all_ok = false;
             }
         } else {
             auto& doc = *open_docs[static_cast<std::size_t>(i)];
             if (doc.session != nullptr && !doc.session->is_read_only()) {
-                auto res = doc.session->save_dirty_chunks(allow_overwrite_in_safe_mode);
-                if (!res) {
-                    log_status(
-                        StatusSeverity::Error,
-                        "Ошибка сохранения \"" + doc.display_name + "\": " + res.error().message);
-                    all_ok = false;
-                } else {
+                bool doc_ok = true;
+                if (doc.session->dirty_chunk_count() > 0) {
+                    auto res = doc.session->save_dirty_chunks(allow_overwrite_in_safe_mode);
+                    if (!res) {
+                        log_status(
+                            StatusSeverity::Error,
+                            "Ошибка сохранения \"" + doc.display_name + "\": " + res.error().message);
+                        all_ok = false;
+                        doc_ok = false;
+                    }
+                }
+                if (doc_ok && doc.world_border_modified &&
+                    (!doc.session->is_safe_copy_mode() || allow_overwrite_in_safe_mode)) {
+                    if (doc.session->holds_session_lock()) {
+                        if (auto lv = doc.session->verify_session_lock(); !lv) {
+                            log_status(StatusSeverity::Error, "Ошибка session.lock: " + lv.error().message);
+                            all_ok = false;
+                            doc_ok = false;
+                        }
+                    }
+                    if (doc_ok) {
+                        auto wb = mmep::world::write_world_border(
+                            doc.world_dir, doc.world_border, !doc.session->holds_session_lock());
+                        if (!wb) {
+                            log_status(
+                                StatusSeverity::Error,
+                                "Ошибка записи World Border \"" + doc.display_name + "\": " + wb.error().message);
+                            all_ok = false;
+                            doc_ok = false;
+                        } else {
+                            doc.world_border.present_in_level_dat = true;
+                            doc.world_border_modified = false;
+                        }
+                    }
+                }
+                if (doc_ok) {
                     const auto root = autosave_world_root_for(doc.world_dir, doc.session->dimension().id);
                     if (!root.empty()) {
                         mmep::world::clear_autosave_snapshot(root);
@@ -1730,7 +1791,7 @@ bool AppState::save_all_unsaved_docs(bool allow_overwrite_in_safe_mode) {
     return all_ok;
 }
 
-void AppState::close_doc_tab(int doc_index) {
+void AppState::close_doc_tab(int doc_index, bool discard_unsaved) {
     if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
         return;
     }
@@ -1748,16 +1809,20 @@ void AppState::close_doc_tab(int doc_index) {
     auto& doc = *open_docs[static_cast<std::size_t>(doc_index)];
     if (doc.session != nullptr && doc.temp_workspace_dir.empty()) {
         const auto root = autosave_world_root_for(doc.world_dir, doc.session->dimension().id);
-        if (!root.empty() && autosave_enabled && !doc.pending_autosave_recovery.has_value()) {
-            const auto quit_dir = root / "quit";
-            std::size_t saved_chunks = 0;
-            if (!doc.session->is_read_only() && !autosave_write_directly_to_world &&
-                doc.session->dirty_chunk_count() > 0) {
-                if (auto r = doc.session->write_autosave_snapshot(quit_dir)) {
-                    saved_chunks = r.value();
+        if (!root.empty()) {
+            if (discard_unsaved) {
+                // User explicitly chose "Не сохранять" -> clear any quit snapshot so discarded edits NEVER resurrect!
+                mmep::world::clear_autosave_snapshot(root / "quit");
+            } else if (autosave_enabled && !doc.pending_autosave_recovery.has_value()) {
+                const auto quit_dir = root / "quit";
+                std::size_t saved_chunks = 0;
+                if (!doc.session->is_read_only() && !autosave_write_directly_to_world &&
+                    doc.session->dirty_chunk_count() > 0) {
+                    if (auto r = doc.session->write_autosave_snapshot(quit_dir)) {
+                        saved_chunks = r.value();
+                    }
                 }
-            }
-            if (saved_chunks > 0 || doc.session_modified || doc.world_border_modified || doc.autosave_view_dirty_) {
+                if (saved_chunks > 0 || doc.session_modified || doc.world_border_modified || doc.autosave_view_dirty_) {
                 mmep::world::MmepProjectMetadata snap = doc.mmep_metadata;
                 const std::int64_t now_unix = static_cast<std::int64_t>(
                     std::chrono::duration_cast<std::chrono::seconds>(
@@ -1788,6 +1853,7 @@ void AppState::close_doc_tab(int doc_index) {
                 snap.session_viewport.has_loaded_3d_scene = doc.has_loaded_3d_scene;
                 snap.session_viewport.active_scene_whole_world = doc.active_scene_whole_world;
                 (void)mmep::world::save_mmep_project_file(quit_dir / "session.mmepbak", snap);
+                }
             }
         }
     }
@@ -2351,6 +2417,11 @@ bool AppState::open_world(
     last_autosave_view_hash_ = 0;
     last_autosave_time = std::chrono::steady_clock::now();
 
+    // Если мир открыт из экрана «Ресурсы», автоматически возвращаем пользователя на вкладку обзора мира
+    if (active_workspace == StudioWorkspace::Resources) {
+        set_studio_workspace(StudioWorkspace::Overview);
+    }
+
     // 5. Не запускаем холостой рендер 2D/3D при открытии мира (если автозагрузка не включена пользователем).
     if (settings.auto_load_view_on_open && !world_existing_chunks.empty()) {
         start_map_2d_job();
@@ -2681,18 +2752,42 @@ void AppState::save_world_changes(bool confirm_direct_overwrite) {
         log_status(StatusSeverity::Warning, "Мир открыт в режиме Read-Only, сохранение недоступно.");
         return;
     }
-    if (session->dirty_chunk_count() == 0) {
+    if (session->dirty_chunk_count() == 0 && !world_border_modified) {
         log_status(StatusSeverity::Info, "Нет несохраненных изменений.");
         return;
     }
 
-    auto res = session->save_dirty_chunks(confirm_direct_overwrite);
-    if (!res) {
-        log_status(StatusSeverity::Error, "Ошибка сохранения мира: " + res.error().message);
+    mmep::world::SaveStats s{};
+    if (session->dirty_chunk_count() > 0) {
+        auto res = session->save_dirty_chunks(confirm_direct_overwrite);
+        if (!res) {
+            log_status(StatusSeverity::Error, "Ошибка сохранения мира: " + res.error().message);
+            return;
+        }
+        s = res.value();
+    } else if (session->is_safe_copy_mode() && !confirm_direct_overwrite) {
+        log_status(
+            StatusSeverity::Warning,
+            "Режим безопасной копии: подтвердите прямую перезапись или сохраните копию мира.");
         return;
     }
 
-    const auto& s = res.value();
+    if (world_border_modified) {
+        if (session->holds_session_lock()) {
+            if (auto lv = session->verify_session_lock(); !lv) {
+                log_status(StatusSeverity::Error, "Ошибка проверки session.lock: " + lv.error().message);
+                return;
+            }
+        }
+        auto wb = mmep::world::write_world_border(
+            current_world_dir, world_border, !session->holds_session_lock());
+        if (!wb) {
+            log_status(StatusSeverity::Error, "Ошибка записи World Border: " + wb.error().message);
+            return;
+        }
+        world_border.present_in_level_dat = true;
+        world_border_modified = false;
+    }
     const auto root = current_autosave_world_root();
     if (!root.empty()) {
         mmep::world::clear_autosave_snapshot(root);

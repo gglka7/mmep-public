@@ -77,20 +77,23 @@ mmep::world::MmepProjectMetadata build_stashed_doc_mmep_snapshot(
         sc.iso_target[1] = it.y;
         sc.iso_target[2] = it.z;
         sc.ortho_height = doc.camera.ortho_height();
-        sc.camera_speed = state.camera_speed;
-        sc.walk_physics = state.camera_walk_physics;
+        sc.camera_speed = doc.has_saved_tab_options ? doc.camera_speed : state.camera_speed;
+        sc.walk_physics = doc.has_saved_tab_options ? doc.camera_walk_physics : state.camera_walk_physics;
         sc.map_center_x = doc.map_2d_view.center_x;
         sc.map_center_z = doc.map_2d_view.center_z;
         sc.map_pixels_per_block = doc.map_2d_view.pixels_per_block;
     }
     {
+        const auto& mopts = doc.has_saved_tab_options ? doc.mesh_options : state.mesh_options;
         auto& sv = meta.session_viewport;
         sv.selection_min = doc.selection_min;
         sv.selection_max = doc.selection_max;
         sv.cursor_block = doc.cursor_block;
-        sv.stream_radius_chunks = state.stream_radius_chunks;
-        sv.surface_render_mode = static_cast<int>(state.surface_render_mode);
-        sv.stream_auto_follow_camera = state.stream_auto_follow_camera;
+        sv.stream_radius_chunks = doc.has_saved_tab_options ? doc.stream_radius_chunks : state.stream_radius_chunks;
+        sv.surface_render_mode = static_cast<int>(
+            doc.has_saved_tab_options ? doc.surface_render_mode : state.surface_render_mode);
+        sv.stream_auto_follow_camera =
+            doc.has_saved_tab_options ? doc.stream_auto_follow_camera : state.stream_auto_follow_camera;
         sv.has_loaded_3d_scene = doc.has_loaded_3d_scene;
         sv.active_scene_whole_world = doc.active_scene_whole_world;
         sv.show_grid = state.viewport_show_grid;
@@ -98,15 +101,15 @@ mmep::world::MmepProjectMetadata build_stashed_doc_mmep_snapshot(
         sv.enable_fog = state.viewport_enable_fog;
         sv.enable_distant_lod = state.settings.enable_distant_lod;
         sv.lod_distance_chunks = state.settings.lod_distance_chunks;
-        sv.include_fluids = state.mesh_options.include_fluids;
-        sv.show_barrier_blocks = state.mesh_options.show_barrier_blocks;
-        sv.hide_plants = state.mesh_options.hide_plants;
-        sv.hide_stone_and_deepslate = state.mesh_options.hide_stone_and_deepslate;
-        sv.surface_margin_below = state.mesh_options.surface_margin_below;
-        sv.only_block_substring = state.mesh_options.only_block_substring;
+        sv.include_fluids = mopts.include_fluids;
+        sv.show_barrier_blocks = mopts.show_barrier_blocks;
+        sv.hide_plants = mopts.hide_plants;
+        sv.hide_stone_and_deepslate = mopts.hide_stone_and_deepslate;
+        sv.surface_margin_below = mopts.surface_margin_below;
+        sv.only_block_substring = mopts.only_block_substring;
         sv.excluded_block_ids.assign(
-            state.mesh_options.excluded_block_ids.begin(),
-            state.mesh_options.excluded_block_ids.end());
+            mopts.excluded_block_ids.begin(),
+            mopts.excluded_block_ids.end());
     }
     {
         auto& sa = meta.session_assets;
@@ -251,6 +254,8 @@ std::vector<AutosaveVersionEntry> AppState::scan_autosave_versions_for_active() 
             const std::string name = mmep::io::path_to_utf8(entry.path().filename());
             if (name == "quit") {
                 try_add(entry.path(), "Последний сеанс (выход)");
+            } else if (name == "session_latest") {
+                try_add(entry.path(), "Сессия (камера/настройки)");
             } else if (name.starts_with("autosave_")) {
                 try_add(entry.path(), "Автосохранение");
             }
@@ -378,10 +383,15 @@ void AppState::run_manual_autosave_now(bool quiet) {
         }
     }
 
-    const std::filesystem::path snap_dir = root / ("autosave_" + std::to_string(now_unix));
+    // Keep metadata-only (dirty == 0) snapshots in a dedicated `session_latest` slot so camera/UI
+    // movements NEVER evict the ring buffer of real chunk-edit autosaves (`autosave_*`)!
+    const bool has_real_chunks = (dirty > 0 && !session->is_read_only());
+    const std::filesystem::path snap_dir = has_real_chunks
+        ? (root / ("autosave_" + std::to_string(now_unix)))
+        : (root / "session_latest");
     std::size_t chunks_saved = 0;
 
-    if (dirty > 0 && !session->is_read_only()) {
+    if (has_real_chunks) {
         auto res = session->write_autosave_snapshot(snap_dir, prev_snap_dir);
         if (!res) {
             last_autosave_time = std::chrono::steady_clock::now();
@@ -569,10 +579,16 @@ void AppState::restore_autosave_from_dir(const std::filesystem::path& snap_dir) 
     show_recovery_browser_modal = false;
     std::size_t restored_chunks = 0;
     bool restored_session = false;
+    bool skipped_chunks_readonly = false;
 
-    if (!session->is_read_only()) {
-        auto inspect = mmep::world::inspect_autosave_snapshot(snap_dir);
-        if (inspect && inspect.value().has_value() && !inspect.value()->chunks.empty()) {
+    auto inspect = mmep::world::inspect_autosave_snapshot(snap_dir);
+    const bool snapshot_has_chunks =
+        (inspect && inspect.value().has_value() && !inspect.value()->chunks.empty());
+
+    if (snapshot_has_chunks) {
+        if (session->is_read_only()) {
+            skipped_chunks_readonly = true;
+        } else {
             auto res = session->restore_autosave_snapshot(snap_dir);
             if (!res) {
                 log_status(
@@ -591,6 +607,15 @@ void AppState::restore_autosave_from_dir(const std::filesystem::path& snap_dir) 
             apply_mmep_session_state(mres.value(), true, false);
             restored_session = true;
         }
+    }
+
+    if (skipped_chunks_readonly) {
+        log_status(
+            StatusSeverity::Warning,
+            "Мир открыт в режиме Read-Only: чанки из автосохранения (" +
+                std::to_string(inspect.value()->chunks.size()) +
+                " ч.) НЕ восстановлены. Переоткройте мир без Read-Only, чтобы восстановить блоки.");
+        return;
     }
 
     if (restored_chunks == 0 && !restored_session) {
