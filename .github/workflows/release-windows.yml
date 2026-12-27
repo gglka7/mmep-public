@@ -9,14 +9,23 @@ on:
         required: false
         default: "dev"
         type: string
-      build_preset:
-        description: "CMake preset to build"
+      build_config:
+        description: "Build configuration"
         required: false
-        default: "windows-release"
+        default: "release"
         type: choice
         options:
-          - windows-release
-          - windows-debug
+          - release
+          - debug
+      target_arch:
+        description: "Target architecture (all, x64, or arm64)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - x64
+          - arm64
   push:
     tags:
       - "v*"
@@ -28,24 +37,54 @@ concurrency:
   group: release-windows-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  VCPKG_BASELINE_COMMIT: d07e37a8b507a250a09696253b41e1a82df0240e
+
 jobs:
   package-windows-portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            msvc_arch: x64
+            vcpkg_triplet: x64-windows
+            crt_arch: x64
+            pe_machine: "0x8664"
+            preset_release: windows-release
+            preset_debug: windows-debug
+            is_cross: false
+          - arch: arm64
+            msvc_arch: x64_arm64
+            vcpkg_triplet: arm64-windows
+            crt_arch: arm64
+            pe_machine: "0xAA64"
+            preset_release: windows-arm64-release
+            preset_debug: windows-arm64-release
+            is_cross: true
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.target_arch == 'all' ||
+      inputs.target_arch == '' ||
+      inputs.target_arch == matrix.arch
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Setup MSVC x64 toolchain
-        uses: ilammy/msvc-dev-cmd@v1
+      - name: Setup MSVC toolchain (${{ matrix.msvc_arch }})
+        uses: ilammy/msvc-dev-cmd@0b201ecfce669b763e9f59239fb8fc5b69c2770d # v1.13.0
         with:
-          arch: x64
+          arch: ${{ matrix.msvc_arch }}
 
       - name: Resolve build preset and archive label
         id: meta
         shell: pwsh
         run: |
-          $preset = "${{ inputs.build_preset }}"
-          if ([string]::IsNullOrWhiteSpace($preset)) {
-            $preset = "windows-release"
+          $cfg = "${{ inputs.build_config }}"
+          if ($cfg -eq "debug") {
+            $preset = "${{ matrix.preset_debug }}"
+          } else {
+            $preset = "${{ matrix.preset_release }}"
           }
           if ("${{ github.ref }}".StartsWith("refs/tags/")) {
             $label = "${{ github.ref_name }}"
@@ -58,26 +97,30 @@ jobs:
           $safeLabel = ($label -replace '[^A-Za-z0-9._-]', '-')
           Add-Content -Path $env:GITHUB_OUTPUT -Value "preset=$preset"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "label=$safeLabel"
-          Write-Host "Preset: $preset | Label: $safeLabel"
+          Write-Host "Arch: ${{ matrix.arch }} | Preset: $preset | Label: $safeLabel"
 
       - name: Cache vcpkg binary archives
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}\vcpkg-archives
-          key: vcpkg-windows-${{ steps.meta.outputs.preset }}-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-windows-${{ matrix.arch }}-${{ steps.meta.outputs.preset }}-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
-            vcpkg-windows-${{ steps.meta.outputs.preset }}-
-            vcpkg-windows-
+            vcpkg-windows-${{ matrix.arch }}-${{ steps.meta.outputs.preset }}-
+            vcpkg-windows-${{ matrix.arch }}-
 
-      - name: Verify toolchain and shader compiler
+      - name: Prepare pinned vcpkg baseline and verify shader compilers
         shell: pwsh
         run: |
           $vcpkgCache = Join-Path $env:RUNNER_TEMP "vcpkg-archives"
           New-Item -ItemType Directory -Force -Path $vcpkgCache | Out-Null
           Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_DEFAULT_BINARY_CACHE=$vcpkgCache"
-          if (Test-Path (Join-Path $env:VCPKG_ROOT ".git")) {
-            git -C $env:VCPKG_ROOT pull --ff-only
+          $vcpkgDir = Join-Path $env:RUNNER_TEMP "vcpkg"
+          if (-not (Test-Path (Join-Path $vcpkgDir "scripts\buildsystems\vcpkg.cmake"))) {
+            git clone https://github.com/microsoft/vcpkg.git $vcpkgDir
+            git -C $vcpkgDir checkout --detach $env:VCPKG_BASELINE_COMMIT
+            & (Join-Path $vcpkgDir "bootstrap-vcpkg.bat") -disableMetrics
           }
+          Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_ROOT=$vcpkgDir"
           $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue
           if (-not $dxc) {
             Write-Error "Windows SDK dxc.exe not found on PATH"
@@ -114,22 +157,28 @@ jobs:
       - name: Build
         run: cmake --build --preset ${{ steps.meta.outputs.preset }}
 
-      - name: Run unit tests
-        run: ctest --preset ${{ steps.meta.outputs.preset }}
+      - name: Run unit tests (native host builds)
+        if: ${{ !matrix.is_cross }}
+        run: ctest --preset ${{ steps.meta.outputs.preset }} --output-on-failure
 
       - name: Stage portable bundle and verify DLL self-containment
         id: stage
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $arch = "${{ matrix.arch }}"
+          $triplet = "${{ matrix.vcpkg_triplet }}"
+          $crtArch = "${{ matrix.crt_arch }}"
+          $expectedMachine = [Convert]::ToUInt16("${{ matrix.pe_machine }}", 16)
+          $isCross = "${{ matrix.is_cross }}" -eq "true"
           $preset = "${{ steps.meta.outputs.preset }}"
           $label = "${{ steps.meta.outputs.label }}"
           $buildDir = Join-Path $PWD "build\$preset"
           $distDir = Join-Path $PWD "dist"
-          $bundleName = "mmep-$label-windows-x64-portable"
+          $bundleName = "mmep-$label-windows-$arch-portable"
           $stageDir = Join-Path $distDir $bundleName
           $zipPath = Join-Path $distDir "$bundleName.zip"
-          $shaPath = Join-Path $distDir "SHA256SUMS.txt"
+          $shaPath = Join-Path $distDir "SHA256SUMS-windows-$arch.txt"
 
           if (Test-Path $distDir) { Remove-Item -Recurse -Force $distDir }
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
@@ -139,6 +188,16 @@ jobs:
           if (-not (Test-Path $desktopExe)) { throw "Missing $desktopExe" }
           if (-not (Test-Path $cliExe)) { throw "Missing $cliExe" }
 
+          foreach ($exeCheck in @($desktopExe, $cliExe)) {
+            $eb = [System.IO.File]::ReadAllBytes($exeCheck)
+            $peOff = [BitConverter]::ToInt32($eb, 0x3C)
+            $machine = [BitConverter]::ToUInt16($eb, $peOff + 4)
+            if ($machine -ne $expectedMachine) {
+              throw "PE architecture mismatch in ${exeCheck}: expected 0x$($expectedMachine.ToString('X4')), got 0x$($machine.ToString('X4'))"
+            }
+          }
+          Write-Host "Verified PE machine type 0x$($expectedMachine.ToString('X4')) for $arch executables."
+
           $shaderDir = Join-Path $buildDir "libs\mmep-render\generated_shaders"
           $shaderHdr = Join-Path $shaderDir "mmep_render_shaders.hpp"
           if (-not (Test-Path $shaderHdr) -or
@@ -146,8 +205,6 @@ jobs:
               -not (Select-String -Path $shaderHdr -Pattern "kVoxelVertDxil_data" -Quiet)) {
             throw "Expected BOTH SPIR-V (Vulkan) and DXIL (Direct3D 12) shaders embedded in $shaderHdr"
           }
-          # Verify every compiled DXIL blob is properly signed (DxilMinimalHeader::hash_digest[4..19] != 0).
-          # Unsigned DXIL works in vkd3d-proton but is rejected by native Windows d3d12.dll (error #322 / black screen)!
           foreach ($dxilName in @("voxel.vert.dxil", "voxel.frag.dxil", "lines.vert.dxil", "lines.frag.dxil")) {
             $dxilFile = Join-Path $shaderDir $dxilName
             if (-not (Test-Path $dxilFile)) { throw "Missing compiled DXIL shader: $dxilFile" }
@@ -173,8 +230,7 @@ jobs:
             Copy-Item -Path $helperExe -Destination $stageDir
           }
 
-          # Copy all runtime DLLs built by vcpkg / applocal deployment
-          $vcpkgBinSub = if ($preset -eq "windows-debug") { "vcpkg_installed\x64-windows\debug\bin\*.dll" } else { "vcpkg_installed\x64-windows\bin\*.dll" }
+          $vcpkgBinSub = if ($preset -eq "windows-debug") { "vcpkg_installed\$triplet\debug\bin\*.dll" } else { "vcpkg_installed\$triplet\bin\*.dll" }
           $dllSources = @(
             (Join-Path $buildDir "apps\mmep-desktop\*.dll"),
             (Join-Path $buildDir "apps\mmep-cli\*.dll"),
@@ -188,17 +244,18 @@ jobs:
             }
           }
 
-          # Bundle Microsoft app-local Release CRT DLLs for zero-install portability (Release only)
-          if ($preset -eq "windows-release" -and -not [string]::IsNullOrWhiteSpace($env:VCToolsRedistDir)) {
-            $crtDirs = Get-ChildItem -Path (Join-Path $env:VCToolsRedistDir "x64") -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue
-            foreach ($dir in $crtDirs) {
-              Get-ChildItem -Path $dir.FullName -Filter "*.dll" | ForEach-Object {
-                Copy-Item -Path $_.FullName -Destination $stageDir -Force
+          if ($preset -ne "windows-debug" -and -not [string]::IsNullOrWhiteSpace($env:VCToolsRedistDir)) {
+            $crtBase = Join-Path $env:VCToolsRedistDir $crtArch
+            if (Test-Path $crtBase) {
+              $crtDirs = Get-ChildItem -Path $crtBase -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue
+              foreach ($dir in $crtDirs) {
+                Get-ChildItem -Path $dir.FullName -Filter "*.dll" | ForEach-Object {
+                  Copy-Item -Path $_.FullName -Destination $stageDir -Force
+                }
               }
             }
           }
 
-          # Copy license, attribution, docs, and Blender addon files
           foreach ($doc in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "README.md")) {
             if (Test-Path $doc) {
               Copy-Item -Path $doc -Destination $stageDir
@@ -212,48 +269,48 @@ jobs:
           if (Test-Path "tools\blender\mmep_blender_import.py") {
             $blenderDir = Join-Path $stageDir "blender"
             New-Item -ItemType Directory -Force -Path $blenderDir | Out-Null
+            Copy-Item -Path "tools\blender\__init__.py" -Destination $blenderDir -ErrorAction SilentlyContinue
             Copy-Item -Path "tools\blender\mmep_blender_import.py" -Destination $blenderDir
             Copy-Item -Path "tools\blender\blender_manifest.toml" -Destination $blenderDir -ErrorAction SilentlyContinue
             Copy-Item -Path "tools\blender\README.md" -Destination $blenderDir -ErrorAction SilentlyContinue
           }
 
           @"
-          MMEP Portable ($label, Windows x64)
+          MMEP Portable ($label, Windows $arch)
+          НЕ ОФИЦИАЛЬНЫЙ ПРОДУКТ MINECRAFT. НЕ ОДОБРЕНО И НЕ СВЯЗАНО С MOJANG ИЛИ MICROSOFT.
           NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 
-          Quick Start:
-            - Double-click mmep-desktop.exe to launch the 3D World Editor & Exporter (auto-selects Direct3D 12 with automatic fallback to Vulkan).
-            - Helper double-click launchers (no terminal needed):
-                mmep-desktop-vulkan.exe    -> force Vulkan backend (recommended if Direct3D 12 fails or shows a black window)
-                mmep-desktop-d3d12.exe     -> force Direct3D 12 backend
-                mmep-desktop-safe-mode.exe -> safe mode (mipmaps & RAM cache off, lowered VRAM/thread limits)
-                mmep-desktop-gpu-debug.exe -> enable GPU validation / verbose driver diagnostics in .\logs\mmep-desktop.log
-            - Logs & crash reports:
-                Written next to mmep-desktop.exe in .\logs\mmep-desktop.log (fallback: %LOCALAPPDATA%\mmep\logs).
-                Crash diagnostics (crash.log / crash.dmp) are written next to the executable / logs folder.
-                Use Help -> "Собрать баг-репорт (.zip)" (or Log panel button) to gather sanitized logs and crash dumps.
-            - Declarative Mod Adapters (mmep_adapter.json v1):
-                Place custom adapter JSON files in .\adapters\*.json (see docs\MODDING_API.md).
-            - Optional CLI flags for mmep-desktop.exe:
-                mmep-desktop.exe --safe-mode
-                mmep-desktop.exe --gpu-debug
-                mmep-desktop.exe --world="C:\path\to\world" --read-only
-                mmep-desktop.exe --backend=d3d12 | --backend=vulkan | --backend=auto
-                mmep-desktop.exe --view=2d | --view=3d | --view=ortho | --view=indev
-            - CLI utility:
-                mmep-cli.exe version
-                mmep-cli.exe modrinth-search sodium --mc 1.20.1 --loader fabric
-            - Blender 3.6-5.x Add-on:
-                Install blender\mmep_blender_import.py via Blender Preferences -> Add-ons (see blender\README.md).
+          === БЫСТРЫЙ СТАРТ (RU) ===
+            - Запустите mmep-desktop.exe двойным кликом (автовыбор Direct3D 12 с автопереключением на Vulkan).
+            - Вспомогательные ярлыки (без консоли):
+                mmep-desktop-vulkan.exe    -> принудительно Vulkan (если D3D12 не запускается или чёрное окно)
+                mmep-desktop-d3d12.exe     -> принудительно Direct3D 12
+                mmep-desktop-safe-mode.exe -> безопасный режим (без мипмапов и RAM-кэша, сниженные лимиты VRAM/потоков)
+                mmep-desktop-gpu-debug.exe -> режим расширенной диагностики GPU в .\logs\mmep-desktop.log
+            - Логи и баг-репорты:
+                Сохраняются рядом с программой в .\logs\mmep-desktop.log (или %LOCALAPPDATA%\mmep\logs).
+                Собрать баг-репорт без личных путей: Справка -> «Собрать баг-репорт (.zip)».
+            - Адаптеры модов (mmep_adapter.json v1): положите *.json в .\adapters\ (см. docs\MODDING_API.md).
+            - Консольная утилита: mmep-cli.exe --help
+            - Аддон для Blender 3.6–5.x: установите папку blender\ (или blender\mmep_blender_import.py).
 
-          License: MPL-2.0 (see LICENSE, NOTICE, THIRD_PARTY_NOTICES.md).
+          === QUICK START (EN) ===
+            - Double-click mmep-desktop.exe (auto Direct3D 12 with automatic Vulkan fallback).
+            - Helper launchers: mmep-desktop-vulkan.exe, mmep-desktop-d3d12.exe, mmep-desktop-safe-mode.exe, mmep-desktop-gpu-debug.exe.
+            - CLI flags: mmep-desktop.exe --world "C:\path\to\world" --read-only --backend=d3d12|vulkan|auto
+            - CLI utility: mmep-cli.exe version
+            - Blender 3.6-5.x Add-on: install blender\ (see blender\README.md).
+            - License: MPL-2.0 (see LICENSE, NOTICE, THIRD_PARTY_NOTICES.md).
           "@ | Set-Content -Path (Join-Path $stageDir "PORTABLE_README.txt") -Encoding UTF8
 
-          # Smoke-test staged CLI binary directly from portable folder (verifies zero missing DLLs)
-          Write-Host "Running portable smoke test: $stageDir\mmep-cli.exe version"
-          & (Join-Path $stageDir "mmep-cli.exe") version
-          if ($LASTEXITCODE -ne 0) {
-            throw "Portable smoke test failed with exit code $LASTEXITCODE"
+          if (-not $isCross) {
+            Write-Host "Running portable smoke test: $stageDir\mmep-cli.exe version"
+            & (Join-Path $stageDir "mmep-cli.exe") version
+            if ($LASTEXITCODE -ne 0) {
+              throw "Portable smoke test failed with exit code $LASTEXITCODE"
+            }
+          } else {
+            Write-Host "Skipping execution smoke test for cross-compiled $arch binary on x64 runner."
           }
 
           Write-Host "Staged portable files:"
@@ -264,7 +321,6 @@ jobs:
           "$hash  $bundleName.zip" | Set-Content -Path $shaPath -Encoding ASCII
           Write-Host "Created archive: $zipPath ($hash)"
 
-          # Archive Release PDB symbols separately (NOT inside user-facing portable ZIP)
           $pdbSrc = Join-Path $buildDir "apps\mmep-desktop\mmep-desktop.pdb"
           $symbolsDir = Join-Path $distDir "symbols"
           if (Test-Path $pdbSrc) {
@@ -281,7 +337,7 @@ jobs:
           Add-Content -Path $env:GITHUB_OUTPUT -Value "symbols_dir=$symbolsDir"
 
       - name: Upload portable Windows ZIP artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.stage.outputs.bundle_name }}
           path: |
@@ -291,9 +347,9 @@ jobs:
           if-no-files-found: error
 
       - name: Upload Windows PDB symbols artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: mmep-${{ steps.meta.outputs.label }}-windows-x64-symbols
+          name: mmep-${{ steps.meta.outputs.label }}-windows-${{ matrix.arch }}-symbols
           path: ${{ steps.stage.outputs.symbols_dir }}\mmep-desktop.pdb
           retention-days: 30
           if-no-files-found: warn

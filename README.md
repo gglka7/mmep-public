@@ -33,18 +33,23 @@ Open-source standalone 3D world editor and mod-aware 3D exporter for **Minecraft
 
 ## Building
 
-Requires CMake 3.25+, Ninja, a C++20 compiler, `vcpkg`, and `glslangValidator` (Linux Vulkan) or `dxc` (Windows Direct3D 12; optional `glslangValidator` embeds Vulkan SPIR-V alongside DXIL).
+Requires CMake 3.25+, Ninja, a C++20 compiler, `vcpkg`, and `glslangValidator` (Linux Vulkan), `dxc` (Windows Direct3D 12; optional `glslangValidator` embeds Vulkan SPIR-V alongside DXIL), or Apple Metal MSL shaders (embedded automatically on macOS).
 
 ```bash
-# Linux (Vulkan)
-cmake --preset linux-release
+# Linux x64 / ARM64 (Vulkan)
+cmake --preset linux-release          # or linux-arm64-release on aarch64
 cmake --build --preset linux-release -j
 ctest --preset linux-release --output-on-failure
 
-# Windows (Direct3D 12 + optional Vulkan)
-cmake --preset windows-release
+# Windows x64 / ARM64 (Direct3D 12 + optional Vulkan)
+cmake --preset windows-release        # or windows-arm64-release (native or x64->ARM64 cross-compile)
 cmake --build --preset windows-release
 ctest --preset windows-release --output-on-failure
+
+# macOS Apple Silicon ARM64 (Native Metal)
+cmake --preset macos-arm64-release
+cmake --build --preset macos-arm64-release -j
+ctest --preset macos-arm64-release --output-on-failure
 ```
 
 ## CLI Examples (`mmep-desktop` & `mmep-cli`)

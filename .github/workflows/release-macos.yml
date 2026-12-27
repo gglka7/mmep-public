@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: MPL-2.0
+name: macOS Apple Silicon Portable Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: "Version label for archive name (e.g. 0.4.0 or dev)"
+        required: false
+        default: "dev"
+        type: string
+      build_config:
+        description: "Build configuration"
+        required: false
+        default: "release"
+        type: choice
+        options:
+          - release
+          - debug
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  VCPKG_BASELINE_COMMIT: d07e37a8b507a250a09696253b41e1a82df0240e
+
+jobs:
+  package-macos-arm64-portable:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install build tools
+        run: brew install ninja pkg-config
+
+      - name: Resolve build preset and archive label
+        id: meta
+        run: |
+          CFG="${{ inputs.build_config }}"
+          if [ "$CFG" = "debug" ]; then
+            PRESET="macos-arm64-debug"
+          else
+            PRESET="macos-arm64-release"
+          fi
+          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            LABEL="${{ github.ref_name }}"
+          else
+            LABEL="${{ inputs.version_label }}"
+            if [ -z "$LABEL" ]; then
+              LABEL="dev"
+            fi
+          fi
+          SAFE_LABEL="$(echo "$LABEL" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          echo "preset=${PRESET}" >> "$GITHUB_OUTPUT"
+          echo "label=${SAFE_LABEL}" >> "$GITHUB_OUTPUT"
+          echo "Preset: ${PRESET} | Label: ${SAFE_LABEL}"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-macos-arm64-${{ steps.meta.outputs.preset }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-macos-arm64-${{ steps.meta.outputs.preset }}-
+            vcpkg-macos-arm64-
+
+      - name: Prepare pinned vcpkg baseline
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
+          VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
+          if [ ! -f "${VCPKG_DIR}/scripts/buildsystems/vcpkg.cmake" ]; then
+            git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
+            git -C "${VCPKG_DIR}" checkout --detach "${VCPKG_BASELINE_COMMIT}"
+            "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+          echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
+
+      - name: Configure
+        run: cmake --preset "${{ steps.meta.outputs.preset }}"
+
+      - name: Build
+        run: cmake --build --preset "${{ steps.meta.outputs.preset }}" -j
+
+      - name: Run unit tests
+        run: ctest --preset "${{ steps.meta.outputs.preset }}" --output-on-failure
+
+      - name: Stage macOS ARM64 portable tarball and smoke-test
+        id: stage
+        run: |
+          set -euo pipefail
+          PRESET="${{ steps.meta.outputs.preset }}"
+          LABEL="${{ steps.meta.outputs.label }}"
+          BUILD_DIR="${PWD}/build/${PRESET}"
+          DIST_DIR="${PWD}/dist"
+          BUNDLE_NAME="mmep-${LABEL}-macos-arm64-portable"
+          STAGE_DIR="${DIST_DIR}/${BUNDLE_NAME}"
+          TAR_PATH="${DIST_DIR}/${BUNDLE_NAME}.tar.gz"
+          SHA_PATH="${DIST_DIR}/SHA256SUMS-macos-arm64.txt"
+
+          rm -rf "${DIST_DIR}"
+          mkdir -p "${STAGE_DIR}/blender"
+
+          cp "${BUILD_DIR}/apps/mmep-desktop/mmep-desktop" "${STAGE_DIR}/mmep-desktop"
+          cp "${BUILD_DIR}/apps/mmep-cli/mmep-cli" "${STAGE_DIR}/mmep-cli"
+          chmod +x "${STAGE_DIR}/mmep-desktop" "${STAGE_DIR}/mmep-cli"
+
+          SHADER_HDR="${BUILD_DIR}/libs/mmep-render/generated_shaders/mmep_render_shaders.hpp"
+          if ! grep -q "kVoxelVertMsl_data" "${SHADER_HDR}"; then
+            echo "ERROR: Native Metal MSL shaders were NOT embedded in ${SHADER_HDR}!" >&2
+            exit 1
+          fi
+
+          file "${STAGE_DIR}/mmep-desktop" "${STAGE_DIR}/mmep-cli"
+          otool -L "${STAGE_DIR}/mmep-desktop"
+
+          cp tools/blender/__init__.py "${STAGE_DIR}/blender/"
+          cp tools/blender/mmep_blender_import.py "${STAGE_DIR}/blender/"
+          cp tools/blender/blender_manifest.toml "${STAGE_DIR}/blender/"
+          cp tools/blender/README.md "${STAGE_DIR}/blender/"
+
+          for doc in LICENSE NOTICE THIRD_PARTY_NOTICES.md README.md; do
+            if [ -f "$doc" ]; then
+              cp "$doc" "${STAGE_DIR}/"
+            fi
+          done
+          if [ -f "docs/MODDING_API.md" ]; then
+            mkdir -p "${STAGE_DIR}/docs"
+            cp "docs/MODDING_API.md" "${STAGE_DIR}/docs/"
+          fi
+
+          cat > "${STAGE_DIR}/PORTABLE_README.txt" <<EOF
+          MMEP Portable (${LABEL}, macOS Apple Silicon arm64, Native Metal)
+          НЕ ОФИЦИАЛЬНЫЙ ПРОДУКТ MINECRAFT. НЕ ОДОБРЕНО И НЕ СВЯЗАНО С MOJANG ИЛИ MICROSOFT.
+          NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
+
+          === БЫСТРЫЙ СТАРТ (RU) ===
+            - Запуск (нативный Apple Metal / SDL3):
+                ./mmep-desktop
+              (Если macOS Gatekeeper блокирует неподписанный бинарник, снимите карантин:
+               xattr -dr com.apple.quarantine ./mmep-desktop ./mmep-cli)
+            - Консольная утилита: ./mmep-cli --help
+            - Логи: ./logs/mmep-desktop.log (или ~/Library/Logs/MMEP/mmep-desktop.log).
+            - Аддон для Blender 3.6–5.x: папка blender/ (см. blender/README.md).
+
+          === QUICK START (EN) ===
+            - Launch editor: ./mmep-desktop  (optional: --safe-mode, --world /path/to/world)
+            - Note on unsigned builds: xattr -dr com.apple.quarantine ./mmep-desktop ./mmep-cli
+            - Headless CLI:  ./mmep-cli version
+            - License: MPL-2.0 (see LICENSE, NOTICE, THIRD_PARTY_NOTICES.md).
+          EOF
+
+          "${STAGE_DIR}/mmep-cli" version
+
+          tar -C "${DIST_DIR}" -czf "${TAR_PATH}" "${BUNDLE_NAME}"
+          (cd "${DIST_DIR}" && shasum -a 256 "${BUNDLE_NAME}.tar.gz" > "${SHA_PATH}")
+          cat "${SHA_PATH}"
+
+          echo "tar_path=${TAR_PATH}" >> "$GITHUB_OUTPUT"
+          echo "sha_path=${SHA_PATH}" >> "$GITHUB_OUTPUT"
+          echo "bundle_name=${BUNDLE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload portable macOS ARM64 archive artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.stage.outputs.bundle_name }}
+          path: |
+            ${{ steps.stage.outputs.tar_path }}
+            ${{ steps.stage.outputs.sha_path }}
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on v* tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          TAR_PATH="${{ steps.stage.outputs.tar_path }}"
+          SHA_PATH="${{ steps.stage.outputs.sha_path }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$TAR_PATH" "$SHA_PATH" --clobber
+          else
+            gh release create "$TAG" "$TAR_PATH" "$SHA_PATH" \
+              --title "MMEP $TAG" \
+              --generate-notes
+          fi

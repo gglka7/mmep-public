@@ -199,3 +199,97 @@ jobs:
 
       - name: Test
         run: ctest --preset windows-release --output-on-failure
+
+  build-windows-arm64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup MSVC x64 -> ARM64 cross-compile environment
+        uses: ilammy/msvc-dev-cmd@0b201ecfce669b763e9f59239fb8fc5b69c2770d # v1.13.0
+        with:
+          arch: x64_arm64
+
+      - name: Cache vcpkg binary archives (Windows ARM64)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}\vcpkg-archives
+          key: vcpkg-windows-arm64-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-windows-arm64-
+
+      - name: Prepare pinned vcpkg baseline and verify shader compiler
+        shell: pwsh
+        run: |
+          $vcpkgCache = Join-Path $env:RUNNER_TEMP "vcpkg-archives"
+          New-Item -ItemType Directory -Force -Path $vcpkgCache | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_DEFAULT_BINARY_CACHE=$vcpkgCache"
+          $vcpkgDir = Join-Path $env:RUNNER_TEMP "vcpkg"
+          if (-not (Test-Path (Join-Path $vcpkgDir "scripts\buildsystems\vcpkg.cmake"))) {
+            git clone https://github.com/microsoft/vcpkg.git $vcpkgDir
+            git -C $vcpkgDir checkout --detach $env:VCPKG_BASELINE_COMMIT
+            & (Join-Path $vcpkgDir "bootstrap-vcpkg.bat") -disableMetrics
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_ROOT=$vcpkgDir"
+          $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue
+          if (-not $dxc) {
+            Write-Error "Windows SDK dxc.exe not found on PATH after msvc-dev-cmd"
+            exit 1
+          }
+          Write-Host "Found dxc.exe: $($dxc.Source)"
+
+      - name: Configure (Windows ARM64)
+        run: cmake --preset windows-arm64-release
+
+      - name: Build (Windows ARM64)
+        run: cmake --build --preset windows-arm64-release
+
+      - name: Verify ARM64 PE headers
+        shell: pwsh
+        run: |
+          foreach ($exe in @("build\windows-arm64-release\apps\mmep-desktop\mmep-desktop.exe", "build\windows-arm64-release\apps\mmep-cli\mmep-cli.exe")) {
+            $b = [System.IO.File]::ReadAllBytes($exe)
+            $peOff = [BitConverter]::ToInt32($b, 0x3C)
+            $machine = [BitConverter]::ToUInt16($b, $peOff + 4)
+            if ($machine -ne 0xAA64) {
+              throw "Expected ARM64 PE machine 0xAA64 in $exe, got 0x$($machine.ToString('X4'))"
+            }
+            Write-Host "Verified PE ARM64 (0xAA64): $exe"
+          }
+
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install build tools
+        run: brew install ninja pkg-config
+
+      - name: Cache vcpkg binary archives (macOS ARM64)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-macos-arm64-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-macos-arm64-
+
+      - name: Prepare pinned vcpkg baseline
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
+          VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
+          if [ ! -f "${VCPKG_DIR}/scripts/buildsystems/vcpkg.cmake" ]; then
+            git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
+            git -C "${VCPKG_DIR}" checkout --detach "${VCPKG_BASELINE_COMMIT}"
+            "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+          echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
+
+      - name: Configure (macOS Apple Silicon ARM64 + Metal)
+        run: cmake --preset macos-arm64-release
+
+      - name: Build (macOS ARM64)
+        run: cmake --build --preset macos-arm64-release -j
+
+      - name: Test (macOS ARM64)
+        run: ctest --preset macos-arm64-release --output-on-failure
