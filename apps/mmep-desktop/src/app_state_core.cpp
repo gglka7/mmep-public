@@ -8,6 +8,7 @@
 #include "mmep/assets/biome_colors.hpp"
 #include "mmep/assets/block_model.hpp"
 #include "mmep/assets/texture_registry.hpp"
+#include "mmep/export/structure_importer.hpp"
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
@@ -1056,6 +1057,16 @@ AppState::~AppState() {
     if (mojang_worker_thread_.joinable()) {
         mojang_worker_thread_.join();
     }
+    session.reset();
+    for (auto& d : open_docs) {
+        if (d) {
+            d->session.reset();
+            if (!d->temp_workspace_dir.empty()) {
+                std::error_code ec;
+                std::filesystem::remove_all(d->temp_workspace_dir, ec);
+            }
+        }
+    }
 }
 
 void AppState::log_status(StatusSeverity severity, std::string message) {
@@ -1659,6 +1670,7 @@ void AppState::close_doc_tab(int doc_index) {
     }
 
     const std::string closed_title = doc.display_name;
+    const std::filesystem::path temp_to_remove = doc.temp_workspace_dir;
     doc.session.reset();
     open_docs.erase(open_docs.begin() + static_cast<std::ptrdiff_t>(doc_index));
 
@@ -1673,8 +1685,90 @@ void AppState::close_doc_tab(int doc_index) {
         --active_doc_idx;
     }
 
+    if (!temp_to_remove.empty()) {
+        std::error_code ec;
+        std::filesystem::remove_all(temp_to_remove, ec);
+    }
+
     release_unused_heap_memory();
     log_status(StatusSeverity::Info, "Вкладка закрыта: " + closed_title);
+}
+
+void AppState::open_structure_as_workspace(const std::filesystem::path& file_path) {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед открытием структуры.");
+        return;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    auto imp = mmep::exporter::import_any_structure_file(file_path);
+    if (!imp) {
+        log_status(StatusSeverity::Error, "Не удалось открыть структуру: " + imp.error().message);
+        return;
+    }
+    auto& clip = imp.value().clipboard;
+    clip.trim_empty_bounds();
+    if (clip.empty()) {
+        log_status(StatusSeverity::Warning, "Структура не содержит невоздушных блоков.");
+        return;
+    }
+
+    std::error_code ec;
+    const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path(ec) /
+        ("mmep-struct-" + std::to_string(now_ms) + "-" + std::to_string(next_doc_id));
+    if (ec) {
+        log_status(StatusSeverity::Error, "Не удалось получить временную папку для структуры: " + ec.message());
+        return;
+    }
+
+    const mmep::world::BlockPos anchor{0, 0, 0};
+    auto wr = mmep::world::write_clipboard_as_temp_world(clip, tmp_dir, anchor);
+    if (!wr) {
+        std::filesystem::remove_all(tmp_dir, ec);
+        log_status(StatusSeverity::Error, "Ошибка подготовки рабочего мира структуры: " + wr.error().message);
+        return;
+    }
+
+    const std::int32_t w = clip.width;
+    const std::int32_t h = clip.height;
+    const std::int32_t l = clip.length;
+    const std::int32_t y0 = (h > 320) ? std::max<std::int32_t>(-64, 319 - h + 1) : 0;
+    const std::size_t be_cnt = clip.block_entities.size();
+    const std::size_t chunks_written = wr.value();
+    // Освобождаем временный VoxelClipboard до рендера 3D, чтобы сразу вернуть ОЗУ
+    clip = mmep::world::VoxelClipboard{};
+
+    if (!open_world(tmp_dir, "minecraft:overworld", false)) {
+        std::filesystem::remove_all(tmp_dir, ec);
+        return;
+    }
+
+    if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size())) {
+        auto& doc = *open_docs[static_cast<std::size_t>(active_doc_idx)];
+        doc.display_name = "[Структура] " + mmep::io::path_to_utf8(file_path.filename());
+        doc.temp_workspace_dir = tmp_dir;
+    }
+
+    selection_min = {0, y0, 0};
+    selection_max = {w - 1, std::min<std::int32_t>(319, y0 + h - 1), l - 1};
+    viewport_mode = ViewportMode::Perspective3D;
+    camera.set_mode(mmep::render::CameraMode::Perspective);
+    camera.focus_box(selection_min, selection_max);
+    start_viewport_mesh_job();
+
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0).count();
+    log_status(
+        StatusSeverity::Success,
+        "Открыта структура " + mmep::io::path_to_utf8(file_path.filename()) +
+            " (" + std::to_string(w) + "x" + std::to_string(h) + "x" + std::to_string(l) +
+            ", чанков: " + std::to_string(chunks_written) +
+            ", BE: " + std::to_string(be_cnt) + ", " + std::to_string(ms) + " мс).");
 }
 
 bool AppState::open_world(

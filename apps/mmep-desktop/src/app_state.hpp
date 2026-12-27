@@ -151,6 +151,7 @@ enum class DialogAction {
     ExportIndevPng,
     ImportMrpackFile,
     ImportSchemFile,
+    OpenStructureAsWorld,
     SaveWorldCopyFolder,
     SaveMmepProjectFile,
     LoadMmepProjectFile,
@@ -404,6 +405,7 @@ struct WorldDocument {
     std::uint64_t id = 0;
     std::string display_name;
     std::filesystem::path world_dir;
+    std::filesystem::path temp_workspace_dir; // Непустой только для временных миров открытых структур (.litematic/.schem/.nbt)
     bool read_only = false;
     std::unique_ptr<mmep::world::WorldSession> session;
     std::vector<mmep::world::DimensionInfo> dimensions;
@@ -965,6 +967,7 @@ public:
     void copy_selection_to_clipboard();
     void cut_selection_to_clipboard();
     void import_schem_to_clipboard(const std::filesystem::path& path);
+    void open_structure_as_workspace(const std::filesystem::path& path);
     void rotate_clipboard_90(int quarter_turns_cw);
     void flip_clipboard(bool flip_x, bool flip_z);
     [[nodiscard]] mmep::world::BlockPos resolve_clipboard_paste_anchor(

@@ -15,7 +15,7 @@
 namespace mmep::exporter {
 namespace {
 
-constexpr std::int64_t kMaxSchemVolume = 64LL * 1024LL * 1024LL; // 64M blocks cap
+constexpr std::int64_t kMaxSchemVolume = 256LL * 1024LL * 1024LL; // 256M blocks cap
 
 io::Result<std::vector<std::uint32_t>> decode_varint_stream(
     const nbt::ByteArray& raw,
@@ -102,7 +102,7 @@ io::Result<SchemImportResult> decode_schem_nbt(
         static_cast<std::int64_t>(height) *
         static_cast<std::int64_t>(length);
     if (vol64 > kMaxSchemVolume) {
-        return io::make_error("Sponge schematic exceeds 64M block safety limit");
+        return io::make_error("Sponge schematic exceeds 256M block safety limit");
     }
     const std::size_t volume = static_cast<std::size_t>(vol64);
 

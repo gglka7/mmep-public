@@ -931,6 +931,7 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
             break;
 
         case DialogAction::ImportSchemFile:
+        case DialogAction::OpenStructureAsWorld:
             SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kStructureImportFilters, 2, nullptr, false);
             break;
 
@@ -994,6 +995,9 @@ void process_pending_dialogs(AppState& state) {
             case DialogAction::ImportSchemFile:
                 state.import_schem_to_clipboard(ev.path);
                 break;
+            case DialogAction::OpenStructureAsWorld:
+                state.open_structure_as_workspace(ev.path);
+                break;
             case DialogAction::SaveWorldCopyFolder:
                 state.save_world_as_copy(ev.path);
                 break;
@@ -1051,6 +1055,9 @@ bool draw_desktop_ui(
         if (ImGui::BeginMenu("Файл")) {
             if (ImGui::MenuItem("Открыть папку мира...", "Ctrl+O", false, !non_stream_busy)) {
                 open_native_dialog(window, state, DialogAction::OpenWorldFolder);
+            }
+            if (ImGui::MenuItem("Открыть структуру (.litematic / .schem / .nbt)...", nullptr, false, !non_stream_busy)) {
+                open_native_dialog(window, state, DialogAction::OpenStructureAsWorld);
             }
             if (ImGui::MenuItem("Стартовый экран", nullptr, state.active_doc_idx < 0)) {
                 state.activate_doc_tab(-1);
