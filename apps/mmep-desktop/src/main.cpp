@@ -293,7 +293,8 @@ int main(int argc, char** argv) {
     }
 
     // Строго ASCII-дефис в заголовке, чтобы исключить X11 UTF-8 артефакты.
-    // Создаём скрытым, центрируем и показываем до SDL_ClaimWindowForGPUDevice (как в example_sdl3_sdlgpu3).
+    // Создаём скрытым и показываем только когда GPU и стартовое состояние готовы к кадру #1
+    // (устраняет полусекундную вспышку прозрачного окна на Linux и пустой экран при скане инстансов).
     SDL_Window* window = SDL_CreateWindow(
         "MMEP - 3D World Editor & Exporter",
         win_w,
@@ -305,7 +306,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+#ifdef _WIN32
+    // На Windows показываем окно до SDL_ClaimWindowForGPUDevice (требование части DXGI/D3D12 драйверов),
+    // но тяжёлый скан инстансов держим компактным и сразу переходим к кадру #1.
     SDL_ShowWindow(window);
+#endif
 
     const char* video_driver = SDL_GetCurrentVideoDriver();
     {
@@ -333,15 +338,15 @@ int main(int argc, char** argv) {
     const SDL_GPUShaderFormat shader_formats =
         mmep::render::VoxelRenderer::embedded_shader_formats() | SDL_GPU_SHADERFORMAT_MSL;
 
-    auto create_gpu_device = [&](bool require_hw_vulkan) -> SDL_GPUDevice* {
+    auto create_gpu_device = [&](const char* forced_driver, bool require_hw_vulkan) -> SDL_GPUDevice* {
         const SDL_PropertiesID gpu_props = SDL_CreateProperties();
         SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, launch.gpu_debug);
 #ifdef SDL_PROP_GPU_DEVICE_CREATE_VERBOSE_BOOLEAN
         // Explicitly disable verbose SDL3 GPU logging in release (SDL3 defaults to true, which costs D3D12 RAM #12717)
         SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_VERBOSE_BOOLEAN, launch.gpu_debug);
 #endif
-        if (launch.requested_driver != nullptr) {
-            SDL_SetStringProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, launch.requested_driver);
+        if (forced_driver != nullptr && forced_driver[0] != '\0') {
+            SDL_SetStringProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, forced_driver);
         }
         SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN,
                                (shader_formats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
@@ -378,32 +383,100 @@ int main(int argc, char** argv) {
         return dev;
     };
 
-    bool used_software_gpu_fallback = false;
-    SDL_GPUDevice* gpu_device = create_gpu_device(true);
-    if (gpu_device == nullptr) {
-        const std::string hw_err = SDL_GetError();
-        // Retry once without hardware-only constraint so we can detect software Vulkan (lavapipe) explicitly
-        gpu_device = create_gpu_device(false);
-        if (gpu_device != nullptr) {
-            used_software_gpu_fallback = true;
-            spdlog::warn(
-                "Hardware Vulkan GPU unavailable ({}); fell back to software/non-HW GPU device!",
-                hw_err);
+    auto probe_gpu_command_health = [&](SDL_GPUDevice* dev, const char* stage, std::string& out_err) -> bool {
+        SDL_ClearError();
+        SDL_GPUCommandBuffer* probe = SDL_AcquireGPUCommandBuffer(dev);
+        if (probe == nullptr) {
+            out_err = std::string(stage) + ": SDL_AcquireGPUCommandBuffer failed: " + SDL_GetError();
+            return false;
         }
-    }
-    if (gpu_device == nullptr) {
-        report_fatal_error(window, "MMEP GPU Error", build_gpu_init_guidance(video_driver));
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        return 1;
-    }
+        if (!SDL_SubmitGPUCommandBuffer(probe)) {
+            out_err = std::string(stage) + ": SDL_SubmitGPUCommandBuffer failed: " + SDL_GetError();
+            return false;
+        }
+        SDL_WaitForGPUIdle(dev);
+        return true;
+    };
 
-    if (!SDL_ClaimWindowForGPUDevice(gpu_device, window)) {
-        report_fatal_error(window, "MMEP GPU Error", std::string("SDL_ClaimWindowForGPUDevice failed: ") + SDL_GetError());
-        SDL_DestroyGPUDevice(gpu_device);
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        return 1;
+    mmep::render::VoxelRenderer voxel_renderer;
+    bool used_software_gpu_fallback = false;
+    bool fell_back_d3d12_to_vulkan = false;
+    std::string d3d12_fallback_reason;
+    SDL_GPUDevice* gpu_device = nullptr;
+
+    auto try_init_full_gpu_stack = [&](const char* forced_driver,
+                                       bool require_hw_vulkan,
+                                       std::string& out_err) -> bool {
+        SDL_GPUDevice* dev = create_gpu_device(forced_driver, require_hw_vulkan);
+        if (dev == nullptr) {
+            out_err = std::string("SDL_CreateGPUDevice failed: ") + SDL_GetError();
+            return false;
+        }
+        if (!SDL_ClaimWindowForGPUDevice(dev, window)) {
+            out_err = std::string("SDL_ClaimWindowForGPUDevice failed: ") + SDL_GetError();
+            SDL_DestroyGPUDevice(dev);
+            return false;
+        }
+        if (!probe_gpu_command_health(dev, "post-claim", out_err)) {
+            SDL_ReleaseWindowFromGPUDevice(dev, window);
+            SDL_DestroyGPUDevice(dev);
+            return false;
+        }
+        if (auto init_res = voxel_renderer.init(dev); !init_res) {
+            out_err = "VoxelRenderer init failed: " + init_res.error().message;
+            SDL_ReleaseWindowFromGPUDevice(dev, window);
+            SDL_DestroyGPUDevice(dev);
+            return false;
+        }
+        if (!probe_gpu_command_health(dev, "post-renderer-init", out_err)) {
+            voxel_renderer.shutdown();
+            SDL_ReleaseWindowFromGPUDevice(dev, window);
+            SDL_DestroyGPUDevice(dev);
+            return false;
+        }
+        gpu_device = dev;
+        return true;
+    };
+
+    std::string primary_err;
+    if (!try_init_full_gpu_stack(launch.requested_driver, true, primary_err)) {
+        // Автоматический fallback с Direct3D 12 на Vulkan на Windows (например, при 0x887A0001
+        // ID3D12Device::CreateCommandAllocator или конфликте с оверлеями/драйвером D3D12).
+        const bool can_try_vulkan_fallback =
+            (launch.requested_driver == nullptr) &&
+            ((shader_formats & SDL_GPU_SHADERFORMAT_SPIRV) != 0);
+        bool recovered = false;
+        if (can_try_vulkan_fallback) {
+            spdlog::warn(
+                "Primary GPU backend failed ({}); automatically retrying with Vulkan backend...",
+                primary_err);
+            std::string vk_err;
+            if (try_init_full_gpu_stack("vulkan", true, vk_err)) {
+                fell_back_d3d12_to_vulkan = true;
+                d3d12_fallback_reason = primary_err;
+                recovered = true;
+            } else {
+                spdlog::warn("Hardware Vulkan fallback also failed ({}); trying software fallback...", vk_err);
+            }
+        }
+        if (!recovered) {
+            std::string sw_err;
+            if (try_init_full_gpu_stack(launch.requested_driver, false, sw_err)) {
+                used_software_gpu_fallback = true;
+                spdlog::warn(
+                    "Hardware GPU unavailable ({}); fell back to software/non-HW GPU device!",
+                    primary_err);
+            } else {
+                report_fatal_error(
+                    window,
+                    "MMEP GPU Error",
+                    build_gpu_init_guidance(video_driver) + "\n\nPrimary error: " + primary_err +
+                        "\nFallback error: " + sw_err);
+                SDL_DestroyWindow(window);
+                SDL_Quit();
+                return 1;
+            }
+        }
     }
 
     const char* active_driver = SDL_GetGPUDeviceDriver(gpu_device);
@@ -535,16 +608,6 @@ int main(int argc, char** argv) {
             gpu_driver_info);
     }
 
-    mmep::render::VoxelRenderer voxel_renderer;
-    if (auto init_res = voxel_renderer.init(gpu_device); !init_res) {
-        report_fatal_error(window, "MMEP Renderer Error", "VoxelRenderer init failed: " + init_res.error().message);
-        SDL_ReleaseWindowFromGPUDevice(gpu_device, window);
-        SDL_DestroyGPUDevice(gpu_device);
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        return 1;
-    }
-
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -572,6 +635,12 @@ int main(int argc, char** argv) {
         state.log_status(
             mmep::desktop::StatusSeverity::Warning,
             "Обнаружен файл сбоя предыдущей сессии (crash.log/crash.dmp). Вы можете собрать баг-репорт (.zip) в меню «Справка» или панели логов.");
+    }
+    if (fell_back_d3d12_to_vulkan) {
+        state.log_status(
+            mmep::desktop::StatusSeverity::Warning,
+            "Direct3D 12 вернул ошибку запуска (" + d3d12_fallback_reason +
+                ") — выполнен автоматический переход на Vulkan.");
     }
     if (used_software_gpu_fallback) {
         state.log_status(
@@ -640,6 +709,14 @@ int main(int argc, char** argv) {
         spdlog::error("ImGui backend initialization failed! sdl3_ok={}, sdlgpu3_ok={}, SDL_GetError={}",
                       imgui_sdl_ok, imgui_gpu_ok, SDL_GetError());
     }
+
+#ifndef _WIN32
+    // Показываем окно строго после завершения всей инициализации (инстансы, шрифты, ImGui),
+    // чтобы полностью исключить полусекундный прозрачный/пустой прямоугольник на Linux X11/Wayland!
+    if (!is_headless_export) {
+        SDL_ShowWindow(window);
+    }
+#endif
 
     bool running = true;
     bool first_frame_logged = false;
@@ -1065,8 +1142,18 @@ int main(int argc, char** argv) {
         if (cmd == nullptr) {
             if (gpu_acquire_fail_logs < 5) {
                 ++gpu_acquire_fail_logs;
-                spdlog::error("SDL_AcquireGPUCommandBuffer returned null: {}", SDL_GetError());
+                const std::string err = SDL_GetError();
+                spdlog::error("SDL_AcquireGPUCommandBuffer returned null: {}", err);
+                if (gpu_acquire_fail_logs == 5 && !first_frame_logged) {
+                    report_fatal_error(
+                        window,
+                        "MMEP GPU Frame Error",
+                        "GPU backend (" + std::string(active_driver ? active_driver : "unknown") +
+                            ") failed to acquire command buffers:\n" + err +
+                            "\n\nTry launching mmep-desktop-vulkan.exe (or --backend=vulkan / --gpu-debug).");
+                }
             }
+            SDL_Delay(16);
             continue;
         }
         SDL_GPUTexture* swapchain_tex = nullptr;

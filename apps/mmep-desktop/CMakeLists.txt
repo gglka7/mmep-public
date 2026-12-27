@@ -138,3 +138,31 @@ if(MSVC)
         $<$<CONFIG:Release>:/OPT:ICF>
     )
 endif()
+
+if(WIN32)
+    # Lightweight double-click Windows helper launchers (~15 KB each, no console window flash)
+    # so users can switch GPU backends or enable Safe Mode / GPU Debug without typing CLI flags.
+    function(mmep_add_win_launcher target_name launch_flag)
+        add_executable(${target_name} WIN32
+            src/win_launcher_stub.cpp
+            "${CMAKE_SOURCE_DIR}/cmake/mmep-win-utf8.manifest"
+        )
+        target_compile_definitions(${target_name} PRIVATE
+            UNICODE
+            _UNICODE
+            "MMEP_LAUNCH_FLAG=L\"${launch_flag}\""
+        )
+        target_link_libraries(${target_name} PRIVATE mmep-warnings user32)
+        if(MSVC)
+            target_link_options(${target_name} PRIVATE
+                $<$<CONFIG:Release>:/OPT:REF>
+                $<$<CONFIG:Release>:/OPT:ICF>
+            )
+        endif()
+    endfunction()
+
+    mmep_add_win_launcher(mmep-desktop-vulkan    "--backend=vulkan")
+    mmep_add_win_launcher(mmep-desktop-d3d12     "--backend=d3d12")
+    mmep_add_win_launcher(mmep-desktop-safe-mode "--safe-mode")
+    mmep_add_win_launcher(mmep-desktop-gpu-debug "--gpu-debug")
+endif()

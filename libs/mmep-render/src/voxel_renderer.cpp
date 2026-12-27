@@ -572,34 +572,7 @@ void VoxelRenderer::resize_if_needed(std::uint32_t width, std::uint32_t height) 
         return;
     }
 
-    if (msaa_4x_supported_) {
-        SDL_GPUTextureCreateInfo msaa_c{};
-        msaa_c.type = SDL_GPU_TEXTURETYPE_2D;
-        msaa_c.format = kColorTargetFormat;
-        msaa_c.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
-        msaa_c.width = clamped_w;
-        msaa_c.height = clamped_h;
-        msaa_c.layer_count_or_depth = 1;
-        msaa_c.num_levels = 1;
-        msaa_c.sample_count = SDL_GPU_SAMPLECOUNT_4;
-        msaa_color_target_ = SDL_CreateGPUTexture(device_, &msaa_c);
-
-        SDL_GPUTextureCreateInfo msaa_d = depth_info;
-        msaa_d.sample_count = SDL_GPU_SAMPLECOUNT_4;
-        msaa_depth_target_ = SDL_CreateGPUTexture(device_, &msaa_d);
-
-        if (msaa_color_target_ == nullptr || msaa_depth_target_ == nullptr) {
-            if (msaa_color_target_ != nullptr) {
-                SDL_ReleaseGPUTexture(device_, msaa_color_target_);
-                msaa_color_target_ = nullptr;
-            }
-            if (msaa_depth_target_ != nullptr) {
-                SDL_ReleaseGPUTexture(device_, msaa_depth_target_);
-                msaa_depth_target_ = nullptr;
-            }
-        }
-    }
-
+    // MSAA 4x targets are allocated lazily on first MSAA frame (saves VRAM and avoids unused D3D12 allocations)
     target_w_ = clamped_w;
     target_h_ = clamped_h;
 }
@@ -1316,6 +1289,41 @@ void VoxelRenderer::append_sphere_circles(
 }
 
 void VoxelRenderer::render(SDL_GPUCommandBuffer* cmd, const RenderFrameParams& params) {
+    if (params.enable_msaa && msaa_4x_supported_ && target_w_ > 0 && target_h_ > 0 &&
+        (msaa_color_target_ == nullptr || msaa_depth_target_ == nullptr)) {
+        SDL_GPUTextureCreateInfo msaa_c{};
+        msaa_c.type = SDL_GPU_TEXTURETYPE_2D;
+        msaa_c.format = kColorTargetFormat;
+        msaa_c.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        msaa_c.width = target_w_;
+        msaa_c.height = target_h_;
+        msaa_c.layer_count_or_depth = 1;
+        msaa_c.num_levels = 1;
+        msaa_c.sample_count = SDL_GPU_SAMPLECOUNT_4;
+        msaa_color_target_ = SDL_CreateGPUTexture(device_, &msaa_c);
+
+        SDL_GPUTextureCreateInfo msaa_d{};
+        msaa_d.type = SDL_GPU_TEXTURETYPE_2D;
+        msaa_d.format = depth_format_;
+        msaa_d.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+        msaa_d.width = target_w_;
+        msaa_d.height = target_h_;
+        msaa_d.layer_count_or_depth = 1;
+        msaa_d.num_levels = 1;
+        msaa_d.sample_count = SDL_GPU_SAMPLECOUNT_4;
+        msaa_depth_target_ = SDL_CreateGPUTexture(device_, &msaa_d);
+
+        if (msaa_color_target_ == nullptr || msaa_depth_target_ == nullptr) {
+            if (msaa_color_target_ != nullptr) {
+                SDL_ReleaseGPUTexture(device_, msaa_color_target_);
+                msaa_color_target_ = nullptr;
+            }
+            if (msaa_depth_target_ != nullptr) {
+                SDL_ReleaseGPUTexture(device_, msaa_depth_target_);
+                msaa_depth_target_ = nullptr;
+            }
+        }
+    }
     render_into_targets(
         cmd,
         color_target_,
