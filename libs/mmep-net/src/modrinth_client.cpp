@@ -3,6 +3,7 @@
 
 #include "mmep/net/modrinth_client.hpp"
 
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/path_utf8.hpp"
 
@@ -147,38 +148,7 @@ void collect_asset_path_if_applicable(
 io::Result<bool> write_bytes_atomic(
     const std::filesystem::path& target,
     std::span<const std::uint8_t> bytes) {
-    std::error_code ec;
-    if (target.has_parent_path()) {
-        std::filesystem::create_directories(target.parent_path(), ec);
-        if (ec) {
-            return io::make_error("Cannot create directory: " + ec.message());
-        }
-    }
-    auto tmp = target;
-    tmp += ".mmep.tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return io::make_error("Cannot open temporary file for write: " + io::path_to_utf8(tmp));
-        }
-        if (!bytes.empty()) {
-            out.write(
-                reinterpret_cast<const char*>(bytes.data()),
-                static_cast<std::streamsize>(bytes.size()));
-        }
-        out.flush();
-        if (!out) {
-            out.close();
-            std::filesystem::remove(tmp, ec);
-            return io::make_error("Failed writing file: " + io::path_to_utf8(target));
-        }
-    }
-    std::filesystem::rename(tmp, target, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return io::make_error("Failed finalizing extracted file: " + ec.message());
-    }
-    return true;
+    return io::write_file_atomic_durable(target, bytes);
 }
 
 } // namespace

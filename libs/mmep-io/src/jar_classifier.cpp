@@ -19,6 +19,41 @@ std::string trim(std::string_view sv) {
     return std::string(sv.substr(first, last - first + 1));
 }
 
+std::string strip_toml_comment(std::string_view line) {
+    bool in_double = false;
+    bool in_single = false;
+    bool escaped = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (in_double) {
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (c == '"') {
+                in_double = false;
+            }
+        } else if (in_single) {
+            if (c == '\'') {
+                in_single = false;
+            }
+        } else {
+            if (c == '"') {
+                in_double = true;
+            } else if (c == '\'') {
+                in_single = true;
+            } else if (c == '#') {
+                return std::string(line.substr(0, i));
+            }
+        }
+    }
+    return std::string(line);
+}
+
 // Lightweight TOML key extractor for META-INF/(neoforge.)mods.toml [[mods]] section
 void parse_mods_toml_metadata(const std::string& content, JarInspection& out) {
     std::istringstream iss(content);
@@ -26,11 +61,7 @@ void parse_mods_toml_metadata(const std::string& content, JarInspection& out) {
     bool in_mods_section = false;
 
     while (std::getline(iss, line)) {
-        const auto hash_pos = line.find('#');
-        if (hash_pos != std::string::npos) {
-            line.resize(hash_pos);
-        }
-        const std::string trimmed = trim(line);
+        const std::string trimmed = trim(strip_toml_comment(line));
         if (trimmed.empty()) {
             continue;
         }

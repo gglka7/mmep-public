@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <sstream>
 #include <string>
 
@@ -102,9 +103,26 @@ std::array<float, 3> compute_face_normal(
     return {nx / len, ny / len, nz / len};
 }
 
+bool parse_finite_float(const std::string& tok, float& out) noexcept {
+    if (tok.empty()) {
+        return false;
+    }
+    char* end = nullptr;
+    const float v = std::strtof(tok.c_str(), &end);
+    if (end == tok.c_str() || *end != '\0' || !std::isfinite(v)) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
 } // namespace
 
 io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_text, bool flip_v) {
+    constexpr std::size_t kMaxObjVertices = 1'000'000;
+    constexpr std::size_t kMaxObjTriangles = 2'000'000;
+    constexpr std::size_t kMaxObjFaceVerts = 256;
+
     std::vector<std::array<float, 3>> positions;
     std::vector<std::array<float, 2>> texcoords;
     std::vector<std::array<float, 3>> normals;
@@ -125,18 +143,39 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
         }
 
         if (cmd == "v") {
+            std::string sx, sy, sz;
             float x = 0.0f, y = 0.0f, z = 0.0f;
-            if (ls >> x >> y >> z) {
+            if (ls >> sx >> sy >> sz) {
+                if (!parse_finite_float(sx, x) || !parse_finite_float(sy, y) || !parse_finite_float(sz, z)) {
+                    return io::make_error("Wavefront OBJ contains non-finite or malformed vertex position");
+                }
+                if (positions.size() >= kMaxObjVertices) {
+                    return io::make_error("Wavefront OBJ exceeds vertex safety limit");
+                }
                 positions.push_back({x, y, z});
             }
         } else if (cmd == "vt") {
+            std::string su, sv;
             float u = 0.0f, v = 0.0f;
-            if (ls >> u >> v) {
+            if (ls >> su >> sv) {
+                if (!parse_finite_float(su, u) || !parse_finite_float(sv, v)) {
+                    return io::make_error("Wavefront OBJ contains non-finite or malformed texture coordinate");
+                }
+                if (texcoords.size() >= kMaxObjVertices) {
+                    return io::make_error("Wavefront OBJ exceeds texcoord safety limit");
+                }
                 texcoords.push_back({u, flip_v ? (1.0f - v) : v});
             }
         } else if (cmd == "vn") {
+            std::string sx, sy, sz;
             float x = 0.0f, y = 0.0f, z = 0.0f;
-            if (ls >> x >> y >> z) {
+            if (ls >> sx >> sy >> sz) {
+                if (!parse_finite_float(sx, x) || !parse_finite_float(sy, y) || !parse_finite_float(sz, z)) {
+                    return io::make_error("Wavefront OBJ contains non-finite or malformed normal");
+                }
+                if (normals.size() >= kMaxObjVertices) {
+                    return io::make_error("Wavefront OBJ exceeds normal safety limit");
+                }
                 normals.push_back({x, y, z});
             }
         } else if (cmd == "usemtl") {
@@ -147,6 +186,9 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
             while (ls >> tok) {
                 auto ref = parse_face_token(tok, positions.size(), texcoords.size(), normals.size());
                 if (ref.v_idx >= 0) {
+                    if (poly.size() >= kMaxObjFaceVerts) {
+                        return io::make_error("Wavefront OBJ face exceeds vertex safety limit");
+                    }
                     poly.push_back(ref);
                 }
             }
@@ -156,6 +198,9 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
 
             // Fan triangulation for triangles, quads, and convex n-gons
             for (std::size_t i = 1; i + 1 < poly.size(); ++i) {
+                if (triangles.size() >= kMaxObjTriangles) {
+                    return io::make_error("Wavefront OBJ exceeds triangle safety limit");
+                }
                 const std::array<FaceVertexRef, 3> refs = {poly[0], poly[i], poly[i + 1]};
                 ObjTriangle tri;
                 tri.material = current_material;

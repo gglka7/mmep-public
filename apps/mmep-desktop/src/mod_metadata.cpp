@@ -28,25 +28,86 @@ std::string trim_ws(std::string_view sv) {
     return std::string(sv.substr(a, b - a));
 }
 
-std::string extract_toml_string_field(std::string_view text, std::string_view key) {
+constexpr std::size_t kMaxModMetadataEntryBytes = 2ULL * 1024ULL * 1024ULL; // 2 MiB UI-safe cap
+
+std::string strip_toml_comment_quoted(std::string_view line) {
+    bool in_double = false;
+    bool in_single = false;
+    bool escaped = false;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        if (in_double) {
+            if (escaped) {
+                escaped = false;
+                continue;
+            }
+            if (c == '\\') {
+                escaped = true;
+                continue;
+            }
+            if (c == '"') {
+                in_double = false;
+            }
+        } else if (in_single) {
+            if (c == '\'') {
+                in_single = false;
+            }
+        } else {
+            if (c == '"') {
+                in_double = true;
+            } else if (c == '\'') {
+                in_single = true;
+            } else if (c == '#') {
+                return std::string(line.substr(0, i));
+            }
+        }
+    }
+    return std::string(line);
+}
+
+std::string extract_toml_string_field(std::string_view text, std::string_view key, bool require_mods_section = true) {
     std::istringstream iss{std::string(text)};
     std::string line;
+    bool in_mods_section = !require_mods_section;
+    bool saw_mods_section = false;
     while (std::getline(iss, line)) {
-        const std::size_t hash = line.find('#');
-        if (hash != std::string::npos) {
-            line.resize(hash);
+        const std::string clean = trim_ws(strip_toml_comment_quoted(line));
+        if (clean.empty()) {
+            continue;
         }
-        const std::size_t eq = line.find('=');
+        if (clean.front() == '[') {
+            if (require_mods_section) {
+                if (clean == "[[mods]]") {
+                    if (saw_mods_section) {
+                        // Only inspect the first [[mods]] block for primary mod metadata
+                        break;
+                    }
+                    in_mods_section = true;
+                    saw_mods_section = true;
+                } else {
+                    in_mods_section = false;
+                }
+            }
+            continue;
+        }
+        if (!in_mods_section) {
+            continue;
+        }
+        const std::size_t eq = clean.find('=');
         if (eq == std::string::npos) {
             continue;
         }
-        const std::string k = trim_ws(std::string_view(line).substr(0, eq));
+        const std::string k = trim_ws(std::string_view(clean).substr(0, eq));
         if (k != key) {
             continue;
         }
-        std::string v = trim_ws(std::string_view(line).substr(eq + 1));
-        if (v.size() >= 2 &&
-            ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
+        std::string v = trim_ws(std::string_view(clean).substr(eq + 1));
+        if (v.size() >= 6 &&
+            ((v.starts_with("\"\"\"") && v.ends_with("\"\"\"")) ||
+             (v.starts_with("'''") && v.ends_with("'''")))) {
+            v = v.substr(3, v.size() - 6);
+        } else if (v.size() >= 2 &&
+                   ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
             v = v.substr(1, v.size() - 2);
         }
         if (!v.empty() && v.find("${") == std::string::npos) {
@@ -120,7 +181,7 @@ ModFileMetadata inspect_local_mod_metadata(const std::filesystem::path& path) {
     }
 
     // 1. Fabric (fabric.mod.json)
-    if (auto fm = zip.read_entry_string("fabric.mod.json"); fm.ok()) {
+    if (auto fm = zip.read_entry_string("fabric.mod.json", kMaxModMetadataEntryBytes); fm.ok()) {
         meta.loader = "Fabric";
         try {
             const auto j = nlohmann::json::parse(fm.value(), nullptr, false);
@@ -157,7 +218,7 @@ ModFileMetadata inspect_local_mod_metadata(const std::filesystem::path& path) {
     }
 
     // 2. Quilt (quilt.mod.json)
-    if (auto qm = zip.read_entry_string("quilt.mod.json"); qm.ok()) {
+    if (auto qm = zip.read_entry_string("quilt.mod.json", kMaxModMetadataEntryBytes); qm.ok()) {
         meta.loader = "Quilt";
         try {
             const auto j = nlohmann::json::parse(qm.value(), nullptr, false);
@@ -185,10 +246,10 @@ ModFileMetadata inspect_local_mod_metadata(const std::filesystem::path& path) {
 
     // 3. NeoForge / Forge (META-INF/neoforge.mods.toml or META-INF/mods.toml)
     std::string toml_text;
-    if (auto nf = zip.read_entry_string("META-INF/neoforge.mods.toml"); nf.ok()) {
+    if (auto nf = zip.read_entry_string("META-INF/neoforge.mods.toml", kMaxModMetadataEntryBytes); nf.ok()) {
         meta.loader = "NeoForge";
         toml_text = std::move(nf.value());
-    } else if (auto fg = zip.read_entry_string("META-INF/mods.toml"); fg.ok()) {
+    } else if (auto fg = zip.read_entry_string("META-INF/mods.toml", kMaxModMetadataEntryBytes); fg.ok()) {
         meta.loader = "Forge";
         toml_text = std::move(fg.value());
     }
@@ -201,7 +262,7 @@ ModFileMetadata inspect_local_mod_metadata(const std::filesystem::path& path) {
         meta.authors = extract_toml_string_field(toml_text, "authors");
         meta.description = extract_toml_string_field(toml_text, "description");
         if (meta.version.empty()) {
-            if (auto mf = zip.read_entry_string("META-INF/MANIFEST.MF"); mf.ok()) {
+            if (auto mf = zip.read_entry_string("META-INF/MANIFEST.MF", kMaxModMetadataEntryBytes); mf.ok()) {
                 std::istringstream iss(mf.value());
                 std::string line;
                 while (std::getline(iss, line)) {
@@ -216,7 +277,7 @@ ModFileMetadata inspect_local_mod_metadata(const std::filesystem::path& path) {
     }
 
     // 4. Legacy Forge (mcmod.info)
-    if (auto mcmod = zip.read_entry_string("mcmod.info"); mcmod.ok()) {
+    if (auto mcmod = zip.read_entry_string("mcmod.info", kMaxModMetadataEntryBytes); mcmod.ok()) {
         meta.loader = "Forge";
         try {
             const auto j = nlohmann::json::parse(mcmod.value(), nullptr, false);
@@ -246,7 +307,7 @@ ModFileMetadata inspect_local_mod_metadata(const std::filesystem::path& path) {
     }
 
     // 5. Resource pack (pack.mcmeta)
-    if (auto pm = zip.read_entry_string("pack.mcmeta"); pm.ok()) {
+    if (auto pm = zip.read_entry_string("pack.mcmeta", kMaxModMetadataEntryBytes); pm.ok()) {
         meta.loader = "ResourcePack";
         try {
             const auto j = nlohmann::json::parse(pm.value(), nullptr, false);
