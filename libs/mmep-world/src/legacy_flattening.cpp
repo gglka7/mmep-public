@@ -727,12 +727,69 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
     if (id == "minecraft:red_mushroom") return LegacyBlockIdMeta{40, 0};
     if (id == "minecraft:gold_block") return LegacyBlockIdMeta{41, 0};
     if (id == "minecraft:iron_block") return LegacyBlockIdMeta{42, 0};
+    if (id == "minecraft:smooth_stone") return LegacyBlockIdMeta{43, 8};
+    if (id == "minecraft:smooth_sandstone") return LegacyBlockIdMeta{43, 9};
+    if (id == "minecraft:smooth_quartz") return LegacyBlockIdMeta{43, 15};
+    if (id == "minecraft:smooth_red_sandstone") return LegacyBlockIdMeta{181, 8};
+    {
+        static constexpr std::array<std::string_view, 8> kStoneSlabs = {
+            "minecraft:smooth_stone_slab", "minecraft:sandstone_slab",
+            "minecraft:petrified_oak_slab", "minecraft:cobblestone_slab",
+            "minecraft:brick_slab", "minecraft:stone_brick_slab",
+            "minecraft:nether_brick_slab", "minecraft:quartz_slab"
+        };
+        for (std::uint8_t si = 0; si < 8; ++si) {
+            if (id == kStoneSlabs[si]) {
+                auto it = st.properties.find("type");
+                if (it != st.properties.end() && it->second == "double") return LegacyBlockIdMeta{43, si};
+                const std::uint8_t top = (it != st.properties.end() && it->second == "top") ? 8U : 0U;
+                return LegacyBlockIdMeta{44, static_cast<std::uint8_t>(si | top)};
+            }
+        }
+        if (id == "minecraft:stone_slab") {
+            auto it = st.properties.find("type");
+            if (it != st.properties.end() && it->second == "double") return LegacyBlockIdMeta{43, 0};
+            const std::uint8_t top = (it != st.properties.end() && it->second == "top") ? 8U : 0U;
+            return LegacyBlockIdMeta{44, top};
+        }
+        if (id == "minecraft:red_sandstone_slab") {
+            auto it = st.properties.find("type");
+            if (it != st.properties.end() && it->second == "double") return LegacyBlockIdMeta{181, 0};
+            const std::uint8_t top = (it != st.properties.end() && it->second == "top") ? 8U : 0U;
+            return LegacyBlockIdMeta{182, top};
+        }
+        if (id == "minecraft:purpur_slab") {
+            auto it = st.properties.find("type");
+            if (it != st.properties.end() && it->second == "double") return LegacyBlockIdMeta{204, 0};
+            const std::uint8_t top = (it != st.properties.end() && it->second == "top") ? 8U : 0U;
+            return LegacyBlockIdMeta{205, top};
+        }
+    }
     if (id == "minecraft:bricks") return LegacyBlockIdMeta{45, 0};
     if (id == "minecraft:tnt") return LegacyBlockIdMeta{46, 0};
     if (id == "minecraft:bookshelf") return LegacyBlockIdMeta{47, 0};
     if (id == "minecraft:mossy_cobblestone") return LegacyBlockIdMeta{48, 0};
     if (id == "minecraft:obsidian") return LegacyBlockIdMeta{49, 0};
     if (id == "minecraft:torch") return LegacyBlockIdMeta{50, 5};
+    if (id == "minecraft:wall_torch") {
+        auto it = st.properties.find("facing");
+        const std::string_view f = (it != st.properties.end()) ? std::string_view(it->second) : "north";
+        const std::uint8_t m = (f == "east") ? 1 : (f == "west") ? 2 : (f == "south") ? 3 : 4;
+        return LegacyBlockIdMeta{50, m};
+    }
+    if (id == "minecraft:redstone_torch") {
+        auto it = st.properties.find("lit");
+        const std::uint16_t tid = (it != st.properties.end() && it->second == "false") ? 75 : 76;
+        return LegacyBlockIdMeta{tid, 5};
+    }
+    if (id == "minecraft:redstone_wall_torch") {
+        auto it_l = st.properties.find("lit");
+        const std::uint16_t tid = (it_l != st.properties.end() && it_l->second == "false") ? 75 : 76;
+        auto it = st.properties.find("facing");
+        const std::string_view f = (it != st.properties.end()) ? std::string_view(it->second) : "north";
+        const std::uint8_t m = (f == "east") ? 1 : (f == "west") ? 2 : (f == "south") ? 3 : 4;
+        return LegacyBlockIdMeta{tid, m};
+    }
     if (id == "minecraft:fire") return LegacyBlockIdMeta{51, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x0F)};
     if (id == "minecraft:spawner") return LegacyBlockIdMeta{52, 0};
     if (id == "minecraft:oak_stairs") return LegacyBlockIdMeta{53, stairs_meta_from_state(st)};
@@ -752,7 +809,221 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
         const std::uint16_t fid = (it_l != st.properties.end() && it_l->second == "true") ? 62 : 61;
         return LegacyBlockIdMeta{fid, facing_to_2345(it_f != st.properties.end() ? std::string_view(it_f->second) : "north")};
     }
+    if (id == "minecraft:oak_sign") return LegacyBlockIdMeta{63, static_cast<std::uint8_t>(parse_prop_int(st, "rotation", 0) & 0x0F)};
+    if (id == "minecraft:ladder") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{65, facing_to_2345(it != st.properties.end() ? std::string_view(it->second) : "north")};
+    }
+    if (id == "minecraft:rail") return LegacyBlockIdMeta{66, 0};
+    if (id == "minecraft:powered_rail") {
+        auto it = st.properties.find("powered");
+        return LegacyBlockIdMeta{27, (it != st.properties.end() && it->second == "true") ? std::uint8_t{8} : std::uint8_t{0}};
+    }
+    if (id == "minecraft:detector_rail") {
+        auto it = st.properties.find("powered");
+        return LegacyBlockIdMeta{28, (it != st.properties.end() && it->second == "true") ? std::uint8_t{8} : std::uint8_t{0}};
+    }
+    if (id == "minecraft:activator_rail") return LegacyBlockIdMeta{157, 0};
+    if (id == "minecraft:dispenser") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{23, six_facing_to_meta(it != st.properties.end() ? std::string_view(it->second) : "north")};
+    }
+    if (id == "minecraft:dropper") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{158, six_facing_to_meta(it != st.properties.end() ? std::string_view(it->second) : "north")};
+    }
+    if (id == "minecraft:hopper") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{154, six_facing_to_meta(it != st.properties.end() ? std::string_view(it->second) : "down")};
+    }
+    if (id == "minecraft:piston" || id == "minecraft:sticky_piston") {
+        auto it_f = st.properties.find("facing");
+        auto it_e = st.properties.find("extended");
+        std::uint8_t m = six_facing_to_meta(it_f != st.properties.end() ? std::string_view(it_f->second) : "north");
+        if (it_e != st.properties.end() && it_e->second == "true") m |= 8U;
+        return LegacyBlockIdMeta{(id == "minecraft:sticky_piston") ? std::uint16_t{29} : std::uint16_t{33}, m};
+    }
+    if (id == "minecraft:piston_head") {
+        auto it_f = st.properties.find("facing");
+        auto it_t = st.properties.find("type");
+        std::uint8_t m = six_facing_to_meta(it_f != st.properties.end() ? std::string_view(it_f->second) : "north");
+        if (it_t != st.properties.end() && it_t->second == "sticky") m |= 8U;
+        return LegacyBlockIdMeta{34, m};
+    }
+    if (id == "minecraft:moving_piston") return LegacyBlockIdMeta{36, 0};
+    if (id == "minecraft:red_bed") {
+        auto it_f = st.properties.find("facing");
+        auto it_p = st.properties.find("part");
+        std::uint8_t m = swne_to_meta(it_f != st.properties.end() ? std::string_view(it_f->second) : "south");
+        if (it_p != st.properties.end() && it_p->second == "head") m |= 8U;
+        return LegacyBlockIdMeta{26, m};
+    }
+    if (id == "minecraft:blue_orchid") return LegacyBlockIdMeta{38, 1};
+    if (id == "minecraft:allium") return LegacyBlockIdMeta{38, 2};
+    if (id == "minecraft:azure_bluet") return LegacyBlockIdMeta{38, 3};
+    if (id == "minecraft:red_tulip") return LegacyBlockIdMeta{38, 4};
+    if (id == "minecraft:orange_tulip") return LegacyBlockIdMeta{38, 5};
+    if (id == "minecraft:white_tulip") return LegacyBlockIdMeta{38, 6};
+    if (id == "minecraft:pink_tulip") return LegacyBlockIdMeta{38, 7};
+    if (id == "minecraft:oxeye_daisy") return LegacyBlockIdMeta{38, 8};
     if (id == "minecraft:cobblestone_stairs") return LegacyBlockIdMeta{67, stairs_meta_from_state(st)};
+    if (id == "minecraft:oak_wall_sign") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{68, facing_to_2345(it != st.properties.end() ? std::string_view(it->second) : "north")};
+    }
+    if (id == "minecraft:lever") {
+        auto it = st.properties.find("powered");
+        return LegacyBlockIdMeta{69, (it != st.properties.end() && it->second == "true") ? std::uint8_t{8} : std::uint8_t{0}};
+    }
+    if (id == "minecraft:stone_pressure_plate") return LegacyBlockIdMeta{70, 0};
+    if (id == "minecraft:oak_pressure_plate") return LegacyBlockIdMeta{72, 0};
+    if (id == "minecraft:light_weighted_pressure_plate") return LegacyBlockIdMeta{147, 0};
+    if (id == "minecraft:heavy_weighted_pressure_plate") return LegacyBlockIdMeta{148, 0};
+    if (id == "minecraft:stone_button") return LegacyBlockIdMeta{77, 0};
+    if (id == "minecraft:oak_button") return LegacyBlockIdMeta{143, 0};
+    if (id == "minecraft:carved_pumpkin" || id == "minecraft:pumpkin") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{86, swne_to_meta(it != st.properties.end() ? std::string_view(it->second) : "south")};
+    }
+    if (id == "minecraft:jack_o_lantern") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{91, swne_to_meta(it != st.properties.end() ? std::string_view(it->second) : "south")};
+    }
+    if (id == "minecraft:nether_portal") {
+        auto it = st.properties.find("axis");
+        return LegacyBlockIdMeta{90, (it != st.properties.end() && it->second == "z") ? std::uint8_t{2} : std::uint8_t{1}};
+    }
+    if (id == "minecraft:cake") return LegacyBlockIdMeta{92, static_cast<std::uint8_t>(parse_prop_int(st, "bites", 0) & 0x07)};
+    if (id == "minecraft:repeater") {
+        auto it_f = st.properties.find("facing");
+        auto it_l = st.properties.find("lit");
+        const std::uint16_t rid = (it_l != st.properties.end() && it_l->second == "true") ? 94 : 93;
+        return LegacyBlockIdMeta{rid, swne_to_meta(it_f != st.properties.end() ? std::string_view(it_f->second) : "south")};
+    }
+    if (id == "minecraft:comparator") {
+        auto it_f = st.properties.find("facing");
+        auto it_p = st.properties.find("powered");
+        const std::uint16_t cid = (it_p != st.properties.end() && it_p->second == "true") ? 150 : 149;
+        return LegacyBlockIdMeta{cid, swne_to_meta(it_f != st.properties.end() ? std::string_view(it_f->second) : "south")};
+    }
+    if (id == "minecraft:oak_trapdoor" || id == "minecraft:iron_trapdoor") {
+        std::uint8_t m = 0;
+        if (auto it = st.properties.find("facing"); it != st.properties.end()) {
+            if (it->second == "south") m = 1;
+            else if (it->second == "west") m = 2;
+            else if (it->second == "east") m = 3;
+        }
+        if (auto it = st.properties.find("open"); it != st.properties.end() && it->second == "true") m |= 4U;
+        if (auto it = st.properties.find("half"); it != st.properties.end() && it->second == "top") m |= 8U;
+        return LegacyBlockIdMeta{(id == "minecraft:iron_trapdoor") ? std::uint16_t{167} : std::uint16_t{96}, m};
+    }
+    if (id == "minecraft:infested_stone") return LegacyBlockIdMeta{97, 0};
+    if (id == "minecraft:infested_cobblestone") return LegacyBlockIdMeta{97, 1};
+    if (id == "minecraft:infested_stone_bricks") return LegacyBlockIdMeta{97, 2};
+    if (id == "minecraft:infested_mossy_stone_bricks") return LegacyBlockIdMeta{97, 3};
+    if (id == "minecraft:infested_cracked_stone_bricks") return LegacyBlockIdMeta{97, 4};
+    if (id == "minecraft:infested_chiseled_stone_bricks") return LegacyBlockIdMeta{97, 5};
+    if (id == "minecraft:brown_mushroom_block") return LegacyBlockIdMeta{99, 14};
+    if (id == "minecraft:red_mushroom_block") return LegacyBlockIdMeta{100, 14};
+    if (id == "minecraft:pumpkin_stem") return LegacyBlockIdMeta{104, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x07)};
+    if (id == "minecraft:melon_stem") return LegacyBlockIdMeta{105, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x07)};
+    if (id == "minecraft:vine") {
+        std::uint8_t m = 0;
+        if (auto it = st.properties.find("south"); it != st.properties.end() && it->second == "true") m |= 1U;
+        if (auto it = st.properties.find("west"); it != st.properties.end() && it->second == "true") m |= 2U;
+        if (auto it = st.properties.find("north"); it != st.properties.end() && it->second == "true") m |= 4U;
+        if (auto it = st.properties.find("east"); it != st.properties.end() && it->second == "true") m |= 8U;
+        return LegacyBlockIdMeta{106, m};
+    }
+    if (id == "minecraft:oak_fence_gate" || id == "minecraft:spruce_fence_gate" ||
+        id == "minecraft:birch_fence_gate" || id == "minecraft:jungle_fence_gate" ||
+        id == "minecraft:dark_oak_fence_gate" || id == "minecraft:acacia_fence_gate") {
+        auto it_f = st.properties.find("facing");
+        auto it_o = st.properties.find("open");
+        std::uint8_t m = swne_to_meta(it_f != st.properties.end() ? std::string_view(it_f->second) : "south");
+        if (it_o != st.properties.end() && it_o->second == "true") m |= 4U;
+        const std::uint16_t gid = (id == "minecraft:oak_fence_gate") ? 107
+            : (id == "minecraft:spruce_fence_gate") ? 183
+            : (id == "minecraft:birch_fence_gate") ? 184
+            : (id == "minecraft:jungle_fence_gate") ? 185
+            : (id == "minecraft:dark_oak_fence_gate") ? 186 : 187;
+        return LegacyBlockIdMeta{gid, m};
+    }
+    if (id == "minecraft:nether_wart") return LegacyBlockIdMeta{115, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x03)};
+    if (id == "minecraft:brewing_stand") return LegacyBlockIdMeta{117, 0};
+    if (id == "minecraft:cauldron") return LegacyBlockIdMeta{118, 0};
+    if (id == "minecraft:water_cauldron") return LegacyBlockIdMeta{118, static_cast<std::uint8_t>(parse_prop_int(st, "level", 1) & 0x03)};
+    if (id == "minecraft:end_portal") return LegacyBlockIdMeta{119, 0};
+    if (id == "minecraft:end_portal_frame") {
+        auto it_f = st.properties.find("facing");
+        auto it_e = st.properties.find("eye");
+        std::uint8_t m = swne_to_meta(it_f != st.properties.end() ? std::string_view(it_f->second) : "south");
+        if (it_e != st.properties.end() && it_e->second == "true") m |= 4U;
+        return LegacyBlockIdMeta{120, m};
+    }
+    if (id == "minecraft:dragon_egg") return LegacyBlockIdMeta{122, 0};
+    if (id == "minecraft:cocoa") {
+        auto it_f = st.properties.find("facing");
+        std::uint8_t m = swne_to_meta(it_f != st.properties.end() ? std::string_view(it_f->second) : "south");
+        m |= static_cast<std::uint8_t>((parse_prop_int(st, "age", 0) & 0x03) << 2U);
+        return LegacyBlockIdMeta{127, m};
+    }
+    if (id == "minecraft:ender_chest") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{130, facing_to_2345(it != st.properties.end() ? std::string_view(it->second) : "north")};
+    }
+    if (id == "minecraft:tripwire_hook") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{131, swne_to_meta(it != st.properties.end() ? std::string_view(it->second) : "south")};
+    }
+    if (id == "minecraft:tripwire") return LegacyBlockIdMeta{132, 0};
+    if (id == "minecraft:command_block" || id == "minecraft:repeating_command_block" || id == "minecraft:chain_command_block") {
+        auto it = st.properties.find("facing");
+        const std::uint16_t cid = (id == "minecraft:command_block") ? 137 : (id == "minecraft:repeating_command_block") ? 210 : 211;
+        return LegacyBlockIdMeta{cid, six_facing_to_meta(it != st.properties.end() ? std::string_view(it->second) : "north")};
+    }
+    if (id == "minecraft:flower_pot") return LegacyBlockIdMeta{140, 0};
+    if (id == "minecraft:carrots") return LegacyBlockIdMeta{141, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x07)};
+    if (id == "minecraft:potatoes") return LegacyBlockIdMeta{142, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x07)};
+    if (id == "minecraft:beetroots") return LegacyBlockIdMeta{207, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x03)};
+    if (id == "minecraft:skeleton_skull") return LegacyBlockIdMeta{144, 0};
+    if (id == "minecraft:anvil" || id == "minecraft:chipped_anvil" || id == "minecraft:damaged_anvil") {
+        auto it = st.properties.find("facing");
+        std::uint8_t m = swne_to_meta(it != st.properties.end() ? std::string_view(it->second) : "south");
+        if (id == "minecraft:chipped_anvil") m |= 4U;
+        else if (id == "minecraft:damaged_anvil") m |= 8U;
+        return LegacyBlockIdMeta{145, m};
+    }
+    if (id == "minecraft:trapped_chest") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{146, facing_to_2345(it != st.properties.end() ? std::string_view(it->second) : "north")};
+    }
+    if (id == "minecraft:daylight_detector") {
+        auto it = st.properties.find("inverted");
+        return LegacyBlockIdMeta{(it != st.properties.end() && it->second == "true") ? std::uint16_t{178} : std::uint16_t{151}, 0};
+    }
+    if (id == "minecraft:sunflower" || id == "minecraft:lilac" || id == "minecraft:tall_grass" ||
+        id == "minecraft:large_fern" || id == "minecraft:rose_bush" || id == "minecraft:peony") {
+        std::uint8_t m = (id == "minecraft:sunflower") ? 0 : (id == "minecraft:lilac") ? 1
+            : (id == "minecraft:tall_grass") ? 2 : (id == "minecraft:large_fern") ? 3
+            : (id == "minecraft:rose_bush") ? 4 : 5;
+        if (auto it = st.properties.find("half"); it != st.properties.end() && it->second == "upper") m |= 8U;
+        return LegacyBlockIdMeta{175, m};
+    }
+    if (id == "minecraft:white_banner") return LegacyBlockIdMeta{176, static_cast<std::uint8_t>(parse_prop_int(st, "rotation", 0) & 0x0F)};
+    if (id == "minecraft:white_wall_banner") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{177, facing_to_2345(it != st.properties.end() ? std::string_view(it->second) : "north")};
+    }
+    if (id == "minecraft:end_rod") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{198, six_facing_to_meta(it != st.properties.end() ? std::string_view(it->second) : "up")};
+    }
+    if (id == "minecraft:chorus_plant") return LegacyBlockIdMeta{199, 0};
+    if (id == "minecraft:chorus_flower") return LegacyBlockIdMeta{200, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x07)};
+    if (id == "minecraft:end_gateway") return LegacyBlockIdMeta{209, 0};
+    if (id == "minecraft:frosted_ice") return LegacyBlockIdMeta{212, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x03)};
+    if (id == "minecraft:structure_block") return LegacyBlockIdMeta{255, 0};
     if (id == "minecraft:oak_door") return LegacyBlockIdMeta{64, door_meta_from_state(st)};
     if (id == "minecraft:iron_door") return LegacyBlockIdMeta{71, door_meta_from_state(st)};
     if (id == "minecraft:spruce_door") return LegacyBlockIdMeta{193, door_meta_from_state(st)};

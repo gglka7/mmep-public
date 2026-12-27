@@ -114,6 +114,23 @@ bool is_global_http_cancelled() noexcept {
     return g_http_shutdown_cancel.load(std::memory_order_relaxed);
 }
 
+struct BoundedStringWriteState {
+    std::string* out = nullptr;
+    std::size_t max_bytes = 16ULL * 1024ULL * 1024ULL;
+    bool overflowed = false;
+};
+
+std::size_t write_to_bounded_string_cb(char* ptr, std::size_t size, std::size_t nmemb, void* userdata) {
+    const std::size_t total = size * nmemb;
+    auto* st = static_cast<BoundedStringWriteState*>(userdata);
+    if (st->out->size() + total > st->max_bytes) {
+        st->overflowed = true;
+        return 0;
+    }
+    st->out->append(ptr, total);
+    return total;
+}
+
 io::Result<std::string> http_get_string(std::string_view url, const HttpOptions& options) {
     if (g_http_shutdown_cancel.load(std::memory_order_relaxed) ||
         (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed))) {
@@ -140,6 +157,43 @@ io::Result<std::string> http_get_string(std::string_view url, const HttpOptions&
             "HTTP GET failed (" + std::string(url) + "): " + curl_easy_strerror(rc));
     }
     return response;
+}
+
+io::Result<HttpResponse> http_get_response(
+    std::string_view url,
+    const HttpOptions& options,
+    std::size_t max_bytes) {
+    if (g_http_shutdown_cancel.load(std::memory_order_relaxed) ||
+        (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed))) {
+        return io::make_error("HTTP request cancelled");
+    }
+    ensure_curl_initialized();
+    CurlPtr curl(curl_easy_init());
+    if (!curl) {
+        return io::make_error("curl_easy_init failed");
+    }
+
+    HttpResponse resp{};
+    BoundedStringWriteState wst{&resp.body, max_bytes, false};
+    XferContext xfer{nullptr, options.cancel_flag};
+    apply_common_options(curl.get(), url, options);
+    curl_easy_setopt(curl.get(), CURLOPT_FAILONERROR, 0L);
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, write_to_bounded_string_cb);
+    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &wst);
+    curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, xfer_progress_cb);
+    curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &xfer);
+
+    const CURLcode rc = curl_easy_perform(curl.get());
+    if (wst.overflowed) {
+        return io::make_error("HTTP response exceeded maximum allowed size (" + std::string(url) + ")");
+    }
+    if (rc != CURLE_OK) {
+        return io::make_error(
+            "HTTP GET failed (" + std::string(url) + "): " + curl_easy_strerror(rc));
+    }
+    curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &resp.status_code);
+    return resp;
 }
 
 io::Result<std::uint64_t> http_download_file(

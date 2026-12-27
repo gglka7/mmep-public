@@ -6,7 +6,9 @@
 #include "mmep/world/legacy_flattening.hpp"
 #include "mmep/world/palette_codec.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
 #include <unordered_map>
 #include <utility>
 
@@ -881,9 +883,19 @@ io::Result<ChunkData> decode_legacy_level_chunk(
                                 if (auto oit = lo_st.properties.find("open"); oit != lo_st.properties.end()) {
                                     new_hi.properties["open"] = oit->second;
                                 }
+                                auto set_block_quiet = [&](int bx, std::int32_t by, int bz, RuntimeStateId st_id) {
+                                    const std::int32_t s_i = block_to_section_y(by);
+                                    if (s_i < -128 || s_i > 127) return;
+                                    const auto s8 = static_cast<std::int8_t>(s_i);
+                                    auto sit = chunk.sections.find(s8);
+                                    if (sit == chunk.sections.end() || !sit->second) return;
+                                    auto sec_m = sit->second->clone_mutable();
+                                    sec_m->set_block(bx, block_local_in_section(by), bz, st_id);
+                                    sit->second = std::move(sec_m);
+                                };
                                 const RuntimeStateId synced_hi = block_interner.intern(std::move(new_hi));
                                 if (synced_hi != hi_sid) {
-                                    (void)chunk.set_block(lx, wy + 1, lz, synced_hi);
+                                    set_block_quiet(lx, wy + 1, lz, synced_hi);
                                 }
 
                                 if (auto hng = hi_st.properties.find("hinge"); hng != hi_st.properties.end()) {
@@ -891,13 +903,17 @@ io::Result<ChunkData> decode_legacy_level_chunk(
                                     new_lo.properties["hinge"] = hng->second;
                                     const RuntimeStateId synced_lo = block_interner.intern(std::move(new_lo));
                                     if (synced_lo != lo_sid) {
-                                        (void)chunk.set_block(lx, wy, lz, synced_lo);
+                                        set_block_quiet(lx, wy, lz, synced_lo);
                                     }
                                 }
                             }
                         }
                     }
                 }
+                // Normalization during decode must NEVER mark freshly read chunks as modified/dirty!
+                chunk.dirty = false;
+                chunk.edit_revision = 0;
+                chunk.border_dirty_mask = 0;
             }
         }
     }
@@ -1269,30 +1285,141 @@ std::vector<WorldEntity> parse_entities_nbt_list(
         return std::string(raw);
     };
 
-    for (const auto& item : list.items) {
-        const auto* c = item.as_compound();
-        if (c == nullptr) {
-            continue;
+    auto parse_quat_to_mat3 = [&](const nbt::NbtTag* tag, float out[9]) {
+        out[0] = 1.0f; out[1] = 0.0f; out[2] = 0.0f;
+        out[3] = 0.0f; out[4] = 1.0f; out[5] = 0.0f;
+        out[6] = 0.0f; out[7] = 0.0f; out[8] = 1.0f;
+        if (tag == nullptr) return;
+        float qx = 0.0f, qy = 0.0f, qz = 0.0f, qw = 1.0f;
+        if (const auto* ql = tag->as_list(); ql != nullptr && ql->size() >= 4) {
+            qx = static_cast<float>(read_num(ql->items[0]).value_or(0.0));
+            qy = static_cast<float>(read_num(ql->items[1]).value_or(0.0));
+            qz = static_cast<float>(read_num(ql->items[2]).value_or(0.0));
+            qw = static_cast<float>(read_num(ql->items[3]).value_or(1.0));
+        } else if (const auto* qc = tag->as_compound(); qc != nullptr) {
+            const float angle = qc->get("angle") ? static_cast<float>(read_num(*qc->get("angle")).value_or(0.0)) : 0.0f;
+            float ax = 0.0f, ay = 1.0f, az = 0.0f;
+            if (const auto* al = qc->get_list("axis"); al != nullptr && al->size() >= 3) {
+                ax = static_cast<float>(read_num(al->items[0]).value_or(0.0));
+                ay = static_cast<float>(read_num(al->items[1]).value_or(1.0));
+                az = static_cast<float>(read_num(al->items[2]).value_or(0.0));
+            }
+            const float alen = std::sqrt(ax * ax + ay * ay + az * az);
+            if (alen > 1e-6f) {
+                ax /= alen; ay /= alen; az /= alen;
+                const float ha = angle * 0.5f;
+                const float s = std::sin(ha);
+                qx = ax * s; qy = ay * s; qz = az * s; qw = std::cos(ha);
+            }
+        } else {
+            return;
+        }
+        const float qlen = std::sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
+        if (!std::isfinite(qlen) || qlen < 1e-6f) return;
+        qx /= qlen; qy /= qlen; qz /= qlen; qw /= qlen;
+        out[0] = 1.0f - 2.0f * (qy * qy + qz * qz);
+        out[1] = 2.0f * (qx * qy - qz * qw);
+        out[2] = 2.0f * (qx * qz + qy * qw);
+        out[3] = 2.0f * (qx * qy + qz * qw);
+        out[4] = 1.0f - 2.0f * (qx * qx + qz * qz);
+        out[5] = 2.0f * (qy * qz - qx * qw);
+        out[6] = 2.0f * (qx * qz - qy * qw);
+        out[7] = 2.0f * (qy * qz + qx * qw);
+        out[8] = 1.0f - 2.0f * (qx * qx + qy * qy);
+    };
+
+    auto parse_display_transformation = [&](const nbt::NbtCompound& c, std::array<float, 16>& mat) {
+        const auto* ttag = c.get("transformation");
+        if (ttag == nullptr) return;
+        if (const auto* flist = ttag->as_list(); flist != nullptr && flist->size() >= 16) {
+            std::array<float, 16> raw{};
+            bool ok = true;
+            for (std::size_t i = 0; i < 16; ++i) {
+                const auto v = read_num(flist->items[i]);
+                if (!v || !std::isfinite(*v)) { ok = false; break; }
+                raw[i] = static_cast<float>(*v);
+            }
+            if (ok) {
+                const float w = raw[15];
+                if (std::fabs(w) > 1e-6f && std::fabs(w - 1.0f) > 1e-6f) {
+                    const float inv_w = 1.0f / w;
+                    for (float& x : raw) x *= inv_w;
+                }
+                mat = raw;
+            }
+            return;
+        }
+        if (const auto* tc = ttag->as_compound(); tc != nullptr) {
+            float tx = 0.0f, ty = 0.0f, tz = 0.0f;
+            if (const auto* tl = tc->get_list("translation"); tl != nullptr && tl->size() >= 3) {
+                tx = static_cast<float>(read_num(tl->items[0]).value_or(0.0));
+                ty = static_cast<float>(read_num(tl->items[1]).value_or(0.0));
+                tz = static_cast<float>(read_num(tl->items[2]).value_or(0.0));
+            }
+            float sx = 1.0f, sy = 1.0f, sz = 1.0f;
+            if (const auto* sl = tc->get_list("scale"); sl != nullptr && sl->size() >= 3) {
+                sx = static_cast<float>(read_num(sl->items[0]).value_or(1.0));
+                sy = static_cast<float>(read_num(sl->items[1]).value_or(1.0));
+                sz = static_cast<float>(read_num(sl->items[2]).value_or(1.0));
+            }
+            float L[9], R[9];
+            parse_quat_to_mat3(tc->get("left_rotation"), L);
+            parse_quat_to_mat3(tc->get("right_rotation"), R);
+            float LS[9] = {
+                L[0] * sx, L[1] * sy, L[2] * sz,
+                L[3] * sx, L[4] * sy, L[5] * sz,
+                L[6] * sx, L[7] * sy, L[8] * sz,
+            };
+            float LSR[9]{};
+            for (int r = 0; r < 3; ++r) {
+                for (int col = 0; col < 3; ++col) {
+                    LSR[r * 3 + col] =
+                        LS[r * 3 + 0] * R[0 * 3 + col] +
+                        LS[r * 3 + 1] * R[1 * 3 + col] +
+                        LS[r * 3 + 2] * R[2 * 3 + col];
+                }
+            }
+            bool ok = std::isfinite(tx) && std::isfinite(ty) && std::isfinite(tz);
+            for (float v : LSR) if (!std::isfinite(v)) ok = false;
+            if (ok) {
+                mat = {
+                    LSR[0], LSR[1], LSR[2], tx,
+                    LSR[3], LSR[4], LSR[5], ty,
+                    LSR[6], LSR[7], LSR[8], tz,
+                    0.0f,   0.0f,   0.0f,   1.0f,
+                };
+            }
+        }
+    };
+
+    auto parse_one_entity = [&](auto&& self, const nbt::NbtCompound* c,
+                                const WorldEntity* host_parent, int depth) -> void {
+        if (c == nullptr || depth > 8) {
+            return;
         }
         const auto* id_str = c->get_string("id");
         if (id_str == nullptr || id_str->empty()) {
-            continue;
+            return;
         }
 
         WorldEntity e{};
         e.id = normalize_entity_id(*id_str);
+        if (host_parent != nullptr) {
+            e.x = host_parent->x;
+            e.y = host_parent->y;
+            e.z = host_parent->z;
+        }
 
         if (const auto* pos = c->get_list("Pos"); pos != nullptr && pos->size() >= 3) {
-            if (auto px = read_num(pos->items[0])) e.x = *px;
-            if (auto py = read_num(pos->items[1])) e.y = *py;
-            if (auto pz = read_num(pos->items[2])) e.z = *pz;
+            if (auto px = read_num(pos->items[0]); px && std::isfinite(*px)) e.x = *px;
+            if (auto py = read_num(pos->items[1]); py && std::isfinite(*py)) e.y = *py;
+            if (auto pz = read_num(pos->items[2]); pz && std::isfinite(*pz)) e.z = *pz;
         }
         if (const auto* rot = c->get_list("Rotation"); rot != nullptr && rot->size() >= 2) {
-            if (auto ry = read_num(rot->items[0])) e.yaw_deg = static_cast<float>(*ry);
-            if (auto rp = read_num(rot->items[1])) e.pitch_deg = static_cast<float>(*rp);
+            if (auto ry = read_num(rot->items[0]); ry && std::isfinite(*ry)) e.yaw_deg = static_cast<float>(*ry);
+            if (auto rp = read_num(rot->items[1]); rp && std::isfinite(*rp)) e.pitch_deg = static_cast<float>(*rp);
         }
 
-        // Hanging block pos (modern 1.20.5+ block_pos IntArray[3] or classic TileX/TileY/TileZ)
         if (const auto* bp_tag = c->get("block_pos")) {
             if (const auto* arr = bp_tag->as_int_array(); arr != nullptr && arr->size() >= 3) {
                 e.has_tile_pos = true;
@@ -1308,20 +1435,17 @@ std::vector<WorldEntity> parse_entities_nbt_list(
             };
         }
 
-        // Facing normalization to 3D Direction (0=Down, 1=Up, 2=North, 3=South, 4=West, 5=East)
         if (e.id == "minecraft:painting") {
             auto map_2d_to_3d = [](int f2d) noexcept -> int {
                 switch (f2d) {
-                    case 0: return 3; // South (+Z)
-                    case 1: return 4; // West (-X)
-                    case 2: return 2; // North (-Z)
-                    case 3: return 5; // East (+X)
+                    case 0: return 3;
+                    case 1: return 4;
+                    case 2: return 2;
+                    case 3: return 5;
                     default: return 3;
                 }
             };
             if (auto fb = c->get_byte("facing")) {
-                // In MC 1.21.5+ (DataVersion >= 4325) painting 'facing' switched to 3D Direction (2..5);
-                // earlier 1.19-1.21.4 'facing' used 2D horizontal (0=S, 1=W, 2=N, 3=E).
                 const int v = static_cast<int>(*fb);
                 if (data_version >= 4325 || v >= 4) {
                     e.facing = std::clamp(v, 2, 5);
@@ -1341,7 +1465,6 @@ std::vector<WorldEntity> parse_entities_nbt_list(
             }
         }
 
-        // Variant / Motif / Boat wood type
         if (const auto* v = c->get_string("variant"); v != nullptr && !v->empty()) {
             e.variant = *v;
         } else if (const auto* m = c->get_string("Motive"); m != nullptr && !m->empty()) {
@@ -1353,6 +1476,29 @@ std::vector<WorldEntity> parse_entities_nbt_list(
         if (const auto* itm = c->get_compound("Item")) {
             if (const auto* iid = itm->get_string("id"); iid != nullptr && !iid->empty()) {
                 e.item_id = *iid;
+            }
+        }
+        if (e.item_id.empty()) {
+            if (const auto* itm = c->get_compound("item")) {
+                if (const auto* iid = itm->get_string("id"); iid != nullptr && !iid->empty()) {
+                    e.item_id = *iid;
+                }
+            }
+        }
+        if (e.id == "minecraft:block_display" || e.id == "minecraft:item_display") {
+            e.has_display_data = true;
+            parse_display_transformation(*c, e.display_matrix);
+            if (const auto* bb = c->get_string("billboard")) {
+                e.display_billboard = *bb;
+            }
+            if (const auto* idm = c->get_string("item_display")) {
+                e.display_item_transform = *idm;
+            }
+            if (const auto* bs_tag = c->get("block_state")) {
+                PaletteSchema schema = PaletteSchema::LegacyNameProperties;
+                if (auto dec = decode_palette_entry(*bs_tag, schema)) {
+                    e.display_block_state = std::move(dec.value());
+                }
             }
         }
         if (auto ir = c->get_byte("ItemRotation")) {
@@ -1409,7 +1555,18 @@ std::vector<WorldEntity> parse_entities_nbt_list(
             e.is_living_mob = true;
         }
 
+        const WorldEntity parent_copy = e;
         out.push_back(std::move(e));
+
+        if (const auto* passengers = c->get_list("Passengers")) {
+            for (const auto& pitem : passengers->items) {
+                self(self, pitem.as_compound(), &parent_copy, depth + 1);
+            }
+        }
+    };
+
+    for (const auto& item : list.items) {
+        parse_one_entity(parse_one_entity, item.as_compound(), nullptr, 0);
     }
     return out;
 }

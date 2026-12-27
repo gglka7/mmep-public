@@ -16,6 +16,7 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -46,6 +47,37 @@ std::string normalize_uuid_key(std::string_view s) {
         out.push_back(static_cast<char>(std::tolower(c)));
     }
     return out;
+}
+
+bool is_strict_hex_uuid32(std::string_view s) noexcept {
+    if (s.size() != 32) {
+        return false;
+    }
+    for (unsigned char c : s) {
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!hex) return false;
+    }
+    return true;
+}
+
+bool is_floodgate_bedrock_uuid(std::string_view norm_uuid32) noexcept {
+    return norm_uuid32.size() == 32 && norm_uuid32.starts_with("0000000000000000");
+}
+
+PlayerAccountKind classify_player_account(std::string_view norm_uuid32, int uuid_ver, bool is_sp) noexcept {
+    if (is_floodgate_bedrock_uuid(norm_uuid32)) {
+        return PlayerAccountKind::Bedrock;
+    }
+    if (uuid_ver == 4) {
+        return PlayerAccountKind::Online;
+    }
+    if (uuid_ver == 3) {
+        return PlayerAccountKind::Offline;
+    }
+    if (is_sp) {
+        return PlayerAccountKind::Singleplayer;
+    }
+    return PlayerAccountKind::Unknown;
 }
 
 int extract_uuid_version(std::string_view norm_uuid32) noexcept {
@@ -154,7 +186,7 @@ void load_essentials_userdata_dir(
     }
     std::size_t scanned = 0;
     for (const auto& entry : std::filesystem::directory_iterator(userdata_dir, ec)) {
-        if (ec || ++scanned > 2048) break;
+        if (ec || ++scanned > 16384) break;
         std::error_code fec;
         if (!entry.is_regular_file(fec) || fec || entry.path().extension() != ".yml") continue;
         const std::string uuid_key = normalize_uuid_key(io::path_to_utf8(entry.path().stem()));
@@ -234,20 +266,44 @@ void load_skinrestorer_dir(
     }
     std::size_t scanned = 0;
     for (const auto& entry : std::filesystem::directory_iterator(sr_dir, ec)) {
-        if (ec || ++scanned > 512) break;
+        if (ec || ++scanned > 16384) break;
         std::error_code fec;
-        if (!entry.is_regular_file(fec) || fec || entry.path().extension() != ".json") continue;
+        if (!entry.is_regular_file(fec) || fec) continue;
+        const auto ext = entry.path().extension();
+        if (ext != ".json" && ext != ".skin") continue;
         const auto fsz = entry.file_size(fec);
-        if (fec || fsz == 0 || fsz > 131072ULL) continue;
+        if (fec || fsz == 0 || fsz > 262144ULL) continue;
 
         std::ifstream in(entry.path(), std::ios::binary);
         if (!in) continue;
         try {
-            const auto j = nlohmann::json::parse(in, nullptr, false);
-            if (!j.is_object() || !j.contains("value") || !j["value"].is_object()) continue;
-            const auto& val_obj = j["value"];
-            if (!val_obj.contains("value") || !val_obj["value"].is_string()) continue;
-            const std::string decoded = decode_base64_meta(val_obj["value"].get<std::string>());
+            std::string b64_val;
+            if (ext == ".json") {
+                const auto j = nlohmann::json::parse(in, nullptr, false);
+                if (!j.is_object()) continue;
+                if (j.contains("value") && j["value"].is_object()) {
+                    const auto& val_obj = j["value"];
+                    if (val_obj.contains("value") && val_obj["value"].is_string()) {
+                        b64_val = val_obj["value"].get<std::string>();
+                    }
+                } else if (j.contains("value") && j["value"].is_string()) {
+                    b64_val = j["value"].get<std::string>();
+                }
+            } else {
+                // SkinsRestorer .skin text file: first non-empty line is base64 texture property
+                std::string line;
+                while (std::getline(in, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+                        line.pop_back();
+                    }
+                    if (!line.empty()) {
+                        b64_val = line;
+                        break;
+                    }
+                }
+            }
+            if (b64_val.empty()) continue;
+            const std::string decoded = decode_base64_meta(b64_val);
             if (decoded.empty()) continue;
             const auto inner = nlohmann::json::parse(decoded, nullptr, false);
             if (!inner.is_object()) continue;
@@ -265,7 +321,7 @@ void load_skinrestorer_dir(
                 out_map.emplace(v3, pname);
             }
         } catch (...) {
-            // Ignore malformed skinrestorer JSON
+            // Ignore malformed skinrestorer JSON/.skin
         }
     }
 }
@@ -273,9 +329,17 @@ void load_skinrestorer_dir(
 void load_scoreboard_offline_names(
     const std::filesystem::path& world_dir,
     std::unordered_map<std::string, std::string>& out_map) {
-    const auto sb_path = world_dir / "data" / "scoreboard.dat";
+    // MC <= 1.21: data/scoreboard.dat; MC 26.1+: data/minecraft/scoreboard.dat
+    std::filesystem::path sb_path = world_dir / "data" / "scoreboard.dat";
     std::error_code ec;
     if (!std::filesystem::is_regular_file(sb_path, ec) || ec) {
+        sb_path = world_dir / "data" / "minecraft" / "scoreboard.dat";
+        if (!std::filesystem::is_regular_file(sb_path, ec) || ec) {
+            return;
+        }
+    }
+    const auto fsz = std::filesystem::file_size(sb_path, ec);
+    if (ec || fsz == 0 || fsz > 64ULL * 1024ULL * 1024ULL) {
         return;
     }
     auto parsed = nbt::read_nbt_file(sb_path);
@@ -395,12 +459,12 @@ bool parse_player_compound(
     const auto px = read_num(pos->items[0]);
     const auto py = read_num(pos->items[1]);
     const auto pz = read_num(pos->items[2]);
-    if (!px || !py || !pz) {
+    if (!px || !py || !pz || !std::isfinite(*px) || !std::isfinite(*py) || !std::isfinite(*pz)) {
         return false;
     }
-    out.x = *px;
-    out.y = *py;
-    out.z = *pz;
+    out.x = clamp_to_packed_pos_limit_d(*px);
+    out.y = std::clamp(*py, -1000000.0, 1000000.0);
+    out.z = clamp_to_packed_pos_limit_d(*pz);
 
     if (const auto* rot = comp.get_list("Rotation"); rot != nullptr && rot->size() >= 2) {
         if (auto yaw = read_num(rot->items[0])) out.yaw_deg = static_cast<float>(*yaw);
@@ -434,6 +498,7 @@ bool parse_player_compound(
     // НИКОГДА не подставляем случайный ник активного лаунчера при отсутствии или несовпадении UUID!
     const std::string norm_uuid = normalize_uuid_key(out.uuid);
     out.uuid_version = extract_uuid_version(norm_uuid);
+    out.account_kind = classify_player_account(norm_uuid, out.uuid_version, out.is_singleplayer);
     out.name_resolved = false;
     if (!norm_uuid.empty()) {
         if (auto it = uuid_to_name.find(norm_uuid); it != uuid_to_name.end()) {
@@ -668,7 +733,7 @@ WorldSummary inspect_world_summary(
 
     // Ограниченный быстрый проход по размеру файлов мира (без проваливания в симлинки)
     std::size_t visited_files = 0;
-    constexpr std::size_t kMaxWalkFiles = 8192;
+    constexpr std::size_t kMaxWalkFiles = 65536;
     if (std::filesystem::is_directory(world_dir, ec) && !ec) {
         for (auto it = std::filesystem::recursive_directory_iterator(
                  world_dir, std::filesystem::directory_options::skip_permission_denied, ec);
@@ -979,16 +1044,18 @@ bool is_server_world(const std::filesystem::path& world_dir) {
         return true;
     }
 
-    // Contour 2: inside world_dir — >1 playerdata/*.dat OR absence of level.dat/Data/Player with >=1 playerdata/*.dat
+    // Contour 2: inside world_dir — >1 playerdata/*.dat (or 26.1+ players/data/*.dat)
+    // OR absence of level.dat/Data/Player & singleplayer_uuid with >=1 playerdata file
     std::size_t pdata_count = 0;
-    const auto pdata_dir = world_dir / "playerdata";
-    if (std::filesystem::is_directory(pdata_dir, ec) && !ec) {
-        for (const auto& entry : std::filesystem::directory_iterator(pdata_dir, ec)) {
-            if (ec) break;
-            std::error_code fec;
-            if (entry.is_regular_file(fec) && !fec && entry.path().extension() == ".dat") {
-                if (++pdata_count > 1) {
-                    return true;
+    for (const auto& pdata_dir : {world_dir / "playerdata", world_dir / "players" / "data"}) {
+        if (std::filesystem::is_directory(pdata_dir, ec) && !ec) {
+            for (const auto& entry : std::filesystem::directory_iterator(pdata_dir, ec)) {
+                if (ec) break;
+                std::error_code fec;
+                if (entry.is_regular_file(fec) && !fec && entry.path().extension() == ".dat") {
+                    if (++pdata_count > 1) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1000,7 +1067,8 @@ bool is_server_world(const std::filesystem::path& world_dir) {
             if (auto parsed = nbt::read_nbt_file(level_dat)) {
                 if (const auto* root = parsed.value().tag.as_compound()) {
                     if (const auto* data = root->get_compound("Data")) {
-                        has_sp_player = (data->get_compound("Player") != nullptr);
+                        has_sp_player = (data->get_compound("Player") != nullptr) ||
+                                        (data->get("singleplayer_uuid") != nullptr);
                     }
                 }
             }
@@ -1053,12 +1121,36 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
 
     std::unordered_map<std::string, std::size_t> seen_uuid_index;
 
-    // 2. Серверные/мультиплеерные игроки из playerdata/*.dat (имеют приоритет над Data/Player!)
-    const auto pdata_dir = world_dir / "playerdata";
-    if (std::filesystem::is_directory(pdata_dir, ec) && !ec) {
-        constexpr std::size_t kMaxPlayersScan = 512;
-        for (const auto& entry : std::filesystem::directory_iterator(pdata_dir, ec)) {
-            if (ec || players.size() >= kMaxPlayersScan) {
+    // 2. Серверные/мультиплеерные игроки из playerdata/*.dat и MC 26.1+ players/data/*.dat (без обрезки на 512!)
+    std::string sp_uuid_norm;
+    {
+        const auto level_dat = world_dir / "level.dat";
+        if (std::filesystem::is_regular_file(level_dat, ec) && !ec) {
+            if (auto parsed = nbt::read_nbt_file(level_dat)) {
+                if (const auto* root = parsed.value().tag.as_compound()) {
+                    if (const auto* data = root->get_compound("Data")) {
+                        if (const auto* su = data->get("singleplayer_uuid")) {
+                            if (const auto* arr = su->as_int_array()) {
+                                sp_uuid_norm = normalize_uuid_key(format_uuid_from_int_array(*arr));
+                            } else if (const auto* s = su->as_string()) {
+                                sp_uuid_norm = normalize_uuid_key(*s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    auto scan_playerdata_dir = [&](const std::filesystem::path& pdata_dir) {
+        std::error_code dec;
+        if (!std::filesystem::is_directory(pdata_dir, dec) || dec) {
+            return;
+        }
+        constexpr std::size_t kMaxPlayersScan = 65536;
+        constexpr std::uint64_t kMaxPlayerDatBytes = 16ULL * 1024ULL * 1024ULL;
+        for (const auto& entry : std::filesystem::directory_iterator(pdata_dir, dec)) {
+            if (dec || players.size() >= kMaxPlayersScan) {
                 break;
             }
             std::error_code fec;
@@ -1070,10 +1162,30 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
             }
             const std::string stem = io::path_to_utf8(entry.path().stem());
             const std::string norm_stem = normalize_uuid_key(stem);
-            if (seen_uuid_index.contains(norm_stem)) {
+            // Принимаем только строго валидные 32-hex UUID файлы (пропускаем .tmp / мусор)
+            if (!is_strict_hex_uuid32(norm_stem) || seen_uuid_index.contains(norm_stem)) {
                 continue;
             }
-            auto parsed = nbt::read_nbt_file(entry.path());
+            const auto fsz = entry.file_size(fec);
+            auto try_read_player_nbt = [&](const std::filesystem::path& p) -> io::Result<nbt::NamedTag> {
+                std::error_code sz_ec;
+                const auto sz = std::filesystem::file_size(p, sz_ec);
+                if (sz_ec || sz == 0 || sz > kMaxPlayerDatBytes) {
+                    return io::make_error("Empty or oversized playerdata file");
+                }
+                return nbt::read_nbt_file(p);
+            };
+            auto parsed = (!fec && fsz > 0 && fsz <= kMaxPlayerDatBytes)
+                ? nbt::read_nbt_file(entry.path())
+                : io::Result<nbt::NamedTag>(io::make_error("Empty/oversized playerdata"));
+            if (!parsed) {
+                // Fallback на <uuid>.dat_old при битом основном файле
+                auto old_path = entry.path();
+                old_path += "_old";
+                if (std::filesystem::is_regular_file(old_path, fec) && !fec) {
+                    parsed = try_read_player_nbt(old_path);
+                }
+            }
             if (!parsed) {
                 continue;
             }
@@ -1083,7 +1195,7 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
             }
             WorldPlayerInfo p{};
             p.uuid = stem;
-            p.is_singleplayer = false;
+            p.is_singleplayer = (!sp_uuid_norm.empty() && norm_stem == sp_uuid_norm);
             if (!parse_player_compound(*root, p, uuid_to_name)) {
                 continue;
             }
@@ -1103,7 +1215,11 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& wor
             }
             players.push_back(std::move(p));
         }
-    }
+    };
+
+    // MC 26.1+ players/data/ имеет приоритет, затем классический playerdata/
+    scan_playerdata_dir(world_dir / "players" / "data");
+    scan_playerdata_dir(world_dir / "playerdata");
 
     // 3. Одиночный игрок из level.dat/Data/Player — только для одиночного мира (либо если playerdata пуст)
     if (!server_world || players.empty()) {
