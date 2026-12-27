@@ -347,6 +347,7 @@ void AppState::remesh_chunks_incremental(
 
     const bool is_nether = (session->dimension().id == "minecraft:the_nether");
     mmep::mesher::MeshOptions v_opts = mesh_options;
+    v_opts.world_min_y = session->min_valid_y();
     v_opts.surface_only = active_scene_surface_only;
     v_opts.surface_skip_nether_ceiling = (is_nether && v_opts.surface_only && !v_opts.custom_y_cut_enabled);
     if (is_nether && v_opts.surface_only) {
@@ -1038,6 +1039,7 @@ void AppState::start_streaming_3d_chunks(
     const std::size_t total_targets = sorted_targets.size() + rebuild_lod_targets.size();
     const bool is_nether = (session->dimension().id == "minecraft:the_nether");
     mmep::mesher::MeshOptions m_opts = mesh_options;
+    m_opts.world_min_y = session->min_valid_y();
     const bool auto_surface =
         (settings.auto_surface_threshold_chunks > 0 &&
          total_targets > static_cast<std::size_t>(settings.auto_surface_threshold_chunks));
@@ -1086,6 +1088,7 @@ void AppState::start_streaming_3d_chunks(
             << (m_opts.custom_y_cut_enabled ? 1 : 0) << '|' << m_opts.custom_y_cut_max << '|'
             << m_opts.surface_margin_below << '|'
             << (m_opts.cull_caves ? 1 : 0) << '|'
+            << (m_opts.cull_void_bottom ? 1 : 0) << '|' << m_opts.world_min_y << '|'
             << (m_opts.include_fluids ? 1 : 0) << '|'
             << (m_opts.include_entities ? 1 : 0) << '|'
             << (m_opts.include_generic_mob_markers ? 1 : 0) << '|'
@@ -1138,6 +1141,7 @@ void AppState::start_streaming_3d_chunks(
                      << (m_opts.custom_y_cut_enabled ? 1 : 0) << '|' << m_opts.custom_y_cut_max << '|'
                      << m_opts.surface_margin_below << '|'
                      << (m_opts.cull_caves ? 1 : 0) << '|'
+                     << (m_opts.cull_void_bottom ? 1 : 0) << '|' << m_opts.world_min_y << '|'
                      << (m_opts.include_fluids ? 1 : 0) << '|'
                      << (m_opts.include_entities ? 1 : 0) << '|'
                      << (m_opts.include_generic_mob_markers ? 1 : 0) << '|'

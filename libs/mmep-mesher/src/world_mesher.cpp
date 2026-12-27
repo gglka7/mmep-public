@@ -2002,6 +2002,11 @@ io::Result<MeshResult> mesh_snapshot_box(
                     const std::array<Vec2, 4> full_uv = {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
                     for (int di = 0; di < 6; ++di) {
                         const auto dir = static_cast<assets::Direction>(di);
+                        if (options.face_culling && options.cull_void_bottom &&
+                            dir == assets::Direction::Down && wy <= options.world_min_y) {
+                            ++result.stats.faces_culled;
+                            continue;
+                        }
                         const auto off = direction_offset(dir);
                         const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
                         if (options.face_culling && n_sid != world::kAirStateId) {
@@ -2032,7 +2037,8 @@ io::Result<MeshResult> mesh_snapshot_box(
                 bool emitted_any_model_geo = false;
                 std::string builtin_particle_tex;
 
-                for (const auto& part : app.parts) {
+                for (std::size_t part_idx = 0; part_idx < app.parts.size(); ++part_idx) {
+                    const auto& part = app.parts[part_idx];
                     if (!part.model) {
                         continue;
                     }
@@ -2160,10 +2166,16 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 }
                             }
 
-                            // Face culling against rotated neighbor direction
+                            // Face culling against rotated neighbor direction (and optional void-bottom culling)
                             if (options.face_culling && eff_cull_dir.has_value()) {
                                 const auto world_cull_dir = rotate_direction(
                                     *eff_cull_dir, part.rot_x, part.rot_y, part.rot_z);
+                                if (options.cull_void_bottom &&
+                                    world_cull_dir == assets::Direction::Down &&
+                                    wy <= options.world_min_y) {
+                                    ++result.stats.faces_culled;
+                                    continue;
+                                }
                                 const auto off = direction_offset(world_cull_dir);
                                 const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
                                 if (n_sid != world::kAirStateId) {
@@ -2208,13 +2220,43 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 p = rotate_point_variant(p, part.rot_x, part.rot_y, part.rot_z);
                             }
 
-                            // 256-bit (16x16) boundary face culling for partial opaque blocks (slabs, carpets, stairs)
-                            // even when the vanilla JSON model omits explicit `cullface` on touching edges!
+                            // Detect coplanar overlay faces (e.g. grass_block side overlay, redstone_dust_overlay)
+                            // so they receive a micro-offset along the outward normal, eliminating pitch-black
+                            // coplanar self-intersections in path tracers like Blender Cycles.
+                            std::size_t coplanar_layer_index = 0;
+                            if (elem_idx > 0) {
+                                for (std::size_t prev_idx = 0; prev_idx < elem_idx; ++prev_idx) {
+                                    const auto& pe = model.elements[prev_idx];
+                                    if (pe.from == elem.from && pe.to == elem.to &&
+                                        pe.rotation.has_value() == elem.rotation.has_value() &&
+                                        pe.faces[static_cast<std::size_t>(di)].has_value()) {
+                                        bool rot_eq = true;
+                                        if (pe.rotation.has_value()) {
+                                            rot_eq = (pe.rotation->axis == elem.rotation->axis &&
+                                                      pe.rotation->origin == elem.rotation->origin &&
+                                                      std::fabs(pe.rotation->angle - elem.rotation->angle) < 1e-4f);
+                                        }
+                                        if (rot_eq) {
+                                            ++coplanar_layer_index;
+                                        }
+                                    }
+                                }
+                            }
+                            const bool is_multipart_planar_overlay =
+                                (app.parts.size() > 1 && part_idx > 0 &&
+                                 is_zero_thick_plane && std::fabs(hi[1] - lo[1]) < 1e-4f);
                             const bool is_overlay =
+                                (coplanar_layer_index > 0) ||
                                 (!is_zero_thick_plane && elem_idx > 0 && face.tintindex >= 0 && tint_kind != TintKind::None);
                             if (options.face_culling && !is_overlay && !elem.rotation.has_value() && !self_is_pane) {
                                 FaceMask256 quad_mask{};
                                 if (compute_quad_boundary_mask(corners, world_face_dir, false, quad_mask)) {
+                                    if (options.cull_void_bottom &&
+                                        world_face_dir == assets::Direction::Down &&
+                                        wy <= options.world_min_y) {
+                                        ++result.stats.faces_culled;
+                                        continue;
+                                    }
                                     const auto off = direction_offset(world_face_dir);
                                     const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
                                     if (n_sid != world::kAirStateId) {
@@ -2248,9 +2290,17 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 }
                             }
 
-                            // Micro-offset coplanar overlay faces (e.g. grass side overlay) ONLY.
-                            // Never offset zero-thickness cross plants (prevents Cycles back-plane shadow dots).
-                            const float push = is_overlay ? kOverlayEpsilon : 0.0f;
+                            // Micro-offset coplanar overlay faces (grass side overlay, redstone_dust_overlay, multipart wire)
+                            // ONLY. Never offset zero-thickness cross plants (prevents Cycles back-plane shadow dots).
+                            float push = 0.0f;
+                            if (coplanar_layer_index > 0) {
+                                push += static_cast<float>(coplanar_layer_index) * kOverlayEpsilon;
+                            } else if (is_overlay) {
+                                push += kOverlayEpsilon;
+                            }
+                            if (is_multipart_planar_overlay) {
+                                push += static_cast<float>(std::min<std::size_t>(part_idx, 6)) * 0.00025f;
+                            }
                             for (auto& p : corners) {
                                 p[0] += bx + normal[0] * push;
                                 p[1] += by + normal[1] * push;
@@ -3258,20 +3308,55 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                             const float y0 = is_wall ? 4.0f : 0.0f;
                             const float z0 = is_wall ? 8.0f : 4.0f;
+                            bool head_powered = false;
+                            if (auto pit = st.properties.find("powered"); pit != st.properties.end()) {
+                                head_powered = (pit->second == "true");
+                            }
                             if (is_dragon) {
-                                emit_entity_uv_box({2.0f, y0, z0 - 2.0f}, {14.0f, y0 + 11.0f, z0 + 8.0f}, head_tex,
+                                // Authentic DragonHeadModel (0.75x scale of 16x16x16 mob head):
+                                // cranium + upper snout + hinged lower jaw (opens on powered=true) + 2 top horns + 2 nostrils
+                                const float z_back = is_wall ? 16.0f : 14.0f;
+                                const float z_front = z_back - 12.0f;
+                                const float jaw_deg = head_powered ? -18.0f : -2.0f;
+                                // Cranium (12x12x12)
+                                emit_entity_uv_box({2.0f, y0, z_front}, {14.0f, y0 + 12.0f, z_back}, head_tex,
                                                    112.0f, 30.0f, 16.0f, 16.0f, 16.0f, base_tw, base_th, head_yaw);
-                                emit_entity_uv_box({4.0f, y0 + 2.0f, z0 - 9.0f}, {12.0f, y0 + 8.0f, z0 - 2.0f}, head_tex,
+                                // Upper snout (9x3.75x10.5)
+                                emit_entity_uv_box({3.5f, y0 + 3.5f, z_front - 10.5f}, {12.5f, y0 + 7.25f, z_front}, head_tex,
                                                    176.0f, 44.0f, 12.0f, 5.0f, 16.0f, base_tw, base_th, head_yaw);
+                                // Hinged lower jaw (9x3.0x10.5, rotates downward around rear hinge when powered)
+                                emit_entity_uv_box({3.5f, y0 + 0.5f, z_front - 10.5f}, {12.5f, y0 + 3.5f, z_front}, head_tex,
+                                                   176.0f, 65.0f, 12.0f, 4.0f, 16.0f, base_tw, base_th, head_yaw,
+                                                   false, 0U, {8.0f, y0 + 3.5f, z_front}, {jaw_deg, 0.0f, 0.0f});
+                                // Two top scale horns / ears (1.5x3.0x4.5)
+                                emit_entity_uv_box({3.5f, y0 + 12.0f, z_front + 3.0f}, {5.0f, y0 + 15.0f, z_front + 7.5f}, head_tex,
+                                                   0.0f, 0.0f, 2.0f, 4.0f, 6.0f, base_tw, base_th, head_yaw);
+                                emit_entity_uv_box({11.0f, y0 + 12.0f, z_front + 3.0f}, {12.5f, y0 + 15.0f, z_front + 7.5f}, head_tex,
+                                                   0.0f, 0.0f, 2.0f, 4.0f, 6.0f, base_tw, base_th, head_yaw);
+                                // Two snout nostrils (1.5x1.5x3.0)
+                                emit_entity_uv_box({4.25f, y0 + 7.25f, z_front - 9.75f}, {5.75f, y0 + 8.75f, z_front - 6.75f}, head_tex,
+                                                   112.0f, 0.0f, 2.0f, 2.0f, 4.0f, base_tw, base_th, head_yaw);
+                                emit_entity_uv_box({10.25f, y0 + 7.25f, z_front - 9.75f}, {11.75f, y0 + 8.75f, z_front - 6.75f}, head_tex,
+                                                   112.0f, 0.0f, 2.0f, 2.0f, 4.0f, base_tw, base_th, head_yaw);
                             } else if (is_piglin) {
+                                // Authentic PiglinHeadModel: cranium + flush snout + 2 white tusks + hinged outward floppy ears
+                                const float ear_deg = head_powered ? 44.0f : 30.0f;
                                 emit_entity_uv_box({3.0f, y0, z0}, {13.0f, y0 + 8.0f, z0 + 8.0f}, head_tex,
                                                    0.0f, 0.0f, 10.0f, 8.0f, 8.0f, base_tw, base_th, head_yaw);
-                                emit_entity_uv_box({6.0f, y0 + 1.0f, z0 - 1.0f}, {10.0f, y0 + 5.0f, z0}, head_tex,
+                                emit_entity_uv_box({6.0f, y0, z0 - 1.0f}, {10.0f, y0 + 4.0f, z0}, head_tex,
                                                    31.0f, 1.0f, 4.0f, 4.0f, 1.0f, base_tw, base_th, head_yaw);
-                                emit_entity_uv_box({13.0f, y0 + 1.5f, z0 + 2.0f}, {14.0f, y0 + 6.5f, z0 + 6.0f}, head_tex,
-                                                   39.0f, 6.0f, 1.0f, 5.0f, 4.0f, base_tw, base_th, head_yaw);
-                                emit_entity_uv_box({2.0f, y0 + 1.5f, z0 + 2.0f}, {3.0f, y0 + 6.5f, z0 + 6.0f}, head_tex,
-                                                   51.0f, 6.0f, 1.0f, 5.0f, 4.0f, base_tw, base_th, head_yaw);
+                                // Two protruding white 3D tusks on either side of snout
+                                emit_entity_uv_box({10.0f, y0, z0 - 1.0f}, {11.0f, y0 + 2.0f, z0}, head_tex,
+                                                   2.0f, 0.0f, 1.0f, 2.0f, 1.0f, base_tw, base_th, head_yaw);
+                                emit_entity_uv_box({5.0f, y0, z0 - 1.0f}, {6.0f, y0 + 2.0f, z0}, head_tex,
+                                                   2.0f, 4.0f, 1.0f, 2.0f, 1.0f, base_tw, base_th, head_yaw);
+                                // Two floppy ears hinged at the top edge and flared outward (±30 deg resting, ±44 deg powered)
+                                emit_entity_uv_box({13.0f, y0 + 1.0f, z0 + 2.0f}, {14.0f, y0 + 6.0f, z0 + 6.0f}, head_tex,
+                                                   39.0f, 6.0f, 1.0f, 5.0f, 4.0f, base_tw, base_th, head_yaw,
+                                                   false, 0U, {13.0f, y0 + 6.0f, z0 + 4.0f}, {0.0f, 0.0f, ear_deg});
+                                emit_entity_uv_box({2.0f, y0 + 1.0f, z0 + 2.0f}, {3.0f, y0 + 6.0f, z0 + 6.0f}, head_tex,
+                                                   51.0f, 6.0f, 1.0f, 5.0f, 4.0f, base_tw, base_th, head_yaw,
+                                                   false, 0U, {3.0f, y0 + 6.0f, z0 + 4.0f}, {0.0f, 0.0f, -ear_deg});
                             } else {
                                 emit_entity_uv_box({4.0f, y0, z0}, {12.0f, y0 + 8.0f, z0 + 8.0f}, head_tex,
                                                    0.0f, 0.0f, 8.0f, 8.0f, 8.0f, base_tw, base_th, head_yaw);

@@ -280,6 +280,7 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
     const bool do_tiles = export_split_tiles && (fmt != ExportFormat::SchemV2);
     const int tile_chunks = std::clamp(export_tile_chunks, 4, 64);
     mmep::mesher::MeshOptions m_opts = mesh_options;
+    m_opts.world_min_y = session->min_valid_y();
     // Для Blender / Cycles (OBJ и GLB) убираем дублирующиеся копланарные грани крестов (сталактиты/цветы)
     // и общих граней листвы, чтобы полностью исключить рябь (Z-fighting) и чёрные пиксели теней!
     m_opts.deduplicate_double_sided_faces = (fmt == ExportFormat::Obj || fmt == ExportFormat::Glb);

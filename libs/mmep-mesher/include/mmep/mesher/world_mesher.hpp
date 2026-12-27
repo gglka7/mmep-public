@@ -20,6 +20,8 @@ namespace mmep::mesher {
 
 struct MeshOptions {
     bool face_culling = true;
+    bool cull_void_bottom = false;       // Cull downward faces on the lowest world layer (e.g. bedrock at Y=-64/0 facing void)
+    std::int32_t world_min_y = -64;      // Lowest valid block Y of the world/dimension (used when cull_void_bottom is true)
     bool cull_caves = false;             // BFS from sky/open air to strip isolated underground caves
     bool surface_only = false;           // Fast large-area mode: meshes only visible top surface & cliffs (skips deep underground)
     bool surface_skip_nether_ceiling = false; // In Nether Surface-Only mode, skip bedrock ceiling down to first air before tracking surface

@@ -907,6 +907,7 @@ void AppState::apply_settings_to_runtime() {
     stream_cull_caves_auto = settings.auto_cull_caves;
     mesh_options.colorize_missing_blocks = settings.colorize_without_client_jar;
     mesh_options.show_barrier_blocks = settings.show_barrier_blocks;
+    mesh_options.cull_void_bottom = true;
     viewport_enable_fog = settings.enable_fog;
 
     // Адаптивный или полностью свободный ручной лимит ОЗУ в МиБ (как в Prism Launcher)

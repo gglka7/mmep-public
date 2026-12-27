@@ -1585,6 +1585,20 @@ void draw_center_viewport(
                     if (ImGui::Checkbox("Показывать барьеры (minecraft:barrier)", &state.mesh_options.show_barrier_blocks)) {
                         state.settings.show_barrier_blocks = state.mesh_options.show_barrier_blocks;
                     }
+                    if (ImGui::Checkbox("Скрывать дно мира (грани в пустоту)", &state.mesh_options.cull_void_bottom)) {
+                        if (state.session) {
+                            if (state.active_scene_whole_world) {
+                                state.start_viewport_mesh_whole_world_surface();
+                            } else if (state.active_scene_clip_xz) {
+                                state.start_viewport_mesh_job();
+                            } else {
+                                state.start_viewport_mesh_around_camera(false);
+                            }
+                        }
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Не строить невидимую нижнюю грань коренной породы на Y=min_y.\nСнижает число треугольников и VRAM почти в 2 раза на плоских мирах.");
+                    }
                     if (ImGui::Checkbox("Выделять жидкости лучом (вода/лава)", &state.settings.raycast_select_fluids)) {
                         state.save_settings();
                     }
