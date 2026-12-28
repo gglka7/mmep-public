@@ -27,26 +27,32 @@ void ModCodecRegistry::register_codec(std::unique_ptr<IModBlockCodec> codec) {
 void ModCodecRegistry::register_builtin_codecs() {
     clear();
     register_codec(create_little_tiles_codec());
+    register_codec(create_chisels_and_bits_codec());
     register_codec(create_yuushya_modelling_codec());
+    register_codec(create_create_codec());
     register_codec(create_framed_blocks_codec());
+    register_codec(create_parametric_adapter_codec());
     register_codec(create_connected_textures_codec());
 }
 
 const IModBlockCodec* ModCodecRegistry::find_codec(
     std::string_view block_id,
     const world::RawBlockEntity* block_entity,
-    const assets::ResolvedBlockAppearance* appearance) const noexcept {
+    const assets::ResolvedBlockAppearance* appearance,
+    const assets::ModAdapterRegistry* adapters) const noexcept {
     for (const auto& codec : codecs_) {
-        if (codec->handles_block(block_id, block_entity, appearance)) {
+        if (codec->handles_block(block_id, block_entity, appearance, adapters)) {
             return codec.get();
         }
     }
     return nullptr;
 }
 
-std::optional<bool> ModCodecRegistry::occluder_override(std::string_view block_id) const noexcept {
+std::optional<bool> ModCodecRegistry::occluder_override(
+    std::string_view block_id,
+    const assets::ModAdapterRegistry* adapters) const noexcept {
     for (const auto& codec : codecs_) {
-        if (auto ov = codec->occluder_override(block_id)) {
+        if (auto ov = codec->occluder_override(block_id, adapters)) {
             return ov;
         }
     }

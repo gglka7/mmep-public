@@ -13,12 +13,17 @@
 #include "mmep/mod_codecs/mod_codec.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/chunk.hpp"
+#include "mmep/world/world_metadata.hpp"
 
 #include <stb_image_write.h>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -507,4 +512,496 @@ TEST_CASE("ModCodecs: FramedBlocksCodec camouflages frame geometry and YuushyaMo
     CHECK(mesh.value().stats.total_triangles == 24);
     REQUIRE(mesh.value().texture_ids.size() == 1);
     CHECK(mesh.value().texture_ids[0] == "minecraft:block/oak_planks");
+}
+
+namespace {
+
+void check_all_triangles_outward_ccw(const mesher::MeshResult& mesh) {
+    std::size_t tri_count = 0;
+    for (const auto& batch : mesh.batches) {
+        REQUIRE(batch.indices.size() % 3 == 0);
+        for (std::size_t i = 0; i < batch.indices.size(); i += 3) {
+            const auto& v0 = batch.vertices[batch.indices[i + 0]];
+            const auto& v1 = batch.vertices[batch.indices[i + 1]];
+            const auto& v2 = batch.vertices[batch.indices[i + 2]];
+            const float ux = v1.pos[0] - v0.pos[0];
+            const float uy = v1.pos[1] - v0.pos[1];
+            const float uz = v1.pos[2] - v0.pos[2];
+            const float vx = v2.pos[0] - v0.pos[0];
+            const float vy = v2.pos[1] - v0.pos[1];
+            const float vz = v2.pos[2] - v0.pos[2];
+            const float cx = uy * vz - uz * vy;
+            const float cy = uz * vx - ux * vz;
+            const float cz = ux * vy - uy * vx;
+            const float area2 = std::sqrt(cx * cx + cy * cy + cz * cz);
+            CHECK(area2 > 1e-5f);
+            const float dot = cx * v0.normal[0] + cy * v0.normal[1] + cz * v0.normal[2];
+            CHECK(dot > 0.0f);
+            ++tri_count;
+        }
+    }
+    CHECK(tri_count > 0);
+}
+
+} // namespace
+
+TEST_CASE("ModCodecs Wave 2: 8-neighbor 4-quadrant Fusion pieced, 47-tile Fusion full, Chisel CTM & ctm.proxy",
+          "[mod_codecs][fusion][ctm]") {
+    CHECK(mod_codecs::default_mod_codec_registry().codec_count() == 7);
+
+    const auto pieced_png = make_grid_png(5, 1, 16, 16);
+    const auto full_png = make_grid_png(8, 8, 16, 16);
+    const auto base_png = make_solid_png(16, 16, {10, 10, 10, 255});
+    const auto ctm2x2_png = make_grid_png(2, 2, 16, 16);
+    const auto pat2x2_png = make_grid_png(2, 2, 16, 16);
+
+    auto make_cube_model = [](const std::string& tex_id, const std::string& loader = "") {
+        std::string lstr = loader.empty() ? "" : ("\"loader\":\"" + loader + "\",");
+        return "{" + lstr +
+            "\"textures\":{\"all\":\"" + tex_id + "\"},"
+            "\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{"
+            "\"down\":{\"texture\":\"#all\"},\"up\":{\"texture\":\"#all\"},"
+            "\"north\":{\"texture\":\"#all\"},\"south\":{\"texture\":\"#all\"},"
+            "\"west\":{\"texture\":\"#all\"},\"east\":{\"texture\":\"#all\"}}}]}";
+    };
+
+    auto z = io::create_zip_in_memory({
+        // 1. Fusion pieced 5x1
+        {"assets/demo/textures/block/pwall.png", pieced_png},
+        {"assets/demo/textures/block/pwall.png.mcmeta", str_bytes(R"({"fusion":{"type":"connecting","layout":"pieced"}})")},
+        {"assets/demo/blockstates/pwall.json", str_bytes(R"({"variants":{"":{"model":"demo:block/pwall"}}})")},
+        {"assets/demo/models/block/pwall.json", str_bytes(make_cube_model("demo:block/pwall", "fusion:model"))},
+        // 2. Fusion full 8x8 (47 tiles)
+        {"assets/demo/textures/block/fwall.png", full_png},
+        {"assets/demo/textures/block/fwall.png.mcmeta", str_bytes(R"({"fusion":{"type":"connecting","layout":"full"}})")},
+        {"assets/demo/blockstates/fwall.json", str_bytes(R"({"variants":{"":{"model":"demo:block/fwall"}}})")},
+        {"assets/demo/models/block/fwall.json", str_bytes(make_cube_model("demo:block/fwall", "fusion:model"))},
+        // 3. Chisel CTM base + 2x2 companion sheet
+        {"assets/chisel/textures/block/circ.png", base_png},
+        {"assets/chisel/textures/block/circ.png.mcmeta",
+         str_bytes(R"({"ctm":{"ctm_version":1,"type":"ctm","textures":["chisel:block/circ-ctm"]}})")},
+        {"assets/chisel/textures/block/circ-ctm.png", ctm2x2_png},
+        {"assets/chisel/blockstates/circ.json", str_bytes(R"({"variants":{"":{"model":"chisel:block/circ"}}})")},
+        {"assets/chisel/models/block/circ.json", str_bytes(make_cube_model("chisel:block/circ"))},
+        // 4. Chisel ctm.proxy -> pattern 2x2
+        {"assets/chisel/textures/block/arr.png", base_png},
+        {"assets/chisel/textures/block/arr.png.mcmeta",
+         str_bytes(R"({"ctm":{"ctm_version":1,"proxy":"chisel:block/arr-2x2"}})")},
+        {"assets/chisel/textures/block/arr-2x2.png", pat2x2_png},
+        {"assets/chisel/textures/block/arr-2x2.png.mcmeta",
+         str_bytes(R"({"ctm":{"ctm_version":1,"type":"pattern","extra":{"size":2}}})")},
+        {"assets/chisel/blockstates/arr.json", str_bytes(R"({"variants":{"":{"model":"chisel:block/arr"}}})")},
+        {"assets/chisel/models/block/arr.json", str_bytes(make_cube_model("chisel:block/arr"))},
+    });
+    REQUIRE(z.ok());
+
+    assets::AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"m", "CTM2", assets::SourceLayer::Mod, {}, true, 0}, z.value()).ok());
+    assets::TextureRegistry textures(vfs);
+    assets::BiomeColorRegistry biomes(vfs);
+    assets::ModelResolver models(vfs);
+
+    world::BlockStateInterner binterner;
+    world::BiomeInterner bio_interner;
+    auto chunk = std::make_shared<world::ChunkData>();
+    chunk->pos = {0, 0};
+
+    // L-shape of Fusion pieced in XY plane (south face sees right=+X, up=+Y, missing diagonal +X,+Y -> inner corner!)
+    const auto pwall = binterner.intern(world::BlockState{"demo:pwall", {}, {}});
+    chunk->set_block(2, 64, 2, pwall);
+    chunk->set_block(3, 64, 2, pwall);
+    chunk->set_block(2, 65, 2, pwall);
+
+    // L-shape of Fusion full (8x8)
+    const auto fwall = binterner.intern(world::BlockState{"demo:fwall", {}, {}});
+    chunk->set_block(6, 64, 2, fwall);
+    chunk->set_block(7, 64, 2, fwall);
+    chunk->set_block(6, 65, 2, fwall);
+
+    // Chisel CTM companion pair
+    const auto circ = binterner.intern(world::BlockState{"chisel:circ", {}, {}});
+    chunk->set_block(2, 64, 6, circ);
+    chunk->set_block(3, 64, 6, circ);
+
+    // Chisel proxy -> 2x2 pattern
+    const auto arr = binterner.intern(world::BlockState{"chisel:arr", {}, {}});
+    chunk->set_block(6, 64, 6, arr);
+    chunk->set_block(7, 65, 6, arr);
+
+    mesher::ChunkGridSnapshot snap;
+    snap.block_interner = &binterner;
+    snap.biome_interner = &bio_interner;
+    snap.chunks[{0, 0}] = chunk;
+
+    auto mesh = mesher::mesh_snapshot_box(snap, models, textures, biomes, {2, 64, 2}, {8, 66, 7});
+    REQUIRE(mesh.ok());
+    check_all_triangles_outward_ccw(mesh.value());
+
+    bool saw_pieced_qtile = false;
+    bool saw_full_tile = false;
+    bool saw_chisel_qtile = false;
+    bool saw_proxy_pattern = false;
+    for (const auto& tid : mesh.value().texture_ids) {
+        if (tid.find("mmep:qtile/demo:block/pwall#m") != std::string::npos) {
+            saw_pieced_qtile = true;
+            // Verify composited quadrant texture actually loaded with 16x16 distinct corner pixels
+            auto qt = textures.load_texture(tid);
+            REQUIRE(qt.ok());
+            CHECK(qt.value()->frame_width == 16);
+            CHECK(qt.value()->frame_height == 16);
+        }
+        if (tid.find("mmep:tile/demo:block/fwall#") != std::string::npos) saw_full_tile = true;
+        if (tid.find("mmep:qtile/chisel:block/circ#m") != std::string::npos) saw_chisel_qtile = true;
+        if (tid.find("chisel:block/arr-2x2") != std::string::npos) saw_proxy_pattern = true;
+    }
+    CHECK(saw_pieced_qtile);
+    CHECK(saw_full_tile);
+    CHECK(saw_chisel_qtile);
+    CHECK(saw_proxy_pattern);
+}
+
+TEST_CASE("ModCodecs Wave 2: ChiselsAndBitsCodec decodes 16x16x16 padded LongArray with 2D greedy merging",
+          "[mod_codecs][chisels_and_bits]") {
+    const auto oak_png = make_solid_png(16, 16, {175, 135, 85, 255});
+    const auto stone_png = make_solid_png(16, 16, {128, 128, 128, 255});
+    auto cube_json = [](const std::string& t) {
+        return "{\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{"
+               "\"down\":{\"texture\":\"" + t + "\"},\"up\":{\"texture\":\"" + t + "\"},"
+               "\"north\":{\"texture\":\"" + t + "\"},\"south\":{\"texture\":\"" + t + "\"},"
+               "\"west\":{\"texture\":\"" + t + "\"},\"east\":{\"texture\":\"" + t + "\"}}}]}";
+    };
+
+    auto z = io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/oak_planks.png", oak_png},
+        {"assets/minecraft/blockstates/oak_planks.json", str_bytes(R"({"variants":{"":{"model":"minecraft:block/oak_planks"}}})")},
+        {"assets/minecraft/models/block/oak_planks.json", str_bytes(cube_json("minecraft:block/oak_planks"))},
+        {"assets/minecraft/textures/block/stone.png", stone_png},
+        {"assets/minecraft/blockstates/stone.json", str_bytes(R"({"variants":{"":{"model":"minecraft:block/stone"}}})")},
+        {"assets/minecraft/models/block/stone.json", str_bytes(cube_json("minecraft:block/stone"))},
+    });
+    REQUIRE(z.ok());
+
+    assets::AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"v", "V", assets::SourceLayer::VanillaBase, {}, true, 0}, z.value()).ok());
+    assets::TextureRegistry textures(vfs);
+    assets::BiomeColorRegistry biomes(vfs);
+    assets::ModelResolver models(vfs);
+    assets::ModAdapterRegistry adapters;
+    adapters.load_builtin_defaults();
+    // Built-in defaults must NOT hide chiselsandbits:chiseled now that ChiselsAndBitsCodec renders it natively!
+    CHECK_FALSE(adapters.is_hidden_technical_block("chiselsandbits:chiseled"));
+
+    // Pack 3-entry palette (0=air, 1=oak_planks, 2=stone) -> 2 bits/entry -> 32 entries/long -> 128 longs
+    nbt::LongArray packed(128, 0);
+    auto set_bit = [&](int x, int y, int z, std::uint64_t val) {
+        const std::size_t idx = static_cast<std::size_t>((y << 8) | (z << 4) | x);
+        const std::size_t li = idx / 32ULL;
+        const std::size_t bo = (idx % 32ULL) * 2ULL;
+        packed[li] |= static_cast<std::int64_t>((val & 3ULL) << bo);
+    };
+    // Solid 8x8x8 oak_planks cube at [0..7]^3
+    for (int y = 0; y < 8; ++y)
+        for (int z = 0; z < 8; ++z)
+            for (int x = 0; x < 8; ++x)
+                set_bit(x, y, z, 1);
+    // Separate solid 4x4x4 stone cube at [12..15]^3
+    for (int y = 12; y < 16; ++y)
+        for (int z = 12; z < 16; ++z)
+            for (int x = 12; x < 16; ++x)
+                set_bit(x, y, z, 2);
+
+    nbt::NbtList pal;
+    pal.element_type = nbt::TagType::Compound;
+    auto mk_state = [](const std::string& name) {
+        nbt::NbtCompound c;
+        c.set("Name", nbt::NbtTag(name));
+        return nbt::NbtTag(std::move(c));
+    };
+    pal.items.push_back(mk_state("minecraft:air"));
+    pal.items.push_back(mk_state("minecraft:oak_planks"));
+    pal.items.push_back(mk_state("minecraft:stone"));
+
+    nbt::NbtCompound section;
+    section.set("palette", nbt::NbtTag(std::move(pal)));
+    section.set("data", nbt::NbtTag(std::move(packed)));
+    nbt::NbtCompound root;
+    root.set("id", nbt::NbtTag(std::string("chiselsandbits:chiseled")));
+    root.set("data", nbt::NbtTag(std::move(section)));
+
+    world::BlockStateInterner binterner;
+    world::BiomeInterner bio_interner;
+    auto chunk = std::make_shared<world::ChunkData>();
+    chunk->pos = {0, 0};
+    chunk->set_block(4, 64, 4, binterner.intern(world::BlockState{"chiselsandbits:chiseled", {}, {}}));
+    chunk->block_entities.push_back({{4, 64, 4}, "chiselsandbits:chiseled", serialize_nbt_compound(std::move(root))});
+
+    mesher::ChunkGridSnapshot snap;
+    snap.block_interner = &binterner;
+    snap.biome_interner = &bio_interner;
+    snap.chunks[{0, 0}] = chunk;
+
+    mesher::MeshOptions opts{};
+    opts.adapters = &adapters;
+    auto mesh = mesher::mesh_snapshot_box(snap, models, textures, biomes, {4, 64, 4}, {4, 64, 4}, opts);
+    REQUIRE(mesh.ok());
+    // 2D greedy merging collapses 512 oak bits + 64 stone bits into exactly 12 quads = 24 triangles!
+    CHECK(mesh.value().stats.total_triangles == 24);
+    CHECK(mesh.value().stats.missing_model_blocks == 0);
+    check_all_triangles_outward_ccw(mesh.value());
+}
+
+TEST_CASE("ModCodecs Wave 2: CreateCodec renders belts with pulley/casing and camouflaged Copycats",
+          "[mod_codecs][create]") {
+    const auto belt_png = make_solid_png(16, 16, {45, 45, 50, 255});
+    const auto axis_png = make_solid_png(16, 16, {120, 120, 125, 255});
+    const auto brass_png = make_solid_png(16, 16, {210, 170, 75, 255});
+    const auto plank_png = make_solid_png(16, 16, {180, 140, 90, 255});
+
+    auto z = io::create_zip_in_memory({
+        {"assets/create/textures/block/belt.png", belt_png},
+        {"assets/create/textures/block/axis.png", axis_png},
+        {"assets/create/textures/block/brass_casing.png", brass_png},
+        {"assets/minecraft/textures/block/oak_planks.png", plank_png},
+        {"assets/minecraft/blockstates/oak_planks.json", str_bytes(R"({"variants":{"":{"model":"minecraft:block/oak_planks"}}})")},
+        {"assets/minecraft/models/block/oak_planks.json", str_bytes(R"({
+            "elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{
+                "down":{"texture":"minecraft:block/oak_planks"},"up":{"texture":"minecraft:block/oak_planks"},
+                "north":{"texture":"minecraft:block/oak_planks"},"south":{"texture":"minecraft:block/oak_planks"},
+                "west":{"texture":"minecraft:block/oak_planks"},"east":{"texture":"minecraft:block/oak_planks"}}}]
+        })")},
+    });
+    REQUIRE(z.ok());
+
+    assets::AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"m", "Create", assets::SourceLayer::Mod, {}, true, 0}, z.value()).ok());
+    assets::TextureRegistry textures(vfs);
+    assets::BiomeColorRegistry biomes(vfs);
+    assets::ModelResolver models(vfs);
+
+    world::BlockStateInterner binterner;
+    world::BiomeInterner bio_interner;
+    auto chunk = std::make_shared<world::ChunkData>();
+    chunk->pos = {0, 0};
+
+    // 1. Create diagonal belt with pulley shaft & brass casing
+    world::BlockState belt_st{"create:belt", {{"facing", "east"}, {"slope", "upward"}, {"part", "start"}, {"casing", "true"}}, {}};
+    chunk->set_block(2, 64, 2, binterner.intern(belt_st));
+    nbt::NbtCompound belt_be;
+    belt_be.set("id", nbt::NbtTag(std::string("create:belt")));
+    belt_be.set("Casing", nbt::NbtTag(std::string("BRASS")));
+    chunk->block_entities.push_back({{2, 64, 2}, "create:belt", serialize_nbt_compound(std::move(belt_be))});
+
+    // 2. Copycat panel + step camouflaged with oak_planks
+    auto mk_copycat_be = [](const std::string& id) {
+        nbt::NbtCompound mat;
+        mat.set("Name", nbt::NbtTag(std::string("minecraft:oak_planks")));
+        nbt::NbtCompound r;
+        r.set("id", nbt::NbtTag(id));
+        r.set("Material", nbt::NbtTag(std::move(mat)));
+        return serialize_nbt_compound(std::move(r));
+    };
+    chunk->set_block(5, 64, 2, binterner.intern(world::BlockState{"create:copycat_panel", {{"facing", "north"}}, {}}));
+    chunk->block_entities.push_back({{5, 64, 2}, "create:copycat", mk_copycat_be("create:copycat")});
+    chunk->set_block(7, 64, 2, binterner.intern(world::BlockState{"create:copycat_step", {{"facing", "west"}, {"half", "top"}}, {}}));
+    chunk->block_entities.push_back({{7, 64, 2}, "create:copycat", mk_copycat_be("create:copycat")});
+
+    mesher::ChunkGridSnapshot snap;
+    snap.block_interner = &binterner;
+    snap.biome_interner = &bio_interner;
+    snap.chunks[{0, 0}] = chunk;
+
+    auto mesh = mesher::mesh_snapshot_box(snap, models, textures, biomes, {2, 64, 2}, {8, 65, 3});
+    REQUIRE(mesh.ok());
+    CHECK(mesh.value().stats.missing_model_blocks == 0);
+    // Belt (12) + pulley shaft (12) + casing (12) + panel (12) + step (12) = 60 triangles!
+    CHECK(mesh.value().stats.total_triangles == 60);
+    check_all_triangles_outward_ccw(mesh.value());
+
+    bool has_belt = false, has_axis = false, has_brass = false, has_oak = false;
+    for (const auto& tid : mesh.value().texture_ids) {
+        if (tid == "create:block/belt") has_belt = true;
+        if (tid == "create:block/axis") has_axis = true;
+        if (tid == "create:block/brass_casing") has_brass = true;
+        if (tid == "minecraft:block/oak_planks") has_oak = true;
+    }
+    CHECK(has_belt);
+    CHECK(has_axis);
+    CHECK(has_brass);
+    CHECK(has_oak);
+}
+
+TEST_CASE("ModCodecs Wave 2: Modding API v2 geometry_templates emit box, even/odd cylinder & sloped_roof with CCW normals",
+          "[mod_codecs][adapters][v2]") {
+    const auto copper_png = make_solid_png(16, 16, {195, 110, 80, 255});
+    const auto slate_png = make_solid_png(16, 16, {70, 75, 85, 255});
+    auto z = io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/copper_block.png", copper_png},
+        {"assets/minecraft/textures/block/deepslate_tiles.png", slate_png},
+    });
+    REQUIRE(z.ok());
+
+    assets::AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"v", "V", assets::SourceLayer::VanillaBase, {}, true, 0}, z.value()).ok());
+    assets::TextureRegistry textures(vfs);
+    assets::BiomeColorRegistry biomes(vfs);
+    assets::ModelResolver models(vfs);
+
+    assets::ModAdapterRegistry adapters;
+    // Schema v3 must be rejected cleanly
+    CHECK_FALSE(adapters.load_from_json(R"({"schema_version": 3})", "bad_v3.json").ok());
+
+    const std::string v2_json = R"({
+        "schema_version": 2,
+        "geometry_templates": {
+            "mymod:copper_pipe": {
+                "facing_rotate": false,
+                "full_opaque": false,
+                "primitives": [
+                    {
+                        "type": "cylinder",
+                        "center": [8, 8, 8],
+                        "radius": 3.5,
+                        "height": 16,
+                        "axis": "y",
+                        "segments": 12,
+                        "texture": "minecraft:block/copper_block"
+                    },
+                    {
+                        "type": "box",
+                        "from": [3, 0, 3],
+                        "to": [13, 3, 13],
+                        "texture": "minecraft:block/copper_block"
+                    }
+                ]
+            },
+            "mymod:pent_post": {
+                "facing_rotate": false,
+                "primitives": [
+                    {
+                        "type": "cylinder",
+                        "center": [8, 8, 8],
+                        "radius": 4,
+                        "height": 16,
+                        "axis": "x",
+                        "segments": 5,
+                        "texture": "minecraft:block/copper_block"
+                    }
+                ]
+            },
+            "mymod:slate_roof": {
+                "facing_rotate": true,
+                "full_opaque": false,
+                "primitives": [
+                    {
+                        "type": "sloped_roof",
+                        "from": [0, 0, 0],
+                        "to": [16, 16, 16],
+                        "texture": "minecraft:block/deepslate_tiles",
+                        "tint": "#38BDF8"
+                    }
+                ]
+            }
+        }
+    })";
+    auto loaded = adapters.load_from_json(v2_json, "v2_test.json");
+    REQUIRE(loaded.ok());
+    CHECK(adapters.geometry_template_count() == 3);
+    CHECK(adapters.find_geometry_template("mymod:copper_pipe") != nullptr);
+
+    world::BlockStateInterner binterner;
+    world::BiomeInterner bio_interner;
+    auto chunk = std::make_shared<world::ChunkData>();
+    chunk->pos = {0, 0};
+    chunk->set_block(2, 64, 2, binterner.intern(world::BlockState{"mymod:copper_pipe", {}, {}}));
+    chunk->set_block(5, 64, 2, binterner.intern(world::BlockState{"mymod:pent_post", {}, {}}));
+    chunk->set_block(8, 64, 2, binterner.intern(world::BlockState{"mymod:slate_roof", {{"facing", "east"}}, {}}));
+
+    mesher::ChunkGridSnapshot snap;
+    snap.block_interner = &binterner;
+    snap.biome_interner = &bio_interner;
+    snap.chunks[{0, 0}] = chunk;
+
+    mesher::MeshOptions opts{};
+    opts.adapters = &adapters;
+    auto mesh = mesher::mesh_snapshot_box(snap, models, textures, biomes, {2, 64, 2}, {9, 65, 3}, opts);
+    REQUIRE(mesh.ok());
+    CHECK(mesh.value().stats.missing_model_blocks == 0);
+    // Every quad in Box, 12-seg Y-cylinder, 5-seg odd X-cylinder, and east-rotated SlopedRoof must have positive area & outward CCW winding!
+    check_all_triangles_outward_ccw(mesh.value());
+
+    bool saw_tinted_roof = false;
+    for (const auto& b : mesh.value().batches) {
+        if (!b.vertices.empty() && mesh.value().texture_ids[b.texture_index] == "minecraft:block/deepslate_tiles") {
+            if (b.vertices[0].color == std::array<std::uint8_t, 4>{0x38, 0xBD, 0xF8, 0xFF}) {
+                saw_tinted_roof = true;
+            }
+        }
+    }
+    CHECK(saw_tinted_roof);
+}
+
+TEST_CASE("Batch 12: deduplicate_world_players merges [Pirate] + [License] duplicates cleanly",
+          "[batch12][world][players]") {
+    std::vector<world::WorldPlayerInfo> list;
+
+    world::WorldPlayerInfo p_offline{};
+    p_offline.uuid = "11111111-1111-3111-8111-111111111111";
+    p_offline.name = "Alex";
+    p_offline.original_name = "Alex";
+    p_offline.custom_alias = "BuilderAlex";
+    p_offline.name_resolved = true;
+    p_offline.uuid_version = 3;
+    p_offline.account_kind = world::PlayerAccountKind::Offline;
+    p_offline.last_modified_unix = 1700000100;
+    p_offline.x = 10.0;
+
+    world::WorldPlayerInfo p_online{};
+    p_online.uuid = "22222222-2222-4222-8222-222222222222";
+    p_online.name = "alex"; // Case-insensitive duplicate!
+    p_online.original_name = "alex";
+    p_online.name_resolved = true;
+    p_online.uuid_version = 4;
+    p_online.account_kind = world::PlayerAccountKind::Online;
+    p_online.last_modified_unix = 1700000500;
+    p_online.x = 250.0;
+
+    world::WorldPlayerInfo p_unres1{};
+    p_unres1.uuid = "33333333-3333-4333-8333-333333333333";
+    p_unres1.name = "Игрок 33333333";
+    p_unres1.original_name = p_unres1.name;
+    p_unres1.name_resolved = false;
+    p_unres1.uuid_version = 4;
+    p_unres1.account_kind = world::PlayerAccountKind::Online;
+
+    world::WorldPlayerInfo p_bedrock{};
+    p_bedrock.uuid = "00000000-0000-0000-0009-01f512345678";
+    p_bedrock.name = "Alex";
+    p_bedrock.original_name = "Alex";
+    p_bedrock.name_resolved = true;
+    p_bedrock.account_kind = world::PlayerAccountKind::Bedrock;
+
+    list.push_back(p_offline);
+    list.push_back(p_online);
+    list.push_back(p_unres1);
+    list.push_back(p_bedrock);
+
+    world::deduplicate_world_players(list);
+    // Offline + Online "Alex" collapsed to 1 (keeping newer Online + preserving custom_alias!),
+    // while unresolved player and separate Bedrock player are untouched -> 3 entries total!
+    REQUIRE(list.size() == 3);
+    bool found_online_alex = false;
+    bool found_offline_alex = false;
+    bool found_bedrock_alex = false;
+    for (const auto& p : list) {
+        if (p.uuid == p_online.uuid) {
+            found_online_alex = true;
+            CHECK(p.custom_alias == "BuilderAlex");
+            CHECK(p.x == 250.0);
+        }
+        if (p.uuid == p_offline.uuid) found_offline_alex = true;
+        if (p.uuid == p_bedrock.uuid) found_bedrock_alex = true;
+    }
+    CHECK(found_online_alex);
+    CHECK_FALSE(found_offline_alex);
+    CHECK(found_bedrock_alex);
 }

@@ -1579,7 +1579,7 @@ io::Result<MeshResult> mesh_snapshot_box(
             return it->second;
         }
         const auto& st = block_interner.get(sid);
-        if (auto codec_occ = active_mod_codecs.occluder_override(st.id); codec_occ.has_value()) {
+        if (auto codec_occ = active_mod_codecs.occluder_override(st.id, options.adapters); codec_occ.has_value()) {
             full_opaque_cache.emplace(sid, *codec_occ);
             return *codec_occ;
         }
@@ -1660,7 +1660,7 @@ io::Result<MeshResult> mesh_snapshot_box(
             return face_mask_cache.emplace(sid, masks).first->second;
         }
         const auto& st = block_interner.get(sid);
-        if (auto codec_occ = active_mod_codecs.occluder_override(st.id);
+        if (auto codec_occ = active_mod_codecs.occluder_override(st.id, options.adapters);
             codec_occ.has_value() && !(*codec_occ)) {
             return face_mask_cache.emplace(sid, masks).first->second;
         }
@@ -2677,7 +2677,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                     adapter_alpha_override = options.adapters->find_alpha_override(st.id);
                 }
                 const auto app = models.resolve(resolve_block_id, *effective_props, pos_hash);
-                // Dispatch modular C++ mod codecs (LittleTiles, FramedBlocks, Yuushya Modelling, Fusion/CTM/BuildersDelight)
+                // Dispatch modular C++ mod codecs (LittleTiles, Chisels & Bits, Yuushya, Create, FramedBlocks, Parametric API v2, Fusion/CTM)
                 if (active_mod_codecs.codec_count() > 0 && !is_skipped_technical_block(st.id, options)) {
                     const world::RawBlockEntity* mod_be = nullptr;
                     if (!mod_be_map.empty()) {
@@ -2685,7 +2685,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             mod_be = mbit->second;
                         }
                     }
-                    if (const auto* codec = active_mod_codecs.find_codec(st.id, mod_be, &app)) {
+                    if (const auto* codec = active_mod_codecs.find_codec(st.id, mod_be, &app, options.adapters)) {
                         mod_codecs::ModCodecContext cctx{};
                         cctx.pos = {wx, wy, wz};
                         cctx.local_base = {bx, by, bz};

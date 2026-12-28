@@ -78,7 +78,8 @@ public:
     bool handles_block(
         std::string_view block_id,
         const world::RawBlockEntity* block_entity,
-        const assets::ResolvedBlockAppearance* appearance) const noexcept override {
+        const assets::ResolvedBlockAppearance* appearance,
+        const assets::ModAdapterRegistry* /*adapters*/) const noexcept override {
         if (!block_id.starts_with("framedblocks:")) {
             return false;
         }

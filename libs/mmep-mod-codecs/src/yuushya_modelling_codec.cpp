@@ -43,7 +43,8 @@ public:
     bool handles_block(
         std::string_view block_id,
         const world::RawBlockEntity* block_entity,
-        const assets::ResolvedBlockAppearance* /*appearance*/) const noexcept override {
+        const assets::ResolvedBlockAppearance* /*appearance*/,
+        const assets::ModAdapterRegistry* /*adapters*/) const noexcept override {
         if (block_id == "yuushya:showblock" || block_id == "yuushya:show_block") {
             return true;
         }
@@ -51,7 +52,9 @@ public:
                (block_entity->id == "yuushya:showblock" || block_entity->id == "yuushya:show_block");
     }
 
-    std::optional<bool> occluder_override(std::string_view block_id) const noexcept override {
+    std::optional<bool> occluder_override(
+        std::string_view block_id,
+        const assets::ModAdapterRegistry* /*adapters*/) const noexcept override {
         if (block_id == "yuushya:showblock" || block_id == "yuushya:show_block") {
             return false;
         }

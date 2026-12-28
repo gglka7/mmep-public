@@ -5,9 +5,12 @@ add_library(mmep-mod-codecs STATIC
     src/codec_geom_helpers.hpp
     src/mod_codec_registry.cpp
     src/little_tiles_codec.cpp
-    src/framed_blocks_codec.cpp
-    src/connected_textures_codec.cpp
+    src/chisels_and_bits_codec.cpp
     src/yuushya_modelling_codec.cpp
+    src/create_codec.cpp
+    src/framed_blocks_codec.cpp
+    src/parametric_adapter_codec.cpp
+    src/connected_textures_codec.cpp
 )
 add_library(mmep::mod-codecs ALIAS mmep-mod-codecs)
 

@@ -176,14 +176,17 @@ public:
     bool handles_block(
         std::string_view block_id,
         const world::RawBlockEntity* block_entity,
-        const assets::ResolvedBlockAppearance* /*appearance*/) const noexcept override {
+        const assets::ResolvedBlockAppearance* /*appearance*/,
+        const assets::ModAdapterRegistry* /*adapters*/) const noexcept override {
         if (block_id.starts_with("littletiles:tiles")) {
             return true;
         }
         return block_entity != nullptr && block_entity->id.starts_with("littletiles:tiles");
     }
 
-    std::optional<bool> occluder_override(std::string_view block_id) const noexcept override {
+    std::optional<bool> occluder_override(
+        std::string_view block_id,
+        const assets::ModAdapterRegistry* /*adapters*/) const noexcept override {
         if (block_id.starts_with("littletiles:tiles")) {
             // Sub-voxel blocks are rarely full 16x16x16 opaque cubes; never cull adjacent solid blocks.
             return false;

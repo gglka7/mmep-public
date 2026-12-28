@@ -253,16 +253,19 @@ void parse_sprite_sheet_mcmeta(
             if (w == h && (w % 2) == 0 && w >= 32) {
                 cols = 2; rows = 2;
             }
+        } else if (!tex.sprite_sheet.ctm_proxy_texture.empty()) {
+            kind = SpriteSheetKind::CtmProxy;
         }
 
-        if (kind != SpriteSheetKind::None && (cols > 1 || rows > 1) &&
-            (w % cols) == 0 && (h % rows) == 0) {
+        if (kind != SpriteSheetKind::None) {
             tex.sprite_sheet.kind = kind;
-            tex.sprite_sheet.cols = cols;
-            tex.sprite_sheet.rows = rows;
             tex.sprite_sheet.layout = ctype;
-            tex.frame_width = w / cols;
-            tex.frame_height = h / rows;
+            if ((cols > 1 || rows > 1) && (w % cols) == 0 && (h % rows) == 0) {
+                tex.sprite_sheet.cols = cols;
+                tex.sprite_sheet.rows = rows;
+                tex.frame_width = w / cols;
+                tex.frame_height = h / rows;
+            }
         }
     }
 }
@@ -562,6 +565,94 @@ io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_texture_
     }
 
     return register_procedural_texture(tile_key, tw, th, std::move(tile_rgba));
+}
+
+io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_quadrant_tile(
+    std::string_view raw_base_id,
+    std::string_view raw_sheet_id,
+    int sheet_cols,
+    int sheet_rows,
+    std::array<std::pair<int, int>, 4> quad_tiles,
+    std::string_view cache_tag) {
+    const std::string base_id = normalize_texture_id(raw_base_id);
+    const std::string sheet_id = normalize_texture_id(raw_sheet_id);
+    const std::string qkey = "mmep:qtile/" + base_id + "#" + std::string(cache_tag);
+    if (auto existing = find_cached_texture(qkey)) {
+        return existing;
+    }
+
+    auto base_res = load_texture(base_id);
+    if (!base_res) {
+        return base_res.error();
+    }
+    const int cols = std::max(1, sheet_cols);
+    const int rows = std::max(1, sheet_rows);
+
+    const std::string sheet_png_path = resource_location_to_vfs_path(sheet_id, "assets", "textures", ".png");
+    auto sheet_bytes = vfs_.read_bytes(sheet_png_path);
+    if (!sheet_bytes) {
+        return base_res;
+    }
+
+    int sw = 0, sh = 0, sch = 0;
+    unsigned char* sheet_rgba = stbi_load_from_memory(
+        sheet_bytes.value().data(),
+        static_cast<int>(sheet_bytes.value().size()),
+        &sw,
+        &sh,
+        &sch,
+        4);
+    if (!sheet_rgba || sw <= 0 || sh <= 0 || (sw % cols) != 0 || (sh % rows) != 0) {
+        if (sheet_rgba) stbi_image_free(sheet_rgba);
+        return base_res;
+    }
+    std::unique_ptr<unsigned char, void(*)(void*)> sheet_guard(sheet_rgba, &stbi_image_free);
+
+    const int tw = sw / cols;
+    const int th = sh / rows;
+    if (tw < 2 || th < 2 || (tw % 2) != 0 || (th % 2) != 0) {
+        return base_res;
+    }
+    const int hw = tw / 2;
+    const int hh = th / 2;
+
+    const auto& base = *base_res.value();
+    const bool base_matches = (base.frame_width == tw && base.frame_height == th &&
+                               base.rgba_first_frame.size() >= static_cast<std::size_t>(tw) * static_cast<std::size_t>(th) * 4ULL);
+
+    std::vector<std::uint8_t> out_rgba(static_cast<std::size_t>(tw) * static_cast<std::size_t>(th) * 4ULL, 255);
+    // Quadrants: 0=TL (0,0), 1=TR (hw,0), 2=BL (0,hh), 3=BR (hw,hh)
+    const std::array<std::pair<int, int>, 4> q_offsets = {{{0, 0}, {hw, 0}, {0, hh}, {hw, hh}}};
+    for (std::size_t qi = 0; qi < 4; ++qi) {
+        const int ox = q_offsets[qi].first;
+        const int oy = q_offsets[qi].second;
+        const int tx = quad_tiles[qi].first;
+        const int ty = quad_tiles[qi].second;
+        const bool use_base = (tx < 0 || ty < 0) && base_matches;
+
+        const int clamped_tx = std::clamp(tx, 0, cols - 1);
+        const int clamped_ty = std::clamp(ty, 0, rows - 1);
+        for (int y = 0; y < hh; ++y) {
+            const int dy = oy + y;
+            const std::size_t dst_off =
+                (static_cast<std::size_t>(dy) * static_cast<std::size_t>(tw) + static_cast<std::size_t>(ox)) * 4ULL;
+            if (use_base) {
+                const std::size_t src_off =
+                    (static_cast<std::size_t>(dy) * static_cast<std::size_t>(tw) + static_cast<std::size_t>(ox)) * 4ULL;
+                std::memcpy(out_rgba.data() + dst_off, base.rgba_first_frame.data() + src_off,
+                            static_cast<std::size_t>(hw) * 4ULL);
+            } else {
+                const int sx = clamped_tx * tw + ox;
+                const int sy = clamped_ty * th + oy;
+                const std::size_t src_off =
+                    (static_cast<std::size_t>(sy) * static_cast<std::size_t>(sw) + static_cast<std::size_t>(sx)) * 4ULL;
+                std::memcpy(out_rgba.data() + dst_off, sheet_rgba + src_off,
+                            static_cast<std::size_t>(hw) * 4ULL);
+            }
+        }
+    }
+
+    return register_procedural_texture(qkey, tw, th, std::move(out_rgba));
 }
 
 std::shared_ptr<const DecodedTexture> TextureRegistry::find_cached_texture(

@@ -1,17 +1,39 @@
-# MMEP Modding & Asset Adapter API (v1)
+# MMEP Modding & Asset Adapter API (v1 & v2)
 
 MMEP renders and exports Minecraft Java Edition worlds (`1.2–26.4+`) **without running a JVM**.
 Standard vanilla and modded JSON blockstates, models, multipart rules, `forge:composite`,
-`neoforge:composite`, `forge:separate_transforms`, `forge:obj` / `neoforge:obj`, and nested
-**Jar-in-Jar** assets (`META-INF/jars/*.jar`, `META-INF/jarjar/metadata.json`) work automatically.
+`neoforge:composite`, `forge:separate_transforms`, `forge:obj` / `neoforge:obj`, `fusion:model`,
+`buildersdelight:connectedblockloader` / `connectedpaneloader`, `ctm` / `fusion` spritesheets,
+and nested **Jar-in-Jar** assets (`META-INF/jars/*.jar`, `META-INF/jarjar/metadata.json`) work automatically.
 
 For modded blocks that rely on **runtime code** (custom `BlockEntityRenderer`, dynamic tinting,
-invisible helper blocks, or virtual blockstate aliases), MMEP provides a lightweight, safe,
-declarative JSON adapter API: **`mmep_adapter.json`**.
+invisible helper blocks, virtual blockstate aliases, or custom parametric 3D shapes), MMEP provides:
+1. **Modular built-in clean-room C++ codecs** (`libs/mmep-mod-codecs/`) for major building ecosystems.
+2. **Declarative JSON Adapter API v1 & v2** (`mmep_adapter.json`) requiring zero recompilation.
 
 ---
 
-## 1. Where to place `mmep_adapter.json`
+## 1. Built-in Modular Mod Codecs (`mmep-mod-codecs`)
+
+MMEP ships 7 stateless, thread-safe, clean-room (`MPL-2.0`) codecs evaluated in priority order:
+
+| Priority | Codec | Supported Mod Ecosystems |
+|----------|-------|--------------------------|
+| `100` | `littletiles` | **LittleTiles** (`littletiles:tiles`): sub-voxel grids (`2..256`), ARGB tint, nested `children`, flush internal face culling. |
+| `100` | `chisels_and_bits` | **Chisels & Bits** (`chiselsandbits:chiseled*`): 16×16×16 padded/spanning bit storage + 2D greedy per-slice meshing. |
+| `95` | `yuushya_modelling` | **Yuushya Modelling** (`yuushya:showblock`): multi-entry `Blocks[]` with `ShowPos`, `ShowRotation`, `ShowScales`, `isShown`. |
+| `92` | `create_mechanical` | **Create** & **Copycats+**: `create:belt` (horizontal/upward/downward/vertical/sideways + pulley shaft + andesite/brass casing), `create:copycat_panel`, `create:copycat_step`, `copycats:*` `Material` camouflage. |
+| `90` | `framedblocks` | **FramedBlocks** (`framedblocks:*`): dynamic `camo` / `camo_two` BlockEntity material camouflage on slopes/slabs/stairs. |
+| `80` | `parametric_adapter_v2` | **Modding API v2** declarative `geometry_templates` (`box`, `cylinder`, `sloped_roof`) loaded from `mmep_adapter.json`. |
+| `50` | `connected_textures` | **Fusion / Chisel CTM / Continuity / BuildersDelight**: 8-neighbor 4-quadrant compositing (`pieced` 5×1 & `*-ctm.png` 2×2), full 47-tile `full` (8×8), `simple` (4×4), `horizontal`/`vertical`, `pattern` NxM, `random`, `ctm.proxy` chains, and connected glass panes. |
+
+In addition, modded foliage blocks inheriting `minecraft:block/leaves` (`tintindex: 0`) automatically inspect
+texture chroma (`DecodedTexture::is_grayscale`) so pre-colored autumn/blossom leaves keep their true colors while
+grayscale leaves still receive smooth biome tinting.
+
+---
+
+## 2. Where to place `mmep_adapter.json`
 
 MMEP discovers adapters in deterministic order (later sources override earlier entries):
 
@@ -23,16 +45,17 @@ MMEP discovers adapters in deterministic order (later sources override earlier e
 4. User configuration directory:
    - Linux: `~/.config/mmep/adapters/*.json`
    - Windows: `%APPDATA%\mmep\adapters\*.json`
+   - macOS: `~/Library/Application Support/mmep/adapters/*.json`
 
 No compilation, no DLLs, and zero sandbox risk: invalid JSON files are skipped safely.
 
 ---
 
-## 2. Schema v1 (`mmep_adapter.json`)
+## 3. Schema v1 & v2 (`mmep_adapter.json`)
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "hidden_technical_blocks": [
     "mymod:invisible_light_source",
     "mymod:multiblock_hitbox"
@@ -60,26 +83,72 @@ No compilation, no DLLs, and zero sandbox risk: invalid JSON files are skipped s
     "mymod:thick_ice": "translucent",
     "mymod:lattice": "cutout",
     "mymod:solid_hedge": "opaque"
+  },
+  "geometry_templates": {
+    "mymod:copper_pipe": {
+      "facing_rotate": false,
+      "full_opaque": false,
+      "primitives": [
+        {
+          "type": "cylinder",
+          "center": [8, 8, 8],
+          "radius": 3.5,
+          "height": 16,
+          "axis": "y",
+          "segments": 12,
+          "texture": "minecraft:block/copper_block"
+        },
+        {
+          "type": "box",
+          "from": [3, 0, 3],
+          "to": [13, 3, 13],
+          "texture": "minecraft:block/copper_block"
+        }
+      ]
+    },
+    "mymod:slate_roof": {
+      "facing_rotate": true,
+      "full_opaque": false,
+      "primitives": [
+        {
+          "type": "sloped_roof",
+          "from": [0, 0, 0],
+          "to": [16, 16, 16],
+          "texture": "minecraft:block/deepslate_tiles"
+        }
+      ]
+    }
   }
 }
 ```
 
 ### Fields
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `schema_version` | `int` | Currently `1`. |
-| `hidden_technical_blocks` | `string[]` | Block IDs skipped cleanly during meshing and export (no missing-cube placeholders). |
-| `block_aliases` | `object` | Maps a block ID to a replacement target block ID (string shortcut or `{ target, properties?, tint? }`). |
-| `texture_aliases` | `object` | Remaps a virtual texture resource location to a real texture resource location. |
-| `block_tints` | `object` | Biome colormap tint (`"grass"`, `"foliage"`, `"water"`) or fixed sRGB hex color (`"#RRGGBB"`). |
-| `alpha_overrides` | `object` | Overrides detected alpha bucket: `"opaque"`, `"cutout"` (MASK), or `"translucent"` (BLEND). |
+| Field | Schema | Type | Description |
+|-------|--------|------|-------------|
+| `schema_version` | v1–v2 | `int` | `1` or `2` (backward compatible). |
+| `hidden_technical_blocks` | v1+ | `string[]` | Block IDs skipped cleanly during meshing and export (no missing-cube placeholders). |
+| `block_aliases` | v1+ | `object` | Maps a block ID to a replacement target block ID (string shortcut or `{ target, properties?, tint? }`). |
+| `texture_aliases` | v1+ | `object` | Remaps a virtual texture resource location to a real texture resource location. |
+| `block_tints` | v1+ | `object` | Biome colormap tint (`"grass"`, `"foliage"`, `"water"`) or fixed sRGB hex color (`"#RRGGBB"`). |
+| `alpha_overrides` | v1+ | `object` | Overrides detected alpha bucket: `"opaque"`, `"cutout"` (MASK), or `"translucent"` (BLEND). |
+| `geometry_templates` | **v2** | `object` | Maps a block ID to `{ facing_rotate?, full_opaque?, primitives: [...] }` (up to 64 primitives/block). |
+
+### Parametric Primitive Types (`geometry_templates.<id>.primitives[]`)
+
+All coordinates are in Minecraft `0..16` pixel units (clamped safely to `[-32..48]`).
+
+| `type` | Parameters |
+|--------|------------|
+| `"box"` | `from: [x,y,z]`, `to: [x,y,z]`, `texture`, optional `tint`, `alpha`, `emissive` (`0..15`). |
+| `"cylinder"` | `center: [x,y,z]`, `radius` (`0.05..32`), `height` (`0.05..48`), `axis` (`"x"\|"y"\|"z"`), `segments` (`4..24`), `texture`, optional `tint`, `alpha`, `emissive`. |
+| `"sloped_roof"` | `from: [x,y,z]`, `to: [x,y,z]` (triangular prism rising toward `-Z` north; rotates automatically with blockstate `facing` when `facing_rotate: true`), `texture`, optional `tint`, `alpha`, `emissive`. |
 
 All IDs are normalized to lowercase and default to the `minecraft:` namespace when omitted.
 
 ---
 
-## 3. Asset VFS Layering Priority
+## 4. Asset VFS Layering Priority
 
 From lowest to highest precedence:
 1. Vanilla `client.jar` (`VanillaBase`, order `0`)
@@ -90,7 +159,7 @@ From lowest to highest precedence:
 
 ---
 
-## 4. Packaging in a Mod JAR (Fabric / NeoForge / Forge)
+## 5. Packaging in a Mod JAR (Fabric / NeoForge / Forge)
 
 Place your adapter at:
 
@@ -103,11 +172,3 @@ my-mod-1.0.0.jar
 
 MMEP automatically picks it up whenever a user mounts your JAR or opens a launcher instance
 containing your mod.
-
----
-
-## 5. Planned v2 Roadmap
-
-- Parametric procedural geometry templates (`box`, `cylinder`, `sloped_roof`, `sign_board`).
-- Per-modpack adapter export & sharing button directly inside MMEP Studio.
-- Optional sandboxed scripting / C-ABI plugin interface after core 1.0 stabilizes.

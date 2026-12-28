@@ -107,11 +107,15 @@ public:
     [[nodiscard]] virtual bool handles_block(
         std::string_view block_id,
         const world::RawBlockEntity* block_entity,
-        const assets::ResolvedBlockAppearance* appearance) const noexcept = 0;
+        const assets::ResolvedBlockAppearance* appearance,
+        const assets::ModAdapterRegistry* adapters = nullptr) const noexcept = 0;
 
     // Optional override for whether this block acts as a full opaque neighbor occluder.
-    [[nodiscard]] virtual std::optional<bool> occluder_override(std::string_view block_id) const noexcept {
+    [[nodiscard]] virtual std::optional<bool> occluder_override(
+        std::string_view block_id,
+        const assets::ModAdapterRegistry* adapters = nullptr) const noexcept {
         (void)block_id;
+        (void)adapters;
         return std::nullopt;
     }
 
@@ -133,9 +137,12 @@ public:
     [[nodiscard]] const IModBlockCodec* find_codec(
         std::string_view block_id,
         const world::RawBlockEntity* block_entity,
-        const assets::ResolvedBlockAppearance* appearance) const noexcept;
+        const assets::ResolvedBlockAppearance* appearance,
+        const assets::ModAdapterRegistry* adapters = nullptr) const noexcept;
 
-    [[nodiscard]] std::optional<bool> occluder_override(std::string_view block_id) const noexcept;
+    [[nodiscard]] std::optional<bool> occluder_override(
+        std::string_view block_id,
+        const assets::ModAdapterRegistry* adapters = nullptr) const noexcept;
 
     [[nodiscard]] std::size_t codec_count() const noexcept { return codecs_.size(); }
     [[nodiscard]] std::vector<std::string_view> codec_names() const;
@@ -149,8 +156,11 @@ private:
 
 // Built-in codec factories (each implemented cleanly in its own translation unit).
 [[nodiscard]] std::unique_ptr<IModBlockCodec> create_little_tiles_codec();
-[[nodiscard]] std::unique_ptr<IModBlockCodec> create_framed_blocks_codec();
-[[nodiscard]] std::unique_ptr<IModBlockCodec> create_connected_textures_codec();
+[[nodiscard]] std::unique_ptr<IModBlockCodec> create_chisels_and_bits_codec();
 [[nodiscard]] std::unique_ptr<IModBlockCodec> create_yuushya_modelling_codec();
+[[nodiscard]] std::unique_ptr<IModBlockCodec> create_create_codec();
+[[nodiscard]] std::unique_ptr<IModBlockCodec> create_framed_blocks_codec();
+[[nodiscard]] std::unique_ptr<IModBlockCodec> create_parametric_adapter_codec();
+[[nodiscard]] std::unique_ptr<IModBlockCodec> create_connected_textures_codec();
 
 } // namespace mmep::mod_codecs

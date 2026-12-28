@@ -39,10 +39,38 @@ struct BlockAliasRule {
     std::optional<AdapterTintSpec> tint;
 };
 
-// Declarative JSON adapter registry (schema v1: `mmep_adapter.json`).
+// Modding API v2: Declarative parametric 3D geometry primitives in `mmep_adapter.json`.
+enum class ParametricPrimitiveKind : std::uint8_t {
+    Box        = 0, // Axis-aligned box [from..to] in 0..16 pixel coordinates
+    Cylinder   = 1, // N-sided cylinder/pillar/pipe around center with radius & height (0..16 coords)
+    SlopedRoof = 2, // Triangular-prism sloped roof [from..to] rising toward -Z (rotates with `facing`)
+};
+
+struct ParametricPrimitive {
+    ParametricPrimitiveKind kind = ParametricPrimitiveKind::Box;
+    std::array<float, 3> from = {0.0f, 0.0f, 0.0f};   // Box / SlopedRoof min (0..16)
+    std::array<float, 3> to = {16.0f, 16.0f, 16.0f};  // Box / SlopedRoof max (0..16)
+    std::array<float, 3> center = {8.0f, 8.0f, 8.0f}; // Cylinder center (0..16)
+    float radius = 4.0f;                               // Cylinder radius (pixels)
+    float height = 16.0f;                              // Cylinder height (pixels)
+    char axis = 'y';                                   // Cylinder axis ('x', 'y', 'z')
+    int segments = 12;                                 // Cylinder sides [4..24]
+    std::string texture;                               // Texture ID (e.g. "mymod:block/pipe")
+    std::optional<AdapterTintSpec> tint;
+    std::optional<AlphaClass> alpha;
+    std::uint8_t emissive = 0;                         // 0..15
+};
+
+struct ParametricGeometryRule {
+    bool facing_rotate = true; // Auto-rotate primitives by blockstate `facing` property
+    bool full_opaque = false;
+    std::vector<ParametricPrimitive> primitives;
+};
+
+// Declarative JSON adapter registry (schema v1 & v2: `mmep_adapter.json`).
 // Allows mod authors, modpack maintainers, and users to teach MMEP how to resolve
 // virtual/dynamic/runtime-generated modded blocks, tinting rules, alpha buckets,
-// texture aliases, and invisible technical blocks without recompiling MMEP.
+// texture aliases, invisible technical blocks, and v2 parametric 3D geometry without recompiling.
 class ModAdapterRegistry {
 public:
     ModAdapterRegistry() = default;
@@ -70,6 +98,7 @@ public:
     [[nodiscard]] const AdapterTintSpec* find_block_tint(std::string_view block_id) const noexcept;
     [[nodiscard]] std::optional<AlphaClass> find_alpha_override(std::string_view block_id) const noexcept;
     [[nodiscard]] bool is_hidden_technical_block(std::string_view block_id) const noexcept;
+    [[nodiscard]] const ParametricGeometryRule* find_geometry_template(std::string_view block_id) const noexcept;
 
     [[nodiscard]] std::size_t total_rule_count() const noexcept;
     [[nodiscard]] std::size_t block_alias_count() const noexcept { return block_aliases_.size(); }
@@ -77,6 +106,7 @@ public:
     [[nodiscard]] std::size_t block_tint_count() const noexcept { return block_tints_.size(); }
     [[nodiscard]] std::size_t alpha_override_count() const noexcept { return alpha_overrides_.size(); }
     [[nodiscard]] std::size_t hidden_block_count() const noexcept { return hidden_technical_blocks_.size(); }
+    [[nodiscard]] std::size_t geometry_template_count() const noexcept { return geometry_templates_.size(); }
     [[nodiscard]] const std::vector<std::string>& loaded_sources() const noexcept { return loaded_sources_; }
 
 private:
@@ -95,6 +125,7 @@ private:
     std::unordered_map<std::string, AdapterTintSpec, TransparentStringHash, std::equal_to<>> block_tints_;
     std::unordered_map<std::string, AlphaClass, TransparentStringHash, std::equal_to<>> alpha_overrides_;
     std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> hidden_technical_blocks_;
+    std::unordered_map<std::string, ParametricGeometryRule, TransparentStringHash, std::equal_to<>> geometry_templates_;
     std::vector<std::string> loaded_sources_;
 };
 

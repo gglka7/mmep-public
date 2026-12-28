@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <string_view>
 
@@ -36,16 +37,95 @@ int positive_mod(std::int32_t v, int m) noexcept {
     return (r < 0) ? (r + m) : r;
 }
 
-std::pair<int, int> select_connected_tile(
+struct Neighbor8 {
+    bool left = false;
+    bool right = false;
+    bool up = false;
+    bool down = false;
+    bool up_left = false;
+    bool up_right = false;
+    bool down_left = false;
+    bool down_right = false;
+};
+
+// Computes canonical 8-bit connected-texture bitmask (corners only matter when both adjacent cardinals connect).
+std::uint8_t canonical_ctm_mask8(const Neighbor8& n) noexcept {
+    std::uint8_t m = 0;
+    if (n.up)    m |= 0x01U;
+    if (n.right) m |= 0x02U;
+    if (n.down)  m |= 0x04U;
+    if (n.left)  m |= 0x08U;
+    if (n.up && n.right && n.up_right)     m |= 0x10U;
+    if (n.down && n.right && n.down_right) m |= 0x20U;
+    if (n.down && n.left && n.down_left)   m |= 0x40U;
+    if (n.up && n.left && n.up_left)       m |= 0x80U;
+    return m;
+}
+
+// Maps 8-bit canonical mask (U=1, R=2, D=4, L=8, UR=16, DR=32, DL=64, UL=128) to standard Fusion 8x8 (47-tile) grid.
+std::pair<int, int> fusion_full_8x8_tile(std::uint8_t mask) noexcept {
+    switch (mask) {
+        case 0x00: return {0, 0}; // isolated
+        case 0x02: return {1, 0}; // R
+        case 0x0A: return {2, 0}; // L+R
+        case 0x08: return {3, 0}; // L
+        case 0x04: return {0, 1}; // D
+        case 0x05: return {0, 2}; // U+D
+        case 0x01: return {0, 3}; // U
+        // Corners (L-shapes)
+        case 0x06: return {4, 0}; // R+D (no DR)
+        case 0x26: return {1, 1}; // R+D+DR
+        case 0x0C: return {5, 0}; // L+D (no DL)
+        case 0x4C: return {3, 1}; // L+D+DL
+        case 0x03: return {4, 1}; // U+R (no UR)
+        case 0x13: return {1, 3}; // U+R+UR
+        case 0x09: return {5, 1}; // U+L (no UL)
+        case 0x89: return {3, 3}; // U+L+UL
+        // T-junctions
+        case 0x0E: return {6, 0}; // L+R+D (no corners)
+        case 0x2E: return {6, 1}; // L+R+D+DR
+        case 0x4E: return {7, 1}; // L+R+D+DL
+        case 0x6E: return {2, 1}; // L+R+D+DR+DL
+        case 0x0B: return {6, 2}; // L+R+U (no corners)
+        case 0x1B: return {6, 3}; // L+R+U+UR
+        case 0x8B: return {7, 3}; // L+R+U+UL
+        case 0x9B: return {2, 3}; // L+R+U+UR+UL
+        case 0x07: return {4, 2}; // U+D+R (no corners)
+        case 0x17: return {4, 3}; // U+D+R+UR
+        case 0x27: return {5, 3}; // U+D+R+DR
+        case 0x37: return {1, 2}; // U+D+R+UR+DR
+        case 0x0D: return {5, 2}; // U+D+L (no corners)
+        case 0x8D: return {4, 4}; // U+D+L+UL
+        case 0x4D: return {5, 4}; // U+D+L+DL
+        case 0xCD: return {3, 2}; // U+D+L+UL+DL
+        // All 4 cardinals (crosses & inner-corner variations)
+        case 0xFF: return {2, 2}; // all 8 connected (open interior)
+        case 0x0F: return {7, 0}; // cross, 0 corners
+        case 0x1F: return {6, 4}; // UR only
+        case 0x2F: return {7, 4}; // DR only
+        case 0x4F: return {6, 5}; // DL only
+        case 0x8F: return {7, 5}; // UL only
+        case 0x3F: return {4, 5}; // UR+DR
+        case 0x6F: return {5, 5}; // DR+DL
+        case 0xCF: return {0, 4}; // DL+UL
+        case 0x9F: return {1, 4}; // UL+UR
+        case 0x5F: return {2, 4}; // UR+DL (diagonal)
+        case 0xAF: return {3, 4}; // UL+DR (diagonal)
+        case 0x7F: return {0, 5}; // missing UL
+        case 0xBF: return {1, 5}; // missing DL
+        case 0xDF: return {2, 5}; // missing DR
+        case 0xEF: return {3, 5}; // missing UR
+        default:   return {0, 0};
+    }
+}
+
+std::pair<int, int> select_grid_tile(
     const assets::SpriteSheetMeta& sheet,
     std::int32_t wx,
     std::int32_t wy,
     std::int32_t wz,
     assets::Direction dir,
-    bool conn_left,
-    bool conn_right,
-    bool conn_up,
-    bool conn_down) noexcept {
+    const Neighbor8& n) noexcept {
     const int cols = std::max(1, sheet.cols);
     const int rows = std::max(1, sheet.rows);
 
@@ -72,79 +152,84 @@ std::pair<int, int> select_connected_tile(
             return {idx % cols, idx / cols};
         }
         case assets::SpriteSheetKind::CtmHorizontal: {
-            // Horizontal strip / 2x2: 0=isolated, 1=left-end (conn_right), 2=middle (both), 3=right-end (conn_left)
             int idx = 0;
-            if (conn_left && conn_right) idx = 2;
-            else if (conn_right) idx = 1;
-            else if (conn_left) idx = 3;
+            if (n.left && n.right) idx = 2;
+            else if (n.right) idx = 1;
+            else if (n.left) idx = 3;
             if (cols == 4 && rows == 1) return {idx, 0};
             if (cols == 2 && rows == 2) return {idx % 2, idx / 2};
             return {0, 0};
         }
         case assets::SpriteSheetKind::CtmVertical: {
             int idx = 0;
-            if (conn_up && conn_down) idx = 2;
-            else if (conn_down) idx = 1;
-            else if (conn_up) idx = 3;
+            if (n.up && n.down) idx = 2;
+            else if (n.down) idx = 1;
+            else if (n.up) idx = 3;
             if (cols == 1 && rows == 4) return {0, idx};
             if (cols == 2 && rows == 2) return {idx % 2, idx / 2};
             return {0, 0};
         }
         case assets::SpriteSheetKind::FusionConnecting: {
             if (cols == 4 && rows == 1) {
-                // horizontal layout: [isolated, left-end (conn_right), middle, right-end (conn_left)]
                 int idx = 0;
-                if (conn_left && conn_right) idx = 2;
-                else if (conn_right) idx = 1;
-                else if (conn_left) idx = 3;
+                if (n.left && n.right) idx = 2;
+                else if (n.right) idx = 1;
+                else if (n.left) idx = 3;
                 return {idx, 0};
             }
             if (cols == 1 && rows == 4) {
-                // vertical layout: [isolated, top-end (conn_down), middle, bottom-end (conn_up)]
                 int idx = 0;
-                if (conn_up && conn_down) idx = 2;
-                else if (conn_down) idx = 1;
-                else if (conn_up) idx = 3;
+                if (n.up && n.down) idx = 2;
+                else if (n.down) idx = 1;
+                else if (n.up) idx = 3;
                 return {0, idx};
             }
-            if (cols == 5 && rows == 1) {
-                // pieced layout: [0=isolated, 1=all-4, 2=horiz, 3=vert, 4=inner]
-                if (conn_left && conn_right && conn_up && conn_down) return {1, 0};
-                if ((conn_left || conn_right) && !(conn_up || conn_down)) return {2, 0};
-                if ((conn_up || conn_down) && !(conn_left || conn_right)) return {3, 0};
-                return {0, 0};
-            }
             if (cols == 4 && rows == 4) {
-                // Fusion `simple` 4x4 layout: columns = (none, right, left+right, left), rows = (none, down, up+down, up)
                 int col = 0;
-                if (conn_left && conn_right) col = 2;
-                else if (conn_right) col = 1;
-                else if (conn_left) col = 3;
+                if (n.left && n.right) col = 2;
+                else if (n.right) col = 1;
+                else if (n.left) col = 3;
                 int row = 0;
-                if (conn_up && conn_down) row = 2;
-                else if (conn_down) row = 1;
-                else if (conn_up) row = 3;
+                if (n.up && n.down) row = 2;
+                else if (n.down) row = 1;
+                else if (n.up) row = 3;
                 return {col, row};
             }
             if (cols == 8 && rows == 8) {
-                // Fusion `full` 8x8 standard 47-tile layout (top-left 4x4 block holds the 16 cardinal masks!)
-                int col = 0;
-                if (conn_left && conn_right) col = 2;
-                else if (conn_right) col = 1;
-                else if (conn_left) col = 3;
-                int row = 0;
-                if (conn_up && conn_down) row = 2;
-                else if (conn_down) row = 1;
-                else if (conn_up) row = 3;
-                return {col, row};
+                return fusion_full_8x8_tile(canonical_ctm_mask8(n));
             }
             return {0, 0};
         }
         case assets::SpriteSheetKind::CtmSimple:
+        case assets::SpriteSheetKind::CtmProxy:
         case assets::SpriteSheetKind::None:
             return {0, 0};
     }
     return {0, 0};
+}
+
+// Selects per-quadrant tile indices for 4-quadrant 8-neighbor compositing (Fusion `pieced` 5x1 & Chisel `ctm` 2x2).
+// Mode `is_pieced_5x1`: 0=isolated, 1=open-interior, 2=horizontal, 3=vertical, 4=inner-corner.
+// Mode `!is_pieced_5x1` (Chisel base + 2x2 *-ctm.png): (-1,-1)=isolated(base), (1,1)=open, (1,0)=horiz, (0,1)=vert, (0,0)=inner.
+std::array<std::pair<int, int>, 4> select_quadrant_tiles(const Neighbor8& n, bool is_pieced_5x1) noexcept {
+    auto pick = [&](bool h, bool v, bool d) -> std::pair<int, int> {
+        if (is_pieced_5x1) {
+            if (!h && !v) return {0, 0};
+            if (h && !v)  return {2, 0};
+            if (!h && v)  return {3, 0};
+            return d ? std::pair<int, int>{1, 0} : std::pair<int, int>{4, 0};
+        }
+        if (!h && !v) return {-1, -1};
+        if (h && !v)  return {1, 0};
+        if (!h && v)  return {0, 1};
+        return d ? std::pair<int, int>{1, 1} : std::pair<int, int>{0, 0};
+    };
+    return {{
+        pick(n.left,  n.up,   n.up_left),    // TL
+        pick(n.right, n.up,   n.up_right),   // TR
+        pick(n.left,  n.down, n.down_left),  // BL
+        pick(n.right, n.down, n.down_right), // BR
+    }};
 }
 
 bool is_pane_connectable_neighbor(const ModCodecContext& ctx, std::int32_t x, std::int32_t y, std::int32_t z) noexcept {
@@ -204,7 +289,8 @@ public:
     bool handles_block(
         std::string_view /*block_id*/,
         const world::RawBlockEntity* /*block_entity*/,
-        const assets::ResolvedBlockAppearance* appearance) const noexcept override {
+        const assets::ResolvedBlockAppearance* appearance,
+        const assets::ModAdapterRegistry* /*adapters*/) const noexcept override {
         if (appearance == nullptr || appearance->parts.empty()) {
             return false;
         }
@@ -216,7 +302,6 @@ public:
             if (part.model->custom_loader == "fusion:model") {
                 return true;
             }
-            // Fast check for non-vanilla simple cubes whose textures might have CTM/Fusion .png.mcmeta
             if (part.model->elements.size() == 1 && !part.model->id.starts_with("minecraft:")) {
                 const auto& elem = part.model->elements[0];
                 if (!elem.rotation.has_value() &&
@@ -229,7 +314,9 @@ public:
         return false;
     }
 
-    std::optional<bool> occluder_override(std::string_view block_id) const noexcept override {
+    std::optional<bool> occluder_override(
+        std::string_view block_id,
+        const assets::ModAdapterRegistry* /*adapters*/) const noexcept override {
         if (block_id.starts_with("buildersdelight:") && block_id.find("pane") != std::string_view::npos) {
             return false;
         }
@@ -268,7 +355,6 @@ public:
 
                 constexpr float p0 = 7.0f / 16.0f;
                 constexpr float p1 = 9.0f / 16.0f;
-                // Center post
                 emit_pane_box({p0, 0.0f, p0}, {p1, 1.0f, p1}, pane_tex, edge_tex, ctx.local_base,
                               {false, false, cn, cs, cw, ce}, out);
                 if (cn) {
@@ -291,7 +377,7 @@ public:
             }
         }
 
-        // 2. Fusion & CTM connected / pattern / random cubes
+        // 2. Fusion & CTM connected / pattern / random / proxy cubes
         if (ctx.appearance->parts.size() != 1) {
             return false;
         }
@@ -307,22 +393,50 @@ public:
             return false;
         }
 
-        // Verify at least one face actually uses a Fusion/CTM multi-tile spritesheet before taking ownership
-        std::array<std::shared_ptr<const assets::DecodedTexture>, 6> face_decoded{};
+        // Resolve CTM proxy chains (e.g. Chisel `array` -> `array-2x2` pattern) and detect any active sheet
+        struct ResolvedFaceTex {
+            std::string active_tex_id;
+            std::shared_ptr<const assets::DecodedTexture> decoded;
+            bool is_ctm_companion = false;
+            std::string companion_sheet_id;
+        };
+        std::array<ResolvedFaceTex, 6> face_info{};
         bool has_any_sheet = false;
+
         for (int di = 0; di < 6; ++di) {
             const auto& fopt = elem.faces[static_cast<std::size_t>(di)];
             if (!fopt.has_value() || fopt->texture.empty()) continue;
-            if (auto loaded = ctx.textures->load_texture(fopt->texture)) {
-                face_decoded[static_cast<std::size_t>(di)] = loaded.value();
-                if (loaded.value()->sprite_sheet.kind != assets::SpriteSheetKind::None &&
-                    (loaded.value()->sprite_sheet.cols > 1 || loaded.value()->sprite_sheet.rows > 1)) {
-                    has_any_sheet = true;
+            std::string cur_id = fopt->texture;
+            std::shared_ptr<const assets::DecodedTexture> cur_dec;
+            // Follow up to 4 CTM proxy hops cleanly
+            for (int hop = 0; hop < 4; ++hop) {
+                auto loaded = ctx.textures->load_texture(cur_id);
+                if (!loaded) break;
+                cur_dec = loaded.value();
+                if (cur_dec->sprite_sheet.kind == assets::SpriteSheetKind::CtmProxy &&
+                    !cur_dec->sprite_sheet.ctm_proxy_texture.empty() &&
+                    cur_dec->sprite_sheet.ctm_proxy_texture != cur_id) {
+                    cur_id = cur_dec->sprite_sheet.ctm_proxy_texture;
+                    continue;
                 }
+                break;
+            }
+            if (!cur_dec) continue;
+            auto& info = face_info[static_cast<std::size_t>(di)];
+            info.active_tex_id = cur_id;
+            info.decoded = cur_dec;
+            if (cur_dec->sprite_sheet.kind == assets::SpriteSheetKind::CtmSimple &&
+                !cur_dec->sprite_sheet.ctm_proxy_texture.empty()) {
+                info.is_ctm_companion = true;
+                info.companion_sheet_id = cur_dec->sprite_sheet.ctm_proxy_texture;
+                has_any_sheet = true;
+            } else if (cur_dec->sprite_sheet.kind != assets::SpriteSheetKind::None &&
+                       (cur_dec->sprite_sheet.cols > 1 || cur_dec->sprite_sheet.rows > 1)) {
+                has_any_sheet = true;
             }
         }
         if (!has_any_sheet) {
-            return false; // Standard non-CTM block: fall back to normal world_mesher path with zero overhead!
+            return false;
         }
 
         const auto self_sid = ctx.get_block(ctx.pos.x, ctx.pos.y, ctx.pos.z);
@@ -346,6 +460,7 @@ public:
             const auto& face = *fopt;
             const auto dir = static_cast<assets::Direction>(di);
             const auto off = detail::dir_offset(dir);
+            const auto& finfo = face_info[static_cast<std::size_t>(di)];
 
             if (ctx.face_culling) {
                 if (ctx.cull_void_bottom && dir == assets::Direction::Down && ctx.pos.y <= ctx.world_min_y) {
@@ -355,29 +470,61 @@ public:
                 if (nsid != world::kAirStateId) {
                     const bool n_opaque = ctx.is_full_opaque_neighbor(nsid);
                     const bool same_trans =
-                        (nsid == self_sid) &&
-                        face_decoded[static_cast<std::size_t>(di)] &&
-                        face_decoded[static_cast<std::size_t>(di)]->alpha_class != assets::AlphaClass::Opaque;
+                        (nsid == self_sid) && finfo.decoded &&
+                        finfo.decoded->alpha_class != assets::AlphaClass::Opaque;
                     if (n_opaque || same_trans) {
                         continue;
                     }
                 }
             }
 
-            std::string chosen_tex = face.texture;
-            const auto& dec = face_decoded[static_cast<std::size_t>(di)];
-            if (dec && dec->sprite_sheet.kind != assets::SpriteSheetKind::None &&
-                (dec->sprite_sheet.cols > 1 || dec->sprite_sheet.rows > 1)) {
-                const auto axes = face_tangent_axes(dir);
-                const bool c_right = same_block_at(ctx.pos.x + axes.right.dx, ctx.pos.y + axes.right.dy, ctx.pos.z + axes.right.dz);
-                const bool c_left  = same_block_at(ctx.pos.x - axes.right.dx, ctx.pos.y - axes.right.dy, ctx.pos.z - axes.right.dz);
-                const bool c_down  = same_block_at(ctx.pos.x + axes.down.dx,  ctx.pos.y + axes.down.dy,  ctx.pos.z + axes.down.dz);
-                const bool c_up    = same_block_at(ctx.pos.x - axes.down.dx,  ctx.pos.y - axes.down.dy,  ctx.pos.z - axes.down.dz);
-                const auto [tx, ty] = select_connected_tile(
-                    dec->sprite_sheet, ctx.pos.x, ctx.pos.y, ctx.pos.z, dir, c_left, c_right, c_up, c_down);
-                if (tx != 0 || ty != 0) {
-                    if (auto tile_res = ctx.textures->load_texture_tile(face.texture, tx, ty)) {
-                        chosen_tex = tile_res.value()->id;
+            std::string chosen_tex = !finfo.active_tex_id.empty() ? finfo.active_tex_id : face.texture;
+            if (finfo.decoded) {
+                const auto& sheet = finfo.decoded->sprite_sheet;
+                const bool needs_neighbors =
+                    finfo.is_ctm_companion ||
+                    sheet.kind == assets::SpriteSheetKind::FusionConnecting ||
+                    sheet.kind == assets::SpriteSheetKind::CtmHorizontal ||
+                    sheet.kind == assets::SpriteSheetKind::CtmVertical;
+
+                Neighbor8 nb{};
+                if (needs_neighbors) {
+                    const auto axes = face_tangent_axes(dir);
+                    const auto rx = axes.right.dx, ry = axes.right.dy, rz = axes.right.dz;
+                    const auto dx = axes.down.dx,  dy = axes.down.dy,  dz = axes.down.dz;
+                    nb.right = same_block_at(ctx.pos.x + rx, ctx.pos.y + ry, ctx.pos.z + rz);
+                    nb.left  = same_block_at(ctx.pos.x - rx, ctx.pos.y - ry, ctx.pos.z - rz);
+                    nb.down  = same_block_at(ctx.pos.x + dx, ctx.pos.y + dy, ctx.pos.z + dz);
+                    nb.up    = same_block_at(ctx.pos.x - dx, ctx.pos.y - dy, ctx.pos.z - dz);
+                    // Only query diagonal neighbors when both flanking cardinals connect!
+                    if (nb.up && nb.left)    nb.up_left    = same_block_at(ctx.pos.x - rx - dx, ctx.pos.y - ry - dy, ctx.pos.z - rz - dz);
+                    if (nb.up && nb.right)   nb.up_right   = same_block_at(ctx.pos.x + rx - dx, ctx.pos.y + ry - dy, ctx.pos.z + rz - dz);
+                    if (nb.down && nb.left)  nb.down_left  = same_block_at(ctx.pos.x - rx + dx, ctx.pos.y - ry + dy, ctx.pos.z - rz + dz);
+                    if (nb.down && nb.right) nb.down_right = same_block_at(ctx.pos.x + rx + dx, ctx.pos.y + ry + dy, ctx.pos.z + rz + dz);
+                }
+
+                const bool is_fusion_pieced =
+                    (sheet.kind == assets::SpriteSheetKind::FusionConnecting && sheet.cols == 5 && sheet.rows == 1);
+                if (is_fusion_pieced || finfo.is_ctm_companion) {
+                    const std::uint8_t mask8 = canonical_ctm_mask8(nb);
+                    if (mask8 != 0) {
+                        char tagbuf[16];
+                        std::snprintf(tagbuf, sizeof(tagbuf), "m%02x", static_cast<unsigned>(mask8));
+                        const auto qtiles = select_quadrant_tiles(nb, is_fusion_pieced);
+                        const std::string& sheet_id = is_fusion_pieced ? finfo.active_tex_id : finfo.companion_sheet_id;
+                        const int scols = is_fusion_pieced ? 5 : 2;
+                        const int srows = is_fusion_pieced ? 1 : 2;
+                        if (auto qres = ctx.textures->load_quadrant_tile(
+                                finfo.active_tex_id, sheet_id, scols, srows, qtiles, tagbuf)) {
+                            chosen_tex = qres.value()->id;
+                        }
+                    }
+                } else if (sheet.kind != assets::SpriteSheetKind::None && (sheet.cols > 1 || sheet.rows > 1)) {
+                    const auto [tx, ty] = select_grid_tile(sheet, ctx.pos.x, ctx.pos.y, ctx.pos.z, dir, nb);
+                    if (tx != 0 || ty != 0) {
+                        if (auto tile_res = ctx.textures->load_texture_tile(finfo.active_tex_id, tx, ty)) {
+                            chosen_tex = tile_res.value()->id;
+                        }
                     }
                 }
             }
@@ -394,7 +541,7 @@ public:
             q.corners = corners;
             q.normal = {static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)};
             q.uvs = detail::build_model_face_uvs(face.uv, face.rotation);
-            q.color = detail::resolve_face_color(ctx, *ctx.state, face.texture, tint_kind, face.tintindex);
+            q.color = detail::resolve_face_color(ctx, *ctx.state, finfo.active_tex_id, tint_kind, face.tintindex);
             q.emissive = static_cast<std::uint8_t>(std::clamp(elem.light_emission, 0, 15));
             out.emit_quad(q);
         }

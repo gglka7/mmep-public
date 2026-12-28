@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 
@@ -116,6 +117,7 @@ void ModAdapterRegistry::clear() {
     block_tints_.clear();
     alpha_overrides_.clear();
     hidden_technical_blocks_.clear();
+    geometry_templates_.clear();
     loaded_sources_.clear();
 }
 
@@ -135,7 +137,6 @@ void ModAdapterRegistry::load_builtin_defaults() {
             "framedblocks:framed_block",
             "supplementaries:light_block",
             "lightoverlay:light",
-            "chiselsandbits:chiseled",
             "modernfix:dummy",
             "flywheel:dummy"
         ],
@@ -184,7 +185,7 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
             return io::make_error("Invalid schema_version type in mmep_adapter: " + std::string(source_name));
         }
         const int sv = j["schema_version"].get<int>();
-        if (sv < 1 || sv > 1) {
+        if (sv < 1 || sv > 2) {
             return io::make_error(
                 "Unsupported mmep_adapter schema_version " + std::to_string(sv) +
                 " in " + std::string(source_name));
@@ -269,6 +270,103 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
             const std::string k = normalize_id(item.get<std::string>());
             if (!k.empty()) {
                 hidden_technical_blocks_.insert(k);
+                ++added;
+            }
+        }
+    }
+
+    // Schema v2: Declarative parametric 3D geometry templates (`box`, `cylinder`, `sloped_roof`)
+    if (j.contains("geometry_templates") && j["geometry_templates"].is_object()) {
+        auto read_vec3 = [](const nlohmann::json& obj, const char* field, std::array<float, 3> fallback) {
+            if (!obj.contains(field) || !obj[field].is_array() || obj[field].size() < 3) {
+                return fallback;
+            }
+            std::array<float, 3> out = fallback;
+            for (std::size_t i = 0; i < 3; ++i) {
+                if (obj[field][i].is_number()) {
+                    const float v = obj[field][i].get<float>();
+                    if (std::isfinite(v)) {
+                        out[i] = std::clamp(v, -32.0f, 48.0f);
+                    }
+                }
+            }
+            return out;
+        };
+
+        for (auto it = j["geometry_templates"].begin(); it != j["geometry_templates"].end(); ++it) {
+            if (!it.value().is_object()) continue;
+            const std::string key = normalize_id(it.key());
+            if (key.empty()) continue;
+            const auto& obj = it.value();
+            if (!obj.contains("primitives") || !obj["primitives"].is_array()) continue;
+
+            ParametricGeometryRule rule{};
+            if (obj.contains("facing_rotate") && obj["facing_rotate"].is_boolean()) {
+                rule.facing_rotate = obj["facing_rotate"].get<bool>();
+            }
+            if (obj.contains("full_opaque") && obj["full_opaque"].is_boolean()) {
+                rule.full_opaque = obj["full_opaque"].get<bool>();
+            }
+
+            constexpr std::size_t kMaxPrimsPerRule = 64;
+            for (const auto& pj : obj["primitives"]) {
+                if (rule.primitives.size() >= kMaxPrimsPerRule) break;
+                if (!pj.is_object()) continue;
+                std::string ptype = "box";
+                if (pj.contains("type") && pj["type"].is_string()) {
+                    ptype = pj["type"].get<std::string>();
+                    for (char& ch : ptype) {
+                        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    }
+                }
+                ParametricPrimitive prim{};
+                if (ptype == "box") {
+                    prim.kind = ParametricPrimitiveKind::Box;
+                } else if (ptype == "cylinder") {
+                    prim.kind = ParametricPrimitiveKind::Cylinder;
+                } else if (ptype == "sloped_roof" || ptype == "slope" || ptype == "roof") {
+                    prim.kind = ParametricPrimitiveKind::SlopedRoof;
+                } else {
+                    continue;
+                }
+                prim.from = read_vec3(pj, "from", {0.0f, 0.0f, 0.0f});
+                prim.to = read_vec3(pj, "to", {16.0f, 16.0f, 16.0f});
+                prim.center = read_vec3(pj, "center", {8.0f, 8.0f, 8.0f});
+                if (pj.contains("radius") && pj["radius"].is_number()) {
+                    const float r = pj["radius"].get<float>();
+                    if (std::isfinite(r)) prim.radius = std::clamp(r, 0.05f, 32.0f);
+                }
+                if (pj.contains("height") && pj["height"].is_number()) {
+                    const float h = pj["height"].get<float>();
+                    if (std::isfinite(h)) prim.height = std::clamp(h, 0.05f, 48.0f);
+                }
+                if (pj.contains("axis") && pj["axis"].is_string()) {
+                    const auto ax = pj["axis"].get<std::string>();
+                    if (!ax.empty()) {
+                        const char c = static_cast<char>(std::tolower(static_cast<unsigned char>(ax[0])));
+                        if (c == 'x' || c == 'y' || c == 'z') prim.axis = c;
+                    }
+                }
+                if (pj.contains("segments") && pj["segments"].is_number_integer()) {
+                    prim.segments = std::clamp(pj["segments"].get<int>(), 4, 24);
+                }
+                if (pj.contains("texture") && pj["texture"].is_string()) {
+                    prim.texture = normalize_id(pj["texture"].get<std::string>());
+                }
+                if (pj.contains("tint")) {
+                    prim.tint = parse_tint_spec(pj["tint"]);
+                }
+                if (pj.contains("alpha")) {
+                    prim.alpha = parse_alpha_class(pj["alpha"]);
+                }
+                if (pj.contains("emissive") && pj["emissive"].is_number_integer()) {
+                    prim.emissive = static_cast<std::uint8_t>(std::clamp(pj["emissive"].get<int>(), 0, 15));
+                }
+                rule.primitives.push_back(std::move(prim));
+            }
+            if (!rule.primitives.empty()) {
+                geometry_templates_[key] = std::move(rule);
+                hidden_technical_blocks_.erase(key);
                 ++added;
             }
         }
@@ -408,12 +506,30 @@ bool ModAdapterRegistry::is_hidden_technical_block(std::string_view block_id) co
     }
 }
 
+const ParametricGeometryRule* ModAdapterRegistry::find_geometry_template(std::string_view block_id) const noexcept {
+    if (geometry_templates_.empty() || block_id.empty()) return nullptr;
+    if (is_already_normalized_id(block_id)) {
+        if (auto it = geometry_templates_.find(block_id); it != geometry_templates_.end()) {
+            return &it->second;
+        }
+        return nullptr;
+    }
+    try {
+        const std::string key = normalize_id(block_id);
+        if (auto it = geometry_templates_.find(key); it != geometry_templates_.end()) {
+            return &it->second;
+        }
+    } catch (...) {}
+    return nullptr;
+}
+
 std::size_t ModAdapterRegistry::total_rule_count() const noexcept {
     return block_aliases_.size() +
            texture_aliases_.size() +
            block_tints_.size() +
            alpha_overrides_.size() +
-           hidden_technical_blocks_.size();
+           hidden_technical_blocks_.size() +
+           geometry_templates_.size();
 }
 
 } // namespace mmep::assets

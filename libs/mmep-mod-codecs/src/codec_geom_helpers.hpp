@@ -46,24 +46,27 @@ struct DirOffset {
     const Vec3& lo,
     const Vec3& hi,
     assets::Direction dir) noexcept {
+    // Counter-clockwise outward-facing vertex order (Top-Left, Bottom-Left, Bottom-Right, Top-Right),
+    // matching mmep-mesher's build_face_corners() so back-face culling never hides mod geometry.
     switch (dir) {
         case assets::Direction::Down: // -Y
-            return {{{lo[0], lo[1], hi[2]}, {hi[0], lo[1], hi[2]}, {hi[0], lo[1], lo[2]}, {lo[0], lo[1], lo[2]}}};
+            return {{{lo[0], lo[1], hi[2]}, {lo[0], lo[1], lo[2]}, {hi[0], lo[1], lo[2]}, {hi[0], lo[1], hi[2]}}};
         case assets::Direction::Up: // +Y
-            return {{{lo[0], hi[1], lo[2]}, {hi[0], hi[1], lo[2]}, {hi[0], hi[1], hi[2]}, {lo[0], hi[1], hi[2]}}};
+            return {{{lo[0], hi[1], lo[2]}, {lo[0], hi[1], hi[2]}, {hi[0], hi[1], hi[2]}, {hi[0], hi[1], lo[2]}}};
         case assets::Direction::North: // -Z
-            return {{{hi[0], hi[1], lo[2]}, {lo[0], hi[1], lo[2]}, {lo[0], lo[1], lo[2]}, {hi[0], lo[1], lo[2]}}};
+            return {{{hi[0], hi[1], lo[2]}, {hi[0], lo[1], lo[2]}, {lo[0], lo[1], lo[2]}, {lo[0], hi[1], lo[2]}}};
         case assets::Direction::South: // +Z
-            return {{{lo[0], hi[1], hi[2]}, {hi[0], hi[1], hi[2]}, {hi[0], lo[1], hi[2]}, {lo[0], lo[1], hi[2]}}};
+            return {{{lo[0], hi[1], hi[2]}, {lo[0], lo[1], hi[2]}, {hi[0], lo[1], hi[2]}, {hi[0], hi[1], hi[2]}}};
         case assets::Direction::West: // -X
-            return {{{lo[0], hi[1], lo[2]}, {lo[0], hi[1], hi[2]}, {lo[0], lo[1], hi[2]}, {lo[0], lo[1], lo[2]}}};
+            return {{{lo[0], hi[1], lo[2]}, {lo[0], lo[1], lo[2]}, {lo[0], lo[1], hi[2]}, {lo[0], hi[1], hi[2]}}};
         case assets::Direction::East: // +X
-            return {{{hi[0], hi[1], hi[2]}, {hi[0], hi[1], lo[2]}, {hi[0], lo[1], lo[2]}, {hi[0], lo[1], hi[2]}}};
+            return {{{hi[0], hi[1], hi[2]}, {hi[0], lo[1], hi[2]}, {hi[0], lo[1], lo[2]}, {hi[0], hi[1], lo[2]}}};
     }
     return {};
 }
 
 // Computes Minecraft-compatible proportional face UVs [0..1] for a sub-box [lo..hi] in [0..1]^3.
+// Matches (Top-Left, Bottom-Left, Bottom-Right, Top-Right) order of build_box_face_corners().
 [[nodiscard]] inline std::array<Vec2, 4> build_box_face_uvs(
     const Vec3& lo,
     const Vec3& hi,
@@ -93,7 +96,7 @@ struct DirOffset {
     v1 = std::clamp(v1, 0.0f, 1.0f);
     u2 = std::clamp(u2, 0.0f, 1.0f);
     v2 = std::clamp(v2, 0.0f, 1.0f);
-    return {{{u1, v1}, {u2, v1}, {u2, v2}, {u1, v2}}};
+    return {{{u1, v1}, {u1, v2}, {u2, v2}, {u2, v1}}};
 }
 
 [[nodiscard]] inline std::array<Vec2, 4> build_model_face_uvs(
@@ -103,7 +106,7 @@ struct DirOffset {
     const float v1 = uv16[1] / 16.0f;
     const float u2 = uv16[2] / 16.0f;
     const float v2 = uv16[3] / 16.0f;
-    std::array<Vec2, 4> uvs = {{{u1, v1}, {u2, v1}, {u2, v2}, {u1, v2}}};
+    std::array<Vec2, 4> uvs = {{{u1, v1}, {u1, v2}, {u2, v2}, {u2, v1}}};
     const int steps = ((rotation_deg / 90) % 4 + 4) % 4;
     if (steps == 0) {
         return uvs;
