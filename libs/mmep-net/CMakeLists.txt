@@ -27,3 +27,7 @@ target_link_libraries(mmep-net
         nlohmann_json::nlohmann_json
         spdlog::spdlog
 )
+
+if(WIN32)
+    target_link_libraries(mmep-net PRIVATE ws2_32)
+endif()
