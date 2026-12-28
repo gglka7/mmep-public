@@ -767,6 +767,14 @@ void AppState::queue_modrinth_icon_downloads(const std::vector<std::string>& url
         opts.timeout_seconds = 8;
         opts.connect_timeout_seconds = 5;
         opts.cancel_flag = &modrinth.icon_cancel_requested;
+        opts.allowed_hosts = {
+            "cdn.modrinth.com",
+            "cdn-raw.modrinth.com",
+            "api.modrinth.com",
+            "raw.githubusercontent.com",
+            "avatars.githubusercontent.com",
+            "github.com",
+        };
 
         while (!mmep::net::is_global_http_cancelled() &&
                !modrinth.icon_cancel_requested.load(std::memory_order_relaxed)) {
@@ -1068,8 +1076,38 @@ void AppState::start_mrpack_install_and_mount(const std::filesystem::path& mrpac
         return;
     }
 
-    const std::filesystem::path install_dir =
-        modrinth_cache_dir() / "packs" / mrpack_path.stem();
+    auto sanitize_pack_token = [](std::string_view raw, std::string_view fallback) -> std::string {
+        std::string out;
+        out.reserve(std::min<std::size_t>(raw.size(), 64));
+        for (unsigned char c : raw) {
+            if (out.size() >= 64) break;
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            out.push_back(ok ? static_cast<char>(c) : '_');
+        }
+        while (!out.empty() && (out.front() == '.' || out.front() == '-')) {
+            out.erase(out.begin());
+        }
+        while (out.find("..") != std::string::npos) {
+            out.replace(out.find(".."), 2, "_");
+        }
+        return out.empty() ? std::string(fallback) : out;
+    };
+    const std::filesystem::path packs_root = modrinth_cache_dir() / "packs";
+    const std::string safe_stem = sanitize_pack_token(
+        mmep::io::path_to_utf8(mrpack_path.stem()), "modpack");
+    const std::filesystem::path install_dir = packs_root / mmep::io::path_from_utf8(safe_stem);
+    {
+        std::error_code p_ec;
+        const auto packs_canon = std::filesystem::weakly_canonical(packs_root, p_ec);
+        const auto dir_canon = std::filesystem::weakly_canonical(install_dir, p_ec);
+        const auto rel_p = std::filesystem::relative(dir_canon, packs_canon, p_ec);
+        if (p_ec || rel_p.empty() || rel_p.is_absolute() || rel_p == "." ||
+            mmep::io::path_to_utf8(*rel_p.begin()) == "..") {
+            log_status(StatusSeverity::Error, "Отклонён небезопасный путь установки .mrpack.");
+            return;
+        }
+    }
 
     {
         std::lock_guard lock(modrinth.mutex);

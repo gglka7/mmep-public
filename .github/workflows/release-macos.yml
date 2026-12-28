@@ -182,13 +182,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TAG="${{ github.ref_name }}"
           TAR_PATH="${{ steps.stage.outputs.tar_path }}"
           SHA_PATH="${{ steps.stage.outputs.sha_path }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$TAR_PATH" "$SHA_PATH" --clobber
-          else
-            gh release create "$TAG" "$TAR_PATH" "$SHA_PATH" \
-              --title "MMEP $TAG" \
-              --generate-notes
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "MMEP $TAG" --generate-notes || true
           fi
+          gh release upload "$TAG" "$TAR_PATH" "$SHA_PATH" --clobber

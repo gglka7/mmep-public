@@ -66,7 +66,7 @@ jobs:
       - name: Install Linux build and graphics headers
         run: |
           sudo apt-get update && sudo apt-get install -y \
-            ninja-build pkg-config glslang-tools \
+            cmake curl zip unzip tar ninja-build pkg-config glslang-tools \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxkbcommon-dev \
             libwayland-dev wayland-protocols libegl-dev libdecor-0-dev libvulkan-dev
@@ -104,8 +104,13 @@ jobs:
 
       - name: Prepare pinned vcpkg baseline
         run: |
+          set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
           echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            echo "VCPKG_FORCE_SYSTEM_BINARIES=1" >> "$GITHUB_ENV"
+            export VCPKG_FORCE_SYSTEM_BINARIES=1
+          fi
           VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
           if [ ! -f "${VCPKG_DIR}/scripts/buildsystems/vcpkg.cmake" ]; then
             git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
@@ -243,13 +248,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TAG="${{ github.ref_name }}"
           TAR_PATH="${{ steps.stage.outputs.tar_path }}"
           SHA_PATH="${{ steps.stage.outputs.sha_path }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$TAR_PATH" "$SHA_PATH" --clobber
-          else
-            gh release create "$TAG" "$TAR_PATH" "$SHA_PATH" \
-              --title "MMEP $TAG" \
-              --generate-notes
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "MMEP $TAG" --generate-notes || true
           fi
+          gh release upload "$TAG" "$TAR_PATH" "$SHA_PATH" --clobber

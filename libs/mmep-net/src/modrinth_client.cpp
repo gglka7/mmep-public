@@ -95,20 +95,30 @@ bool verify_file_hashes(
     return true;
 }
 
+static constexpr std::string_view kAllowedModrinthHosts[] = {
+    "cdn.modrinth.com",
+    "cdn-raw.modrinth.com",
+    "api.modrinth.com",
+    "github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "gitlab.com",
+    "edge.forgecdn.net",
+    "mediafilez.forgecdn.net",
+};
+
+std::vector<std::string> allowed_modrinth_hosts_vec() {
+    std::vector<std::string> out;
+    out.reserve(std::size(kAllowedModrinthHosts));
+    for (std::string_view h : kAllowedModrinthHosts) {
+        out.emplace_back(h);
+    }
+    return out;
+}
+
 bool is_allowed_modrinth_download_url(std::string_view url) noexcept {
-    static constexpr std::string_view kAllowedHosts[] = {
-        "cdn.modrinth.com",
-        "cdn-raw.modrinth.com",
-        "api.modrinth.com",
-        "github.com",
-        "raw.githubusercontent.com",
-        "objects.githubusercontent.com",
-        "release-assets.githubusercontent.com",
-        "gitlab.com",
-        "edge.forgecdn.net",
-        "mediafilez.forgecdn.net",
-    };
-    return is_url_host_allowed(url, kAllowedHosts);
+    return is_url_host_allowed(url, kAllowedModrinthHosts);
 }
 
 io::Result<std::string> sanitize_single_filename(std::string_view name) {
@@ -728,6 +738,9 @@ io::Result<std::filesystem::path> download_modrinth_file(
     }
 
     HttpOptions verified_opts = http_options;
+    if (verified_opts.allowed_hosts.empty()) {
+        verified_opts.allowed_hosts = allowed_modrinth_hosts_vec();
+    }
     verified_opts.verify_before_commit = [&file](const std::filesystem::path& tmp_path) {
         return verify_file_hashes(tmp_path, file.sha512, file.sha1);
     };
@@ -815,6 +828,9 @@ io::Result<MrpackInstallResult> install_mrpack_archive(
         bool ok = false;
         std::string last_err;
         HttpOptions verified_opts = http_options;
+        if (verified_opts.allowed_hosts.empty()) {
+            verified_opts.allowed_hosts = allowed_modrinth_hosts_vec();
+        }
         verified_opts.verify_before_commit = [&f](const std::filesystem::path& tmp_path) {
             return verify_file_hashes(tmp_path, f.sha512, f.sha1);
         };

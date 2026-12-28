@@ -541,6 +541,9 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     }
 
     // 3. Parse Forge / NeoForge custom model loaders: obj, composite, elements, separate_transforms
+    // Guard against exponential DAG expansion bombs (e.g. 30-level binary composite DAG -> 2^30 elements).
+    constexpr std::size_t kMaxModelElements = 8192;
+    constexpr std::size_t kMaxModelObjTriangles = 200'000;
     if (j.contains("loader") && j["loader"].is_string()) {
         const std::string loader = j["loader"].get<std::string>();
         if ((loader == "neoforge:obj" || loader == "forge:obj") &&
@@ -555,6 +558,9 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
             }
             if (auto obj_text = vfs_.read_string(obj_path)) {
                 if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
+                    if (tris.value().size() > kMaxModelObjTriangles) {
+                        tris.value().resize(kMaxModelObjTriangles);
+                    }
                     model->obj_triangles = std::move(tris.value());
                 }
             }
@@ -565,14 +571,20 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                 if (!cit.value().is_object()) {
                     continue;
                 }
+                if (model->elements.size() >= kMaxModelElements &&
+                    model->obj_triangles.size() >= kMaxModelObjTriangles) {
+                    break;
+                }
                 const auto& cj = cit.value();
                 std::shared_ptr<BlockModel> child_model;
                 if (cj.contains("model") && cj["model"].is_string() && !cj.contains("elements")) {
                     if (auto cm = load_model_locked(cj["model"].get<std::string>(), depth + 1)) {
                         for (const auto& elem : cm.value()->elements) {
+                            if (model->elements.size() >= kMaxModelElements) break;
                             model->elements.push_back(elem);
                         }
                         for (const auto& tri : cm.value()->obj_triangles) {
+                            if (model->obj_triangles.size() >= kMaxModelObjTriangles) break;
                             model->obj_triangles.push_back(tri);
                         }
                     }
@@ -620,6 +632,7 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                         if (auto obj_text = vfs_.read_string(obj_path)) {
                             if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
                                 for (const auto& tri : tris.value()) {
+                                    if (model->obj_triangles.size() >= kMaxModelObjTriangles) break;
                                     model->obj_triangles.push_back(tri);
                                 }
                             }
@@ -629,6 +642,7 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                 if (cj.contains("elements") && cj["elements"].is_array()) {
                     child_model->elements.clear();
                     for (const auto& ej : cj["elements"]) {
+                        if (child_model->elements.size() >= kMaxModelElements) break;
                         if (!ej.is_object()) continue;
                         ModelElement elem;
                         if (ej.contains("from") && ej["from"].is_array() && ej["from"].size() == 3) {
@@ -676,6 +690,7 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                     }
                 }
                 for (auto& elem : child_model->elements) {
+                    if (model->elements.size() >= kMaxModelElements) break;
                     for (auto& face_opt : elem.faces) {
                         if (face_opt.has_value()) {
                             const std::string_view src_ref =
@@ -691,6 +706,7 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                     model->elements.push_back(std::move(elem));
                 }
                 for (auto& tri : child_model->obj_triangles) {
+                    if (model->obj_triangles.size() >= kMaxModelObjTriangles) break;
                     model->obj_triangles.push_back(std::move(tri));
                 }
             }
@@ -720,6 +736,9 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     if (j.contains("elements") && j["elements"].is_array()) {
         model->elements.clear();
         for (const auto& ej : j["elements"]) {
+            if (model->elements.size() >= kMaxModelElements) {
+                break;
+            }
             if (!ej.is_object()) {
                 continue;
             }

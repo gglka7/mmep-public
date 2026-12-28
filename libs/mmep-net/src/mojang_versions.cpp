@@ -76,17 +76,27 @@ bool is_safe_version_id(std::string_view id) noexcept {
     return true;
 }
 
+static constexpr std::string_view kAllowedMojangHosts[] = {
+    "piston-meta.mojang.com",
+    "piston-data.mojang.com",
+    "launchermeta.mojang.com",
+    "launcher.mojang.com",
+    "libraries.minecraft.net",
+    "resources.download.minecraft.net",
+    "meta.prismlauncher.org",
+};
+
+std::vector<std::string> allowed_mojang_hosts_vec() {
+    std::vector<std::string> out;
+    out.reserve(std::size(kAllowedMojangHosts));
+    for (std::string_view h : kAllowedMojangHosts) {
+        out.emplace_back(h);
+    }
+    return out;
+}
+
 bool is_allowed_mojang_url(std::string_view url) noexcept {
-    static constexpr std::string_view kAllowedHosts[] = {
-        "piston-meta.mojang.com",
-        "piston-data.mojang.com",
-        "launchermeta.mojang.com",
-        "launcher.mojang.com",
-        "libraries.minecraft.net",
-        "resources.download.minecraft.net",
-        "meta.prismlauncher.org",
-    };
-    return is_url_host_allowed(url, kAllowedHosts);
+    return is_url_host_allowed(url, kAllowedMojangHosts);
 }
 
 bool verify_file_sha1(const std::filesystem::path& path, std::string_view expected_sha1) {
@@ -557,13 +567,18 @@ io::Result<InstalledVersionResult> install_mojang_version(
     std::string asset_index_url;
     std::string last_meta_err;
 
+    HttpOptions mojang_opts = http_options;
+    if (mojang_opts.allowed_hosts.empty()) {
+        mojang_opts.allowed_hosts = allowed_mojang_hosts_vec();
+    }
+
     auto try_fetch_detail = [&](std::string_view url, std::string_view expected_meta_sha1) -> bool {
         if (url.empty()) return false;
         if (!is_allowed_mojang_url(url)) {
             last_meta_err = "Rejected untrusted metadata URL: " + std::string(url);
             return false;
         }
-        auto body = http_get_string(url, http_options);
+        auto body = http_get_string(url, mojang_opts);
         if (!body) {
             last_meta_err = body.error().message;
             return false;
@@ -659,7 +674,7 @@ io::Result<InstalledVersionResult> install_mojang_version(
         notify("Cached client.jar SHA-1 verified.");
     } else {
         notify("Downloading client.jar for " + entry.id + "...");
-        HttpOptions jar_opts = http_options;
+        HttpOptions jar_opts = mojang_opts;
         jar_opts.verify_before_commit = [&client_sha1](const std::filesystem::path& tmp_path) {
             return verify_file_sha1(tmp_path, client_sha1);
         };
@@ -672,7 +687,7 @@ io::Result<InstalledVersionResult> install_mojang_version(
     // Best-effort download of Russian localization (minecraft/lang/ru_ru.json) + Programmer Art via assetIndex
     if (!asset_index_url.empty() && is_allowed_mojang_url(asset_index_url)) {
         notify("Checking assetIndex for ru_ru.json...");
-        if (auto idx_body = http_get_string(asset_index_url, http_options)) {
+        if (auto idx_body = http_get_string(asset_index_url, mojang_opts)) {
             try {
                 const auto idx_json = nlohmann::json::parse(idx_body.value());
                 if (idx_json.contains("objects") && idx_json["objects"].is_object()) {
@@ -689,7 +704,7 @@ io::Result<InstalledVersionResult> install_mojang_version(
                             } else {
                                 const std::string lang_url =
                                     "https://resources.download.minecraft.net/" + hash.substr(0, 2) + "/" + hash;
-                                HttpOptions lang_opts = http_options;
+                                HttpOptions lang_opts = mojang_opts;
                                 lang_opts.verify_before_commit = [&hash](const std::filesystem::path& tmp_path) {
                                     return verify_file_sha1(tmp_path, hash);
                                 };
@@ -712,7 +727,7 @@ io::Result<InstalledVersionResult> install_mojang_version(
                                 notify("Downloading official Programmer Art pack...");
                                 const std::string pa_url =
                                     "https://resources.download.minecraft.net/" + hash.substr(0, 2) + "/" + hash;
-                                HttpOptions pa_opts = http_options;
+                                HttpOptions pa_opts = mojang_opts;
                                 pa_opts.verify_before_commit = [&hash](const std::filesystem::path& tmp_path) {
                                     return verify_file_sha1(tmp_path, hash);
                                 };

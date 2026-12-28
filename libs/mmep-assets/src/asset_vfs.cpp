@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/assets/asset_vfs.hpp"
+#include <unordered_set>
 #include "mmep/io/hash.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/io/zip_archive.hpp"
@@ -447,18 +448,18 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
         std::vector<std::shared_ptr<SourceEntry>> nested_sources;
         if (src->desc.layer == SourceLayer::Mod) {
             constexpr std::size_t kMaxNestedJars = 16;
+            constexpr std::size_t kMaxNestedCandidates = 64;
             constexpr std::size_t kMaxNestedJarBytes = 16ULL * 1024ULL * 1024ULL;
             constexpr std::size_t kMaxTotalNestedBytes = 32ULL * 1024ULL * 1024ULL;
             std::vector<std::pair<std::string, std::string>> candidate_jars; // {raw_name, norm_name}
+            std::unordered_set<std::string> seen_nested;
             auto add_unique_nested = [&](const std::string& raw) {
+                if (candidate_jars.size() >= kMaxNestedCandidates) {
+                    return;
+                }
                 if (auto norm = normalize_vfs_path(raw)) {
-                    if (norm->ends_with(".jar")) {
-                        const bool dup = std::any_of(
-                            candidate_jars.begin(), candidate_jars.end(),
-                            [&](const auto& p) { return p.second == *norm; });
-                        if (!dup) {
-                            candidate_jars.emplace_back(raw, std::move(*norm));
-                        }
+                    if (norm->ends_with(".jar") && seen_nested.insert(*norm).second) {
+                        candidate_jars.emplace_back(raw, std::move(*norm));
                     }
                 }
             };
@@ -490,10 +491,12 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
                     } catch (...) {}
                 }
             }
-            std::size_t total_nested_bytes = 0;
+            std::size_t total_decompressed_bytes = 0;
             int nested_idx = 0;
             for (const auto& [raw_npath, norm_npath] : candidate_jars) {
-                if (nested_sources.size() >= kMaxNestedJars) break;
+                if (nested_sources.size() >= kMaxNestedJars || total_decompressed_bytes >= kMaxTotalNestedBytes) {
+                    break;
+                }
                 const std::string* entry_to_read = nullptr;
                 if (zip_res.value().contains(raw_npath)) {
                     entry_to_read = &raw_npath;
@@ -501,9 +504,13 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
                     entry_to_read = &norm_npath;
                 }
                 if (entry_to_read == nullptr) continue;
-                auto nbytes = zip_res.value().read_entry(*entry_to_read, kMaxNestedJarBytes);
+                const std::size_t remaining_budget = kMaxTotalNestedBytes - total_decompressed_bytes;
+                const std::size_t entry_cap = std::min(kMaxNestedJarBytes, remaining_budget);
+                auto nbytes = zip_res.value().read_entry(*entry_to_read, entry_cap);
                 if (!nbytes || nbytes.value().empty()) continue;
-                if (total_nested_bytes + nbytes.value().size() > kMaxTotalNestedBytes) break;
+                // Account decompressed bytes BEFORE checking has_assets so non-asset nested JARs
+                // cannot bypass the 32 MiB decompression bomb limit!
+                total_decompressed_bytes += nbytes.value().size();
                 auto nzip = io::ZipArchive::open_memory(nbytes.value());
                 if (!nzip) continue;
                 auto nlist = nzip.value().list_entries();
@@ -515,7 +522,6 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
                     }
                 }
                 if (!has_assets) continue;
-                total_nested_bytes += nbytes.value().size();
                 auto nsrc = std::make_shared<SourceEntry>();
                 nsrc->desc.id = src->desc.id + "::jij:" + std::to_string(nested_idx++);
                 nsrc->desc.display_name = src->desc.display_name + " [" + raw_npath + "]";

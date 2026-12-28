@@ -5,21 +5,29 @@
 #include "mmep/io/atomic_file.hpp"
 #include "mmep/io/path_utf8.hpp"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <process.h>
+#else
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+
 #include <curl/curl.h>
 
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <memory>
 #include <thread>
-
-#ifdef _WIN32
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
 
 namespace mmep::net {
 namespace {
@@ -93,7 +101,7 @@ bool extract_https_host_lower(std::string_view url, std::string& host_out) noexc
             }
             port_val = port_val * 10UL + static_cast<unsigned long>(ch - '0');
         }
-        if (port_val == 0 || port_val > 65535UL) {
+        if (port_val != 443UL) {
             return false;
         }
         host = authority.substr(0, colon);
@@ -288,6 +296,108 @@ int xfer_progress_cb(
     }
 }
 
+bool is_public_ipv4_host_order(std::uint32_t ip) noexcept {
+    const std::uint32_t a = (ip >> 24) & 0xFFU;
+    const std::uint32_t b = (ip >> 16) & 0xFFU;
+    const std::uint32_t c = (ip >> 8) & 0xFFU;
+    if (a == 0U || a == 10U || a == 127U) return false;                     // 0/8, 10/8, 127/8
+    if (a == 100U && (b >= 64U && b <= 127U)) return false;                 // 100.64/10 CGNAT
+    if (a == 169U && b == 254U) return false;                               // 169.254/16 link-local / IMDS
+    if (a == 172U && (b >= 16U && b <= 31U)) return false;                  // 172.16/12
+    if (a == 192U && b == 0U && (c == 0U || c == 2U)) return false;         // 192.0.0/24, 192.0.2/24
+    if (a == 192U && b == 168U) return false;                               // 192.168/16
+    if (a == 198U && (b == 18U || b == 19U)) return false;                  // 198.18/15 benchmark
+    if (a == 198U && b == 51U && c == 100U) return false;                   // 198.51.100/24
+    if (a == 203U && b == 0U && c == 113U) return false;                    // 203.0.113/24
+    if (a >= 224U) return false;                                            // 224/4 multicast, 240/4 reserved, broadcast
+    return true;
+}
+
+bool is_public_routable_sockaddr(const struct sockaddr* sa) noexcept {
+    if (sa == nullptr) {
+        return false;
+    }
+    if (sa->sa_family == AF_INET) {
+        const auto* sin = reinterpret_cast<const struct sockaddr_in*>(sa);
+        const std::uint32_t ip = ntohl(sin->sin_addr.s_addr);
+        return is_public_ipv4_host_order(ip);
+    }
+    if (sa->sa_family == AF_INET6) {
+        const auto* sin6 = reinterpret_cast<const struct sockaddr_in6*>(sa);
+        std::uint8_t b[16]{};
+        std::memcpy(b, &sin6->sin6_addr, 16);
+        bool all_zero_prefix10 = true;
+        for (int i = 0; i < 10; ++i) {
+            if (b[i] != 0) {
+                all_zero_prefix10 = false;
+                break;
+            }
+        }
+        // :: (unspecified), ::1 (loopback), ::/96 IPv4-compatible
+        if (all_zero_prefix10 && b[10] == 0 && b[11] == 0) {
+            return false;
+        }
+        // ::ffff:0:0/96 IPv4-mapped IPv6
+        if (all_zero_prefix10 && b[10] == 0xFFU && b[11] == 0xFFU) {
+            const std::uint32_t v4 =
+                (static_cast<std::uint32_t>(b[12]) << 24) |
+                (static_cast<std::uint32_t>(b[13]) << 16) |
+                (static_cast<std::uint32_t>(b[14]) << 8) |
+                static_cast<std::uint32_t>(b[15]);
+            return is_public_ipv4_host_order(v4);
+        }
+        // 64:ff9b::/96 NAT64 well-known prefix
+        if (b[0] == 0x00U && b[1] == 0x64U && b[2] == 0xFFU && b[3] == 0x9BU &&
+            b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+            b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0) {
+            const std::uint32_t v4 =
+                (static_cast<std::uint32_t>(b[12]) << 24) |
+                (static_cast<std::uint32_t>(b[13]) << 16) |
+                (static_cast<std::uint32_t>(b[14]) << 8) |
+                static_cast<std::uint32_t>(b[15]);
+            return is_public_ipv4_host_order(v4);
+        }
+        if ((b[0] & 0xFEU) == 0xFCU) return false;                          // fc00::/7 ULA
+        if (b[0] == 0xFEU && (b[1] & 0xC0U) == 0x80U) return false;         // fe80::/10 link-local
+        if (b[0] == 0xFFU) return false;                                    // ff00::/8 multicast
+        if (b[0] == 0x01U && b[1] == 0x00U && b[2] == 0 && b[3] == 0 &&
+            b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0) return false; // 100::/64 discard
+        if (b[0] == 0x20U && b[1] == 0x01U && b[2] == 0x0DU && b[3] == 0xB8U) return false; // 2001:db8::/32
+        return true;
+    }
+    return false;
+}
+
+curl_socket_t opensocket_guard_cb(
+    void* clientp,
+    curlsocktype purpose,
+    struct curl_sockaddr* address) noexcept {
+    (void)clientp;
+    if (address == nullptr) {
+        return CURL_SOCKET_BAD;
+    }
+    if (purpose == CURLSOCKTYPE_IPCXN && !is_public_routable_sockaddr(&address->addr)) {
+        return CURL_SOCKET_BAD;
+    }
+    return ::socket(address->family, address->socktype, address->protocol);
+}
+
+bool is_url_permitted(std::string_view url, const HttpOptions& options) noexcept {
+    std::string host;
+    if (!extract_https_host_lower(url, host)) {
+        return false;
+    }
+    if (options.allowed_hosts.empty()) {
+        return true;
+    }
+    for (const std::string& allowed : options.allowed_hosts) {
+        if (host == allowed) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool is_redirect_status(long code) noexcept {
     return code == 301L || code == 302L || code == 303L || code == 307L || code == 308L;
 }
@@ -311,6 +421,9 @@ void apply_common_options(CURL* curl, const std::string& url_str, const HttpOpti
 #endif
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, options.connect_timeout_seconds);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, options.timeout_seconds);
+    // Block DNS-rebinding SSRF to loopback / RFC1918 / link-local / ULA / IPv4-mapped IPv6 before connect().
+    curl_easy_setopt(curl, CURLOPT_OPENSOCKETFUNCTION, opensocket_guard_cb);
+    curl_easy_setopt(curl, CURLOPT_OPENSOCKETDATA, nullptr);
     if (options.force_ipv4) {
         curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     }
@@ -366,8 +479,8 @@ io::Result<HttpResponse> http_get_response(
         (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed))) {
         return io::make_error("HTTP request cancelled");
     }
-    if (!is_safe_https_url(url)) {
-        return io::make_error("Rejected unsafe or non-HTTPS URL: " + std::string(url));
+    if (!is_url_permitted(url, options)) {
+        return io::make_error("Rejected unsafe or untrusted HTTPS URL: " + std::string(url));
     }
     ensure_curl_initialized();
 
@@ -411,8 +524,8 @@ io::Result<HttpResponse> http_get_response(
                 return io::make_error("HTTP redirect limit exceeded (" + std::string(url) + ")");
             }
             const std::string next_url(redir_url);
-            if (!is_safe_https_url(next_url)) {
-                return io::make_error("Rejected unsafe HTTP redirect target: " + next_url);
+            if (!is_url_permitted(next_url, options)) {
+                return io::make_error("Rejected unsafe or untrusted HTTP redirect target: " + next_url);
             }
             current_url = next_url;
             continue;
@@ -444,8 +557,8 @@ io::Result<std::uint64_t> http_download_file(
         (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed))) {
         return io::make_error("HTTP download cancelled");
     }
-    if (!is_safe_https_url(url)) {
-        return io::make_error("Rejected unsafe or non-HTTPS download URL: " + std::string(url));
+    if (!is_url_permitted(url, options)) {
+        return io::make_error("Rejected unsafe or untrusted HTTPS download URL: " + std::string(url));
     }
     ensure_curl_initialized();
 
@@ -478,6 +591,8 @@ io::Result<std::uint64_t> http_download_file(
         {
             std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
             if (!out) {
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
                 return io::make_error("Cannot open temporary file for download: " + io::path_to_utf8(tmp_path));
             }
             st.stream = &out;
@@ -525,9 +640,10 @@ io::Result<std::uint64_t> http_download_file(
                 std::filesystem::remove(tmp_path, ec);
                 return io::make_error("HTTP redirect limit exceeded (" + std::string(url) + ")");
             }
-            if (!is_safe_https_url(next_redirect)) {
-                std::filesystem::remove(tmp_path, ec);
-                return io::make_error("Rejected unsafe HTTP redirect target: " + next_redirect);
+            if (!is_url_permitted(next_redirect, options)) {
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
+                return io::make_error("Rejected unsafe or untrusted HTTP redirect target: " + next_redirect);
             }
             current_url = std::move(next_redirect);
             continue;
@@ -559,7 +675,8 @@ io::Result<std::uint64_t> http_download_file(
         std::this_thread::sleep_for(std::chrono::milliseconds(25 * (attempt + 1)));
     }
     if (ec) {
-        std::filesystem::remove(tmp_path, ec);
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
         return io::make_error("Failed finalizing downloaded file: " + ec.message());
     }
     io::add_session_bytes_written(st.bytes_written);

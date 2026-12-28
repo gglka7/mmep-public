@@ -16,6 +16,7 @@
 #include "mmep/net/http_client.hpp"
 #include "mmep/net/modrinth_client.hpp"
 #include "mmep/net/mojang_versions.hpp"
+#include "mmep/world/brush_ops.hpp"
 #include "mmep/world/chunk.hpp"
 #include "mmep/world/clipboard.hpp"
 #include "mmep/world/region_file.hpp"
@@ -555,4 +556,112 @@ TEST_CASE("EGM P0 #11: Bitset cave culling preserves surface and hides sealed un
     REQUIRE(res_cull.value().stats.faces_emitted > 0);
     // Sealed interior cave faces (6 faces around (3,3,3)) must be culled!
     REQUIRE(res_cull.value().stats.faces_emitted < res_all.value().stats.faces_emitted);
+}
+
+TEST_CASE("EGM Pass 2 P0 regressions: brush COW, SessionLock re-acquire, port 443, DAG bomb, OOM structure guards",
+          "[egm][p0][pass2]") {
+    // 1. P0-07: Non-443 ports must be rejected by is_safe_https_url
+    REQUIRE(net::is_safe_https_url("https://cdn.modrinth.com:443/data/x/y.jar"));
+    REQUIRE_FALSE(net::is_safe_https_url("https://cdn.modrinth.com:8443/data/x/y.jar"));
+    REQUIRE_FALSE(net::is_safe_https_url("https://cdn.modrinth.com:6379/x"));
+
+    ScopedTempDir tmp("pass2_p0");
+
+    // 2. P0-03: Re-acquiring SessionLock in the same process must fail WITHOUT dropping the held lock
+    const auto lock_dir = tmp.dir / "lock_world";
+    std::filesystem::create_directories(lock_dir);
+    auto lock1 = world::SessionLock::acquire(lock_dir);
+    REQUIRE(lock1.ok());
+    REQUIRE(world::SessionLock::is_locked(lock_dir));
+    auto lock2 = world::SessionLock::acquire(lock_dir);
+    REQUIRE_FALSE(lock2.ok());
+    REQUIRE(world::SessionLock::is_locked(lock_dir));
+    REQUIRE(lock1.value().verify_still_owned().ok());
+
+    // 3. P0-01: apply_shape_brush must COW-clone chunks so a reader holding shared_ptr<const ChunkData> is untouched
+    const auto wdir = tmp.dir / "brush_world";
+    world::BenchWorldOptions wg{};
+    wg.output_dir = wdir;
+    wg.preset = "standard";
+    wg.chunks = 4;
+    REQUIRE(world::generate_bench_world(wg).ok());
+    {
+        auto s_res = world::WorldSession::open(wdir, "minecraft:overworld", {});
+        REQUIRE(s_res.ok());
+        auto& sess = *s_res.value();
+        auto snap_before = sess.get_chunk_shared({0, 0});
+        REQUIRE(snap_before.ok());
+        REQUIRE(snap_before.value() != nullptr);
+        const auto orig_sid = snap_before.value()->get_block(4, 64, 4);
+        const auto gold_sid = sess.block_interner().intern_simple("minecraft:gold_block");
+        REQUIRE(orig_sid != gold_sid);
+
+        auto br = world::apply_shape_brush(
+            sess, {4, 64, 4}, world::BrushShape::Cube, 2, gold_sid, {});
+        REQUIRE(br.ok());
+        REQUIRE(br.value().stats.blocks_changed > 0);
+        // Reader's pre-brush snapshot MUST remain untouched (proves COW isolation)
+        REQUIRE(snap_before.value()->get_block(4, 64, 4) == orig_sid);
+        auto after_sid = sess.get_block({4, 64, 4});
+        REQUIRE(after_sid.ok());
+        REQUIRE(after_sid.value() == gold_sid);
+    }
+
+    // 4. P0-10: Exponential 20-level binary composite DAG must be capped cleanly without OOM
+    const auto dag_rp = tmp.dir / "dag_pack";
+    std::filesystem::create_directories(dag_rp / "assets" / "dag" / "models" / "block");
+    const std::string leaf = R"({"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"minecraft:block/stone"}}}]})";
+    REQUIRE(io::write_file_atomic_durable(
+                dag_rp / "assets" / "dag" / "models" / "block" / "m20.json",
+                std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(leaf.data()), leaf.size()))
+                .ok());
+    for (int i = 19; i >= 0; --i) {
+        const std::string nxt = "dag:block/m" + std::to_string(i + 1);
+        const std::string node =
+            R"({"loader":"neoforge:composite","children":{"a":{"model":")" + nxt +
+            R"("},"b":{"model":")" + nxt + R"("}}})";
+        REQUIRE(io::write_file_atomic_durable(
+                    dag_rp / "assets" / "dag" / "models" / "block" / ("m" + std::to_string(i) + ".json"),
+                    std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(node.data()), node.size()))
+                    .ok());
+    }
+    assets::AssetVfs vfs;
+    REQUIRE(vfs.add_path_source({"dag", "dag", assets::SourceLayer::ResourcePack, dag_rp, true, 0}).ok());
+    assets::ModelResolver resolver(vfs);
+    auto m0 = resolver.load_model("dag:block/m0");
+    REQUIRE(m0.ok());
+    REQUIRE(m0.value()->elements.size() <= 8192);
+    REQUIRE(m0.value()->elements.size() > 0);
+
+    // 5. P0-13: Truncated 100-byte .schem declaring 1000x256x1000 must fail immediately without 1 GiB allocation
+    {
+        nbt::NbtCompound root;
+        root.set("Version", nbt::NbtTag(std::int32_t{2}));
+        root.set("Width", nbt::NbtTag(std::int16_t{1000}));
+        root.set("Height", nbt::NbtTag(std::int16_t{256}));
+        root.set("Length", nbt::NbtTag(std::int16_t{1000}));
+        nbt::NbtCompound pal;
+        pal.set("minecraft:stone", nbt::NbtTag(std::int32_t{0}));
+        root.set("Palette", nbt::NbtTag(std::move(pal)));
+        root.set("BlockData", nbt::NbtTag(nbt::ByteArray{0}));
+        auto raw = nbt::serialize_nbt(nbt::NamedTag{"Schematic", nbt::NbtTag(std::move(root))});
+        REQUIRE(raw.ok());
+        auto sr = exporter::import_schem_bytes(raw.value());
+        REQUIRE_FALSE(sr.ok());
+    }
+
+    // 6. P0-13: Empty vanilla structure .nbt declaring 1000x256x1000 must fail without 1 GiB allocation
+    {
+        nbt::NbtCompound root;
+        nbt::NbtList sz{nbt::TagType::Int, {nbt::NbtTag(std::int32_t{1000}), nbt::NbtTag(std::int32_t{256}), nbt::NbtTag(std::int32_t{1000})}};
+        root.set("size", nbt::NbtTag(std::move(sz)));
+        nbt::NbtList pal{nbt::TagType::Compound, {}};
+        root.set("palette", nbt::NbtTag(std::move(pal)));
+        nbt::NbtList blocks{nbt::TagType::Compound, {}};
+        root.set("blocks", nbt::NbtTag(std::move(blocks)));
+        auto raw = nbt::serialize_nbt(nbt::NamedTag{"", nbt::NbtTag(std::move(root))});
+        REQUIRE(raw.ok());
+        auto nr = exporter::import_vanilla_nbt_structure_bytes(raw.value());
+        REQUIRE_FALSE(nr.ok());
+    }
 }

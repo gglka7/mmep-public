@@ -111,14 +111,18 @@ jobs:
       - name: Prepare pinned vcpkg baseline and verify shader compilers
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $vcpkgCache = Join-Path $env:RUNNER_TEMP "vcpkg-archives"
           New-Item -ItemType Directory -Force -Path $vcpkgCache | Out-Null
           Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_DEFAULT_BINARY_CACHE=$vcpkgCache"
           $vcpkgDir = Join-Path $env:RUNNER_TEMP "vcpkg"
           if (-not (Test-Path (Join-Path $vcpkgDir "scripts\buildsystems\vcpkg.cmake"))) {
             git clone https://github.com/microsoft/vcpkg.git $vcpkgDir
+            if ($LASTEXITCODE -ne 0) { throw "git clone vcpkg failed ($LASTEXITCODE)" }
             git -C $vcpkgDir checkout --detach $env:VCPKG_BASELINE_COMMIT
+            if ($LASTEXITCODE -ne 0) { throw "git checkout pinned vcpkg baseline failed ($LASTEXITCODE)" }
             & (Join-Path $vcpkgDir "bootstrap-vcpkg.bat") -disableMetrics
+            if ($LASTEXITCODE -ne 0) { throw "bootstrap-vcpkg.bat failed ($LASTEXITCODE)" }
           }
           Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_ROOT=$vcpkgDir"
           $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue
@@ -131,8 +135,14 @@ jobs:
           if (-not $glslang) {
             $glslangDir = Join-Path $env:RUNNER_TEMP "glslang"
             $glslangZip = Join-Path $env:RUNNER_TEMP "glslang.zip"
+            $expectedSha256 = "33ac52645145fe2f31f4d7bd451d9b5b8843a38d43efb8945aab49cc9fe28ae1"
             Write-Host "Downloading official Khronos glslang 16.7.0 so Windows builds ship BOTH Direct3D 12 (DXIL) and Vulkan (SPIR-V) shaders..."
             Invoke-WebRequest -Uri "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-windows-x86_64-release.zip" -OutFile $glslangZip
+            $actualSha256 = (Get-FileHash -Path $glslangZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualSha256 -ne $expectedSha256) {
+              throw "SHA-256 mismatch for glslang-16.7.0-windows-x86_64-release.zip! Expected $expectedSha256, got $actualSha256"
+            }
+            Write-Host "Verified glslang 16.7.0 SHA-256: $actualSha256"
             Expand-Archive -Path $glslangZip -DestinationPath $glslangDir -Force
             $foundExe = Get-ChildItem -Path $glslangDir -Recurse -File |
               Where-Object { $_.Name -ieq "glslangValidator.exe" -or $_.Name -ieq "glslang.exe" } |
@@ -360,14 +370,15 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $tag = "${{ github.ref_name }}"
           $zipPath = "${{ steps.stage.outputs.zip_path }}"
           $shaPath = "${{ steps.stage.outputs.sha_path }}"
-          $existing = gh release view "$tag" 2>$null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload "$tag" "$zipPath" "$shaPath" --clobber
-          } else {
-            gh release create "$tag" "$zipPath" "$shaPath" `
-              --title "MMEP $tag" `
-              --generate-notes
+          gh release view "$tag" *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create "$tag" --title "MMEP $tag" --generate-notes *> $null
+          }
+          gh release upload "$tag" "$zipPath" "$shaPath" --clobber
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release upload failed with exit code $LASTEXITCODE"
           }

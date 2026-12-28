@@ -174,14 +174,18 @@ jobs:
       - name: Prepare pinned vcpkg baseline and verify shader compiler
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $vcpkgCache = Join-Path $env:RUNNER_TEMP "vcpkg-archives"
           New-Item -ItemType Directory -Force -Path $vcpkgCache | Out-Null
           Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_DEFAULT_BINARY_CACHE=$vcpkgCache"
           $vcpkgDir = Join-Path $env:RUNNER_TEMP "vcpkg"
           if (-not (Test-Path (Join-Path $vcpkgDir "scripts\buildsystems\vcpkg.cmake"))) {
             git clone https://github.com/microsoft/vcpkg.git $vcpkgDir
+            if ($LASTEXITCODE -ne 0) { throw "git clone vcpkg failed ($LASTEXITCODE)" }
             git -C $vcpkgDir checkout --detach $env:VCPKG_BASELINE_COMMIT
+            if ($LASTEXITCODE -ne 0) { throw "git checkout pinned vcpkg baseline failed ($LASTEXITCODE)" }
             & (Join-Path $vcpkgDir "bootstrap-vcpkg.bat") -disableMetrics
+            if ($LASTEXITCODE -ne 0) { throw "bootstrap-vcpkg.bat failed ($LASTEXITCODE)" }
           }
           Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_ROOT=$vcpkgDir"
           $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue
@@ -221,14 +225,18 @@ jobs:
       - name: Prepare pinned vcpkg baseline and verify shader compiler
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $vcpkgCache = Join-Path $env:RUNNER_TEMP "vcpkg-archives"
           New-Item -ItemType Directory -Force -Path $vcpkgCache | Out-Null
           Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_DEFAULT_BINARY_CACHE=$vcpkgCache"
           $vcpkgDir = Join-Path $env:RUNNER_TEMP "vcpkg"
           if (-not (Test-Path (Join-Path $vcpkgDir "scripts\buildsystems\vcpkg.cmake"))) {
             git clone https://github.com/microsoft/vcpkg.git $vcpkgDir
+            if ($LASTEXITCODE -ne 0) { throw "git clone vcpkg failed ($LASTEXITCODE)" }
             git -C $vcpkgDir checkout --detach $env:VCPKG_BASELINE_COMMIT
+            if ($LASTEXITCODE -ne 0) { throw "git checkout pinned vcpkg baseline failed ($LASTEXITCODE)" }
             & (Join-Path $vcpkgDir "bootstrap-vcpkg.bat") -disableMetrics
+            if ($LASTEXITCODE -ne 0) { throw "bootstrap-vcpkg.bat failed ($LASTEXITCODE)" }
           }
           Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_ROOT=$vcpkgDir"
           $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue

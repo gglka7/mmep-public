@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace mmep::net {
 
@@ -27,6 +28,8 @@ struct HttpOptions {
     std::size_t max_response_bytes = 32ULL * 1024ULL * 1024ULL;
     std::uint64_t max_download_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
     const std::atomic<bool>* cancel_flag = nullptr;
+    // Optional allowlist of lowercase hostnames enforced on initial URL AND every redirect hop.
+    std::vector<std::string> allowed_hosts;
     // Optional integrity check executed on the temporary file BEFORE atomic rename over target_path.
     TempFileVerifyCallback verify_before_commit;
 };
