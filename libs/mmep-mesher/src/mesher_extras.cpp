@@ -12,12 +12,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mmep::mesher::detail {
@@ -94,6 +96,19 @@ std::vector<std::filesystem::path> discover_local_skin_dirs() {
         const auto up = io::path_from_utf8(userprof);
         push_if_exists(up / "curseforge" / "minecraft" / "Install" / "assets" / "skins");
         push_if_exists(up / "AppData" / "Roaming" / ".tlauncher" / "legacy" / "Minecraft" / "game" / "assets" / "skins");
+    }
+#elif defined(__APPLE__)
+    if (const std::string home = io::get_env_utf8("HOME"); !home.empty()) {
+        const auto h = io::path_from_utf8(home);
+        const auto app_sup = h / "Library" / "Application Support";
+        push_if_exists(app_sup / "minecraft" / "assets" / "skins");
+        push_if_exists(app_sup / "PrismLauncher" / "assets" / "skins");
+        push_if_exists(app_sup / "PolyMC" / "assets" / "skins");
+        push_if_exists(app_sup / "MultiMC" / "assets" / "skins");
+        push_if_exists(app_sup / "ATLauncher" / "assets" / "skins");
+        push_if_exists(app_sup / "ModrinthApp" / "meta" / "assets" / "skins");
+        push_if_exists(app_sup / "com.modrinth.theseus" / "meta" / "assets" / "skins");
+        push_if_exists(h / "Documents" / "curseforge" / "minecraft" / "Install" / "assets" / "skins");
     }
 #else
     if (const std::string home = io::get_env_utf8("HOME"); !home.empty()) {
@@ -721,9 +736,33 @@ ResolvedPlayerHeadSkin resolve_player_head_skin(
             const float h = (cached->frame_height * 2 == cached->frame_width) ? 32.0f : 64.0f;
             return {key, 64.0f, h};
         }
+        static std::mutex s_skin_cache_mutex;
+        static std::vector<std::filesystem::path> s_cached_skin_dirs;
+        static std::chrono::steady_clock::time_point s_dirs_checked_at{};
+        static std::string s_cached_env_dir;
+        static std::unordered_set<std::string> s_missing_skin_hashes;
+
+        std::vector<std::filesystem::path> skin_dirs;
+        {
+            const std::string cur_env = io::get_env_utf8("MMEP_SKINS_DIR");
+            std::lock_guard lock(s_skin_cache_mutex);
+            const auto now = std::chrono::steady_clock::now();
+            const bool expired = (s_dirs_checked_at.time_since_epoch().count() == 0) ||
+                                 (cur_env != s_cached_env_dir) ||
+                                 (now - s_dirs_checked_at > std::chrono::seconds(30));
+            if (expired) {
+                s_cached_skin_dirs = discover_local_skin_dirs();
+                s_dirs_checked_at = now;
+                s_cached_env_dir = cur_env;
+                s_missing_skin_hashes.clear();
+            } else if (s_missing_skin_hashes.contains(skin_hash)) {
+                return fallback_skin(seed_name.empty() ? skin_hash : seed_name);
+            }
+            skin_dirs = s_cached_skin_dirs;
+        }
+
         if (textures.procedural_head_count() < kMaxProceduralHeads) {
             const std::string prefix = skin_hash.substr(0, 2);
-            const auto skin_dirs = discover_local_skin_dirs();
             for (const auto& dir : skin_dirs) {
                 std::filesystem::path skin_file = dir / prefix / skin_hash;
                 std::error_code ec;
@@ -749,6 +788,10 @@ ResolvedPlayerHeadSkin resolve_player_head_skin(
                     textures.increment_procedural_head_count();
                     return {key, 64.0f, logical_h};
                 }
+            }
+            std::lock_guard lock(s_skin_cache_mutex);
+            if (s_missing_skin_hashes.size() < 4096U) {
+                s_missing_skin_hashes.insert(skin_hash);
             }
         }
     }

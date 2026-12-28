@@ -21,6 +21,7 @@ bl_info = {
 }
 
 import os
+import re
 import bpy
 from bpy.props import BoolProperty, CollectionProperty, EnumProperty, FloatProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
@@ -105,7 +106,7 @@ def _classify_material(mat_name_lower):
         return "cutout"
     if any(k in mat_name_lower for k in ("_blend", "mmep_translucent", "translucent")):
         return "translucent"
-    if "mmep_opaque" in mat_name_lower:
+    if any(k in mat_name_lower for k in ("_opaque", "mmep_opaque")):
         return "opaque"
 
     # 2. Explicit opaque exceptions whose names contain translucent/cutout substrings
@@ -116,7 +117,8 @@ def _classify_material(mat_name_lower):
         return "opaque"
 
     # 3. Fallback block-name heuristics for third-party / legacy OBJ exports
-    if any(k in mat_name_lower for k in ("water", "stained_glass", "tinted_glass", "ice", "slime", "honey_block", "nether_portal", "end_portal")):
+    tokens = set(re.split(r"[^a-z0-9]+", mat_name_lower))
+    if ("ice" in tokens) or any(k in mat_name_lower for k in ("water", "stained_glass", "tinted_glass", "slime", "honey_block", "nether_portal", "end_portal")):
         return "translucent"
     if any(k in mat_name_lower for k in (
         "cutout", "leaves", "short_grass", "tall_grass", "seagrass", "flower", "vine",
@@ -170,9 +172,18 @@ def tune_mmep_objects(
             if mat is None:
                 continue
             _ensure_use_nodes(mat)
-            # If this tinted mesh shares a material also used by untinted meshes, duplicate
+            # Check explicit MMEP untinted slots BEFORE cloning!
+            # Mixed GLB meshes (e.g. MMEP_DisplayEntities, MMEP_Missing_Blocks) can hold BOTH
+            # tinted primitives (COLOR_0) and untinted primitives (MMEP_Opaque, no COLOR_0 -> default black [0,0,0,1]).
+            mat_name_l = mat.name.lower()
+            is_mmep_untinted_slot = (
+                mat_name_l in ("mmep_opaque", "mmep_cutout", "mmep_translucent")
+                or mat_name_l.startswith(("mmep_opaque.", "mmep_cutout.", "mmep_translucent."))
+            )
+            # If this tinted mesh shares a non-untinted material also used by untinted meshes, duplicate
             # the material on this slot so untinted meshes never receive a black COLOR_0 multiply!
-            if obj_ca and mat.name in mat_used_without_color and not _has_vertex_color_node(mat.node_tree):
+            if (not is_mmep_untinted_slot and obj_ca and mat.name in mat_used_without_color
+                    and not _has_vertex_color_node(mat.node_tree)):
                 cloned = mat.copy()
                 cloned.name = f"{mat.name}_Tinted"
                 slot.material = cloned
@@ -200,10 +211,6 @@ def tune_mmep_objects(
 
             # 2. Ensure biome vertex tint (COLOR_0) multiplies Base Color ONLY when no untinted mesh shares this material
             #    and (for GLB multi-primitive meshes) ONLY on materials marked tinted or exclusively tinted.
-            is_mmep_untinted_slot = (
-                mat.name.lower() in ("mmep_opaque", "mmep_cutout", "mmep_translucent")
-                or (mat.name.lower().startswith(("mmep_opaque.", "mmep_cutout.", "mmep_translucent.")))
-            )
             color_attr = (
                 mat_color_attr.get(mat.name)
                 if (mat.name not in mat_used_without_color and not is_mmep_untinted_slot)

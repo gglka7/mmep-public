@@ -94,6 +94,12 @@ public:
     void increment_procedural_head_count() noexcept {
         procedural_head_count_.fetch_add(1, std::memory_order_relaxed);
     }
+    [[nodiscard]] std::size_t procedural_banner_count() const noexcept {
+        return procedural_banner_count_.load(std::memory_order_relaxed);
+    }
+    void increment_procedural_banner_count() noexcept {
+        procedural_banner_count_.fetch_add(1, std::memory_order_relaxed);
+    }
 
 private:
     const AssetVfs& vfs_;
@@ -101,6 +107,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<const DecodedTexture>> cache_;
     std::atomic<std::size_t> procedural_sign_count_{0};
     std::atomic<std::size_t> procedural_head_count_{0};
+    std::atomic<std::size_t> procedural_banner_count_{0};
 };
 
 } // namespace mmep::assets

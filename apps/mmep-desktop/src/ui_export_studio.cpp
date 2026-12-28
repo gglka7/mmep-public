@@ -198,8 +198,13 @@ void draw_export_live_3d_preview(
     const ImGuiIO& io = ImGui::GetIO();
 
     // Синхронизируем режим рендерера и размеры offscreen target под область превью
-    const ViewportMode target_vp = isometric_mode ? ViewportMode::IsometricIndev : ViewportMode::Perspective3D;
-    if (state.viewport_mode != target_vp) {
+    // (сохраняем TopDownOrtho3D при выборе ортографического режима «Сверху»!)
+    const bool mode_ok = isometric_mode
+        ? (state.viewport_mode == ViewportMode::IsometricIndev ||
+           state.viewport_mode == ViewportMode::TopDownOrtho3D)
+        : (state.viewport_mode == ViewportMode::Perspective3D);
+    if (!mode_ok) {
+        const ViewportMode target_vp = isometric_mode ? ViewportMode::IsometricIndev : ViewportMode::Perspective3D;
         state.set_viewport_mode(target_vp);
         const auto [lo, hi] = state.normalized_selection();
         if (isometric_mode) {
@@ -614,10 +619,15 @@ void draw_export_studio_workspace(
                         for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
                             draw_rp_row(i, state.local_resource_packs[i], true, state.local_resource_packs.size());
                         }
-                        for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
-                            draw_rp_row(i, state.asset_profile.resource_packs[i], false, state.asset_profile.resource_packs.size());
+                        if (!state.session_isolate_global_assets) {
+                            for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
+                                draw_rp_row(i, state.asset_profile.resource_packs[i], false, state.asset_profile.resource_packs.size());
+                            }
+                        } else if (!state.asset_profile.resource_packs.empty()) {
+                            ImGui::TextDisabled("Глобальные ресурспаки скрыты (включена изоляция вкладки).");
                         }
-                        if (state.local_resource_packs.empty() && state.asset_profile.resource_packs.empty()) {
+                        if (state.local_resource_packs.empty() &&
+                            (state.session_isolate_global_assets || state.asset_profile.resource_packs.empty())) {
                             ImGui::TextWrapped("Ресурспаки не подключены — используются текстуры из client.jar.");
                         }
                     }
@@ -746,11 +756,29 @@ void draw_export_studio_workspace(
                         }
                         if (sp.enabled) {
                             const auto [sel_lo, sel_hi] = state.normalized_selection();
+                            static mmep::world::BlockPos s_last_anim_lo{};
+                            static mmep::world::BlockPos s_last_anim_hi{};
+                            static std::uint64_t s_last_anim_doc = 0;
+                            const std::uint64_t cur_doc_id =
+                                (state.active_doc_idx >= 0 &&
+                                 state.active_doc_idx < static_cast<int>(state.open_docs.size()) &&
+                                 state.open_docs[static_cast<std::size_t>(state.active_doc_idx)] != nullptr)
+                                    ? state.open_docs[static_cast<std::size_t>(state.active_doc_idx)]->id
+                                    : 0ULL;
+                            if (state.export_animatable_counts_valid &&
+                                (sel_lo.x != s_last_anim_lo.x || sel_lo.y != s_last_anim_lo.y || sel_lo.z != s_last_anim_lo.z ||
+                                 sel_hi.x != s_last_anim_hi.x || sel_hi.y != s_last_anim_hi.y || sel_hi.z != s_last_anim_hi.z ||
+                                 cur_doc_id != s_last_anim_doc)) {
+                                state.export_animatable_counts_valid = false;
+                            }
                             if (ImGui::SmallButton("Подсчитать в выделении##CountAnim")) {
                                 if (state.session != nullptr) {
                                     state.export_animatable_counts = mmep::mesher::count_animatable_blocks_in_box(
                                         *state.session, sel_lo, sel_hi, sp);
                                     state.export_animatable_counts_valid = true;
+                                    s_last_anim_lo = sel_lo;
+                                    s_last_anim_hi = sel_hi;
+                                    s_last_anim_doc = cur_doc_id;
                                 }
                             }
                             ImGui::SameLine(0.0f, 4.0f);

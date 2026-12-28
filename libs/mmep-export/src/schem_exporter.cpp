@@ -126,16 +126,23 @@ io::Result<SchemExportStats> export_world_box_to_schem_v2(
     // Sponge v2 order: (y * length + z) * width + x
     for (std::int32_t wy = y0; wy <= y1; ++wy) {
         for (std::int32_t wz = z0; wz <= z1; ++wz) {
+            const std::int32_t cz = world::block_to_chunk(wz);
+            const int lz = world::block_local_in_section(wz);
+            std::int32_t cached_cx = std::numeric_limits<std::int32_t>::min();
+            const world::ChunkData* cur_chunk = nullptr;
             for (std::int32_t wx = x0; wx <= x1; ++wx) {
-                const world::ChunkPos cp{world::block_to_chunk(wx), world::block_to_chunk(wz)};
-                auto it = chunk_cache.find(cp);
-                if (it == chunk_cache.end()) {
+                const std::int32_t cx = world::block_to_chunk(wx);
+                if (cx != cached_cx) {
+                    cached_cx = cx;
+                    auto it = chunk_cache.find(world::ChunkPos{cx, cz});
+                    cur_chunk = (it != chunk_cache.end()) ? it->second.get() : nullptr;
+                }
+                if (cur_chunk == nullptr) {
                     append_varint(block_data, static_cast<std::uint32_t>(air_idx));
                     continue;
                 }
 
-                const auto sid = it->second->get_block(
-                    world::block_local_in_section(wx), wy, world::block_local_in_section(wz));
+                const auto sid = cur_chunk->get_block(world::block_local_in_section(wx), wy, lz);
                 if (sid == world::kAirStateId) {
                     append_varint(block_data, static_cast<std::uint32_t>(air_idx));
                     continue;
@@ -249,15 +256,22 @@ io::Result<SchemExportStats> export_world_box_to_schem_v2(
         biome_data.reserve(static_cast<std::size_t>(width * length));
         // Sponge Schematic v2 2D BiomeData order: z * width + x
         for (std::int32_t wz = z0; wz <= z1; ++wz) {
+            const std::int32_t cz = world::block_to_chunk(wz);
+            const int lz = world::block_local_in_section(wz);
+            std::int32_t cached_cx = std::numeric_limits<std::int32_t>::min();
+            const world::ChunkData* cur_chunk = nullptr;
             for (std::int32_t wx = x0; wx <= x1; ++wx) {
-                const world::ChunkPos cp{world::block_to_chunk(wx), world::block_to_chunk(wz)};
-                auto it = chunk_cache.find(cp);
-                if (it == chunk_cache.end()) {
+                const std::int32_t cx = world::block_to_chunk(wx);
+                if (cx != cached_cx) {
+                    cached_cx = cx;
+                    auto it = chunk_cache.find(world::ChunkPos{cx, cz});
+                    cur_chunk = (it != chunk_cache.end()) ? it->second.get() : nullptr;
+                }
+                if (cur_chunk == nullptr) {
                     append_varint(biome_data, static_cast<std::uint32_t>(default_biome_idx));
                     continue;
                 }
-                const auto bid = it->second->get_biome(
-                    world::block_local_in_section(wx), sample_y, world::block_local_in_section(wz));
+                const auto bid = cur_chunk->get_biome(world::block_local_in_section(wx), sample_y, lz);
                 const std::string& bname = session.biome_interner().get(bid);
                 if (bname.empty() || (options.vanilla_only && !is_vanilla_id(bname))) {
                     append_varint(biome_data, static_cast<std::uint32_t>(default_biome_idx));

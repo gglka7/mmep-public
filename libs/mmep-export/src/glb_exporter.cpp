@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -21,10 +22,33 @@
 namespace mmep::exporter {
 namespace {
 
+std::atomic<std::uint64_t> g_glb_tmp_seq{1};
+
+std::vector<std::uint8_t> make_barrier_fallback_rgba() {
+    std::vector<std::uint8_t> px(16ULL * 16ULL * 4ULL, 0U);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const float dx = static_cast<float>(x) - 7.5f;
+            const float dy = static_cast<float>(y) - 7.5f;
+            const float r = std::sqrt(dx * dx + dy * dy);
+            const bool ring = (r >= 5.2f && r <= 7.2f);
+            const bool slash = (r <= 6.2f && std::fabs(dx - dy) <= 1.25f);
+            if (ring || slash) {
+                const std::size_t off = (static_cast<std::size_t>(y) * 16ULL + static_cast<std::size_t>(x)) * 4ULL;
+                px[off + 0] = 225U;
+                px[off + 1] = 36U;
+                px[off + 2] = 36U;
+                px[off + 3] = 255U;
+            }
+        }
+    }
+    return px;
+}
+
 struct AtlasTile {
     std::uint32_t texture_index = 0;
-    int width = 16;
-    int height = 16;
+    int width = 0;
+    int height = 0;
     std::vector<std::uint8_t> rgba;
     int atlas_x = 0;
     int atlas_y = 0;
@@ -130,6 +154,11 @@ io::Result<PackedAtlas> build_texture_atlas(
             tile.width = 16;
             tile.height = 16;
             tile.rgba.assign(16ULL * 16ULL * 4ULL, 255U);
+            loaded_ok = true;
+        } else if (tex_id == "mmep:barrier_fallback") {
+            tile.width = 16;
+            tile.height = 16;
+            tile.rgba = make_barrier_fallback_rgba();
             loaded_ok = true;
         } else if (!tex_id.empty() && tex_id != "mmep:missing") {
             if (auto loaded = textures.load_texture(tex_id)) {
@@ -439,7 +468,7 @@ io::Result<GlbExportStats> export_mesh_to_glb(
     } else {
         const std::string atlas_name = io::path_to_utf8(glb_path.stem()) + "_atlas.png";
         const auto atlas_path = out_dir / io::path_from_utf8(atlas_name);
-        auto wr = write_rgba_png_file(atlas_path, atlas.width, atlas.height, atlas.rgba);
+        auto wr = io::write_file_atomic_durable(atlas_path, atlas_png_res.value());
         if (!wr) {
             return wr.error();
         }
@@ -731,8 +760,6 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         {"scene", 0},
         {"scenes", nlohmann::json::array({{{"name", "MMEP_Scene"}, {"nodes", {0}}}})},
         {"nodes", std::move(nodes)},
-        {"meshes", std::move(meshes)},
-        {"materials", std::move(materials)},
         {"samplers", nlohmann::json::array({{
             {"magFilter", 9728}, // GL_NEAREST -> Closest in Blender!
             {"minFilter", 9728},
@@ -742,6 +769,12 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         {"images", std::move(images)},
         {"textures", nlohmann::json::array({{{"sampler", 0}, {"source", 0}}})}
     };
+    if (!meshes.empty()) {
+        gltf["meshes"] = std::move(meshes);
+    }
+    if (!materials.empty()) {
+        gltf["materials"] = std::move(materials);
+    }
     if (!bin.empty()) {
         gltf["buffers"] = nlohmann::json::array({{{"byteLength", bin.size()}}});
         if (!buffer_views.empty()) {
@@ -756,12 +789,13 @@ io::Result<GlbExportStats> export_mesh_to_glb(
     std::vector<std::uint8_t> json_bytes(json_str.begin(), json_str.end());
     pad_buffer_4(json_bytes, 0x20U);
 
-    const std::uint64_t total_size = 12ULL + 8ULL + json_bytes.size() + 8ULL + bin.size();
+    const std::uint64_t bin_chunk_size = bin.empty() ? 0ULL : (8ULL + bin.size());
+    const std::uint64_t total_size = 12ULL + 8ULL + json_bytes.size() + bin_chunk_size;
     if (total_size >= 0xFFFFFFFFULL) {
         return io::make_error("GLB output exceeds 4 GiB binary glTF limit; export a smaller selection");
     }
 
-    // Stream GLB header + JSON chunk + BIN chunk directly without duplicating `bin` in RAM.
+    // Stream GLB header + JSON chunk + optional BIN chunk to a sibling temp file, then atomically rename.
     std::vector<std::uint8_t> hdr;
     hdr.reserve(20);
     write_le32(hdr, 0x46546C67U);
@@ -770,24 +804,37 @@ io::Result<GlbExportStats> export_mesh_to_glb(
     write_le32(hdr, static_cast<std::uint32_t>(json_bytes.size()));
     write_le32(hdr, 0x4E4F534AU);
 
-    std::vector<std::uint8_t> bin_hdr;
-    bin_hdr.reserve(8);
-    write_le32(bin_hdr, static_cast<std::uint32_t>(bin.size()));
-    write_le32(bin_hdr, 0x004E4942U);
-
-    std::ofstream out(glb_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return io::make_error("Cannot open GLB file for writing: " + io::path_to_utf8(glb_path));
+    std::filesystem::path tmp_path = glb_path;
+    tmp_path += "." + std::to_string(g_glb_tmp_seq.fetch_add(1, std::memory_order_relaxed)) + ".mmep.tmp";
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return io::make_error("Cannot open temporary GLB file for writing: " + io::path_to_utf8(tmp_path));
+        }
+        out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        out.write(reinterpret_cast<const char*>(json_bytes.data()), static_cast<std::streamsize>(json_bytes.size()));
+        if (!bin.empty()) {
+            std::vector<std::uint8_t> bin_hdr;
+            bin_hdr.reserve(8);
+            write_le32(bin_hdr, static_cast<std::uint32_t>(bin.size()));
+            write_le32(bin_hdr, 0x004E4942U);
+            out.write(reinterpret_cast<const char*>(bin_hdr.data()), static_cast<std::streamsize>(bin_hdr.size()));
+            out.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+        }
+        out.flush();
+        if (!out) {
+            out.close();
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            return io::make_error("Failed writing GLB file: " + io::path_to_utf8(glb_path));
+        }
     }
-    out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
-    out.write(reinterpret_cast<const char*>(json_bytes.data()), static_cast<std::streamsize>(json_bytes.size()));
-    out.write(reinterpret_cast<const char*>(bin_hdr.data()), static_cast<std::streamsize>(bin_hdr.size()));
-    if (!bin.empty()) {
-        out.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
-    }
-    out.flush();
-    if (!out) {
-        return io::make_error("Failed writing GLB file: " + io::path_to_utf8(glb_path));
+    ec.clear();
+    std::filesystem::rename(tmp_path, glb_path, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return io::make_error("Failed finalizing GLB file: " + ec.message());
     }
     io::add_session_bytes_written(total_size);
 

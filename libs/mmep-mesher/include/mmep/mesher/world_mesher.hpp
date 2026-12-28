@@ -11,6 +11,7 @@
 #include "mmep/mesher/mesh_data.hpp"
 #include "mmep/world/world_session.hpp"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <set>
@@ -128,6 +129,7 @@ struct MeshOptions {
     std::string only_block_substring;    // Если не пусто — строить только блоки, содержащие подстроку (без учёта регистра)
     const assets::ModAdapterRegistry* adapters = nullptr; // Опциональный реестр декларативных JSON-адаптеров модов
     AnimatableSplitOptions animatable_split{}; // Разделение анимируемых блоков на отдельные объекты (Blender GLB/OBJ)
+    const std::atomic<bool>* cancel_flag = nullptr; // Опциональный флаг отмены мешинга (при отмене экспорта)
 };
 
 // Thread-safe read-only snapshot of preloaded chunks for lock-free multithreaded meshing.

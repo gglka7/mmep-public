@@ -270,6 +270,7 @@ void TextureRegistry::clear_cache() {
     cache_.clear();
     procedural_sign_count_.store(0, std::memory_order_relaxed);
     procedural_head_count_.store(0, std::memory_order_relaxed);
+    procedural_banner_count_.store(0, std::memory_order_relaxed);
 }
 
 io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_texture(

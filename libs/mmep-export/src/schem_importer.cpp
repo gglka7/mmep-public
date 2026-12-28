@@ -350,6 +350,12 @@ io::Result<SchemImportResult> decode_schem_nbt(
 
 } // namespace
 
+io::Result<SchemImportResult> import_schem_nbt(
+    const nbt::NamedTag& named,
+    std::string fallback_name) {
+    return decode_schem_nbt(named, std::move(fallback_name));
+}
+
 io::Result<SchemImportResult> import_schem_bytes(
     std::span<const std::uint8_t> bytes,
     std::string fallback_name) {

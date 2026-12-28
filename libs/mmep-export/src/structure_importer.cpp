@@ -486,7 +486,7 @@ io::Result<StructureImportResult> import_any_structure_bytes(
         return decode_vanilla_nbt_structure(*root, std::move(fallback_name));
     }
 
-    auto schem = import_schem_bytes(bytes, std::move(fallback_name));
+    auto schem = import_schem_nbt(parsed.value(), std::move(fallback_name));
     if (!schem) return schem.error();
 
     StructureImportResult res;
