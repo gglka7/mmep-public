@@ -2542,6 +2542,10 @@ void AppState::start_map_2d_job() {
     if (map_2d_radius_mode) {
         opts.max_radius_chunks = std::clamp(map_2d_radius_chunks, 4, 128);
     }
+    if (!session->legacy_fml_block_ids().empty()) {
+        opts.legacy_fml_block_ids =
+            std::make_shared<std::unordered_map<std::uint16_t, std::string>>(session->legacy_fml_block_ids());
+    }
 
     const std::vector<mmep::world::ChunkPos> chunks_copy = world_existing_chunks;
     const std::shared_ptr<const mmep::assets::AssetVfs> vfs_snap = vfs;

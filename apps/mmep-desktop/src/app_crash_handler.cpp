@@ -40,6 +40,7 @@ wchar_t g_crash_dir_w[1024]{};
 wchar_t g_crash_dmp_w[1100]{};
 wchar_t g_crash_log_w[1100]{};
 std::atomic_flag g_win_crash_entered = ATOMIC_FLAG_INIT;
+std::atomic<bool> g_win_crash_done{false};
 
 void write_crash_text_win(const char* text) noexcept {
     if (g_crash_log_w[0] == L'\0' || text == nullptr) {
@@ -65,13 +66,41 @@ void write_crash_text_win(const char* text) noexcept {
 struct WinDumpWorkerArgs {
     EXCEPTION_POINTERS* ex = nullptr;
     DWORD crashing_tid = 0;
+    const char* reason_label = "Windows SEH";
     BOOL ok = FALSE;
     DWORD last_err = 0;
 };
 
 DWORD WINAPI mmep_win_dump_worker(LPVOID param) noexcept {
     auto* args = static_cast<WinDumpWorkerArgs*>(param);
-    if (args == nullptr || g_crash_dmp_w[0] == L'\0') {
+    if (args == nullptr) {
+        return 1;
+    }
+    // Write crash.log header on the dedicated helper thread's fresh stack so EXCEPTION_STACK_OVERFLOW
+    // never overflows again inside snprintf / CreateFileW!
+    char header[512]{};
+    if (args->ex != nullptr && args->ex->ExceptionRecord != nullptr) {
+        const unsigned long code = static_cast<unsigned long>(args->ex->ExceptionRecord->ExceptionCode);
+        const void* addr = args->ex->ExceptionRecord->ExceptionAddress;
+        std::snprintf(
+            header,
+            sizeof(header),
+            "=== MMEP Crash (%s) ===\nCommit: %s\nExceptionCode: 0x%08lX\nAddress: %p\n",
+            args->reason_label != nullptr ? args->reason_label : "Windows SEH",
+            MMEP_GIT_COMMIT_HASH,
+            code,
+            addr);
+    } else {
+        std::snprintf(
+            header,
+            sizeof(header),
+            "=== MMEP Crash (%s) ===\nCommit: %s\n",
+            args->reason_label != nullptr ? args->reason_label : "Windows SEH",
+            MMEP_GIT_COMMIT_HASH);
+    }
+    write_crash_text_win(header);
+
+    if (g_crash_dmp_w[0] == L'\0') {
         return 1;
     }
     HANDLE dump_file = CreateFileW(
@@ -106,17 +135,23 @@ DWORD WINAPI mmep_win_dump_worker(LPVOID param) noexcept {
     if (!args->ok) {
         DeleteFileW(g_crash_dmp_w);
     }
+    if (args->ok) {
+        write_crash_text_win("MiniDump written to crash.dmp\n");
+    } else {
+        char buf[128]{};
+        std::snprintf(buf, sizeof(buf), "MiniDumpWriteDump failed (GetLastError=%lu)\n",
+                      static_cast<unsigned long>(args->last_err));
+        write_crash_text_win(buf);
+    }
     return args->ok ? 0 : 1;
 }
 
-void write_minidump_from_helper_thread(EXCEPTION_POINTERS* ex) noexcept {
-    if (g_crash_dmp_w[0] == L'\0') {
-        return;
-    }
+void write_minidump_from_helper_thread(EXCEPTION_POINTERS* ex, const char* reason_label) noexcept {
     WinDumpWorkerArgs args{};
     args.ex = ex;
     args.crashing_tid = GetCurrentThreadId();
-    // Run MiniDumpWriteDump on a dedicated thread so stack overflows still succeed safely.
+    args.reason_label = reason_label;
+    // Run crash.log + MiniDumpWriteDump on a dedicated thread with a fresh stack so stack overflows succeed safely.
     HANDLE th = CreateThread(nullptr, 0, mmep_win_dump_worker, &args, 0, nullptr);
     if (th != nullptr) {
         WaitForSingleObject(th, 10000);
@@ -124,51 +159,39 @@ void write_minidump_from_helper_thread(EXCEPTION_POINTERS* ex) noexcept {
     } else {
         (void)mmep_win_dump_worker(&args);
     }
-    if (args.ok) {
-        write_crash_text_win("MiniDump written to crash.dmp\n");
-    } else {
-        char buf[128]{};
-        std::snprintf(buf, sizeof(buf), "MiniDumpWriteDump failed (GetLastError=%lu)\n",
-                      static_cast<unsigned long>(args.last_err));
-        write_crash_text_win(buf);
-    }
+    g_win_crash_done.store(true, std::memory_order_release);
 }
 
 LONG WINAPI mmep_unhandled_exception_filter(EXCEPTION_POINTERS* ex) noexcept {
     if (g_win_crash_entered.test_and_set(std::memory_order_acq_rel)) {
+        // Wait briefly for the first crashing thread to finish flushing crash.dmp instead of killing it mid-write!
+        for (int i = 0; i < 100 && !g_win_crash_done.load(std::memory_order_acquire); ++i) {
+            Sleep(50);
+        }
         return EXCEPTION_EXECUTE_HANDLER;
     }
-    char header[512]{};
-    const unsigned long code = (ex != nullptr && ex->ExceptionRecord != nullptr)
-        ? static_cast<unsigned long>(ex->ExceptionRecord->ExceptionCode)
-        : 0UL;
-    const void* addr = (ex != nullptr && ex->ExceptionRecord != nullptr)
-        ? ex->ExceptionRecord->ExceptionAddress
-        : nullptr;
-    std::snprintf(
-        header,
-        sizeof(header),
-        "=== MMEP Crash (Windows SEH) ===\nCommit: %s\nExceptionCode: 0x%08lX\nAddress: %p\n",
-        MMEP_GIT_COMMIT_HASH,
-        code,
-        addr);
-    write_crash_text_win(header);
-    write_minidump_from_helper_thread(ex);
+    write_minidump_from_helper_thread(ex, "Windows SEH");
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
 void mmep_terminate_handler() noexcept {
     if (!g_win_crash_entered.test_and_set(std::memory_order_acq_rel)) {
-        write_crash_text_win("=== MMEP Crash (std::terminate) ===\nCommit: " MMEP_GIT_COMMIT_HASH "\n");
-        write_minidump_from_helper_thread(nullptr);
+        write_minidump_from_helper_thread(nullptr, "std::terminate");
+    } else {
+        for (int i = 0; i < 100 && !g_win_crash_done.load(std::memory_order_acquire); ++i) {
+            Sleep(50);
+        }
     }
     std::abort();
 }
 
 void mmep_purecall_handler() noexcept {
     if (!g_win_crash_entered.test_and_set(std::memory_order_acq_rel)) {
-        write_crash_text_win("=== MMEP Crash (purecall) ===\nCommit: " MMEP_GIT_COMMIT_HASH "\n");
-        write_minidump_from_helper_thread(nullptr);
+        write_minidump_from_helper_thread(nullptr, "purecall");
+    } else {
+        for (int i = 0; i < 100 && !g_win_crash_done.load(std::memory_order_acquire); ++i) {
+            Sleep(50);
+        }
     }
     std::abort();
 }
@@ -280,6 +303,8 @@ void install_crash_handlers(const std::filesystem::path& log_dir) {
     if (log_w.size() + 1 < std::size(g_crash_log_w)) {
         std::wmemcpy(g_crash_log_w, log_w.c_str(), log_w.size() + 1);
     }
+    ULONG stack_guarantee = 32768;
+    (void)SetThreadStackGuarantee(&stack_guarantee);
     SetUnhandledExceptionFilter(mmep_unhandled_exception_filter);
     std::set_terminate(mmep_terminate_handler);
     _set_purecall_handler(mmep_purecall_handler);

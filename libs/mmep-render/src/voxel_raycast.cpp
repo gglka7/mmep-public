@@ -81,9 +81,9 @@ std::optional<VoxelHit> raycast_voxels_dda(
         static_cast<double>(lo.z),
     };
     const double bmax[3] = {
-        static_cast<double>(hi.x + 1),
-        static_cast<double>(hi.y + 1),
-        static_cast<double>(hi.z + 1),
+        static_cast<double>(hi.x) + 1.0,
+        static_cast<double>(hi.y) + 1.0,
+        static_cast<double>(hi.z) + 1.0,
     };
     const double orig[3] = {ray.origin.x, ray.origin.y, ray.origin.z};
     const double d[3] = {dir.x, dir.y, dir.z};

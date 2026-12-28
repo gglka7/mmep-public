@@ -164,6 +164,11 @@ std::string build_gpu_init_guidance(const char* video_driver) {
         << "  1. Try Vulkan backend: mmep-desktop.exe --backend=vulkan\n"
         << "  2. Update GPU drivers (NVIDIA / AMD / Intel) and Windows 10/11.\n"
         << "  3. For detailed logs, run: mmep-desktop.exe --gpu-debug";
+#elif defined(__APPLE__)
+    msg << "\n\nmacOS Metal troubleshooting:\n"
+        << "  1. Ensure macOS 13+ on Apple Silicon (Metal 3) or Metal-capable GPU.\n"
+        << "  2. Try explicit backend: ./mmep-desktop --backend=metal --gpu-debug\n"
+        << "  3. If running over SSH/headless, attach a display session or GUI login.";
 #endif
     return msg.str();
 }
@@ -190,6 +195,9 @@ LaunchOptions parse_launch_options(std::span<const std::string> args) {
             } else if (*v == "d3d12" || *v == "direct3d12") {
                 opts.requested_driver = "direct3d12";
                 opts.gpu_pref = mmep::desktop::GpuBackendPreference::Direct3D12;
+            } else if (*v == "metal") {
+                opts.requested_driver = "metal";
+                opts.gpu_pref = mmep::desktop::GpuBackendPreference::Auto;
             } else if (*v == "auto") {
                 opts.requested_driver = nullptr;
                 opts.gpu_pref = mmep::desktop::GpuBackendPreference::Auto;
@@ -1106,6 +1114,7 @@ int main(int argc, char** argv) {
                 (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::CurrentView) &&
                 state.viewport_enable_fog;
             shot_params.use_mipmaps = state.settings.use_atlas_mipmaps;
+            shot_params.enable_msaa = state.settings.enable_msaa_4x && !state.safe_mode_active;
             if (state.hd_screenshot.target_bounds == mmep::desktop::HdScreenshotTargetBounds::SelectionBox &&
                 state.hd_screenshot.clip_to_selection) {
                 shot_params.clip_to_box = true;

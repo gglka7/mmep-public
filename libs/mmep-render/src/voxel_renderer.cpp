@@ -296,7 +296,14 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
         msaa_voxel.target_info.color_target_descriptions = &color_opaque_desc;
         pipeline_opaque_msaa_ = SDL_CreateGPUGraphicsPipeline(device_, &msaa_voxel);
 
-        // Cutout MSAA 4x + Alpha-to-Coverage: антиалиасинг краёв листвы/травы без ряби и потемнения
+        // Cutout MSAA 4x + Alpha-to-Coverage: антиалиасинг краёв листвы/травы без ряби и потемнения.
+        // Маска записи RGB (без Alpha) сохраняет alpha=1.0 непрозрачного фона в 3D-вьюпорте,
+        // чтобы сквозь листву никогда не просвечивал фон окна ImGui!
+        SDL_GPUColorTargetDescription color_cutout_msaa_desc = color_opaque_desc;
+        color_cutout_msaa_desc.blend_state.enable_color_write_mask = true;
+        color_cutout_msaa_desc.blend_state.color_write_mask =
+            SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G | SDL_GPU_COLORCOMPONENT_B;
+        msaa_voxel.target_info.color_target_descriptions = &color_cutout_msaa_desc;
         msaa_voxel.multisample_state.enable_alpha_to_coverage = true;
         pipeline_cutout_msaa_ = SDL_CreateGPUGraphicsPipeline(device_, &msaa_voxel);
 
@@ -758,8 +765,7 @@ io::Result<bool> VoxelRenderer::init_streaming_scene(
     }
 
     const std::uint32_t mip_levels =
-        (atlas_w >= 16 && atlas_h >= 16 && (atlas_w % 16) == 0 && (atlas_h % 16) == 0) ? 5U
-        : ((atlas_w >= 8 && atlas_h >= 8 && (atlas_w % 8) == 0 && (atlas_h % 8) == 0) ? 4U : 1U);
+        (atlas_w >= 8 && atlas_h >= 8 && (atlas_w % 8) == 0 && (atlas_h % 8) == 0) ? 4U : 1U;
 
     SDL_GPUTextureCreateInfo tex_info{};
     tex_info.type = SDL_GPU_TEXTURETYPE_2D;
@@ -906,7 +912,7 @@ io::Result<bool> VoxelRenderer::update_atlas_rows(
     std::size_t total_tb_bytes = expected;
     mips.push_back(MipRowUpload{0U, scene_stats_.atlas_width, y_start, y_height, 0ULL, {}});
 
-    const int req_align = (atlas_mip_levels_ >= 5U) ? 16 : 8;
+    const int req_align = 8;
     const bool can_mip_slice =
         (atlas_mip_levels_ > 1U &&
          (y_start % req_align) == 0 && (y_height % req_align) == 0 &&
@@ -917,7 +923,7 @@ io::Result<bool> VoxelRenderer::update_atlas_rows(
         int prev_y = y_start;
         int prev_h = y_height;
         for (std::uint32_t lvl = 1; lvl < atlas_mip_levels_; ++lvl) {
-            auto down = downsample_atlas_mip_rgba(prev_ptr, prev_w, prev_h, (lvl >= 4U) ? 2 : 4);
+            auto down = downsample_atlas_mip_rgba(prev_ptr, prev_w, prev_h, 4);
             const int mw = std::max(1, prev_w / 2);
             const int my = prev_y / 2;
             const int mh = std::max(1, prev_h / 2);
@@ -1434,7 +1440,7 @@ void VoxelRenderer::render(SDL_GPUCommandBuffer* cmd, const RenderFrameParams& p
             msaa_alloc_failed_ = true;
         }
     }
-    render_into_targets(
+    (void)render_into_targets(
         cmd,
         color_target_,
         depth_target_,
@@ -1542,7 +1548,12 @@ io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
             std::string("Failed to acquire SDL_GPUCommandBuffer for HD render: ") + SDL_GetError());
     }
 
-    render_into_targets(cmd, off_color, off_depth, width, height, params, off_msaa_color, off_msaa_depth);
+    if (!render_into_targets(cmd, off_color, off_depth, width, height, params, off_msaa_color, off_msaa_depth)) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        cleanup();
+        return io::make_error(
+            std::string("Failed to begin GPU render pass for HD offscreen render: ") + SDL_GetError());
+    }
 
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
     if (copy_pass == nullptr) {
@@ -1610,7 +1621,7 @@ io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
     return rgba;
 }
 
-void VoxelRenderer::render_into_targets(
+bool VoxelRenderer::render_into_targets(
     SDL_GPUCommandBuffer* cmd,
     SDL_GPUTexture* color_tex,
     SDL_GPUTexture* depth_tex,
@@ -1622,7 +1633,7 @@ void VoxelRenderer::render_into_targets(
     if (!initialized_ || cmd == nullptr || params.camera == nullptr ||
         color_tex == nullptr || depth_tex == nullptr ||
         width == 0 || height == 0) {
-        return;
+        return false;
     }
 
     const Camera& cam = *params.camera;
@@ -2139,7 +2150,7 @@ void VoxelRenderer::render_into_targets(
 
     SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &color_target, 1, &depth_target);
     if (pass == nullptr) {
-        return;
+        return false;
     }
 
     SDL_GPUViewport vp_rect{};
@@ -2334,13 +2345,19 @@ void VoxelRenderer::render_into_targets(
             }
         }
         if (!vis_cutout_.empty()) {
-            // При активном MSAA 4x используем Alpha-to-Coverage + sharpened alpha вместо жёсткого discard;
-            // при выключенном MSAA форсируем out_alpha = 1.0 для выживших cutout-пикселей, чтобы не проступал фон ImGui!
+            // При прозрачном фоне HD PNG (clear_color[3] < 1) отключаем Alpha-to-Coverage и используем
+            // жёсткий discard + force_opaque=1.0 на pipeline_opaque_msaa_ (полная запись RGBA),
+            // иначе resolved_alpha = (k/4)*out_alpha даёт яркие ореолы при unpremultiply!
+            const bool transparent_bg = (params.clear_color[3] < 0.999f);
+            const bool use_a2c = use_msaa && !transparent_bg;
+            SDL_GPUGraphicsPipeline* cutout_pipe = use_msaa
+                ? (use_a2c ? pipeline_cutout_msaa_ : pipeline_opaque_msaa_)
+                : pipeline_cutout_;
             bind_pass_state(
-                use_msaa ? pipeline_cutout_msaa_ : pipeline_cutout_,
-                use_msaa ? 0.0f : 0.5f,
-                use_msaa ? 0.0f : 1.0f,
-                use_msaa ? 1.0f : 0.0f);
+                cutout_pipe,
+                use_a2c ? 0.0f : 0.5f,
+                use_a2c ? 0.0f : 1.0f,
+                use_a2c ? 1.0f : 0.0f);
             for (const ChunkGpuBuckets* chunk_ptr : vis_cutout_) {
                 draw_chunk_bucket(*chunk_ptr, chunk_ptr->cutout);
             }
@@ -2381,6 +2398,7 @@ void VoxelRenderer::render_into_targets(
     }
 
     SDL_EndGPURenderPass(pass);
+    return true;
 }
 
 } // namespace mmep::render

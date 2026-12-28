@@ -92,6 +92,7 @@ private:
     std::unordered_map<std::string, TextureEntry> textures_;
     std::unordered_set<std::string> missing_icons_;
     std::unordered_map<std::string, TextureEntry> block_icons_;
+    std::unordered_set<std::string> missing_block_icons_;
     std::uint64_t block_icons_vfs_gen_ = 0;
     std::unordered_map<std::string, CachedWorldCardMeta> world_meta_;
 

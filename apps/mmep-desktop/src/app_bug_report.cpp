@@ -33,8 +33,10 @@
 #elif defined(__linux__)
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
+#include <unistd.h>
 #elif defined(__APPLE__)
 #include <sys/sysctl.h>
+#include <unistd.h>
 #endif
 
 #include "mmep_version_gen.hpp"
@@ -45,18 +47,45 @@
 namespace mmep::desktop {
 namespace {
 
-std::string to_lower_ascii(std::string_view sv) {
+// Locale-independent ASCII + UTF-8 Cyrillic case folding (preserves exact byte length for in-place find/replace)
+std::string to_lower_fold(std::string_view sv) {
     std::string out;
     out.reserve(sv.size());
-    for (unsigned char c : sv) {
-        out.push_back(static_cast<char>(std::tolower(c)));
+    for (std::size_t i = 0; i < sv.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(sv[i]);
+        if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c - 'A' + 'a'));
+        } else if (c == 0xD0U && i + 1 < sv.size()) {
+            const unsigned char c2 = static_cast<unsigned char>(sv[i + 1]);
+            if (c2 >= 0x90U && c2 <= 0x9FU) {
+                // Cyrillic А..П (U+0410..U+041F) -> а..п (D0 B0..BF)
+                out.push_back(static_cast<char>(0xD0U));
+                out.push_back(static_cast<char>(c2 + 0x20U));
+                ++i;
+            } else if (c2 >= 0xA0U && c2 <= 0xAFU) {
+                // Cyrillic Р..Я (U+0420..U+042F) -> р..я (D1 80..8F)
+                out.push_back(static_cast<char>(0xD1U));
+                out.push_back(static_cast<char>(c2 - 0x20U));
+                ++i;
+            } else if (c2 == 0x81U) {
+                // Cyrillic Ё (U+0401) -> ё (D1 91)
+                out.push_back(static_cast<char>(0xD1U));
+                out.push_back(static_cast<char>(0x91U));
+                ++i;
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
     }
     return out;
 }
 
 bool is_ident_char(unsigned char c) noexcept {
+    // Exclude '_' so identifiers like world_secretname_backup still scrub private tokens cleanly
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_';
+           (c >= '0' && c <= '9');
 }
 
 // Case-insensitive substring replacement; when whole_token is true, only replaces bounded tokens
@@ -69,8 +98,8 @@ void replace_all_icase(
     if (needle.empty() || s.size() < needle.size()) {
         return;
     }
-    const std::string lower_needle = to_lower_ascii(needle);
-    std::string lower_s = to_lower_ascii(s);
+    const std::string lower_needle = to_lower_fold(needle);
+    std::string lower_s = to_lower_fold(s);
 
     std::size_t pos = 0;
     while ((pos = lower_s.find(lower_needle, pos)) != std::string::npos) {
@@ -110,8 +139,14 @@ void scrub_path_token(std::string& text, const std::string& raw, std::string_vie
 
 void scrub_generic_user_paths(std::string& text) {
     try {
+        // First pass: allow spaces in usernames when terminated by a path separator (/ or \)
+        static const std::regex kUnixHomeWithSlashRe(R"((/(?:home|Users)/)[^/"'<>|:;\r\n]+/)", std::regex::ECMAScript);
+        text = std::regex_replace(text, kUnixHomeWithSlashRe, "$1<USER>/");
         static const std::regex kUnixHomeRe(R"((/(?:home|Users)/)[^/\s"'<>|:;]+)", std::regex::ECMAScript);
         text = std::regex_replace(text, kUnixHomeRe, "$1<USER>");
+
+        static const std::regex kWinHomeWithSepRe(R"(([A-Za-z]:[/\\]Users[/\\])[^/\\"'<>|:;\r\n]+([/\\]))", std::regex::ECMAScript | std::regex::icase);
+        text = std::regex_replace(text, kWinHomeWithSepRe, "$1<USER>$2");
         static const std::regex kWinHomeRe(R"(([A-Za-z]:[/\\]Users[/\\])[^/\\\s"'<>|:;]+)", std::regex::ECMAScript | std::regex::icase);
         text = std::regex_replace(text, kWinHomeRe, "$1<USER>");
     } catch (...) {
@@ -352,6 +387,7 @@ std::string sanitize_bug_report_text(
     collect_path_env("APPDATA", "<APPDATA>");
     collect_path_env("USERPROFILE", "<HOME>");
     collect_path_env("HOME", "<HOME>");
+    collect_path_env("TMPDIR", "<TEMP>");
     collect_path_env("TEMP", "<TEMP>");
     collect_path_env("TMP", "<TEMP>");
 
@@ -382,18 +418,32 @@ std::string sanitize_bug_report_text(
     }
 
     // 4. Scrub host / domain / user names with whole-token matching so short logins never mangle words
-    auto scrub_ident_env = [&](const char* env_name, const char* placeholder) {
-        const std::string val = mmep::io::get_env_utf8(env_name);
+    auto scrub_ident_val = [&](const std::string& val, const char* placeholder) {
         if (val.empty()) return;
-        // Always scrub path-delimited forms even for 1-2 char logins
         replace_all_icase(text, "/" + val + "/", std::string("/") + placeholder + "/", false);
         replace_all_icase(text, "\\" + val + "\\", std::string("\\") + placeholder + "\\", false);
         if (val.size() >= 3) {
             replace_all_icase(text, val, placeholder, true);
         }
     };
+    auto scrub_ident_env = [&](const char* env_name, const char* placeholder) {
+        scrub_ident_val(mmep::io::get_env_utf8(env_name), placeholder);
+    };
     scrub_ident_env("COMPUTERNAME", "<HOST>");
     scrub_ident_env("HOSTNAME", "<HOST>");
+#ifndef _WIN32
+    {
+        char hbuf[256]{};
+        if (::gethostname(hbuf, sizeof(hbuf) - 1) == 0 && hbuf[0] != '\0') {
+            hbuf[sizeof(hbuf) - 1] = '\0';
+            const std::string full_host(hbuf);
+            scrub_ident_val(full_host, "<HOST>");
+            if (const std::size_t dot = full_host.find('.'); dot != std::string::npos && dot >= 3) {
+                scrub_ident_val(full_host.substr(0, dot), "<HOST>");
+            }
+        }
+    }
+#endif
     scrub_ident_env("USERDOMAIN", "<DOMAIN>");
     scrub_ident_env("USERNAME", "<USER>");
     scrub_ident_env("USER", "<USER>");

@@ -983,7 +983,11 @@ io::Result<Map2DImage> build_world_map_2d_from_regions(
                     map_nbt_opts.chunk_geometry_only = true;
                     if (auto parsed = nbt::parse_nbt_raw(raw.value()->uncompressed_nbt, map_nbt_opts)) {
                         if (auto decoded = world::decode_chunk_nbt(
-                                parsed.value(), local_blocks, local_biomes, raw.value()->compression_id)) {
+                                parsed.value(),
+                                local_blocks,
+                                local_biomes,
+                                raw.value()->compression_id,
+                                options.legacy_fml_block_ids.get())) {
                             // Always write into the region slot coordinate `cpos` (never untrusted NBT xPos/zPos)
                             // so parallel region workers write strictly disjoint tiles with zero data races.
                             decoded.value().pos = cpos;
@@ -1174,8 +1178,11 @@ io::Result<Map2DImage> build_world_map_2d(
                         nbt::ParseOptions map_nbt_opts{};
                         map_nbt_opts.chunk_geometry_only = true;
                         if (auto parsed = nbt::parse_nbt_raw(raw.value()->uncompressed_nbt, map_nbt_opts)) {
+                            const auto* fml_ids = options.legacy_fml_block_ids
+                                ? options.legacy_fml_block_ids.get()
+                                : (session.legacy_fml_block_ids().empty() ? nullptr : &session.legacy_fml_block_ids());
                             if (auto decoded = world::decode_chunk_nbt(
-                                    parsed.value(), local_blocks, local_biomes, raw.value()->compression_id)) {
+                                    parsed.value(), local_blocks, local_biomes, raw.value()->compression_id, fml_ids)) {
                                 decoded.value().pos = cpos;
                                 const ChunkScanSummary s = canvas.scan_chunk(decoded.value(), lookup);
                                 if (s.had_any_block) {

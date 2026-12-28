@@ -197,20 +197,26 @@ void UiThumbnailCache::meta_worker_loop() {
 
         CachedWorldCardMeta meta{};
         meta.loaded = true;
-        const auto sum = mmep::world::inspect_world_summary(dir);
-        meta.level_name = sum.level_name;
-        meta.mc_version_label = sum.mc_version_label;
-        meta.data_version = sum.data_version;
-        meta.disk_size_bytes = sum.disk_size_bytes;
-        meta.dimension_count = sum.dimension_count;
+        try {
+            const auto sum = mmep::world::inspect_world_summary(dir);
+            meta.level_name = sum.level_name;
+            meta.mc_version_label = sum.mc_version_label;
+            meta.data_version = sum.data_version;
+            meta.disk_size_bytes = sum.disk_size_bytes;
+            meta.dimension_count = sum.dimension_count;
+        } catch (...) {
+            // Never let filesystem/NBT exceptions terminate the background thumbnail metadata worker
+        }
 
         bool wake_ui = false;
         {
             std::lock_guard lock(meta_mutex_);
-            meta_queued_.erase(key);
-            if (!meta_stop_ && gen == meta_generation_) {
-                ready_meta_[std::move(key)] = {gen, std::move(meta)};
-                wake_ui = true;
+            if (gen == meta_generation_) {
+                meta_queued_.erase(key);
+                if (!meta_stop_) {
+                    ready_meta_[std::move(key)] = {gen, std::move(meta)};
+                    wake_ui = true;
+                }
             }
         }
         if (wake_ui) {
@@ -242,6 +248,7 @@ void UiThumbnailCache::shutdown() noexcept {
     textures_.clear();
     missing_icons_.clear();
     block_icons_.clear();
+    missing_block_icons_.clear();
     world_meta_.clear();
     device_ = nullptr;
 }
@@ -468,12 +475,16 @@ ImTextureID UiThumbnailCache::get_block_icon(
             }
         }
         block_icons_.clear();
+        missing_block_icons_.clear();
         block_icons_vfs_gen_ = vfs_gen;
     }
 
     const std::string key(block_id);
     if (auto it = block_icons_.find(key); it != block_icons_.end()) {
         return static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(it->second.texture));
+    }
+    if (missing_block_icons_.contains(key)) {
+        return 0;
     }
     if (block_icons_.size() >= kMaxCachedBlockIcons) {
         return 0;
@@ -526,21 +537,31 @@ ImTextureID UiThumbnailCache::get_block_icon(
     auto dec_res = textures->load_texture(tex_id);
     if (dec_res && dec_res.value() != nullptr && dec_res.value()->frame_width > 0 && dec_res.value()->frame_height > 0) {
         const auto& dt = *dec_res.value();
-        constexpr int kIconSz = 16;
-        std::vector<std::uint8_t> icon_rgba(kIconSz * kIconSz * 4, 0);
-        for (int y = 0; y < kIconSz; ++y) {
-            const int sy = std::min(dt.frame_height - 1, (y * dt.frame_height) / kIconSz);
-            for (int x = 0; x < kIconSz; ++x) {
-                const int sx = std::min(dt.frame_width - 1, (x * dt.frame_width) / kIconSz);
-                const std::size_t si = (static_cast<std::size_t>(sy) * static_cast<std::size_t>(dt.frame_width) +
-                                        static_cast<std::size_t>(sx)) * 4ULL;
-                const std::size_t di = (static_cast<std::size_t>(y) * kIconSz + static_cast<std::size_t>(x)) * 4ULL;
-                std::memcpy(icon_rgba.data() + di, dt.rgba_first_frame.data() + si, 4);
+        const std::size_t expected_bytes =
+            static_cast<std::size_t>(dt.frame_width) * static_cast<std::size_t>(dt.frame_height) * 4ULL;
+        if (dt.rgba_first_frame.size() >= expected_bytes) {
+            constexpr int kIconSz = 16;
+            std::vector<std::uint8_t> icon_rgba(kIconSz * kIconSz * 4, 0);
+            for (int y = 0; y < kIconSz; ++y) {
+                const int sy = std::min(dt.frame_height - 1, (y * dt.frame_height) / kIconSz);
+                for (int x = 0; x < kIconSz; ++x) {
+                    const int sx = std::min(dt.frame_width - 1, (x * dt.frame_width) / kIconSz);
+                    const std::size_t si = (static_cast<std::size_t>(sy) * static_cast<std::size_t>(dt.frame_width) +
+                                            static_cast<std::size_t>(sx)) * 4ULL;
+                    const std::size_t di = (static_cast<std::size_t>(y) * kIconSz + static_cast<std::size_t>(x)) * 4ULL;
+                    std::memcpy(icon_rgba.data() + di, dt.rgba_first_frame.data() + si, 4);
+                }
             }
+            entry.texture = upload_rgba_pixels(icon_rgba.data(), kIconSz, kIconSz);
+            entry.width = kIconSz;
+            entry.height = kIconSz;
         }
-        entry.texture = upload_rgba_pixels(icon_rgba.data(), kIconSz, kIconSz);
-        entry.width = kIconSz;
-        entry.height = kIconSz;
+    }
+    if (entry.texture == nullptr) {
+        if (missing_block_icons_.size() < 8192U) {
+            missing_block_icons_.insert(key);
+        }
+        return 0;
     }
     const ImTextureID tid = static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(entry.texture));
     block_icons_.emplace(key, entry);
@@ -578,15 +599,22 @@ void UiThumbnailCache::store_remote_icon_bytes(
         return;
     }
     if (textures_.size() >= kMaxCachedThumbnails) {
-        // Evict one remote icon entry to keep GPU memory bounded
+        // Evict one remote icon entry first, falling back to any entry so GPU cache NEVER exceeds cap
+        auto evict_it = textures_.end();
         for (auto it = textures_.begin(); it != textures_.end(); ++it) {
             if (it->first.starts_with("r:")) {
-                if (it->second.texture != nullptr) {
-                    SDL_ReleaseGPUTexture(device_, it->second.texture);
-                }
-                textures_.erase(it);
+                evict_it = it;
                 break;
             }
+        }
+        if (evict_it == textures_.end()) {
+            evict_it = textures_.begin();
+        }
+        if (evict_it != textures_.end()) {
+            if (evict_it->second.texture != nullptr) {
+                SDL_ReleaseGPUTexture(device_, evict_it->second.texture);
+            }
+            textures_.erase(evict_it);
         }
     }
     if (img_bytes.empty()) {

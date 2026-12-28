@@ -436,7 +436,58 @@ void remap_batches_into_buckets(
                 : (local_rects.empty() ? fallback_rect : local_rects[0]);
         const std::uint32_t base_vertex = static_cast<std::uint32_t>(target->vertices.size());
 
+        // Polygon-level UV tile shift so tiled ranges like [1.0, 2.0] or [-1.0, 0.0] stay intact
+        // instead of collapsing to degenerate edges under per-vertex fractional wrapping!
+        bool any_oob_uv = false;
         for (const auto& v : batch.vertices) {
+            if (!std::isfinite(v.uv[0]) || !std::isfinite(v.uv[1]) ||
+                v.uv[0] < 0.0f || v.uv[0] > 1.0f || v.uv[1] < 0.0f || v.uv[1] > 1.0f) {
+                any_oob_uv = true;
+                break;
+            }
+        }
+        std::vector<float> uv_shift_u;
+        std::vector<float> uv_shift_v;
+        std::vector<std::uint8_t> uv_shift_set;
+        if (any_oob_uv) {
+            uv_shift_u.assign(batch.vertices.size(), 0.0f);
+            uv_shift_v.assign(batch.vertices.size(), 0.0f);
+            uv_shift_set.assign(batch.vertices.size(), 0U);
+            for (std::size_t ti = 0; ti + 2 < batch.indices.size(); ti += 3) {
+                const std::uint32_t i0 = batch.indices[ti + 0];
+                const std::uint32_t i1 = batch.indices[ti + 1];
+                const std::uint32_t i2 = batch.indices[ti + 2];
+                if (i0 >= batch.vertices.size() || i1 >= batch.vertices.size() || i2 >= batch.vertices.size()) {
+                    continue;
+                }
+                const float u0 = batch.vertices[i0].uv[0], u1 = batch.vertices[i1].uv[0], u2 = batch.vertices[i2].uv[0];
+                const float v0 = batch.vertices[i0].uv[1], v1 = batch.vertices[i1].uv[1], v2 = batch.vertices[i2].uv[1];
+                if (!std::isfinite(u0) || !std::isfinite(u1) || !std::isfinite(u2) ||
+                    !std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2)) {
+                    continue;
+                }
+                const float u_min = std::min({u0, u1, u2});
+                const float u_max = std::max({u0, u1, u2});
+                const float v_min = std::min({v0, v1, v2});
+                const float v_max = std::max({v0, v1, v2});
+                const float su = (u_max - u_min <= 1.001f && (u_min < 0.0f || u_max > 1.0f))
+                    ? std::floor(u_min + 1e-5f)
+                    : 0.0f;
+                const float sv = (v_max - v_min <= 1.001f && (v_min < 0.0f || v_max > 1.0f))
+                    ? std::floor(v_min + 1e-5f)
+                    : 0.0f;
+                for (const std::uint32_t vi : {i0, i1, i2}) {
+                    if (uv_shift_set[vi] == 0U) {
+                        uv_shift_u[vi] = su;
+                        uv_shift_v[vi] = sv;
+                        uv_shift_set[vi] = 1U;
+                    }
+                }
+            }
+        }
+
+        for (std::size_t vi = 0; vi < batch.vertices.size(); ++vi) {
+            const auto& v = batch.vertices[vi];
             if (!any_vertex) {
                 min_x = max_x = v.pos[0];
                 min_y = max_y = v.pos[1];
@@ -460,8 +511,10 @@ void remap_batches_into_buckets(
             gv.normal[0] = v.normal[0] * em_scale;
             gv.normal[1] = v.normal[1] * em_scale;
             gv.normal[2] = v.normal[2] * em_scale;
-            gv.uv[0] = rect.u0 + wrap_uv_unit(v.uv[0]) * rect.du;
-            gv.uv[1] = rect.v0 + wrap_uv_unit(v.uv[1]) * rect.dv;
+            const float ru = any_oob_uv ? wrap_uv_unit(v.uv[0] - uv_shift_u[vi]) : v.uv[0];
+            const float rv = any_oob_uv ? wrap_uv_unit(v.uv[1] - uv_shift_v[vi]) : v.uv[1];
+            gv.uv[0] = rect.u0 + ru * rect.du;
+            gv.uv[1] = rect.v0 + rv * rect.dv;
             gv.color[0] = v.color[0];
             gv.color[1] = v.color[1];
             gv.color[2] = v.color[2];
@@ -739,11 +792,15 @@ AtlasUvRect DynamicTextureAtlas::allocate_and_blit(
         }
         std::vector<std::uint8_t> tmp(static_cast<std::size_t>(next_w) * static_cast<std::size_t>(next_h) * 4ULL, 0);
         for (int dy = 0; dy < next_h; ++dy) {
-            const int sy0 = std::min(cur_h - 1, (dy * cur_h) / next_h);
-            const int sy1 = std::min(cur_h - 1, ((dy + 1) * cur_h - 1) / next_h);
+            const int sy0 = static_cast<int>(std::min<std::int64_t>(
+                cur_h - 1, (static_cast<std::int64_t>(dy) * cur_h) / next_h));
+            const int sy1 = static_cast<int>(std::min<std::int64_t>(
+                cur_h - 1, (static_cast<std::int64_t>(dy + 1) * cur_h - 1) / next_h));
             for (int dx = 0; dx < next_w; ++dx) {
-                const int sx0 = std::min(cur_w - 1, (dx * cur_w) / next_w);
-                const int sx1 = std::min(cur_w - 1, ((dx + 1) * cur_w - 1) / next_w);
+                const int sx0 = static_cast<int>(std::min<std::int64_t>(
+                    cur_w - 1, (static_cast<std::int64_t>(dx) * cur_w) / next_w));
+                const int sx1 = static_cast<int>(std::min<std::int64_t>(
+                    cur_w - 1, (static_cast<std::int64_t>(dx + 1) * cur_w - 1) / next_w));
                 std::uint64_t sr = 0, sg = 0, sb = 0, sa = 0, sw = 0, cnt = 0;
                 for (int sy = sy0; sy <= sy1; ++sy) {
                     for (int sx = sx0; sx <= sx1; ++sx) {
