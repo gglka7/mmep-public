@@ -41,32 +41,28 @@ env:
   VCPKG_BASELINE_COMMIT: d07e37a8b507a250a09696253b41e1a82df0240e
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        shell: bash
+        run: |
+          ARCH="${{ inputs.target_arch }}"
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ -z "$ARCH" ] || [ "$ARCH" = "all" ]; then
+            echo 'matrix={"include":[{"arch":"x64","msvc_arch":"x64","vcpkg_triplet":"x64-windows","crt_arch":"x64","pe_machine":"0x8664","preset_release":"windows-release","preset_debug":"windows-debug","is_cross":false},{"arch":"arm64","msvc_arch":"x64_arm64","vcpkg_triplet":"arm64-windows","crt_arch":"arm64","pe_machine":"0xAA64","preset_release":"windows-arm64-release","preset_debug":"windows-arm64-debug","is_cross":true}]}' >> "$GITHUB_OUTPUT"
+          elif [ "$ARCH" = "x64" ]; then
+            echo 'matrix={"include":[{"arch":"x64","msvc_arch":"x64","vcpkg_triplet":"x64-windows","crt_arch":"x64","pe_machine":"0x8664","preset_release":"windows-release","preset_debug":"windows-debug","is_cross":false}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"arch":"arm64","msvc_arch":"x64_arm64","vcpkg_triplet":"arm64-windows","crt_arch":"arm64","pe_machine":"0xAA64","preset_release":"windows-arm64-release","preset_debug":"windows-arm64-debug","is_cross":true}]}' >> "$GITHUB_OUTPUT"
+          fi
+
   package-windows-portable:
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            msvc_arch: x64
-            vcpkg_triplet: x64-windows
-            crt_arch: x64
-            pe_machine: "0x8664"
-            preset_release: windows-release
-            preset_debug: windows-debug
-            is_cross: false
-          - arch: arm64
-            msvc_arch: x64_arm64
-            vcpkg_triplet: arm64-windows
-            crt_arch: arm64
-            pe_machine: "0xAA64"
-            preset_release: windows-arm64-release
-            preset_debug: windows-arm64-debug
-            is_cross: true
-    if: >-
-      github.event_name != 'workflow_dispatch' ||
-      inputs.target_arch == 'all' ||
-      inputs.target_arch == '' ||
-      inputs.target_arch == matrix.arch
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
