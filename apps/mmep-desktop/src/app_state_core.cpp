@@ -145,6 +145,16 @@ std::pair<mmep::world::BlockPos, mmep::world::BlockPos> clamp_box_to_session_y(
     bool* was_clamped) noexcept {
     const std::int32_t min_y = session.min_valid_y();
     const std::int32_t max_y = session.max_valid_y();
+    if (hi.y < min_y || lo.y > max_y) {
+        if (was_clamped != nullptr) {
+            *was_clamped = true;
+        }
+        // Return an inverted (empty) Y interval so callers abort instead of collapsing
+        // an out-of-range selection onto a 1-block ceiling/bedrock slab!
+        lo.y = max_y + 1;
+        hi.y = min_y - 1;
+        return {lo, hi};
+    }
     const std::int32_t clamped_lo_y = std::clamp(lo.y, min_y, max_y);
     const std::int32_t clamped_hi_y = std::clamp(hi.y, min_y, max_y);
     if (was_clamped != nullptr) {
@@ -262,8 +272,8 @@ bool probe_chunk_non_air_y(
     bool nether_mode,
     std::int32_t& io_min_y,
     std::int32_t& io_max_y) {
-    auto chunk_res = session.get_chunk(cpos);
-    if (!chunk_res || chunk_res.value() == nullptr) {
+    auto chunk_res = session.get_chunk_shared(cpos);
+    if (!chunk_res || !chunk_res.value()) {
         return false;
     }
 
@@ -366,8 +376,8 @@ bool probe_box_non_air_y(
             const int lx0 = std::max(0, static_cast<int>(lo_x - cx * 16));
             const int lx1 = std::min(15, static_cast<int>(hi_x - cx * 16));
 
-            auto chunk_res = session.get_chunk(mmep::world::ChunkPos{cx, cz});
-            if (!chunk_res || chunk_res.value() == nullptr) {
+            auto chunk_res = session.get_chunk_shared(mmep::world::ChunkPos{cx, cz});
+            if (!chunk_res || !chunk_res.value()) {
                 continue;
             }
             for (const auto& [sec_y, sec] : chunk_res.value()->sections) {
@@ -563,8 +573,8 @@ std::optional<std::int32_t> probe_column_surface_y(
         mmep::world::block_to_chunk(world_x),
         mmep::world::block_to_chunk(world_z),
     };
-    auto chunk_res = session.get_chunk(cpos);
-    if (!chunk_res || chunk_res.value() == nullptr) {
+    auto chunk_res = session.get_chunk_shared(cpos);
+    if (!chunk_res || !chunk_res.value()) {
         return std::nullopt;
     }
 
@@ -779,6 +789,17 @@ void DialogQueue::push_many(DialogAction action, std::vector<std::filesystem::pa
     wake_ui_loop();
 }
 
+void DialogQueue::push_cancelled(DialogAction action) {
+    {
+        std::lock_guard lock(mutex);
+        DialogEvent ev{};
+        ev.action = action;
+        ev.cancelled = true;
+        pending.push_back(std::move(ev));
+    }
+    wake_ui_loop();
+}
+
 std::vector<DialogEvent> DialogQueue::drain() {
     std::lock_guard lock(mutex);
     std::vector<DialogEvent> out;
@@ -946,8 +967,27 @@ void AppState::apply_settings_to_runtime() {
         session->set_world_copy_mode(copy_mode);
         session->set_incremental_autosave(settings.incremental_autosave);
         session->set_reuse_existing_region_backup(settings.reuse_existing_region_backup);
-        if (!session->is_read_only()) {
-            session->set_safe_copy_mode(settings.safe_world_copy_mode);
+        // Never downgrade per-world Safe-Copy protection from global settings.
+        if (!session->is_read_only() && active_open_mode_override == 0) {
+            if (settings.safe_world_copy_mode || !session->is_safe_copy_mode()) {
+                session->set_safe_copy_mode(settings.safe_world_copy_mode);
+            }
+        }
+    }
+    for (int i = 0; i < static_cast<int>(open_docs.size()); ++i) {
+        if (i == active_doc_idx || !open_docs[static_cast<std::size_t>(i)]) continue;
+        auto& d = *open_docs[static_cast<std::size_t>(i)];
+        if (d.session != nullptr) {
+            d.session->set_max_cache_bytes(cache_bytes);
+            d.session->set_max_undo_bytes(undo_bytes);
+            d.session->set_world_copy_mode(copy_mode);
+            d.session->set_incremental_autosave(settings.incremental_autosave);
+            d.session->set_reuse_existing_region_backup(settings.reuse_existing_region_backup);
+            if (!d.session->is_read_only() && d.open_mode_override == 0) {
+                if (settings.safe_world_copy_mode || !d.session->is_safe_copy_mode()) {
+                    d.session->set_safe_copy_mode(settings.safe_world_copy_mode);
+                }
+            }
         }
     }
 
@@ -960,6 +1000,10 @@ void AppState::apply_settings_to_runtime() {
 }
 
 void AppState::save_settings() {
+    if (safe_mode_active) {
+        // Never overwrite user's persistent settings.json with degraded --safe-mode runtime overrides!
+        return;
+    }
     settings.theme = theme;
     settings.accent = accent;
     settings.ui_rounding = ui_rounding;
@@ -1142,6 +1186,10 @@ void AppState::generate_bug_report_zip() {
         inp.world_data_version = session->world_data_version();
         inp.world_dimension_id = session->dimension().id;
     }
+    // Check storage media of the active world directory if open (falls back to log_dir inside create_bug_report_zip)
+    if (!current_world_dir.empty() && inp.log_dir.empty()) {
+        inp.log_dir = current_world_dir;
+    }
     const auto eff_jar = effective_vanilla_jar();
     if (!eff_jar.empty()) {
         const auto parent = eff_jar.parent_path().filename();
@@ -1153,24 +1201,61 @@ void AppState::generate_bug_report_zip() {
         }
     }
     auto append_src_list = [](const std::vector<mmep::assets::SourceDescriptor>& src,
-                              std::vector<std::pair<std::string, std::uint64_t>>& dst) {
+                              std::vector<std::pair<std::string, std::uint64_t>>& dst,
+                              std::set<std::string>& seen_paths) {
         std::error_code ec;
         for (const auto& d : src) {
             if (!d.enabled) continue;
+            const std::string fname = mmep::io::path_to_utf8(d.path.filename());
+            if (fname.ends_with(".disabled")) continue;
+            const auto canon = std::filesystem::weakly_canonical(d.path, ec);
+            const std::string key = mmep::io::path_to_utf8(ec ? d.path : canon);
+            ec.clear();
+            if (!seen_paths.insert(key).second) continue;
             std::uint64_t sz = 0;
             if (std::filesystem::is_regular_file(d.path, ec) && !ec) {
                 sz = std::filesystem::file_size(d.path, ec);
             }
             ec.clear();
-            dst.emplace_back(mmep::io::path_to_utf8(d.path.filename()), sz);
+            dst.emplace_back(fname, sz);
         }
     };
+    std::set<std::string> seen_mods;
+    std::set<std::string> seen_rps;
     if (!session_isolate_global_assets || session == nullptr) {
-        append_src_list(asset_profile.mods, inp.enabled_mods);
-        append_src_list(asset_profile.resource_packs, inp.enabled_resource_packs);
+        append_src_list(asset_profile.mods, inp.enabled_mods, seen_mods);
+        append_src_list(asset_profile.resource_packs, inp.enabled_resource_packs, seen_rps);
     }
-    append_src_list(local_mods, inp.enabled_mods);
-    append_src_list(local_resource_packs, inp.enabled_resource_packs);
+    append_src_list(local_mods, inp.enabled_mods, seen_mods);
+    append_src_list(local_resource_packs, inp.enabled_resource_packs, seen_rps);
+    // Pass private world folders/names and player names so bug-report logs never leak them
+    inp.include_raw_minidump = false;
+    auto add_private = [&](const std::string& tok) {
+        if (!tok.empty()) {
+            inp.extra_private_strings.push_back(tok);
+        }
+    };
+    if (!current_world_dir.empty()) {
+        add_private(mmep::io::path_to_utf8(current_world_dir));
+        add_private(mmep::io::path_to_utf8(current_world_dir.filename()));
+    }
+    for (const auto& doc_ptr : open_docs) {
+        if (!doc_ptr) continue;
+        if (!doc_ptr->world_dir.empty()) {
+            add_private(mmep::io::path_to_utf8(doc_ptr->world_dir));
+            add_private(mmep::io::path_to_utf8(doc_ptr->world_dir.filename()));
+        }
+        add_private(doc_ptr->display_name);
+    }
+    for (const auto& rw : settings.recent_worlds) {
+        add_private(rw.path);
+        add_private(rw.name);
+    }
+    for (const auto& pl : world_players) {
+        if (pl.name_resolved && pl.name.size() >= 3) {
+            add_private(pl.name);
+        }
+    }
     {
         std::lock_guard lock(job.mutex);
         if (job.has_mesh_stats) {
@@ -1182,6 +1267,9 @@ void AppState::generate_bug_report_zip() {
     std::sort(inp.missing_blocks.begin(), inp.missing_blocks.end(),
               [](const auto& a, const auto& b) { return a.second > b.second; });
 
+    if (auto lg = spdlog::default_logger(); lg != nullptr) {
+        lg->flush();
+    }
     auto res = create_bug_report_zip(inp);
     if (!res) {
         log_status(StatusSeverity::Error, "Не удалось собрать баг-репорт ZIP: " + res.error().message);
@@ -1267,6 +1355,28 @@ void AppState::clear_active_world_fields() {
     viewport_brush_dragging = false;
     last_brush_stamp_pos.reset();
     editor_tool = EditorTool::SelectBox;
+    brush_radius = 4;
+    brush_eraser_mode = false;
+    camera_speed = settings.default_camera_speed;
+    camera_walk_physics = false;
+    surface_render_mode = SurfaceRenderMode::Auto;
+    stream_radius_chunks = std::clamp(settings.default_stream_radius, 4, 128);
+    stream_auto_follow_camera = false;
+    mesh_options.custom_y_cut_enabled = false;
+    mesh_options.custom_y_cut_max = 320;
+    mesh_options.hide_plants = false;
+    mesh_options.hide_stone_and_deepslate = false;
+    mesh_options.excluded_block_ids.clear();
+    mesh_options.only_block_substring.clear();
+    mesh_options.surface_only = false;
+    mesh_options.solid_leaves = false;
+    mesh_options.highlight_missing_blocks = false;
+    mesh_options.missing_block_mode = mmep::mesher::MissingBlockMode::Include;
+    mesh_options.emit_missing_cubes = true;
+    mesh_options.colorize_missing_blocks = settings.colorize_without_client_jar;
+    mesh_options.show_barrier_blocks = settings.show_barrier_blocks;
+    mesh_options.adapters = mod_adapters.get();
+    export_animatable_counts_valid = false;
     world_summary = mmep::world::WorldSummary{};
     mmep_metadata = mmep::world::MmepProjectMetadata{};
     edit_layers.clear();
@@ -1275,6 +1385,7 @@ void AppState::clear_active_world_fields() {
     session_isolate_global_assets = false;
     session_client_jar.clear();
     session_use_programmer_art.reset();
+    active_open_mode_override = 0;
     selected_local_mod_idx = -1;
     hd_screenshot.show_frame_overlay = false;
     pending_autosave_recovery.reset();
@@ -1297,6 +1408,36 @@ void AppState::clear_active_world_fields() {
     request_clear_map_2d = true;
 }
 
+std::string AppState::compute_active_session_vfs_sig() const {
+    std::ostringstream oss;
+    oss << (session_isolate_global_assets ? '1' : '0') << '|'
+        << mmep::io::path_to_utf8(session_client_jar) << '|'
+        << (session_use_programmer_art.has_value() ? (*session_use_programmer_art ? '1' : '0') : 'X') << '|';
+    for (const auto& m : local_mods) {
+        if (m.enabled) {
+            oss << 'M' << mmep::io::path_to_utf8(m.path) << '\n';
+        }
+    }
+    for (const auto& rp : local_resource_packs) {
+        if (rp.enabled) {
+            oss << 'R' << mmep::io::path_to_utf8(rp.path) << '\n';
+        }
+    }
+    return oss.str();
+}
+
+int AppState::find_doc_index_by_id(std::uint64_t doc_id) const noexcept {
+    if (doc_id == 0) {
+        return -1;
+    }
+    for (int i = 0; i < static_cast<int>(open_docs.size()); ++i) {
+        if (open_docs[static_cast<std::size_t>(i)] && open_docs[static_cast<std::size_t>(i)]->id == doc_id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
 void AppState::stash_active_doc() {
     if (active_doc_idx < 0 || active_doc_idx >= static_cast<int>(open_docs.size())) {
         return;
@@ -1304,6 +1445,7 @@ void AppState::stash_active_doc() {
     auto& doc = *open_docs[static_cast<std::size_t>(active_doc_idx)];
     doc.world_dir = current_world_dir;
     doc.read_only = (session != nullptr) ? session->is_read_only() : open_read_only;
+    doc.open_mode_override = active_open_mode_override;
     if (session != nullptr) {
         // Не держим до 128 МиБ чистых чанков в неактивной вкладке
         session->clear_clean_cache();
@@ -1353,17 +1495,23 @@ void AppState::stash_active_doc() {
     doc.ui_goto_xz[0] = ui_goto_xz[0];
     doc.ui_goto_xz[1] = ui_goto_xz[1];
     doc.ui_bookmark_name_draft = ui_bookmark_name_draft;
+    doc.has_saved_tab_options = true;
+    doc.mesh_options = mesh_options;
+    doc.surface_render_mode = surface_render_mode;
+    doc.stream_radius_chunks = stream_radius_chunks;
+    doc.stream_auto_follow_camera = stream_auto_follow_camera;
+    doc.camera_speed = camera_speed;
+    doc.camera_walk_physics = camera_walk_physics;
+    doc.editor_tool = editor_tool;
+    doc.brush_radius = brush_radius;
+    doc.brush_eraser_mode = brush_eraser_mode;
 }
 
 void AppState::restore_doc_to_active(int doc_index) {
-    const bool had_session_assets =
-        !local_mods.empty() || !local_resource_packs.empty() ||
-        session_isolate_global_assets || !session_client_jar.empty() ||
-        session_use_programmer_art.has_value();
     clear_active_world_fields();
     if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
         active_doc_idx = -1;
-        if (had_session_assets) {
+        if (compute_active_session_vfs_sig() != mounted_vfs_session_sig_) {
             rebuild_vfs();
         }
         return;
@@ -1371,6 +1519,7 @@ void AppState::restore_doc_to_active(int doc_index) {
     active_doc_idx = doc_index;
     auto& doc = *open_docs[static_cast<std::size_t>(doc_index)];
     session = std::move(doc.session);
+    active_open_mode_override = doc.open_mode_override;
     current_world_dir = doc.world_dir;
     dimensions = std::move(doc.dimensions);
     selected_dimension_idx = doc.selected_dimension_idx;
@@ -1392,7 +1541,7 @@ void AppState::restore_doc_to_active(int doc_index) {
     session_isolate_global_assets = doc.session_isolate_global_assets;
     session_client_jar = doc.session_client_jar;
     session_use_programmer_art = doc.session_use_programmer_art;
-    // При переключении вкладок не запускаем тяжёлый авто-рендер 3D сразу — безопасно возвращаем 2D-карту
+    const ViewportMode saved_vp_mode = doc.viewport_mode;
     viewport_mode = ViewportMode::Map2D;
     camera = doc.camera;
     map_2d_view = doc.map_2d_view;
@@ -1412,26 +1561,54 @@ void AppState::restore_doc_to_active(int doc_index) {
     map_2d_radius_mode = doc.map_2d_radius_mode;
     map_2d_radius_chunks = doc.map_2d_radius_chunks;
     huge_world_banner_dismissed = doc.huge_world_banner_dismissed;
+    active_scene_whole_world = doc.active_scene_whole_world;
+    const bool saved_had_3d_scene = doc.has_loaded_3d_scene;
     ui_goto_xz[0] = doc.ui_goto_xz[0];
     ui_goto_xz[1] = doc.ui_goto_xz[1];
     ui_bookmark_name_draft = doc.ui_bookmark_name_draft;
+    if (doc.has_saved_tab_options) {
+        mesh_options = doc.mesh_options;
+        // Always rebind to live mod_adapters (prevents dangling pointer UAF if global VFS rebuilt on another tab!)
+        mesh_options.adapters = mod_adapters.get();
+        surface_render_mode = doc.surface_render_mode;
+        stream_radius_chunks = doc.stream_radius_chunks;
+        stream_auto_follow_camera = doc.stream_auto_follow_camera;
+        camera_speed = doc.camera_speed;
+        camera_walk_physics = doc.camera_walk_physics;
+        editor_tool = doc.editor_tool;
+        brush_radius = doc.brush_radius;
+        brush_eraser_mode = doc.brush_eraser_mode;
+    }
 
-    const bool has_session_assets =
-        !local_mods.empty() || !local_resource_packs.empty() ||
-        session_isolate_global_assets || !session_client_jar.empty() ||
-        session_use_programmer_art.has_value();
+    const bool session_vfs_changed = (compute_active_session_vfs_sig() != mounted_vfs_session_sig_);
     if (session != nullptr) {
         const int fmt = infer_pack_format(session->world_data_version());
         asset_profile.target_pack_format = fmt;
-        if (had_session_assets || has_session_assets) {
+        if (session_vfs_changed) {
             rebuild_vfs();
         } else if (vfs != nullptr) {
+            const bool fmt_changed = (vfs->target_pack_format() != fmt);
             vfs->set_target_pack_format(fmt);
             vfs_indexed_files = vfs->indexed_file_count();
+            if (fmt_changed) {
+                reset_editor_asset_caches();
+            }
         }
-        if (settings.auto_load_view_on_open && !world_existing_chunks.empty()) {
+        if (saved_vp_mode != ViewportMode::Map2D) {
+            // Preserve the tab's 3D viewport mode & reload its 3D scene if it had one loaded!
+            set_viewport_mode(saved_vp_mode);
+            if (saved_had_3d_scene && !world_existing_chunks.empty() && !is_job_running()) {
+                if (active_scene_whole_world) {
+                    start_viewport_mesh_whole_world_surface();
+                } else {
+                    start_viewport_mesh_around_camera(false);
+                }
+            }
+        } else if (settings.auto_load_view_on_open && !world_existing_chunks.empty()) {
             start_map_2d_job();
         }
+    } else if (session_vfs_changed) {
+        rebuild_vfs();
     }
 }
 
@@ -1449,6 +1626,11 @@ void AppState::activate_doc_tab(int doc_index) {
         return;
     }
     cancel_and_join_map_worker();
+    // Switching tabs invalidates any pending async close-after-save targeting the previous tab.
+    close_tab_after_copy_save = false;
+    close_tab_after_mmep_save = false;
+    pending_close_doc_idx = -1;
+    pending_close_doc_id = 0;
     stash_active_doc();
     restore_doc_to_active(doc_index);
 }
@@ -1548,6 +1730,7 @@ void AppState::request_close_doc_tab(int doc_index) {
     }
     if (doc_dirty_chunk_count(doc_index) > 0 || doc_has_unsaved_session(doc_index)) {
         pending_close_doc_idx = doc_index;
+        pending_close_doc_id = open_docs[static_cast<std::size_t>(doc_index)]->id;
         show_unsaved_close_tab_modal = true;
         return;
     }
@@ -1566,7 +1749,7 @@ void AppState::save_doc_tab_and_close(int doc_index, bool allow_overwrite_in_saf
             return;
         }
         save_world_changes(allow_overwrite_in_safe_mode);
-        if (session != nullptr && session->dirty_chunk_count() > 0) {
+        if ((session != nullptr && session->dirty_chunk_count() > 0) || world_border_modified) {
             return;
         }
         close_doc_tab(doc_index);
@@ -1594,6 +1777,23 @@ void AppState::save_doc_tab_and_close(int doc_index, bool allow_overwrite_in_saf
             "Мир \"" + doc.display_name + "\" сохранён (" +
                 std::to_string(res.value().chunks_written) + " ч.).");
     }
+    if (doc.world_border_modified && doc.session != nullptr && !doc.session->is_read_only()) {
+        if (doc.session->is_safe_copy_mode() && !allow_overwrite_in_safe_mode) {
+            log_status(
+                StatusSeverity::Warning,
+                "Включён режим безопасной копии: подтвердите перезапись World Border для \"" +
+                    doc.display_name + "\".");
+            return;
+        }
+        auto wb_res = mmep::world::write_world_border(doc.world_dir, doc.world_border);
+        if (!wb_res) {
+            log_status(
+                StatusSeverity::Error,
+                "Ошибка сохранения World Border для \"" + doc.display_name + "\": " + wb_res.error().message);
+            return;
+        }
+        doc.world_border_modified = false;
+    }
     close_doc_tab(doc_index);
 }
 
@@ -1604,26 +1804,60 @@ bool AppState::save_all_unsaved_docs(bool allow_overwrite_in_safe_mode) {
         log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед сохранением.");
         return false;
     }
+    cancel_and_join_map_worker();
     bool all_ok = true;
     for (int i = 0; i < static_cast<int>(open_docs.size()); ++i) {
-        if (doc_dirty_chunk_count(i) == 0) {
+        const bool has_border =
+            (i == active_doc_idx)
+                ? world_border_modified
+                : (open_docs[static_cast<std::size_t>(i)] && open_docs[static_cast<std::size_t>(i)]->world_border_modified);
+        if (doc_dirty_chunk_count(i) == 0 && !has_border) {
             continue;
         }
         if (i == active_doc_idx) {
             save_world_changes(allow_overwrite_in_safe_mode);
-            if (session != nullptr && session->dirty_chunk_count() > 0) {
+            if ((session != nullptr && session->dirty_chunk_count() > 0) || world_border_modified) {
                 all_ok = false;
             }
         } else {
             auto& doc = *open_docs[static_cast<std::size_t>(i)];
             if (doc.session != nullptr && !doc.session->is_read_only()) {
-                auto res = doc.session->save_dirty_chunks(allow_overwrite_in_safe_mode);
-                if (!res) {
-                    log_status(
-                        StatusSeverity::Error,
-                        "Ошибка сохранения \"" + doc.display_name + "\": " + res.error().message);
-                    all_ok = false;
-                } else {
+                bool doc_ok = true;
+                if (doc.session->dirty_chunk_count() > 0) {
+                    auto res = doc.session->save_dirty_chunks(allow_overwrite_in_safe_mode);
+                    if (!res) {
+                        log_status(
+                            StatusSeverity::Error,
+                            "Ошибка сохранения \"" + doc.display_name + "\": " + res.error().message);
+                        all_ok = false;
+                        doc_ok = false;
+                    }
+                }
+                if (doc_ok && doc.world_border_modified &&
+                    (!doc.session->is_safe_copy_mode() || allow_overwrite_in_safe_mode)) {
+                    if (doc.session->holds_session_lock()) {
+                        if (auto lv = doc.session->verify_session_lock(); !lv) {
+                            log_status(StatusSeverity::Error, "Ошибка session.lock: " + lv.error().message);
+                            all_ok = false;
+                            doc_ok = false;
+                        }
+                    }
+                    if (doc_ok) {
+                        auto wb = mmep::world::write_world_border(
+                            doc.world_dir, doc.world_border, !doc.session->holds_session_lock());
+                        if (!wb) {
+                            log_status(
+                                StatusSeverity::Error,
+                                "Ошибка записи World Border \"" + doc.display_name + "\": " + wb.error().message);
+                            all_ok = false;
+                            doc_ok = false;
+                        } else {
+                            doc.world_border.present_in_level_dat = true;
+                            doc.world_border_modified = false;
+                        }
+                    }
+                }
+                if (doc_ok) {
                     const auto root = autosave_world_root_for(doc.world_dir, doc.session->dimension().id);
                     if (!root.empty()) {
                         mmep::world::clear_autosave_snapshot(root);
@@ -1638,7 +1872,7 @@ bool AppState::save_all_unsaved_docs(bool allow_overwrite_in_safe_mode) {
     return all_ok;
 }
 
-void AppState::close_doc_tab(int doc_index) {
+void AppState::close_doc_tab(int doc_index, bool discard_unsaved) {
     if (doc_index < 0 || doc_index >= static_cast<int>(open_docs.size())) {
         return;
     }
@@ -1656,16 +1890,20 @@ void AppState::close_doc_tab(int doc_index) {
     auto& doc = *open_docs[static_cast<std::size_t>(doc_index)];
     if (doc.session != nullptr && doc.temp_workspace_dir.empty()) {
         const auto root = autosave_world_root_for(doc.world_dir, doc.session->dimension().id);
-        if (!root.empty() && autosave_enabled && !doc.pending_autosave_recovery.has_value()) {
-            const auto quit_dir = root / "quit";
-            std::size_t saved_chunks = 0;
-            if (!doc.session->is_read_only() && !autosave_write_directly_to_world &&
-                doc.session->dirty_chunk_count() > 0) {
-                if (auto r = doc.session->write_autosave_snapshot(quit_dir)) {
-                    saved_chunks = r.value();
+        if (!root.empty()) {
+            if (discard_unsaved) {
+                // User explicitly chose "Не сохранять" -> clear any quit snapshot so discarded edits NEVER resurrect!
+                mmep::world::clear_autosave_snapshot(root / "quit");
+            } else if (autosave_enabled && !doc.pending_autosave_recovery.has_value()) {
+                const auto quit_dir = root / "quit";
+                std::size_t saved_chunks = 0;
+                if (!doc.session->is_read_only() &&
+                    doc.session->dirty_chunk_count() > 0) {
+                    if (auto r = doc.session->write_autosave_snapshot(quit_dir)) {
+                        saved_chunks = r.value();
+                    }
                 }
-            }
-            if (saved_chunks > 0 || doc.session_modified || doc.world_border_modified || doc.autosave_view_dirty_) {
+                if (saved_chunks > 0 || doc.session_modified || doc.world_border_modified || doc.autosave_view_dirty_) {
                 mmep::world::MmepProjectMetadata snap = doc.mmep_metadata;
                 const std::int64_t now_unix = static_cast<std::int64_t>(
                     std::chrono::duration_cast<std::chrono::seconds>(
@@ -1696,6 +1934,7 @@ void AppState::close_doc_tab(int doc_index) {
                 snap.session_viewport.has_loaded_3d_scene = doc.has_loaded_3d_scene;
                 snap.session_viewport.active_scene_whole_world = doc.active_scene_whole_world;
                 (void)mmep::world::save_mmep_project_file(quit_dir / "session.mmepbak", snap);
+                }
             }
         }
     }
@@ -1831,9 +2070,24 @@ bool AppState::open_world(
             std::error_code ec2;
             const auto d_norm = std::filesystem::weakly_canonical(d_path, ec2);
             if ((ec2 ? d_path : d_norm) == req_key) {
-                if (preferred_dimension_id.empty()) {
+                const mmep::world::WorldSession* existing_sess =
+                    (i == active_doc_idx) ? session.get() : open_docs[static_cast<std::size_t>(i)]->session.get();
+                if (preferred_dimension_id.empty() ||
+                    (existing_sess != nullptr && existing_sess->dimension().id == preferred_dimension_id)) {
                     activate_doc_tab(i);
                     return true;
+                }
+                // Refuse to silently wipe unsaved edits in another dimension of the same open world
+                if (existing_sess != nullptr && !existing_sess->is_read_only() &&
+                    existing_sess->dirty_chunk_count() > 0) {
+                    activate_doc_tab(i);
+                    log_status(
+                        StatusSeverity::Warning,
+                        "В открытом измерении (" + existing_sess->dimension().id +
+                            ") есть несохранённые правки (" + std::to_string(existing_sess->dirty_chunk_count()) +
+                            " ч.). Сохраните или отмените их перед переключением на " +
+                            std::string(preferred_dimension_id) + ".");
+                    return false;
                 }
                 if (i == active_doc_idx) {
                     reuse_active_tab = true;
@@ -1873,7 +2127,21 @@ bool AppState::open_world(
 
     cancel_and_join_map_worker();
 
+    std::string prev_dim_id_for_rollback;
     if (reuse_active_tab && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size())) {
+        if (session != nullptr && !session->is_read_only() &&
+            (session->dirty_chunk_count() > 0 || world_border_modified)) {
+            log_status(
+                StatusSeverity::Warning,
+                "В текущем измерении есть несохранённые правки (" +
+                    std::to_string(session->dirty_chunk_count()) +
+                    " ч." + (world_border_modified ? " + World Border" : "") +
+                    "). Сохраните изменения перед переключением измерения.");
+            return false;
+        }
+        if (session != nullptr) {
+            prev_dim_id_for_rollback = session->dimension().id;
+        }
         // Переоткрытие измерения в той же вкладке: освобождаем session.lock до открытия
         session.reset();
         world_spawn.reset();
@@ -1900,17 +2168,23 @@ bool AppState::open_world(
     mmep::world::WorldSessionOptions opts{};
     opts.read_only = open_read_only;
     opts.safe_copy_mode = settings.safe_world_copy_mode && !open_read_only;
+    int resolved_open_mode_override = 0;
     if (const auto* wbind = find_world_asset_binding(world_dir); wbind != nullptr) {
+        resolved_open_mode_override = wbind->open_mode_override;
         if (wbind->open_mode_override == 1) {
             opts.read_only = true;
             opts.safe_copy_mode = false;
-        } else if (wbind->open_mode_override == 2) {
+        } else if (!open_read_only && wbind->open_mode_override == 2) {
             opts.read_only = false;
             opts.safe_copy_mode = true;
-        } else if (wbind->open_mode_override == 3) {
+        } else if (!open_read_only && wbind->open_mode_override == 3) {
             opts.read_only = false;
             opts.safe_copy_mode = false;
         }
+    }
+    active_open_mode_override = resolved_open_mode_override;
+    if (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size())) {
+        open_docs[static_cast<std::size_t>(active_doc_idx)]->open_mode_override = resolved_open_mode_override;
     }
     opts.create_region_backup_on_save = true;
     opts.reuse_existing_region_backup = settings.reuse_existing_region_backup;
@@ -1934,8 +2208,24 @@ bool AppState::open_world(
         log_status(
             StatusSeverity::Error,
             "Ошибка открытия мира: " + opened.error().message);
-        if (!reuse_active_tab && active_doc_idx >= 0 &&
-            active_doc_idx < static_cast<int>(open_docs.size())) {
+        if (reuse_active_tab) {
+            // Attempt to restore previous dimension cleanly so we never leave a zombie tab (session == nullptr).
+            bool restored_prev = false;
+            if (!prev_dim_id_for_rollback.empty()) {
+                if (auto prev_open = mmep::world::WorldSession::open(world_dir, prev_dim_id_for_rollback, opts)) {
+                    session = std::move(prev_open.value());
+                    restored_prev = true;
+                }
+            }
+            if (!restored_prev && active_doc_idx >= 0 &&
+                active_doc_idx < static_cast<int>(open_docs.size())) {
+                open_docs.erase(open_docs.begin() + static_cast<std::ptrdiff_t>(active_doc_idx));
+                const int fallback_idx = open_docs.empty() ? -1 : static_cast<int>(open_docs.size()) - 1;
+                active_doc_idx = -1;
+                restore_doc_to_active(fallback_idx);
+            }
+        } else if (active_doc_idx >= 0 &&
+                   active_doc_idx < static_cast<int>(open_docs.size())) {
             open_docs.erase(open_docs.begin() + static_cast<std::ptrdiff_t>(active_doc_idx));
             const int fallback_idx = open_docs.empty() ? -1 : static_cast<int>(open_docs.size()) - 1;
             active_doc_idx = -1;
@@ -1945,6 +2235,10 @@ bool AppState::open_world(
     }
 
     session = std::move(opened.value());
+    if (reuse_active_tab) {
+        // Clear previous dimension's edit layers so Overworld RuntimeStateIds never corrupt Nether/End!
+        edit_layers.clear();
+    }
     current_world_dir = world_dir;
     dimensions = std::move(found_dims);
     selected_dimension_idx = target_idx;
@@ -1953,7 +2247,7 @@ bool AppState::open_world(
             mmep::io::path_to_utf8(world_dir.filename());
         open_docs[static_cast<std::size_t>(active_doc_idx)]->world_dir = world_dir;
     }
-    if (record_recent) {
+    if (record_recent && !safe_mode_active) {
         record_recent_world(settings, world_dir);
     }
 
@@ -2193,9 +2487,14 @@ bool AppState::open_world(
                 : (session->is_safe_copy_mode() ? " [Безопасная копия]" : " [Прямая запись]"));
     log_status(StatusSeverity::Success, oss.str());
 
-    // 3b. Сводка мира, per-world привязка JAR/модов, World Border, игроки и метаданные .mmep
+    // 3b. Сводка мира, per-world привязка JAR/модов (только при первичном открытии, чтобы не дублировать на смене измерения), World Border, игроки и метаданные .mmep
     refresh_world_summary();
-    apply_world_asset_binding_on_open(world_dir);
+    if (!reuse_active_tab) {
+        apply_world_asset_binding_on_open(world_dir);
+    }
+    if (compute_active_session_vfs_sig() != mounted_vfs_session_sig_) {
+        rebuild_vfs();
+    }
     world_border = mmep::world::read_world_border(world_dir);
     world_border_modified = false;
     refresh_world_players();
@@ -2229,6 +2528,11 @@ bool AppState::open_world(
     }
     last_autosave_view_hash_ = 0;
     last_autosave_time = std::chrono::steady_clock::now();
+
+    // Если мир открыт из экрана «Ресурсы», автоматически возвращаем пользователя на вкладку обзора мира
+    if (active_workspace == StudioWorkspace::Resources) {
+        set_studio_workspace(StudioWorkspace::Overview);
+    }
 
     // 5. Не запускаем холостой рендер 2D/3D при открытии мира (если автозагрузка не включена пользователем).
     if (settings.auto_load_view_on_open && !world_existing_chunks.empty()) {
@@ -2319,10 +2623,11 @@ bool AppState::switch_dimension(int dimension_index) {
         dimension_index >= static_cast<int>(dimensions.size())) {
         return false;
     }
-    if (session != nullptr && session->dirty_chunk_count() > 0) {
+    if (session != nullptr && (session->dirty_chunk_count() > 0 || world_border_modified)) {
         log_status(
             StatusSeverity::Warning,
-            "Есть несохраненные чанки (" + std::to_string(session->dirty_chunk_count()) +
+            "Есть несохраненные правки (" + std::to_string(session->dirty_chunk_count()) +
+                " ч." + (world_border_modified ? " + World Border" : "") +
                 "). Сохраните изменения перед переключением измерения.");
         return false;
     }
@@ -2549,6 +2854,7 @@ void AppState::save_world_changes(bool confirm_direct_overwrite) {
     if (session == nullptr || is_job_running()) {
         return;
     }
+    cancel_and_join_map_worker();
     if (is_active_doc_temp_structure()) {
         log_status(
             StatusSeverity::Warning,
@@ -2560,18 +2866,42 @@ void AppState::save_world_changes(bool confirm_direct_overwrite) {
         log_status(StatusSeverity::Warning, "Мир открыт в режиме Read-Only, сохранение недоступно.");
         return;
     }
-    if (session->dirty_chunk_count() == 0) {
+    if (session->dirty_chunk_count() == 0 && !world_border_modified) {
         log_status(StatusSeverity::Info, "Нет несохраненных изменений.");
         return;
     }
 
-    auto res = session->save_dirty_chunks(confirm_direct_overwrite);
-    if (!res) {
-        log_status(StatusSeverity::Error, "Ошибка сохранения мира: " + res.error().message);
+    mmep::world::SaveStats s{};
+    if (session->dirty_chunk_count() > 0) {
+        auto res = session->save_dirty_chunks(confirm_direct_overwrite);
+        if (!res) {
+            log_status(StatusSeverity::Error, "Ошибка сохранения мира: " + res.error().message);
+            return;
+        }
+        s = res.value();
+    } else if (session->is_safe_copy_mode() && !confirm_direct_overwrite) {
+        log_status(
+            StatusSeverity::Warning,
+            "Режим безопасной копии: подтвердите прямую перезапись или сохраните копию мира.");
         return;
     }
 
-    const auto& s = res.value();
+    if (world_border_modified) {
+        if (session->holds_session_lock()) {
+            if (auto lv = session->verify_session_lock(); !lv) {
+                log_status(StatusSeverity::Error, "Ошибка проверки session.lock: " + lv.error().message);
+                return;
+            }
+        }
+        auto wb = mmep::world::write_world_border(
+            current_world_dir, world_border, !session->holds_session_lock());
+        if (!wb) {
+            log_status(StatusSeverity::Error, "Ошибка записи World Border: " + wb.error().message);
+            return;
+        }
+        world_border.present_in_level_dat = true;
+        world_border_modified = false;
+    }
     const auto root = current_autosave_world_root();
     if (!root.empty()) {
         mmep::world::clear_autosave_snapshot(root);
@@ -2602,6 +2932,7 @@ void AppState::save_world_as_copy(const std::filesystem::path& dest_world_dir) {
         exit_after_copy_save = false;
         return;
     }
+    cancel_and_join_map_worker();
     if (dest_world_dir.empty()) {
         close_tab_after_copy_save = false;
         exit_after_copy_save = false;
@@ -2633,10 +2964,16 @@ void AppState::save_world_as_copy(const std::filesystem::path& dest_world_dir) {
 
     if (close_tab_after_copy_save) {
         close_tab_after_copy_save = false;
-        const int idx = (pending_close_doc_idx >= 0) ? pending_close_doc_idx : active_doc_idx;
+        int idx = find_doc_index_by_id(pending_close_doc_id);
+        if (idx < 0) {
+            idx = (pending_close_doc_idx >= 0) ? pending_close_doc_idx : active_doc_idx;
+        }
         pending_close_doc_idx = -1;
-        if (idx >= 0 && idx < static_cast<int>(open_docs.size())) {
-            close_doc_tab(idx);
+        pending_close_doc_id = 0;
+        // Close ONLY if it matches the tab we just exported a copy of, and pass discard_unsaved=true
+        // so we don't leave a stale quit/ recovery snapshot for the source world.
+        if (idx == active_doc_idx && idx >= 0 && idx < static_cast<int>(open_docs.size())) {
+            close_doc_tab(idx, true);
         }
     }
     if (exit_after_copy_save) {
@@ -2678,6 +3015,11 @@ bool AppState::is_job_running() const {
 bool AppState::is_streaming_3d_running() const {
     std::lock_guard lock(job.mutex);
     return job.running && job.is_streaming_3d;
+}
+
+bool AppState::is_map_2d_on_worker_running() const {
+    std::lock_guard lock(job.mutex);
+    return job.running && job.is_map_2d_on_worker;
 }
 
 bool AppState::is_bulk_edit_running() const {
@@ -2816,6 +3158,25 @@ void AppState::poll_background_job() {
     if (need_post_remesh && session != nullptr) {
         if (has_loaded_3d_scene) {
             remesh_dirty_bounds(post_lo, post_hi);
+        } else {
+            // Always invalidate RAM mesh cache even when editing from 2D map!
+            const std::int32_t cx0 = mmep::world::block_to_chunk(std::min(post_lo.x, post_hi.x));
+            const std::int32_t cx1 = mmep::world::block_to_chunk(std::max(post_lo.x, post_hi.x));
+            const std::int32_t cz0 = mmep::world::block_to_chunk(std::min(post_lo.z, post_hi.z));
+            const std::int32_t cz1 = mmep::world::block_to_chunk(std::max(post_lo.z, post_hi.z));
+            const std::int64_t span = static_cast<std::int64_t>(cx1 - cx0 + 1) * static_cast<std::int64_t>(cz1 - cz0 + 1);
+            if (span > 0 && span <= 4096) {
+                std::vector<mmep::world::ChunkPos> inv_chunks;
+                inv_chunks.reserve(static_cast<std::size_t>(span));
+                for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+                    for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+                        inv_chunks.push_back(mmep::world::ChunkPos{cx, cz});
+                    }
+                }
+                invalidate_ram_mesh_cache_chunks(inv_chunks);
+            } else {
+                clear_ram_mesh_cache();
+            }
         }
         if (need_post_map) {
             if (viewport_mode == ViewportMode::Map2D && !is_job_running()) {
@@ -3027,64 +3388,111 @@ void AppState::poll_background_job() {
     }
 
     bool vfs_changed = false;
-    const bool mount_to_session = (modrinth.mount_into_session && session != nullptr);
-    auto& target_mods = mount_to_session ? local_mods : asset_profile.mods;
-    auto& target_rps = mount_to_session ? local_resource_packs : asset_profile.resource_packs;
+    bool target_is_active_tab = true;
+    const bool mount_to_session = modrinth.target_mount_into_session;
+    const std::uint64_t active_id =
+        (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
+
+    std::vector<mmep::assets::SourceDescriptor>* target_mods_ptr = nullptr;
+    std::vector<mmep::assets::SourceDescriptor>* target_rps_ptr = nullptr;
+    WorldDocument* stashed_target_doc = nullptr;
+
+    if (!mount_to_session) {
+        target_mods_ptr = &asset_profile.mods;
+        target_rps_ptr = &asset_profile.resource_packs;
+    } else if (session != nullptr && modrinth.target_doc_id != 0 && active_id == modrinth.target_doc_id) {
+        target_mods_ptr = &local_mods;
+        target_rps_ptr = &local_resource_packs;
+    } else if (modrinth.target_doc_id != 0) {
+        // User switched tabs while Modrinth download was running: route assets to the ORIGINAL tab!
+        for (auto& d : open_docs) {
+            if (d != nullptr && d->id == modrinth.target_doc_id) {
+                stashed_target_doc = d.get();
+                target_mods_ptr = &d->local_mods;
+                target_rps_ptr = &d->local_resource_packs;
+                target_is_active_tab = false;
+                break;
+            }
+        }
+    }
+
     const std::string_view mod_prefix = mount_to_session ? "lmod" : "mod";
     const std::string_view rp_prefix = mount_to_session ? "lrp" : "rp";
 
-    for (const auto& mod_path : mount_mods) {
-        const bool already_present = std::any_of(
-            target_mods.begin(),
-            target_mods.end(),
-            [&](const auto& existing) { return existing.path == mod_path; });
-        if (already_present) {
-            continue;
+    if (target_mods_ptr != nullptr && target_rps_ptr != nullptr) {
+        auto& target_mods = *target_mods_ptr;
+        auto& target_rps = *target_rps_ptr;
+        for (const auto& mod_path : mount_mods) {
+            const bool already_present = std::any_of(
+                target_mods.begin(),
+                target_mods.end(),
+                [&](const auto& existing) { return existing.path == mod_path; });
+            if (already_present) {
+                continue;
+            }
+            const std::string filename = mmep::io::path_to_utf8(mod_path.filename());
+            mmep::assets::SourceDescriptor desc{};
+            desc.id = make_unique_source_id(target_mods, mod_prefix, filename);
+            desc.display_name = filename;
+            desc.layer = mmep::assets::SourceLayer::Mod;
+            desc.path = mod_path;
+            desc.enabled = true;
+            desc.order_in_layer = static_cast<int>(target_mods.size());
+            target_mods.push_back(std::move(desc));
+            vfs_changed = true;
         }
-        const std::string filename = mmep::io::path_to_utf8(mod_path.filename());
-        mmep::assets::SourceDescriptor desc{};
-        desc.id = make_unique_source_id(target_mods, mod_prefix, filename);
-        desc.display_name = filename;
-        desc.layer = mmep::assets::SourceLayer::Mod;
-        desc.path = mod_path;
-        desc.enabled = true;
-        desc.order_in_layer = static_cast<int>(target_mods.size());
-        target_mods.push_back(std::move(desc));
-        vfs_changed = true;
-    }
-    for (const auto& rp_path : mount_rps) {
-        const bool already_present = std::any_of(
-            target_rps.begin(),
-            target_rps.end(),
-            [&](const auto& existing) { return existing.path == rp_path; });
-        if (already_present) {
-            continue;
+        for (const auto& rp_path : mount_rps) {
+            const bool already_present = std::any_of(
+                target_rps.begin(),
+                target_rps.end(),
+                [&](const auto& existing) { return existing.path == rp_path; });
+            if (already_present) {
+                continue;
+            }
+            const std::string filename = mmep::io::path_to_utf8(rp_path.filename());
+            mmep::assets::SourceDescriptor desc{};
+            desc.id = make_unique_source_id(target_rps, rp_prefix, filename);
+            desc.display_name = filename;
+            desc.layer = mmep::assets::SourceLayer::ResourcePack;
+            desc.path = rp_path;
+            desc.enabled = true;
+            // Вставляем в начало списка (наивысший приоритет, как в Minecraft)
+            target_rps.insert(target_rps.begin(), std::move(desc));
+            vfs_changed = true;
         }
-        const std::string filename = mmep::io::path_to_utf8(rp_path.filename());
-        mmep::assets::SourceDescriptor desc{};
-        desc.id = make_unique_source_id(target_rps, rp_prefix, filename);
-        desc.display_name = filename;
-        desc.layer = mmep::assets::SourceLayer::ResourcePack;
-        desc.path = rp_path;
-        desc.enabled = true;
-        // Вставляем в начало списка (наивысший приоритет, как в Minecraft)
-        target_rps.insert(target_rps.begin(), std::move(desc));
-        vfs_changed = true;
     }
     if (vfs_changed) {
-        if (mount_to_session) {
+        if (stashed_target_doc != nullptr) {
+            stashed_target_doc->session_modified = true;
+            ++stashed_target_doc->session_state_revision;
+        } else if (mount_to_session) {
             mark_session_modified();
         } else {
             persist_asset_stack_if_enabled();
         }
-        if (is_streaming_3d_running()) {
-            cancel_and_join_worker();
+        if (target_is_active_tab) {
+            if (is_streaming_3d_running()) {
+                cancel_and_join_worker();
+            }
+            if (!is_job_running()) {
+                rebuild_vfs();
+            } else {
+                deferred_vfs_rebuild_needed = true;
+            }
         }
-        if (!is_job_running()) {
-            rebuild_vfs();
-        }
+    } else if (deferred_vfs_rebuild_needed && !is_job_running()) {
+        deferred_vfs_rebuild_needed = false;
+        rebuild_vfs();
     }
 
+    if (!mount_mods.empty() || !mount_rps.empty()) {
+        std::lock_guard lock(modrinth.mutex);
+        modrinth.target_mount_into_session = false;
+        modrinth.target_doc_id = 0;
+    }
     if (has_mr_notice) {
         log_status(mr_sev, std::move(mr_msg));
     }
@@ -3096,6 +3504,7 @@ void AppState::poll_background_job() {
     std::optional<mmep::net::ManifestFetchResult> ready_manifest;
     std::optional<std::filesystem::path> ready_client_jar;
     std::optional<std::filesystem::path> ready_pa_zip;
+    std::uint64_t mojang_target_doc_id = 0;
     {
         std::lock_guard lock(mojang.mutex);
         if (mojang.has_completion_notice) {
@@ -3110,7 +3519,9 @@ void AppState::poll_background_job() {
         }
         if (mojang.ready_client_jar.has_value()) {
             ready_client_jar = std::move(mojang.ready_client_jar);
+            mojang_target_doc_id = mojang.target_doc_id;
             mojang.ready_client_jar.reset();
+            mojang.target_doc_id = 0;
         }
         if (mojang.ready_programmer_art_zip.has_value()) {
             ready_pa_zip = std::move(mojang.ready_programmer_art_zip);
@@ -3146,7 +3557,32 @@ void AppState::poll_background_job() {
             discovered_client_jars.end()) {
             discovered_client_jars.insert(discovered_client_jars.begin(), *ready_client_jar);
         }
-        set_vanilla_jar(*ready_client_jar);
+        if (mojang_target_doc_id == 0) {
+            // Started outside a world tab -> update global default client.jar
+            set_vanilla_jar(*ready_client_jar, true);
+        } else if (session != nullptr && active_id == mojang_target_doc_id) {
+            set_vanilla_jar(*ready_client_jar, false);
+        } else {
+            // Route client.jar strictly to the original stashed tab so another world isn't overwritten!
+            for (auto& d : open_docs) {
+                if (d != nullptr && d->id == mojang_target_doc_id) {
+                    d->session_client_jar = *ready_client_jar;
+                    WorldAssetBinding b{};
+                    if (const auto* existing = find_world_asset_binding(d->world_dir)) {
+                        b = *existing;
+                    }
+                    b.world_path = mmep::io::path_to_utf8(d->world_dir);
+                    b.client_jar = mmep::io::path_to_utf8(*ready_client_jar);
+                    upsert_world_asset_binding(d->world_dir, b);
+                    save_settings();
+                    log_status(
+                        StatusSeverity::Success,
+                        "Подключен client.jar для вкладки \"" + d->display_name + "\": " +
+                            format_client_jar_label(*ready_client_jar));
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -3223,7 +3659,14 @@ void AppState::apply_world_border_to_disk() {
             "Исходный level.dat защищён.");
         return;
     }
-    auto wr = mmep::world::write_world_border(current_world_dir, world_border);
+    if (session->holds_session_lock()) {
+        if (auto lv = session->verify_session_lock(); !lv) {
+            log_status(StatusSeverity::Error, "Ошибка проверки session.lock: " + lv.error().message);
+            return;
+        }
+    }
+    auto wr = mmep::world::write_world_border(
+        current_world_dir, world_border, !session->holds_session_lock());
     if (!wr) {
         log_status(StatusSeverity::Error, "Ошибка записи World Border в level.dat: " + wr.error().message);
         return;
@@ -3510,9 +3953,13 @@ void AppState::save_mmep_project(const std::filesystem::path& mmep_path) {
 
     if (close_tab_after_mmep_save) {
         close_tab_after_mmep_save = false;
-        const int idx = (pending_close_doc_idx >= 0) ? pending_close_doc_idx : active_doc_idx;
+        int idx = find_doc_index_by_id(pending_close_doc_id);
+        if (idx < 0) {
+            idx = (pending_close_doc_idx >= 0) ? pending_close_doc_idx : active_doc_idx;
+        }
         pending_close_doc_idx = -1;
-        if (idx >= 0 && idx < static_cast<int>(open_docs.size())) {
+        pending_close_doc_id = 0;
+        if (idx == active_doc_idx && idx >= 0 && idx < static_cast<int>(open_docs.size())) {
             close_doc_tab(idx);
         }
     }
@@ -3570,6 +4017,9 @@ void AppState::apply_mmep_session_state(
             }
         }
 
+        if (!local_mods.empty() || !local_resource_packs.empty()) {
+            need_vfs_rebuild = true;
+        }
         local_mods.clear();
         local_resource_packs.clear();
         auto add_local_mod = [&](const std::string& pstr, bool enabled) {
@@ -3665,8 +4115,6 @@ void AppState::apply_mmep_session_state(
         viewport_show_grid = sv.show_grid;
         viewport_show_selection_box = sv.show_selection_box;
         viewport_enable_fog = sv.enable_fog;
-        settings.enable_distant_lod = sv.enable_distant_lod;
-        settings.lod_distance_chunks = std::clamp(sv.lod_distance_chunks, 8, 64);
         mesh_options.include_fluids = sv.include_fluids;
         mesh_options.show_barrier_blocks = sv.show_barrier_blocks;
         mesh_options.hide_plants = sv.hide_plants;
@@ -3748,15 +4196,16 @@ void AppState::apply_mmep_session_state(
 
         if (session != nullptr && !world_existing_chunks.empty()) {
             clear_ram_mesh_cache();
-            if (sv.was_map_2d_loaded || viewport_mode == ViewportMode::Map2D) {
-                start_map_2d_job();
-            }
-            if (sv.has_loaded_3d_scene && viewport_mode != ViewportMode::Map2D) {
+            const bool want_3d_now = (sv.has_loaded_3d_scene && viewport_mode != ViewportMode::Map2D);
+            if (want_3d_now) {
+                map_2d_dirty_needs_refresh = true;
                 if (sv.active_scene_whole_world) {
                     start_viewport_mesh_whole_world_surface();
                 } else {
                     start_viewport_mesh_around_camera(false);
                 }
+            } else if (sv.was_map_2d_loaded || viewport_mode == ViewportMode::Map2D) {
+                start_map_2d_job();
             }
         }
     }

@@ -144,6 +144,9 @@ public:
 
     // Merges this layer down into the layer immediately below it (or flattens into base if lowest).
     [[nodiscard]] bool merge_down(std::uint64_t id);
+    [[nodiscard]] io::Result<std::vector<ChunkPos>> merge_down(
+        WorldSession& session,
+        std::uint64_t id);
 
     [[nodiscard]] bool flatten_layer(std::uint64_t id);
     void flatten_all() noexcept;

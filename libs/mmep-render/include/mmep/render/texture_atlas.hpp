@@ -157,7 +157,11 @@ private:
         int cursor_x = 0;
     };
 
-    AtlasUvRect allocate_and_blit(int tile_w, int tile_h, const std::uint8_t* tile_rgba);
+    AtlasUvRect allocate_and_blit(
+        int tile_w,
+        int tile_h,
+        const std::uint8_t* tile_rgba,
+        bool* out_allocated = nullptr);
 
     int width_ = 2048;
     int height_ = 2048;

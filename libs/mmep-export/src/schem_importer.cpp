@@ -20,6 +20,12 @@ constexpr std::int64_t kMaxSchemVolume = 256LL * 1024LL * 1024LL; // 256M blocks
 io::Result<std::vector<std::uint32_t>> decode_varint_stream(
     const nbt::ByteArray& raw,
     std::size_t expected_count) {
+    // Each varint requires at least 1 byte; reject truncated streams BEFORE reserving up to 1 GiB!
+    if (raw.size() < expected_count) {
+        return io::make_error(
+            "Corrupt Sponge schematic: truncated varint stream (" +
+            std::to_string(raw.size()) + " bytes < " + std::to_string(expected_count) + ")");
+    }
     std::vector<std::uint32_t> out;
     out.reserve(expected_count);
 
@@ -97,14 +103,18 @@ io::Result<SchemImportResult> decode_schem_nbt(
     if (width <= 0 || height <= 0 || length <= 0) {
         return io::make_error("Sponge schematic has non-positive dimensions");
     }
-    const std::int64_t vol64 =
-        static_cast<std::int64_t>(width) *
-        static_cast<std::int64_t>(height) *
-        static_cast<std::int64_t>(length);
-    if (vol64 > kMaxSchemVolume) {
+    const std::int64_t w64 = static_cast<std::int64_t>(width);
+    const std::int64_t h64 = static_cast<std::int64_t>(height);
+    const std::int64_t l64 = static_cast<std::int64_t>(length);
+    if (w64 > kMaxSchemVolume || h64 > kMaxSchemVolume || l64 > kMaxSchemVolume ||
+        w64 > (kMaxSchemVolume / h64)) {
         return io::make_error("Sponge schematic exceeds 256M block safety limit");
     }
-    const std::size_t volume = static_cast<std::size_t>(vol64);
+    const std::int64_t wh64 = w64 * h64;
+    if (wh64 > (kMaxSchemVolume / l64)) {
+        return io::make_error("Sponge schematic exceeds 256M block safety limit");
+    }
+    const std::size_t volume = static_cast<std::size_t>(wh64 * l64);
 
     SchemImportResult res;
     res.schem_version = version;
@@ -248,23 +258,28 @@ io::Result<SchemImportResult> decode_schem_nbt(
         }
 
         const std::size_t col_count = static_cast<std::size_t>(width) * static_cast<std::size_t>(length);
-        if (auto b3d = decode_varint_stream(*biome_data_raw, volume); b3d.ok()) {
-            res.clipboard.biomes.resize(volume, 0U);
-            for (std::size_t i = 0; i < volume; ++i) {
-                if (auto it = bmap.find(b3d.value()[i]); it != bmap.end()) {
-                    res.clipboard.biomes[i] = it->second;
+        if (biome_data_raw->size() >= volume) {
+            if (auto b3d = decode_varint_stream(*biome_data_raw, volume); b3d.ok()) {
+                res.clipboard.biomes.resize(volume, 0U);
+                for (std::size_t i = 0; i < volume; ++i) {
+                    if (auto it = bmap.find(b3d.value()[i]); it != bmap.end()) {
+                        res.clipboard.biomes[i] = it->second;
+                    }
                 }
             }
-        } else if (auto b2d = decode_varint_stream(*biome_data_raw, col_count); b2d.ok()) {
-            res.clipboard.biomes.resize(volume, 0U);
-            for (std::int32_t y = 0; y < height; ++y) {
-                for (std::int32_t z = 0; z < length; ++z) {
-                    for (std::int32_t x = 0; x < width; ++x) {
-                        const std::size_t col_idx =
-                            static_cast<std::size_t>(z) * static_cast<std::size_t>(width) +
-                            static_cast<std::size_t>(x);
-                        if (auto it = bmap.find(b2d.value()[col_idx]); it != bmap.end()) {
-                            res.clipboard.biomes[res.clipboard.index(x, y, z)] = it->second;
+        }
+        if (res.clipboard.biomes.empty() && biome_data_raw->size() >= col_count) {
+            if (auto b2d = decode_varint_stream(*biome_data_raw, col_count); b2d.ok()) {
+                res.clipboard.biomes.resize(volume, 0U);
+                for (std::int32_t y = 0; y < height; ++y) {
+                    for (std::int32_t z = 0; z < length; ++z) {
+                        for (std::int32_t x = 0; x < width; ++x) {
+                            const std::size_t col_idx =
+                                static_cast<std::size_t>(z) * static_cast<std::size_t>(width) +
+                                static_cast<std::size_t>(x);
+                            if (auto it = bmap.find(b2d.value()[col_idx]); it != bmap.end()) {
+                                res.clipboard.biomes[res.clipboard.index(x, y, z)] = it->second;
+                            }
                         }
                     }
                 }
@@ -334,6 +349,12 @@ io::Result<SchemImportResult> decode_schem_nbt(
 }
 
 } // namespace
+
+io::Result<SchemImportResult> import_schem_nbt(
+    const nbt::NamedTag& named,
+    std::string fallback_name) {
+    return decode_schem_nbt(named, std::move(fallback_name));
+}
 
 io::Result<SchemImportResult> import_schem_bytes(
     std::span<const std::uint8_t> bytes,

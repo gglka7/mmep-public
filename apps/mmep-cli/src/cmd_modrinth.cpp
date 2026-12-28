@@ -28,6 +28,12 @@ net::ModrinthProjectType parse_project_type(std::string_view s) {
 } // namespace
 
 int cmd_modrinth_search(int argc, char** argv) {
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h") {
+            std::cout << "Usage: mmep-cli modrinth-search [query] [--type mod|resourcepack|modpack|any] [--mc <ver>] [--loader <loader>] [--limit <1..100>]\n";
+            return 0;
+        }
+    }
     net::ModrinthSearchQuery q;
     q.project_type = net::ModrinthProjectType::Mod;
     q.limit = 15;
@@ -47,7 +53,10 @@ int cmd_modrinth_search(int argc, char** argv) {
                 spdlog::error("Invalid --limit value");
                 return 1;
             }
-        } else if (!arg.starts_with("--")) {
+        } else if (arg.starts_with('-')) {
+            spdlog::error("Unknown option or missing value for modrinth-search: '{}'", arg);
+            return 1;
+        } else {
             if (!q.query.empty()) {
                 q.query.push_back(' ');
             }
@@ -84,9 +93,18 @@ int cmd_modrinth_search(int argc, char** argv) {
 }
 
 int cmd_modrinth_download(int argc, char** argv) {
-    if (argc < 3) {
+    auto print_help = []() {
         std::cout << "Usage: mmep-cli modrinth-download <slug-or-id> [--out-dir <dir>] [--mc <ver>] [--loader <loader>]\n";
+    };
+    if (argc < 3) {
+        print_help();
         return 1;
+    }
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h") {
+            print_help();
+            return 0;
+        }
     }
 
     const std::string project = argv[2];
@@ -102,6 +120,9 @@ int cmd_modrinth_download(int argc, char** argv) {
             mc_ver = argv[++i];
         } else if (arg == "--loader" && i + 1 < argc) {
             loader = argv[++i];
+        } else {
+            spdlog::error("Unknown option or missing value for modrinth-download: '{}'", arg);
+            return 1;
         }
     }
 
@@ -142,9 +163,18 @@ int cmd_modrinth_download(int argc, char** argv) {
 }
 
 int cmd_install_mrpack(int argc, char** argv) {
-    if (argc < 3) {
+    auto print_help = []() {
         std::cout << "Usage: mmep-cli install-mrpack <file.mrpack> [--out-dir <dir>]\n";
+    };
+    if (argc < 3) {
+        print_help();
         return 1;
+    }
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h") {
+            print_help();
+            return 0;
+        }
     }
 
     const std::filesystem::path mrpack_path = io::path_from_utf8(argv[2]);
@@ -154,6 +184,9 @@ int cmd_install_mrpack(int argc, char** argv) {
         const std::string_view arg = argv[i];
         if (arg == "--out-dir" && i + 1 < argc) {
             out_dir = io::path_from_utf8(argv[++i]);
+        } else {
+            spdlog::error("Unknown option or missing value for install-mrpack: '{}'", arg);
+            return 1;
         }
     }
 

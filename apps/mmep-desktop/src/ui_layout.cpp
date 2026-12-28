@@ -34,17 +34,22 @@ namespace mmep::desktop {
 namespace {
 
 struct DialogCallbackContext {
-    DialogQueue* queue = nullptr;
+    std::weak_ptr<DialogQueue> queue;
     DialogAction action = DialogAction::None;
 };
 
 void SDLCALL on_sdl_dialog_completed(void* userdata, const char* const* filelist, int filter) {
     (void)filter;
     std::unique_ptr<DialogCallbackContext> ctx(static_cast<DialogCallbackContext*>(userdata));
-    if (ctx == nullptr || ctx->queue == nullptr) {
+    if (ctx == nullptr) {
+        return;
+    }
+    auto queue = ctx->queue.lock();
+    if (!queue) {
         return;
     }
     if (filelist == nullptr || filelist[0] == nullptr) {
+        queue->push_cancelled(ctx->action);
         return;
     }
     std::vector<std::filesystem::path> all;
@@ -52,9 +57,9 @@ void SDLCALL on_sdl_dialog_completed(void* userdata, const char* const* filelist
         all.push_back(mmep::io::path_from_utf8(filelist[i]));
     }
     if (all.size() > 1) {
-        ctx->queue->push_many(ctx->action, std::move(all));
+        queue->push_many(ctx->action, std::move(all));
     } else if (!all.empty()) {
-        ctx->queue->push(ctx->action, std::move(all.front()));
+        queue->push(ctx->action, std::move(all.front()));
     }
 }
 
@@ -83,8 +88,7 @@ void open_log_folder_in_os(AppState& state) {
         return;
     }
     const std::filesystem::path dir = state.active_log_path.parent_path();
-    const std::string url = "file://" + mmep::io::path_to_utf8(dir);
-    if (!SDL_OpenURL(url.c_str())) {
+    if (!open_path_in_os(dir, nullptr)) {
         state.log_status(
             StatusSeverity::Info,
             "Папка логов: " + mmep::io::path_to_utf8(dir));
@@ -680,7 +684,16 @@ void draw_log_panel_if_open(AppState& state, const UiColors& colors) {
 
 void handle_global_shortcuts(SDL_Window* window, AppState& state) {
     const ImGuiIO& io = ImGui::GetIO();
-    if (io.WantTextInput) {
+    // Never fire global shortcuts while typing, rebinding a key, or when any modal/popup is open!
+    if (io.WantTextInput ||
+        state.rebinding_key_action >= 0 ||
+        state.show_preferences_modal ||
+        state.show_mods_manager_modal ||
+        state.show_save_confirm_modal ||
+        state.show_unsaved_close_tab_modal ||
+        state.show_unsaved_exit_modal ||
+        state.show_command_bar ||
+        ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
         return;
     }
 
@@ -786,7 +799,7 @@ std::string format_unix_datetime_local(std::int64_t unix_sec) {
 }
 
 void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action) {
-    auto* ctx = new DialogCallbackContext{&state.dialog_queue, action};
+    auto* ctx = new DialogCallbackContext{state.dialog_queue, action};
 
     static const SDL_DialogFileFilter kJarFilters[] = {
         {"Minecraft / Mod JAR & ZIP", "jar;zip"},
@@ -942,8 +955,25 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
 }
 
 void process_pending_dialogs(AppState& state) {
-    const auto events = state.dialog_queue.drain();
+    if (!state.dialog_queue) {
+        return;
+    }
+    const auto events = state.dialog_queue->drain();
     for (const auto& ev : events) {
+        if (ev.cancelled) {
+            if (ev.action == DialogAction::SaveWorldCopyFolder) {
+                state.close_tab_after_copy_save = false;
+                state.exit_after_copy_save = false;
+                state.pending_close_doc_idx = -1;
+                state.pending_close_doc_id = 0;
+            } else if (ev.action == DialogAction::SaveMmepProjectFile) {
+                state.close_tab_after_mmep_save = false;
+                state.exit_after_mmep_save = false;
+                state.pending_close_doc_idx = -1;
+                state.pending_close_doc_id = 0;
+            }
+            continue;
+        }
         if (ev.path.empty()) {
             continue;
         }
@@ -955,7 +985,7 @@ void process_pending_dialogs(AppState& state) {
                 state.scan_and_add_instance(ev.path);
                 break;
             case DialogAction::SelectVanillaJar:
-                state.set_vanilla_jar(ev.path);
+                state.set_vanilla_jar(ev.path, true);
                 break;
             case DialogAction::SelectSessionVanillaJar:
                 state.set_session_vanilla_jar(ev.path);
@@ -1451,6 +1481,7 @@ bool draw_desktop_ui(
                     if (draw_icon_button(UiIcon::Save, "Перезаписать оригинал", colors, false, ImVec2(195.0f, 0.0f))) {
                         state.save_doc_tab_and_close(idx, true);
                         state.pending_close_doc_idx = -1;
+                        state.pending_close_doc_id = 0;
                         state.confirm_overwrite_safe_copy_on_close = false;
                         ImGui::CloseCurrentPopup();
                     }
@@ -1460,6 +1491,7 @@ bool draw_desktop_ui(
                     if (draw_icon_button(UiIcon::Save, "Сохранить мир", colors, true, ImVec2(165.0f, 0.0f))) {
                         state.save_doc_tab_and_close(idx, false);
                         state.pending_close_doc_idx = -1;
+                        state.pending_close_doc_id = 0;
                         ImGui::CloseCurrentPopup();
                     }
                     ImGui::SameLine();
@@ -1473,17 +1505,20 @@ bool draw_desktop_ui(
             }
             ImGui::SameLine();
             if (ImGui::Button("Не сохранять", ImVec2(130.0f, 0.0f))) {
-                state.close_doc_tab(idx);
+                state.close_doc_tab(idx, true);
                 state.pending_close_doc_idx = -1;
+                state.pending_close_doc_id = 0;
                 ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
             if (ImGui::Button("Отмена", ImVec2(95.0f, 0.0f))) {
                 state.pending_close_doc_idx = -1;
+                state.pending_close_doc_id = 0;
                 ImGui::CloseCurrentPopup();
             }
         } else {
             state.pending_close_doc_idx = -1;
+            state.pending_close_doc_id = 0;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -1652,8 +1687,7 @@ bool draw_desktop_ui(
                 if (!state.toast_open_dir.empty()) {
                     ImGui::SameLine(0.0f, 10.0f);
                     if (ImGui::SmallButton("Открыть папку##ToastOpenDir")) {
-                        const std::string url = "file://" + mmep::io::path_to_utf8(state.toast_open_dir);
-                        (void)SDL_OpenURL(url.c_str());
+                        (void)open_path_in_os(state.toast_open_dir, &state);
                     }
                 }
             }
@@ -1664,6 +1698,53 @@ bool draw_desktop_ui(
     }
 
     return keep_running;
+}
+
+std::string make_file_url_from_path(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto abs_p = std::filesystem::absolute(path, ec);
+    std::string utf8 = mmep::io::path_to_utf8(ec ? path : abs_p);
+    std::replace(utf8.begin(), utf8.end(), '\\', '/');
+    std::string out = "file://";
+    if (utf8.size() >= 2 &&
+        ((utf8[0] >= 'A' && utf8[0] <= 'Z') || (utf8[0] >= 'a' && utf8[0] <= 'z')) &&
+        utf8[1] == ':') {
+        out.push_back('/');
+    } else if (utf8.empty() || utf8.front() != '/') {
+        out.push_back('/');
+    }
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    for (std::size_t i = 0; i < utf8.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(utf8[i]);
+        const bool is_drive_colon = (i == 1 && c == ':' &&
+            ((utf8[0] >= 'A' && utf8[0] <= 'Z') || (utf8[0] >= 'a' && utf8[0] <= 'z')));
+        const bool unreserved =
+            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '/' ||
+            is_drive_colon;
+        if (unreserved) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4U) & 0x0FU]);
+            out.push_back(kHex[c & 0x0FU]);
+        }
+    }
+    return out;
+}
+
+bool open_path_in_os(const std::filesystem::path& path, AppState* state) {
+    if (path.empty()) {
+        return false;
+    }
+    const std::string url = make_file_url_from_path(path);
+    if (SDL_OpenURL(url.c_str())) {
+        return true;
+    }
+    if (state != nullptr) {
+        state->log_status(StatusSeverity::Info, "Путь: " + mmep::io::path_to_utf8(path));
+    }
+    return false;
 }
 
 } // namespace mmep::desktop

@@ -164,31 +164,49 @@ std::string build_gpu_init_guidance(const char* video_driver) {
         << "  1. Try Vulkan backend: mmep-desktop.exe --backend=vulkan\n"
         << "  2. Update GPU drivers (NVIDIA / AMD / Intel) and Windows 10/11.\n"
         << "  3. For detailed logs, run: mmep-desktop.exe --gpu-debug";
+#elif defined(__APPLE__)
+    msg << "\n\nmacOS Metal troubleshooting:\n"
+        << "  1. Ensure macOS 13+ on Apple Silicon (Metal 3) or Metal-capable GPU.\n"
+        << "  2. Try explicit backend: ./mmep-desktop --backend=metal --gpu-debug\n"
+        << "  3. If running over SSH/headless, attach a display session or GUI login.";
 #endif
     return msg.str();
 }
 
 LaunchOptions parse_launch_options(std::span<const std::string> args) {
     LaunchOptions opts{};
+    auto take_val = [&](std::size_t& i, std::string_view flag) -> std::optional<std::string_view> {
+        const std::string_view arg = args[i];
+        if (arg.starts_with(flag) && arg.size() > flag.size() && arg[flag.size()] == '=') {
+            return arg.substr(flag.size() + 1);
+        }
+        if (arg == flag && i + 1 < args.size()) {
+            return std::string_view(args[++i]);
+        }
+        return std::nullopt;
+    };
+
     for (std::size_t i = 1; i < args.size(); ++i) {
         const std::string_view arg = args[i];
-        if (arg == "--backend=vulkan") {
-            opts.requested_driver = "vulkan";
-            opts.gpu_pref = mmep::desktop::GpuBackendPreference::Vulkan;
-        } else if (arg == "--backend=d3d12" || arg == "--backend=direct3d12") {
-            opts.requested_driver = "direct3d12";
-            opts.gpu_pref = mmep::desktop::GpuBackendPreference::Direct3D12;
-        } else if (arg == "--backend=auto") {
-            opts.requested_driver = nullptr;
-            opts.gpu_pref = mmep::desktop::GpuBackendPreference::Auto;
-        } else if (arg == "--view=2d") {
-            opts.initial_view = mmep::desktop::ViewportMode::Map2D;
-        } else if (arg == "--view=3d") {
-            opts.initial_view = mmep::desktop::ViewportMode::Perspective3D;
-        } else if (arg == "--view=ortho") {
-            opts.initial_view = mmep::desktop::ViewportMode::TopDownOrtho3D;
-        } else if (arg == "--view=indev") {
-            opts.initial_view = mmep::desktop::ViewportMode::IsometricIndev;
+        if (auto v = take_val(i, "--backend")) {
+            if (*v == "vulkan") {
+                opts.requested_driver = "vulkan";
+                opts.gpu_pref = mmep::desktop::GpuBackendPreference::Vulkan;
+            } else if (*v == "d3d12" || *v == "direct3d12") {
+                opts.requested_driver = "direct3d12";
+                opts.gpu_pref = mmep::desktop::GpuBackendPreference::Direct3D12;
+            } else if (*v == "metal") {
+                opts.requested_driver = "metal";
+                opts.gpu_pref = mmep::desktop::GpuBackendPreference::Auto;
+            } else if (*v == "auto") {
+                opts.requested_driver = nullptr;
+                opts.gpu_pref = mmep::desktop::GpuBackendPreference::Auto;
+            }
+        } else if (auto v = take_val(i, "--view")) {
+            if (*v == "2d") opts.initial_view = mmep::desktop::ViewportMode::Map2D;
+            else if (*v == "3d") opts.initial_view = mmep::desktop::ViewportMode::Perspective3D;
+            else if (*v == "ortho") opts.initial_view = mmep::desktop::ViewportMode::TopDownOrtho3D;
+            else if (*v == "indev") opts.initial_view = mmep::desktop::ViewportMode::IsometricIndev;
         } else if (arg == "--read-only") {
             opts.read_only = true;
         } else if (arg == "--whole-world") {
@@ -199,27 +217,27 @@ LaunchOptions parse_launch_options(std::span<const std::string> args) {
             opts.gpu_debug = true;
         } else if (arg == "--png-opaque") {
             opts.png_opaque = true;
-        } else if (arg.starts_with("--world=")) {
-            opts.world_dir = mmep::io::path_from_utf8(arg.substr(8));
-        } else if (arg.starts_with("--dimension=")) {
-            opts.dimension_id = std::string(arg.substr(12));
-        } else if (arg.starts_with("--vanilla-jar=")) {
-            opts.vanilla_jar = mmep::io::path_from_utf8(arg.substr(14));
-        } else if (arg.starts_with("--mods-dir=")) {
-            opts.mods_dir = mmep::io::path_from_utf8(arg.substr(11));
-        } else if (arg.starts_with("--export-indev-png=")) {
-            opts.export_indev_png = mmep::io::path_from_utf8(arg.substr(19));
-        } else if (arg.starts_with("--log-file=")) {
-            opts.log_file = mmep::io::path_from_utf8(arg.substr(11));
-        } else if (arg.starts_with("--png-width=")) {
+        } else if (auto v = take_val(i, "--world")) {
+            opts.world_dir = mmep::io::path_from_utf8(*v);
+        } else if (auto v = take_val(i, "--dimension")) {
+            opts.dimension_id = std::string(*v);
+        } else if (auto v = take_val(i, "--vanilla-jar")) {
+            opts.vanilla_jar = mmep::io::path_from_utf8(*v);
+        } else if (auto v = take_val(i, "--mods-dir")) {
+            opts.mods_dir = mmep::io::path_from_utf8(*v);
+        } else if (auto v = take_val(i, "--export-indev-png")) {
+            opts.export_indev_png = mmep::io::path_from_utf8(*v);
+        } else if (auto v = take_val(i, "--log-file")) {
+            opts.log_file = mmep::io::path_from_utf8(*v);
+        } else if (auto v = take_val(i, "--png-width")) {
             try {
                 opts.png_width = static_cast<std::uint32_t>(
-                    std::clamp(std::stoi(std::string(arg.substr(12))), 64, 8192));
+                    std::clamp(std::stoi(std::string(*v)), 64, 8192));
             } catch (...) {}
-        } else if (arg.starts_with("--png-height=")) {
+        } else if (auto v = take_val(i, "--png-height")) {
             try {
                 opts.png_height = static_cast<std::uint32_t>(
-                    std::clamp(std::stoi(std::string(arg.substr(13))), 64, 8192));
+                    std::clamp(std::stoi(std::string(*v)), 64, 8192));
             } catch (...) {}
         }
     }
@@ -250,8 +268,12 @@ int main(int argc, char** argv) {
         SDL_LOG_CATEGORY_GPU,
         launch.gpu_debug ? SDL_LOG_PRIORITY_DEBUG : SDL_LOG_PRIORITY_WARN);
     SDL_SetLogPriority(SDL_LOG_CATEGORY_VIDEO, SDL_LOG_PRIORITY_WARN);
-    const std::filesystem::path active_log_dir =
+    std::filesystem::path active_log_dir =
         active_log_path.empty() ? std::filesystem::path{} : active_log_path.parent_path();
+    if (!active_log_path.empty() && active_log_dir.empty()) {
+        std::error_code cwd_ec;
+        active_log_dir = std::filesystem::current_path(cwd_ec);
+    }
     const bool prev_crash_found = mmep::desktop::has_previous_crash_artifact(active_log_dir);
     mmep::desktop::install_crash_handlers(active_log_dir);
     if (launch.safe_mode) {
@@ -274,6 +296,16 @@ int main(int argc, char** argv) {
             }
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, body.c_str(), parent_win);
         }
+    };
+
+    auto shutdown_logging_and_sdl = []() noexcept {
+        // Reset SDL log callback BEFORE SDL_Quit() and stop spdlog::flush_every background thread cleanly!
+        SDL_SetLogOutputFunction(SDL_GetDefaultLogOutputFunction(), nullptr);
+        if (auto lg = spdlog::default_logger(); lg != nullptr) {
+            lg->flush();
+        }
+        spdlog::shutdown();
+        SDL_Quit();
     };
 
     try {
@@ -302,7 +334,7 @@ int main(int argc, char** argv) {
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (window == nullptr) {
         report_fatal_error(nullptr, "MMEP Startup Error", std::string("SDL_CreateWindow failed: ") + SDL_GetError());
-        SDL_Quit();
+        shutdown_logging_and_sdl();
         return 1;
     }
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
@@ -338,7 +370,7 @@ int main(int argc, char** argv) {
     }
 
     const SDL_GPUShaderFormat shader_formats =
-        mmep::render::VoxelRenderer::embedded_shader_formats() | SDL_GPU_SHADERFORMAT_MSL;
+        mmep::render::VoxelRenderer::embedded_shader_formats();
 
     auto create_gpu_device = [&](const char* forced_driver, bool require_hw_vulkan) -> SDL_GPUDevice* {
         const SDL_PropertiesID gpu_props = SDL_CreateProperties();
@@ -359,11 +391,10 @@ int main(int argc, char** argv) {
         SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_MSL_BOOLEAN,
                                (shader_formats & SDL_GPU_SHADERFORMAT_MSL) != 0);
 #ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN
-        // Disable unused Vulkan optional features so older/mobile GPUs are not rejected needlessly
+        // Disable unused Vulkan optional features so older/mobile GPUs are not rejected needlessly.
+        // Note: keep FEATURE_DEPTH_CLAMPING at SDL3's default (true) because Dear ImGui's
+        // imgui_impl_sdlgpu3 backend sets rasterizer_state.enable_depth_clip = false.
         SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_CLIP_DISTANCE_BOOLEAN, false);
-#endif
-#ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN
-        SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_DEPTH_CLAMPING_BOOLEAN, false);
 #endif
 #ifdef SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN
         SDL_SetBooleanProperty(gpu_props, SDL_PROP_GPU_DEVICE_CREATE_FEATURE_INDIRECT_DRAW_FIRST_INSTANCE_BOOLEAN, false);
@@ -513,7 +544,7 @@ int main(int argc, char** argv) {
                 if (window != nullptr) {
                     SDL_DestroyWindow(window);
                 }
-                SDL_Quit();
+                shutdown_logging_and_sdl();
                 return 1;
             }
         }
@@ -746,8 +777,25 @@ int main(int argc, char** argv) {
         win_h,
         ui_scale);
     if (!imgui_sdl_ok || !imgui_gpu_ok) {
+        const std::string err = SDL_GetError();
         spdlog::error("ImGui backend initialization failed! sdl3_ok={}, sdlgpu3_ok={}, SDL_GetError={}",
-                      imgui_sdl_ok, imgui_gpu_ok, SDL_GetError());
+                      imgui_sdl_ok, imgui_gpu_ok, err);
+        report_fatal_error(
+            window,
+            "MMEP UI Initialization Error",
+            "Failed to initialize Dear ImGui SDL3/GPU backend (sdl3_ok=" +
+                std::string(imgui_sdl_ok ? "true" : "false") + ", sdlgpu3_ok=" +
+                std::string(imgui_gpu_ok ? "true" : "false") + "):\n" + err);
+        if (imgui_gpu_ok) ImGui_ImplSDLGPU3_Shutdown();
+        if (imgui_sdl_ok) ImGui_ImplSDL3_Shutdown();
+        ImGui::DestroyContext();
+        state.thumbnails.shutdown();
+        voxel_renderer.shutdown();
+        SDL_ReleaseWindowFromGPUDevice(gpu_device, window);
+        SDL_DestroyGPUDevice(gpu_device);
+        SDL_DestroyWindow(window);
+        shutdown_logging_and_sdl();
+        return 1;
     }
 
 #ifndef _WIN32
@@ -1066,6 +1114,7 @@ int main(int argc, char** argv) {
                 (state.hd_screenshot.camera_mode == mmep::desktop::HdScreenshotCameraMode::CurrentView) &&
                 state.viewport_enable_fog;
             shot_params.use_mipmaps = state.settings.use_atlas_mipmaps;
+            shot_params.enable_msaa = state.settings.enable_msaa_4x && !state.safe_mode_active;
             if (state.hd_screenshot.target_bounds == mmep::desktop::HdScreenshotTargetBounds::SelectionBox &&
                 state.hd_screenshot.clip_to_selection) {
                 shot_params.clip_to_box = true;
@@ -1207,9 +1256,10 @@ int main(int argc, char** argv) {
                     "Frame skipped: ImGui DisplaySize={:.0f}x{:.0f} (win_logical={}x{}, win_px={}x{}, count={})",
                     draw_data->DisplaySize.x, draw_data->DisplaySize.y, cw, ch, pw, ph, zero_display_size_frames);
             }
-        } else {
-            zero_display_size_frames = 0;
+            SDL_Delay(16);
+            continue;
         }
+        zero_display_size_frames = 0;
 
         SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(gpu_device);
         if (cmd == nullptr) {
@@ -1234,19 +1284,21 @@ int main(int argc, char** argv) {
         Uint32 swapchain_h = 0;
         const bool acquired_swapchain =
             SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window, &swapchain_tex, &swapchain_w, &swapchain_h);
-        if (!acquired_swapchain) {
+        if (!acquired_swapchain || swapchain_tex == nullptr) {
             if (gpu_acquire_fail_logs < 5) {
                 ++gpu_acquire_fail_logs;
-                spdlog::error("SDL_WaitAndAcquireGPUSwapchainTexture failed: {}", SDL_GetError());
+                if (!acquired_swapchain) {
+                    spdlog::error("SDL_WaitAndAcquireGPUSwapchainTexture failed: {}", SDL_GetError());
+                } else {
+                    spdlog::warn("SDL_WaitAndAcquireGPUSwapchainTexture returned null texture");
+                }
             }
-        } else if (swapchain_tex == nullptr) {
-            if (gpu_acquire_fail_logs < 5) {
-                ++gpu_acquire_fail_logs;
-                spdlog::warn("SDL_WaitAndAcquireGPUSwapchainTexture returned null texture (is_minimized={})", is_minimized);
-            }
+            SDL_CancelGPUCommandBuffer(cmd);
+            SDL_Delay(16);
+            continue;
         }
         bool rendered_main_pass = false;
-        if (acquired_swapchain && swapchain_tex != nullptr && !is_minimized) {
+        {
             // 0. Инкрементальная заливка измененных 3D-чанков на GPU в том же кадре (0-frame lag)
             if (auto chunk_updates = state.take_pending_chunk_updates(); !chunk_updates.empty()) {
                 if (auto upd_res = voxel_renderer.update_chunks(chunk_updates); !upd_res) {
@@ -1449,15 +1501,15 @@ int main(int argc, char** argv) {
     SDL_ReleaseWindowFromGPUDevice(gpu_device, window);
     SDL_DestroyGPUDevice(gpu_device);
     SDL_DestroyWindow(window);
-    SDL_Quit();
+    shutdown_logging_and_sdl();
     return 0;
     } catch (const std::exception& ex) {
         report_fatal_error(nullptr, "MMEP Unexpected Crash", std::string("Unhandled exception: ") + ex.what());
-        SDL_Quit();
+        shutdown_logging_and_sdl();
         return 1;
     } catch (...) {
         report_fatal_error(nullptr, "MMEP Unexpected Crash", "Unknown unhandled C++ exception.");
-        SDL_Quit();
+        shutdown_logging_and_sdl();
         return 1;
     }
 }

@@ -194,6 +194,7 @@ struct DialogEvent {
     DialogAction action = DialogAction::None;
     std::filesystem::path path;
     std::vector<std::filesystem::path> paths;
+    bool cancelled = false;
 };
 
 struct DialogQueue {
@@ -202,6 +203,7 @@ struct DialogQueue {
 
     void push(DialogAction action, std::filesystem::path path);
     void push_many(DialogAction action, std::vector<std::filesystem::path> paths);
+    void push_cancelled(DialogAction action);
     [[nodiscard]] std::vector<DialogEvent> drain();
 };
 
@@ -245,6 +247,7 @@ struct BackgroundJobState {
     bool worker_finished = false;
     bool is_streaming_3d = false;
     bool is_bulk_edit = false;
+    bool is_map_2d_on_worker = false;
     std::atomic<bool> cancel_requested{false};
     std::string stage;
     std::size_t progress_done = 0;
@@ -305,6 +308,8 @@ struct ModrinthBrowserState {
     std::uint32_t offset = 0;
     bool append_next_results = false;
     bool mount_into_session = false; // Подключать скачанное напрямую в текущую карту (сессию)
+    bool target_mount_into_session = false; // Зафиксированный режим монтирования на момент старта загрузки
+    std::uint64_t target_doc_id = 0;        // Зафиксированный ID вкладки-получателя (защита от переключения вкладки)
     bool download_required_deps = true; // Автоматически докачивать обязательные зависимости (как в Prism Launcher)
     bool focus_tab_requested = false;
 
@@ -377,6 +382,7 @@ struct MojangDownloaderState {
     mutable std::mutex mutex;
     bool running = false;
     bool worker_finished = false;
+    std::uint64_t target_doc_id = 0; // Исходная вкладка (0 = глобальный профиль)
     std::string stage;
     std::uint64_t progress_now = 0;
     std::uint64_t progress_total = 0;
@@ -434,6 +440,7 @@ struct WorldDocument {
     std::filesystem::path world_dir;
     std::filesystem::path temp_workspace_dir; // Непустой только для временных миров открытых структур (.litematic/.schem/.nbt)
     bool read_only = false;
+    int open_mode_override = 0; // 0=global setting, 1=read-only, 2=safe-copy, 3=direct write
     std::unique_ptr<mmep::world::WorldSession> session;
     std::vector<mmep::world::DimensionInfo> dimensions;
     int selected_dimension_idx = 0;
@@ -483,6 +490,18 @@ struct WorldDocument {
     bool huge_world_banner_dismissed = false;
     int ui_goto_xz[2] = {0, 0};
     std::string ui_bookmark_name_draft;
+
+    // Per-tab viewport, streaming & editor tool state (prevents cross-tab state leaks!)
+    bool has_saved_tab_options = false;
+    mmep::mesher::MeshOptions mesh_options{};
+    SurfaceRenderMode surface_render_mode = SurfaceRenderMode::Auto;
+    int stream_radius_chunks = 16;
+    bool stream_auto_follow_camera = true;
+    float camera_speed = 24.0f;
+    bool camera_walk_physics = false;
+    EditorTool editor_tool = EditorTool::SelectBox;
+    int brush_radius = 4;
+    bool brush_eraser_mode = false;
 };
 
 struct ActiveMap2DMetadata {
@@ -556,6 +575,10 @@ public:
     bool confirm_overwrite_safe_copy_on_close = false;
     bool confirm_overwrite_safe_copy_on_exit = false;
     int pending_close_doc_idx = -1;
+    std::uint64_t pending_close_doc_id = 0;
+    int active_open_mode_override = 0; // Per-doc safe-copy / open mode override (never downgraded by global settings)
+    std::string mounted_vfs_session_sig_;
+    bool deferred_vfs_rebuild_needed = false;
     bool session_modified = false;
     bool map_2d_radius_mode = false;
     int map_2d_radius_chunks = 32;
@@ -740,6 +763,7 @@ public:
     std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>> lod_super_members_;
     int stream_radius_chunks = 16;
     bool stream_auto_follow_camera = false;
+    std::atomic<std::size_t> in_flight_stream_gpu_bytes{0};
     bool stream_cull_caves_auto = true;
     SurfaceRenderMode surface_render_mode = SurfaceRenderMode::Auto;
     std::size_t stream_max_gpu_mb = 1024;
@@ -825,8 +849,8 @@ public:
     std::filesystem::path last_export_path;
     HdScreenshotConfig hd_screenshot{};
 
-    // Асинхронные диалоги и журнал
-    DialogQueue dialog_queue;
+    // Асинхронные диалоги (shared_ptr предотвращает UAF, если OS-диалог вернётся после закрытия окна) и журнал
+    std::shared_ptr<DialogQueue> dialog_queue = std::make_shared<DialogQueue>();
     std::deque<StatusEntry> status_log;
     static constexpr std::size_t kMaxLogEntries = 128;
 
@@ -857,7 +881,7 @@ public:
     void activate_doc_tab(int doc_index);
     void request_close_doc_tab(int doc_index);
     void save_doc_tab_and_close(int doc_index, bool allow_overwrite_in_safe_mode = false);
-    void close_doc_tab(int doc_index);
+    void close_doc_tab(int doc_index, bool discard_unsaved = false);
     void close_world();
     [[nodiscard]] std::size_t doc_dirty_chunk_count(int doc_index) const noexcept;
     [[nodiscard]] bool doc_is_safe_copy_mode(int doc_index) const noexcept;
@@ -1040,7 +1064,10 @@ public:
     void apply_export_preset(ExportPreset preset);
     [[nodiscard]] unsigned int resolved_worker_thread_count() const noexcept;
     [[nodiscard]] bool is_job_running() const;
+    [[nodiscard]] std::string compute_active_session_vfs_sig() const;
+    [[nodiscard]] int find_doc_index_by_id(std::uint64_t doc_id) const noexcept;
     [[nodiscard]] bool is_streaming_3d_running() const;
+    [[nodiscard]] bool is_map_2d_on_worker_running() const;
     [[nodiscard]] bool is_bulk_edit_running() const;
     [[nodiscard]] bool is_map_job_running() const;
     void cancel_background_job();
@@ -1115,6 +1142,8 @@ private:
     void cancel_and_join_map_worker();
     void join_modrinth_worker_if_needed();
     void join_modrinth_icon_worker_if_needed();
+    void spawn_modrinth_icon_worker_if_needed();
+    void reload_mod_adapters_from_vfs();
     void join_player_lookup_worker_if_needed();
     void cancel_and_join_player_lookup_worker();
     void join_mojang_worker_if_needed();

@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -21,10 +22,33 @@
 namespace mmep::exporter {
 namespace {
 
+std::atomic<std::uint64_t> g_glb_tmp_seq{1};
+
+std::vector<std::uint8_t> make_barrier_fallback_rgba() {
+    std::vector<std::uint8_t> px(16ULL * 16ULL * 4ULL, 0U);
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            const float dx = static_cast<float>(x) - 7.5f;
+            const float dy = static_cast<float>(y) - 7.5f;
+            const float r = std::sqrt(dx * dx + dy * dy);
+            const bool ring = (r >= 5.2f && r <= 7.2f);
+            const bool slash = (r <= 6.2f && std::fabs(dx - dy) <= 1.25f);
+            if (ring || slash) {
+                const std::size_t off = (static_cast<std::size_t>(y) * 16ULL + static_cast<std::size_t>(x)) * 4ULL;
+                px[off + 0] = 225U;
+                px[off + 1] = 36U;
+                px[off + 2] = 36U;
+                px[off + 3] = 255U;
+            }
+        }
+    }
+    return px;
+}
+
 struct AtlasTile {
     std::uint32_t texture_index = 0;
-    int width = 16;
-    int height = 16;
+    int width = 0;
+    int height = 0;
     std::vector<std::uint8_t> rgba;
     int atlas_x = 0;
     int atlas_y = 0;
@@ -131,6 +155,11 @@ io::Result<PackedAtlas> build_texture_atlas(
             tile.height = 16;
             tile.rgba.assign(16ULL * 16ULL * 4ULL, 255U);
             loaded_ok = true;
+        } else if (tex_id == "mmep:barrier_fallback") {
+            tile.width = 16;
+            tile.height = 16;
+            tile.rgba = make_barrier_fallback_rgba();
+            loaded_ok = true;
         } else if (!tex_id.empty() && tex_id != "mmep:missing") {
             if (auto loaded = textures.load_texture(tex_id)) {
                 const auto& t = *loaded.value();
@@ -170,32 +199,54 @@ io::Result<PackedAtlas> build_texture_atlas(
         return a.width > b.width;
     });
 
+    constexpr int kMaxAtlasDim = 16384;
+    if (max_tile_w > kMaxAtlasDim) {
+        return io::make_error("Single texture tile exceeds 16384px GLB atlas limit");
+    }
+
     const int est_side = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(total_area) * 1.25)));
     int atlas_w = std::clamp(next_pow2(std::max(est_side, max_tile_w)), 64, 8192);
     if (atlas_w < max_tile_w) {
         atlas_w = next_pow2(max_tile_w);
     }
 
-    int cur_x = 0;
-    int cur_y = 0;
-    int shelf_h = 0;
-
-    for (auto& tile : tiles) {
-        const int pw = tile.width + 2 * gutter_px;
-        const int ph = tile.height + 2 * gutter_px;
-        if (cur_x + pw > atlas_w) {
-            cur_x = 0;
-            cur_y += shelf_h;
-            shelf_h = 0;
+    auto pack_shelves = [&](int width_limit) -> int {
+        int cur_x = 0;
+        int cur_y = 0;
+        int shelf_h = 0;
+        for (auto& tile : tiles) {
+            const int pw = tile.width + 2 * gutter_px;
+            const int ph = tile.height + 2 * gutter_px;
+            if (pw > width_limit) {
+                return kMaxAtlasDim + 1;
+            }
+            if (cur_x + pw > width_limit) {
+                cur_x = 0;
+                cur_y += shelf_h;
+                shelf_h = 0;
+            }
+            if (cur_y > kMaxAtlasDim - ph) {
+                return kMaxAtlasDim + 1;
+            }
+            tile.atlas_x = cur_x + gutter_px;
+            tile.atlas_y = cur_y + gutter_px;
+            cur_x += pw;
+            shelf_h = std::max(shelf_h, ph);
         }
-        tile.atlas_x = cur_x + gutter_px;
-        tile.atlas_y = cur_y + gutter_px;
-        cur_x += pw;
-        shelf_h = std::max(shelf_h, ph);
+        return cur_y + shelf_h;
+    };
+
+    int required_h = pack_shelves(atlas_w);
+    if (required_h > kMaxAtlasDim && atlas_w < kMaxAtlasDim) {
+        atlas_w = kMaxAtlasDim;
+        required_h = pack_shelves(atlas_w);
+    }
+    if (atlas_w > kMaxAtlasDim || required_h > kMaxAtlasDim) {
+        return io::make_error("Packed texture atlas exceeds 16384x16384 limit");
     }
 
-    const int atlas_h = next_pow2(std::max(16, cur_y + shelf_h));
-    if (atlas_w > 16384 || atlas_h > 16384) {
+    const int atlas_h = next_pow2(std::max(16, required_h));
+    if (atlas_w > kMaxAtlasDim || atlas_h > kMaxAtlasDim || atlas_h < required_h) {
         return io::make_error("Packed texture atlas exceeds 16384x16384 limit");
     }
 
@@ -205,6 +256,12 @@ io::Result<PackedAtlas> build_texture_atlas(
         static_cast<std::size_t>(atlas_w) * static_cast<std::size_t>(atlas_h) * 4, 0);
 
     for (auto& tile : tiles) {
+        if (tile.atlas_x - gutter_px < 0 ||
+            tile.atlas_y - gutter_px < 0 ||
+            tile.atlas_x + tile.width + gutter_px > atlas.width ||
+            tile.atlas_y + tile.height + gutter_px > atlas.height) {
+            return io::make_error("Packed texture tile exceeds allocated GLB atlas bounds");
+        }
         for (int dy = -gutter_px; dy < tile.height + gutter_px; ++dy) {
             const int sy = std::clamp(dy, 0, tile.height - 1);
             for (int dx = -gutter_px; dx < tile.width + gutter_px; ++dx) {
@@ -411,12 +468,28 @@ io::Result<GlbExportStats> export_mesh_to_glb(
     } else {
         const std::string atlas_name = io::path_to_utf8(glb_path.stem()) + "_atlas.png";
         const auto atlas_path = out_dir / io::path_from_utf8(atlas_name);
-        auto wr = write_rgba_png_file(atlas_path, atlas.width, atlas.height, atlas.rgba);
+        auto wr = io::write_file_atomic_durable(atlas_path, atlas_png_res.value());
         if (!wr) {
             return wr.error();
         }
+        // RFC 3986 percent-encoding for glTF 2.0 image.uri (spaces, #, %, Cyrillic, etc.)
+        std::string encoded_uri;
+        encoded_uri.reserve(atlas_name.size() * 2);
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        for (unsigned char c : atlas_name) {
+            const bool unreserved =
+                (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+            if (unreserved) {
+                encoded_uri.push_back(static_cast<char>(c));
+            } else {
+                encoded_uri.push_back('%');
+                encoded_uri.push_back(kHex[(c >> 4U) & 0x0FU]);
+                encoded_uri.push_back(kHex[c & 0x0FU]);
+            }
+        }
         images.push_back({
-            {"uri", atlas_name},
+            {"uri", encoded_uri},
             {"name", "MMEP_Atlas"}
         });
     }
@@ -425,10 +498,12 @@ io::Result<GlbExportStats> export_mesh_to_glb(
     nodes.push_back({{"name", "MMEP_World"}});
     nlohmann::json child_node_indices = nlohmann::json::array();
 
-    // Shared material per AlphaClass (at most 3 materials total!)
-    std::array<int, 3> alpha_mat_index = {-1, -1, -1};
-    auto get_or_create_material = [&](assets::AlphaClass alpha) -> int {
-        const std::size_t idx = static_cast<std::size_t>(alpha);
+    // Shared material per (AlphaClass, tinted) pair (at most 6 materials total!)
+    // Separating tinted vs untinted prevents Blender multi-primitive meshes from sharing a
+    // ShaderNodeVertexColor material with untinted primitives (which would render black!).
+    std::array<int, 6> alpha_mat_index = {-1, -1, -1, -1, -1, -1};
+    auto get_or_create_material = [&](assets::AlphaClass alpha, bool tinted) -> int {
+        const std::size_t idx = static_cast<std::size_t>(alpha) * 2U + (tinted ? 1U : 0U);
         if (alpha_mat_index[idx] >= 0) {
             return alpha_mat_index[idx];
         }
@@ -441,16 +516,16 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             }}
         };
         if (alpha == assets::AlphaClass::Opaque) {
-            mat["name"] = "MMEP_Opaque";
+            mat["name"] = tinted ? "MMEP_Opaque_Tinted" : "MMEP_Opaque";
             mat["alphaMode"] = "OPAQUE";
             mat["doubleSided"] = false;
         } else if (alpha == assets::AlphaClass::Cutout) {
-            mat["name"] = "MMEP_Cutout";
+            mat["name"] = tinted ? "MMEP_Cutout_Tinted" : "MMEP_Cutout";
             mat["alphaMode"] = "MASK";
             mat["alphaCutoff"] = 0.5;
             mat["doubleSided"] = options.double_sided_transparent;
         } else {
-            mat["name"] = "MMEP_Translucent";
+            mat["name"] = tinted ? "MMEP_Translucent_Tinted" : "MMEP_Translucent";
             mat["alphaMode"] = "BLEND";
             mat["doubleSided"] = options.double_sided_transparent;
         }
@@ -510,7 +585,7 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         const std::size_t idx_acc = accessors.size();
         accessors.push_back({{"bufferView", idx_bv}, {"componentType", 5125}, {"count", icount}, {"type", "SCALAR"}});
 
-        const int mat_idx = get_or_create_material(b.alpha);
+        const int mat_idx = get_or_create_material(b.alpha, b.tinted && !b.colors.empty());
         const std::size_t mesh_idx = meshes.size();
         meshes.push_back({
             {"name", b.name},
@@ -527,6 +602,10 @@ io::Result<GlbExportStats> export_mesh_to_glb(
 
         stats.vertices_written += vcount;
         stats.triangles_written += icount / 3;
+    }
+    // Release intermediate static geometry buckets immediately to avoid 3x-4x peak RAM.
+    for (auto& b : buckets) {
+        b = SplitBucket{};
     }
 
     // Emit separated animatable block objects (each with its own local hinge/base pivot translation)
@@ -612,7 +691,7 @@ io::Result<GlbExportStats> export_mesh_to_glb(
                 primitives.push_back({
                     {"attributes", std::move(attrs)},
                     {"indices", idx_acc},
-                    {"material", get_or_create_material(b.alpha)}
+                    {"material", get_or_create_material(b.alpha, b.tinted && !b.colors.empty())}
                 });
                 stats.vertices_written += vcount;
                 stats.triangles_written += icount / 3;
@@ -681,8 +760,6 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         {"scene", 0},
         {"scenes", nlohmann::json::array({{{"name", "MMEP_Scene"}, {"nodes", {0}}}})},
         {"nodes", std::move(nodes)},
-        {"meshes", std::move(meshes)},
-        {"materials", std::move(materials)},
         {"samplers", nlohmann::json::array({{
             {"magFilter", 9728}, // GL_NEAREST -> Closest in Blender!
             {"minFilter", 9728},
@@ -690,46 +767,78 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             {"wrapT", 33071}
         }})},
         {"images", std::move(images)},
-        {"textures", nlohmann::json::array({{{"sampler", 0}, {"source", 0}}})},
-        {"buffers", nlohmann::json::array({{{"byteLength", bin.size()}}})},
-        {"bufferViews", std::move(buffer_views)},
-        {"accessors", std::move(accessors)}
+        {"textures", nlohmann::json::array({{{"sampler", 0}, {"source", 0}}})}
     };
+    if (!meshes.empty()) {
+        gltf["meshes"] = std::move(meshes);
+    }
+    if (!materials.empty()) {
+        gltf["materials"] = std::move(materials);
+    }
+    if (!bin.empty()) {
+        gltf["buffers"] = nlohmann::json::array({{{"byteLength", bin.size()}}});
+        if (!buffer_views.empty()) {
+            gltf["bufferViews"] = std::move(buffer_views);
+        }
+        if (!accessors.empty()) {
+            gltf["accessors"] = std::move(accessors);
+        }
+    }
 
     const std::string json_str = gltf.dump();
     std::vector<std::uint8_t> json_bytes(json_str.begin(), json_str.end());
     pad_buffer_4(json_bytes, 0x20U);
 
-    const std::uint64_t total_size = 12ULL + 8ULL + json_bytes.size() + 8ULL + bin.size();
+    const std::uint64_t bin_chunk_size = bin.empty() ? 0ULL : (8ULL + bin.size());
+    const std::uint64_t total_size = 12ULL + 8ULL + json_bytes.size() + bin_chunk_size;
     if (total_size >= 0xFFFFFFFFULL) {
         return io::make_error("GLB output exceeds 4 GiB binary glTF limit; export a smaller selection");
     }
 
-    std::vector<std::uint8_t> glb;
-    glb.reserve(static_cast<std::size_t>(total_size));
-    write_le32(glb, 0x46546C67U);
-    write_le32(glb, 2U);
-    write_le32(glb, static_cast<std::uint32_t>(total_size));
+    // Stream GLB header + JSON chunk + optional BIN chunk to a sibling temp file, then atomically rename.
+    std::vector<std::uint8_t> hdr;
+    hdr.reserve(20);
+    write_le32(hdr, 0x46546C67U);
+    write_le32(hdr, 2U);
+    write_le32(hdr, static_cast<std::uint32_t>(total_size));
+    write_le32(hdr, static_cast<std::uint32_t>(json_bytes.size()));
+    write_le32(hdr, 0x4E4F534AU);
 
-    write_le32(glb, static_cast<std::uint32_t>(json_bytes.size()));
-    write_le32(glb, 0x4E4F534AU);
-    glb.insert(glb.end(), json_bytes.begin(), json_bytes.end());
-
-    write_le32(glb, static_cast<std::uint32_t>(bin.size()));
-    write_le32(glb, 0x004E4942U);
-    glb.insert(glb.end(), bin.begin(), bin.end());
-
-    std::ofstream out(glb_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return io::make_error("Cannot open GLB file for writing: " + io::path_to_utf8(glb_path));
+    std::filesystem::path tmp_path = glb_path;
+    tmp_path += "." + std::to_string(g_glb_tmp_seq.fetch_add(1, std::memory_order_relaxed)) + ".mmep.tmp";
+    {
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return io::make_error("Cannot open temporary GLB file for writing: " + io::path_to_utf8(tmp_path));
+        }
+        out.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        out.write(reinterpret_cast<const char*>(json_bytes.data()), static_cast<std::streamsize>(json_bytes.size()));
+        if (!bin.empty()) {
+            std::vector<std::uint8_t> bin_hdr;
+            bin_hdr.reserve(8);
+            write_le32(bin_hdr, static_cast<std::uint32_t>(bin.size()));
+            write_le32(bin_hdr, 0x004E4942U);
+            out.write(reinterpret_cast<const char*>(bin_hdr.data()), static_cast<std::streamsize>(bin_hdr.size()));
+            out.write(reinterpret_cast<const char*>(bin.data()), static_cast<std::streamsize>(bin.size()));
+        }
+        out.flush();
+        if (!out) {
+            out.close();
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            return io::make_error("Failed writing GLB file: " + io::path_to_utf8(glb_path));
+        }
     }
-    out.write(reinterpret_cast<const char*>(glb.data()), static_cast<std::streamsize>(glb.size()));
-    if (!out) {
-        return io::make_error("Failed writing GLB file: " + io::path_to_utf8(glb_path));
+    ec.clear();
+    std::filesystem::rename(tmp_path, glb_path, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_path, rm_ec);
+        return io::make_error("Failed finalizing GLB file: " + ec.message());
     }
-    io::add_session_bytes_written(static_cast<std::uint64_t>(glb.size()));
+    io::add_session_bytes_written(total_size);
 
-    stats.glb_bytes = glb.size();
+    stats.glb_bytes = static_cast<std::size_t>(total_size);
     return stats;
 }
 

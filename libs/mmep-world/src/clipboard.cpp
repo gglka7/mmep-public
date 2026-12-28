@@ -313,7 +313,7 @@ std::size_t VoxelClipboard::non_air_count() const noexcept {
 
 VoxelClipboard VoxelClipboard::rotated_y_90(int quarter_turns_cw) const {
     const int turns = ((quarter_turns_cw % 4) + 4) % 4;
-    if (turns == 0 || empty()) {
+    if (turns == 0 || !has_valid_storage()) {
         return *this;
     }
 
@@ -371,7 +371,7 @@ VoxelClipboard VoxelClipboard::rotated_y_90(int quarter_turns_cw) const {
 }
 
 VoxelClipboard VoxelClipboard::flipped(bool flip_x, bool flip_z) const {
-    if ((!flip_x && !flip_z) || empty()) {
+    if ((!flip_x && !flip_z) || !has_valid_storage()) {
         return *this;
     }
 
@@ -434,7 +434,7 @@ void VoxelClipboard::flip(bool flip_x, bool flip_z) {
 }
 
 bool VoxelClipboard::trim_empty_bounds() {
-    if (empty() || palette.empty()) {
+    if (!has_valid_storage() || palette.empty()) {
         return false;
     }
     std::vector<std::uint8_t> is_air_pid(palette.size(), 1);
@@ -537,7 +537,7 @@ io::Result<VoxelClipboard> copy_box_from_session(
         return io::make_error("Empty copy selection");
     }
     if (w > 32767 || h > 32767 || l > 32767 || (w * h * l) > kMaxClipboardVolume) {
-        return io::make_error("Selection exceeds clipboard volume safety limit (64M blocks)");
+        return io::make_error("Selection exceeds clipboard volume safety limit (256M blocks)");
     }
 
     VoxelClipboard clip;
@@ -707,8 +707,16 @@ io::Result<PasteStats> paste_clipboard_into_session(
     if (session.is_read_only()) {
         return io::make_error("Cannot paste into world opened in read-only mode");
     }
-    if (clip.empty()) {
-        return io::make_error("Clipboard is empty");
+    if (!clip.has_valid_storage()) {
+        return io::make_error("Clipboard is empty or has truncated block storage");
+    }
+    const std::int64_t x1_64 = static_cast<std::int64_t>(anchor.x) + static_cast<std::int64_t>(clip.width) - 1;
+    const std::int64_t y1_64 = static_cast<std::int64_t>(anchor.y) + static_cast<std::int64_t>(clip.height) - 1;
+    const std::int64_t z1_64 = static_cast<std::int64_t>(anchor.z) + static_cast<std::int64_t>(clip.length) - 1;
+    if (x1_64 > std::numeric_limits<std::int32_t>::max() ||
+        y1_64 > std::numeric_limits<std::int32_t>::max() ||
+        z1_64 > std::numeric_limits<std::int32_t>::max()) {
+        return io::make_error("Clipboard paste coordinates exceed 32-bit world bounds");
     }
 
     // Pre-intern clipboard palette into the destination session's BlockStateInterner
@@ -773,11 +781,17 @@ io::Result<PasteStats> paste_clipboard_into_session(
     for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
         for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
             const ChunkPos cpos{cx, cz};
-            auto c_res = session.get_chunk(cpos);
-            if (!c_res || c_res.value() == nullptr || c_res.value()->read_only_warning) {
+            auto c_res = session.get_chunk_shared(cpos);
+            if (!c_res || !c_res.value() || !session.is_chunk_editable(*c_res.value())) {
                 if (!opts.skip_missing_chunks) {
                     if (managed_tx) session.rollback_transaction();
                     if (!c_res) return c_res.error();
+                    if (c_res.value() && c_res.value()->is_proto_chunk() &&
+                        !session.allow_proto_chunk_edits()) {
+                        return io::make_error(
+                            "Refusing to paste into ungenerated proto-chunk (Status='" +
+                            c_res.value()->status + "')");
+                    }
                     return io::make_error("Target chunk missing or read-only at (" +
                                           std::to_string(cx) + ", " + std::to_string(cz) + ")");
                 }
@@ -785,15 +799,14 @@ io::Result<PasteStats> paste_clipboard_into_session(
                 continue;
             }
 
-            ChunkData* chunk = c_res.value();
+            std::shared_ptr<ChunkData> orig_chunk = std::move(c_res.value());
+            std::shared_ptr<ChunkData> writable_chunk;
             const std::int32_t wx_lo = std::max(x0, cx * 16);
             const std::int32_t wx_hi = std::min(x1, cx * 16 + 15);
             const std::int32_t wz_lo = std::max(z0, cz * 16);
             const std::int32_t wz_hi = std::min(z1, cz * 16 + 15);
             const std::int32_t valid_y_min = session.min_valid_y();
             const std::int32_t valid_y_max = session.max_valid_y();
-
-            bool chunk_mutated = false;
 
             for (std::int32_t wy = y0; wy <= y1; ++wy) {
                 const std::int32_t ly = wy - y0;
@@ -818,35 +831,38 @@ io::Result<PasteStats> paste_clipboard_into_session(
 
                         const int clx = block_local_in_section(wx);
                         const RuntimeStateId target_sid = resolved_states[pid];
-                        if (chunk->get_block(clx, wy, clz) != target_sid) {
-                            if (!chunk_mutated) {
-                                session.record_chunk_for_transaction(cpos, *chunk);
-                                chunk_mutated = true;
+                        const ChunkData& cur_view = writable_chunk ? *writable_chunk : *orig_chunk;
+                        if (cur_view.get_block(clx, wy, clz) != target_sid) {
+                            if (!writable_chunk) {
+                                session.record_chunk_for_transaction(cpos, *orig_chunk);
+                                writable_chunk = std::make_shared<ChunkData>(*orig_chunk);
                             }
                             const BlockPos wp{wx, wy, wz};
-                            chunk->set_block(clx, wy, clz, target_sid);
-                            chunk->remove_block_entity_at(wp);
+                            writable_chunk->set_block(clx, wy, clz, target_sid);
+                            writable_chunk->remove_block_entity_at(wp);
                             ++stats.blocks_pasted;
                             expand_dirty(wp);
                         }
 
                         if (do_biomes) {
                             const std::uint32_t bpid = clip.biomes[idx];
+                            const ChunkData& biome_view = writable_chunk ? *writable_chunk : *orig_chunk;
                             if (bpid < resolved_biomes.size() &&
-                                chunk->get_biome(clx, wy, clz) != resolved_biomes[bpid]) {
-                                if (!chunk_mutated) {
-                                    session.record_chunk_for_transaction(cpos, *chunk);
-                                    chunk_mutated = true;
+                                biome_view.get_biome(clx, wy, clz) != resolved_biomes[bpid]) {
+                                if (!writable_chunk) {
+                                    session.record_chunk_for_transaction(cpos, *orig_chunk);
+                                    writable_chunk = std::make_shared<ChunkData>(*orig_chunk);
                                 }
-                                chunk->set_biome(clx, wy, clz, resolved_biomes[bpid]);
+                                writable_chunk->set_biome(clx, wy, clz, resolved_biomes[bpid]);
                             }
                         }
                     }
                 }
             }
 
-            if (chunk_mutated) {
-                session.notify_chunk_mutated(cpos);
+            if (writable_chunk) {
+                writable_chunk->compact_palettes();
+                session.publish_mutated_chunk(cpos, std::move(writable_chunk));
                 touched_chunks.insert(cpos);
             }
         }
@@ -883,7 +899,7 @@ io::Result<PasteStats> paste_clipboard_into_session(
                 continue;
             }
             RawBlockEntity raw{wp, cbe.id, std::move(wire.value())};
-            auto be_res = session.set_block_entity(raw);
+            auto be_res = session.set_block_entity(raw, opts.record_undo);
             if (be_res && be_res.value()) {
                 ++stats.block_entities_pasted;
                 touched_chunks.insert(cpos);
@@ -905,14 +921,11 @@ io::Result<std::size_t> write_clipboard_as_temp_world(
     const VoxelClipboard& clip,
     const std::filesystem::path& world_dir,
     BlockPos anchor) {
-    if (clip.empty()) {
-        return io::make_error("Structure clipboard is empty");
+    if (!clip.has_valid_storage()) {
+        return io::make_error("Structure clipboard is empty or has truncated block storage");
     }
-    const std::int64_t vol =
-        static_cast<std::int64_t>(clip.width) *
-        static_cast<std::int64_t>(clip.height) *
-        static_cast<std::int64_t>(clip.length);
-    if (vol <= 0 || vol > kMaxClipboardVolume || clip.blocks.size() < static_cast<std::size_t>(vol)) {
+    const std::size_t vol = clip.volume();
+    if (vol == 0 || vol > static_cast<std::size_t>(kMaxClipboardVolume) || clip.blocks.size() < vol) {
         return io::make_error("Structure clipboard dimensions exceed safety limit");
     }
 
@@ -922,18 +935,33 @@ io::Result<std::size_t> write_clipboard_as_temp_world(
         return io::make_error("Failed to create temp structure world dir: " + ec.message());
     }
 
+    // Guard 64-bit bounds against int32_t overflow for extreme anchors
+    const std::int64_t x0_64 = static_cast<std::int64_t>(anchor.x);
+    const std::int64_t y0_64 = static_cast<std::int64_t>(anchor.y);
+    const std::int64_t z0_64 = static_cast<std::int64_t>(anchor.z);
+    const std::int64_t x1_64 = x0_64 + static_cast<std::int64_t>(clip.width) - 1;
+    const std::int64_t y1_64 = y0_64 + static_cast<std::int64_t>(clip.height) - 1;
+    const std::int64_t z1_64 = z0_64 + static_cast<std::int64_t>(clip.length) - 1;
+    constexpr std::int64_t kI32Min = std::numeric_limits<std::int32_t>::min();
+    constexpr std::int64_t kI32Max = std::numeric_limits<std::int32_t>::max();
+    if (x0_64 < kI32Min || x1_64 > kI32Max ||
+        y0_64 < -2032 || y1_64 > 2031 ||
+        z0_64 < kI32Min || z1_64 > kI32Max) {
+        return io::make_error("Structure temp world placement coordinates exceed valid world bounds");
+    }
+
     // Allow structures taller than 384 blocks or with negative anchors without silent Y-truncation
-    const std::int32_t eff_y0 = (clip.height <= 384 && anchor.y >= -64 && anchor.y + clip.height - 1 <= 319)
+    const std::int32_t eff_y0 = (clip.height <= 384 && anchor.y >= -64 && y1_64 <= 319)
         ? anchor.y
         : ((clip.height <= 384 && anchor.y >= -64) ? std::max<std::int32_t>(-64, 319 - clip.height + 1) : anchor.y);
     const std::int32_t min_y = std::min<std::int32_t>(-64, (eff_y0 & ~15));
-    const std::int32_t max_y = std::max<std::int32_t>(319, eff_y0 + clip.height - 1);
+    const std::int32_t max_y = std::max<std::int32_t>(319, static_cast<std::int32_t>(static_cast<std::int64_t>(eff_y0) + clip.height - 1));
     const std::int32_t chunk_y_pos = block_to_section_y(min_y);
     const std::int32_t x0 = anchor.x;
     const std::int32_t y0 = eff_y0;
     const std::int32_t z0 = anchor.z;
-    const std::int32_t x1 = x0 + clip.width - 1;
-    const std::int32_t z1 = z0 + clip.length - 1;
+    const std::int32_t x1 = static_cast<std::int32_t>(x1_64);
+    const std::int32_t z1 = static_cast<std::int32_t>(z1_64);
 
     BlockStateInterner b_int;
     BiomeInterner bm_int;

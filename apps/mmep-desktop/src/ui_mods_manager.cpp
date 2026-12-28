@@ -5,6 +5,7 @@
 
 #include "ui_icons.hpp"
 #include "ui_layout.hpp"
+#include "ui_layout_internal.hpp"
 #include "ui_panels.hpp"
 
 #include "mmep/io/path_utf8.hpp"
@@ -87,10 +88,7 @@ void open_parent_folder_os(const std::filesystem::path& file_path, AppState& sta
     std::error_code ec;
     const std::filesystem::path dir =
         std::filesystem::is_directory(file_path, ec) ? file_path : file_path.parent_path();
-    const std::string url = "file://" + mmep::io::path_to_utf8(dir);
-    if (!SDL_OpenURL(url.c_str())) {
-        state.log_status(StatusSeverity::Info, "Путь: " + mmep::io::path_to_utf8(dir));
-    }
+    (void)open_path_in_os(dir, &state);
 }
 
 void draw_mods_tab_prism(SDL_Window* window, AppState& state, const UiColors& colors, float body_h) {
@@ -577,13 +575,11 @@ void draw_resource_packs_tab_prism(SDL_Window* window, AppState& state, const Ui
         ImGui::BeginDisabled(!has_sel || state.selected_rp_idx == 0);
         if (draw_icon_button(UiIcon::ArrowUp, "Приоритет выше", colors, false, ImVec2(-1.0f, 26.0f))) {
             state.move_resource_pack(static_cast<std::size_t>(state.selected_rp_idx), -1);
-            --state.selected_rp_idx;
         }
         ImGui::EndDisabled();
         ImGui::BeginDisabled(!has_sel || state.selected_rp_idx + 1 >= static_cast<int>(state.asset_profile.resource_packs.size()));
         if (draw_icon_button(UiIcon::ArrowDown, "Приоритет ниже", colors, false, ImVec2(-1.0f, 26.0f))) {
             state.move_resource_pack(static_cast<std::size_t>(state.selected_rp_idx), +1);
-            ++state.selected_rp_idx;
         }
         ImGui::EndDisabled();
         ImGui::BeginDisabled(!has_sel);
@@ -746,7 +742,7 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
                     ImGui::PushID(static_cast<int>(i));
                     ImGui::BeginDisabled(non_stream_busy || mj_busy);
                     if (draw_icon_small_button(UiIcon::Check, is_cur ? "Активен" : "Подключить", colors, is_cur)) {
-                        state.set_vanilla_jar(jar);
+                        state.set_vanilla_jar(jar, true);
                     }
                     ImGui::EndDisabled();
                     ImGui::SameLine(0.0f, 6.0f);
@@ -950,31 +946,75 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
         ImGui::TableSetupColumn("Статус", ImGuiTableColumnFlags_WidthFixed, 118.0f);
         ImGui::TableHeadersRow();
 
-        auto find_launcher_jar_for_version = [&](std::string_view ver_id) -> std::filesystem::path {
-            const std::string needle_slash = "/" + std::string(ver_id) + "/";
-            const std::string needle_jar = std::string(ver_id) + ".jar";
+        // Кешируем наличие локальных/кэшированных client.jar (~1 Гц и после скачиваний),
+        // чтобы не делать до 150 stat() + сканов лаунчеров на каждом кадре 60-180 FPS!
+        struct MojangJarScanCache {
+            std::filesystem::path versions_root;
+            double last_scan_time = -10.0;
+            bool was_busy = false;
+            std::size_t discovered_count = 0;
+            std::unordered_set<std::string> cached_ver_ids;
+            std::unordered_map<std::string, std::filesystem::path> launcher_jar_by_ver;
+        };
+        static MojangJarScanCache s_mj_cache;
+        const double now_mj_t = ImGui::GetTime();
+        const bool need_mj_rescan =
+            (s_mj_cache.versions_root != versions_root) ||
+            (s_mj_cache.was_busy && !mj_busy) ||
+            (s_mj_cache.discovered_count != state.discovered_client_jars.size()) ||
+            ((now_mj_t - s_mj_cache.last_scan_time) >= 1.0);
+        if (need_mj_rescan) {
+            s_mj_cache.versions_root = versions_root;
+            s_mj_cache.last_scan_time = now_mj_t;
+            s_mj_cache.discovered_count = state.discovered_client_jars.size();
+            s_mj_cache.cached_ver_ids.clear();
+            s_mj_cache.launcher_jar_by_ver.clear();
+
+            std::error_code scan_ec;
+            if (std::filesystem::is_directory(versions_root, scan_ec) && !scan_ec) {
+                auto dit = std::filesystem::directory_iterator(
+                    versions_root, std::filesystem::directory_options::skip_permission_denied, scan_ec);
+                const auto dend = std::filesystem::directory_iterator();
+                for (; !scan_ec && dit != dend; dit.increment(scan_ec)) {
+                    std::error_code fec;
+                    if (!dit->is_directory(fec) || fec) continue;
+                    const std::filesystem::path cjar = dit->path() / "client.jar";
+                    if (std::filesystem::is_regular_file(cjar, fec) && !fec) {
+                        s_mj_cache.cached_ver_ids.insert(mmep::io::path_to_utf8(dit->path().filename()));
+                    }
+                }
+            }
+
             for (const auto& j : state.discovered_client_jars) {
-                if (is_mmep_cached_client_jar(j)) {
-                    continue;
+                if (is_mmep_cached_client_jar(j)) continue;
+                const std::string stem = mmep::io::path_to_utf8(j.stem());
+                if (!stem.empty() && !s_mj_cache.launcher_jar_by_ver.contains(stem)) {
+                    s_mj_cache.launcher_jar_by_ver.emplace(stem, j);
                 }
-                const std::string s = mmep::io::path_to_utf8(j);
-                const std::string fname = mmep::io::path_to_utf8(j.filename());
-                if (fname == needle_jar ||
-                    s.find(needle_slash) != std::string::npos ||
-                    s.find("\\" + std::string(ver_id) + "\\") != std::string::npos) {
-                    return j;
+                if (j.has_parent_path()) {
+                    const std::string pdir = mmep::io::path_to_utf8(j.parent_path().filename());
+                    if (!pdir.empty() && !s_mj_cache.launcher_jar_by_ver.contains(pdir)) {
+                        s_mj_cache.launcher_jar_by_ver.emplace(pdir, j);
+                    }
                 }
+            }
+        }
+        s_mj_cache.was_busy = mj_busy;
+
+        auto find_launcher_jar_for_version = [&](const std::string& ver_id) -> std::filesystem::path {
+            if (auto it = s_mj_cache.launcher_jar_by_ver.find(ver_id);
+                it != s_mj_cache.launcher_jar_by_ver.end()) {
+                return it->second;
             }
             return {};
         };
         const auto& active_eff_jar = state.effective_vanilla_jar();
         const std::size_t max_rows = std::min<std::size_t>(filtered.size(), 150);
-        std::error_code ec;
         for (std::size_t i = 0; i < max_rows; ++i) {
             const auto& v = filtered[i];
             const bool is_sel = (v.id == state.mojang.selected_version_id);
             const std::filesystem::path cached_jar = versions_root / v.id / "client.jar";
-            const bool is_cached = std::filesystem::is_regular_file(cached_jar, ec) && !ec;
+            const bool is_cached = s_mj_cache.cached_ver_ids.contains(v.id);
             const std::filesystem::path launcher_jar = find_launcher_jar_for_version(v.id);
             const bool is_active = (!active_eff_jar.empty() &&
                                     ((is_cached && active_eff_jar == cached_jar) ||
@@ -1040,7 +1080,7 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
         const std::string lbtn = "Применить из лаунчера (" + selected_entry->id + ")";
         const float lw = std::min(380.0f, ImGui::CalcTextSize(lbtn.c_str()).x + 42.0f);
         if (draw_icon_button(UiIcon::Check, lbtn.c_str(), colors, true, ImVec2(lw, 30.0f))) {
-            state.set_vanilla_jar(sel_launcher_jar);
+            state.set_vanilla_jar(sel_launcher_jar, true);
         }
         ImGui::SameLine(0.0f, 6.0f);
     }
@@ -1967,6 +2007,9 @@ void draw_instances_tab_prism(SDL_Window* window, AppState& state, const UiColor
                                 state.apply_instance_assets(inst);
                             }
                             state.open_world(inst.worlds[wi].path);
+                            if (state.active_workspace == StudioWorkspace::Resources) {
+                                state.set_studio_workspace(StudioWorkspace::Overview);
+                            }
                             ImGui::CloseCurrentPopup();
                         }
                         ImGui::PopID();

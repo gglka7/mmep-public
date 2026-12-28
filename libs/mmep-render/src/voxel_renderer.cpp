@@ -29,12 +29,14 @@ SDL_GPUShader* create_shader_from_embedded(
     SDL_GPUShaderStage stage,
     std::span<const std::uint8_t> spv,
     std::span<const std::uint8_t> dxil,
+    std::span<const std::uint8_t> msl,
     std::uint32_t num_samplers,
     std::uint32_t num_uniform_buffers) {
     const SDL_GPUShaderFormat supported = SDL_GetGPUShaderFormats(device);
 
     SDL_GPUShaderFormat chosen_format = SDL_GPU_SHADERFORMAT_INVALID;
     std::span<const std::uint8_t> code{};
+    const char* entrypoint = "main";
 
     if ((supported & SDL_GPU_SHADERFORMAT_SPIRV) != 0 && !spv.empty()) {
         chosen_format = SDL_GPU_SHADERFORMAT_SPIRV;
@@ -42,6 +44,10 @@ SDL_GPUShader* create_shader_from_embedded(
     } else if ((supported & SDL_GPU_SHADERFORMAT_DXIL) != 0 && !dxil.empty()) {
         chosen_format = SDL_GPU_SHADERFORMAT_DXIL;
         code = dxil;
+    } else if ((supported & SDL_GPU_SHADERFORMAT_MSL) != 0 && !msl.empty()) {
+        chosen_format = SDL_GPU_SHADERFORMAT_MSL;
+        code = msl;
+        entrypoint = "main0";
     } else {
         return nullptr;
     }
@@ -49,7 +55,7 @@ SDL_GPUShader* create_shader_from_embedded(
     SDL_GPUShaderCreateInfo info{};
     info.code_size = code.size();
     info.code = code.data();
-    info.entrypoint = "main";
+    info.entrypoint = entrypoint;
     info.format = chosen_format;
     info.stage = stage;
     info.num_samplers = num_samplers;
@@ -72,6 +78,10 @@ SDL_GPUShaderFormat VoxelRenderer::embedded_shader_formats() noexcept {
         !shaders::kLinesVertDxil.empty() && !shaders::kLinesFragDxil.empty()) {
         // Include DXBC alongside DXIL because Dear ImGui's SDL_GPU3 backend submits DXBC shaders on Direct3D 12.
         formats |= SDL_GPU_SHADERFORMAT_DXIL | SDL_GPU_SHADERFORMAT_DXBC;
+    }
+    if (!shaders::kVoxelVertMsl.empty() && !shaders::kVoxelFragMsl.empty() &&
+        !shaders::kLinesVertMsl.empty() && !shaders::kLinesFragMsl.empty()) {
+        formats |= SDL_GPU_SHADERFORMAT_MSL;
     }
     return formats;
 }
@@ -102,6 +112,7 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
         SDL_GPU_SHADERSTAGE_VERTEX,
         shaders::kVoxelVertSpv,
         shaders::kVoxelVertDxil,
+        shaders::kVoxelVertMsl,
         0,
         1);
     SDL_GPUShader* voxel_fs = create_shader_from_embedded(
@@ -109,6 +120,7 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         shaders::kVoxelFragSpv,
         shaders::kVoxelFragDxil,
+        shaders::kVoxelFragMsl,
         1,
         1);
     SDL_GPUShader* lines_vs = create_shader_from_embedded(
@@ -116,6 +128,7 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
         SDL_GPU_SHADERSTAGE_VERTEX,
         shaders::kLinesVertSpv,
         shaders::kLinesVertDxil,
+        shaders::kLinesVertMsl,
         0,
         1);
     SDL_GPUShader* lines_fs = create_shader_from_embedded(
@@ -123,6 +136,7 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
         SDL_GPU_SHADERSTAGE_FRAGMENT,
         shaders::kLinesFragSpv,
         shaders::kLinesFragDxil,
+        shaders::kLinesFragMsl,
         0,
         0);
 
@@ -282,7 +296,14 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
         msaa_voxel.target_info.color_target_descriptions = &color_opaque_desc;
         pipeline_opaque_msaa_ = SDL_CreateGPUGraphicsPipeline(device_, &msaa_voxel);
 
-        // Cutout MSAA 4x + Alpha-to-Coverage: антиалиасинг краёв листвы/травы без ряби и потемнения
+        // Cutout MSAA 4x + Alpha-to-Coverage: антиалиасинг краёв листвы/травы без ряби и потемнения.
+        // Маска записи RGB (без Alpha) сохраняет alpha=1.0 непрозрачного фона в 3D-вьюпорте,
+        // чтобы сквозь листву никогда не просвечивал фон окна ImGui!
+        SDL_GPUColorTargetDescription color_cutout_msaa_desc = color_opaque_desc;
+        color_cutout_msaa_desc.blend_state.enable_color_write_mask = true;
+        color_cutout_msaa_desc.blend_state.color_write_mask =
+            SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G | SDL_GPU_COLORCOMPONENT_B;
+        msaa_voxel.target_info.color_target_descriptions = &color_cutout_msaa_desc;
         msaa_voxel.multisample_state.enable_alpha_to_coverage = true;
         pipeline_cutout_msaa_ = SDL_CreateGPUGraphicsPipeline(device_, &msaa_voxel);
 
@@ -324,12 +345,19 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     sampler_info.min_lod = 0.0f;
     sampler_info.max_lod = 0.0f;
+    sampler_info.enable_anisotropy = false;
+    sampler_info.max_anisotropy = 1.0f;
     nearest_sampler_ = SDL_CreateGPUSampler(device_, &sampler_info);
 
-    // Чёткие пиксели вблизи (mag = NEAREST) + 4-уровневые trilinear-мипмапы (0..3) с 2x анизотропией.
-    // При gutter=8 (ячейки 32x32) на mip 3 остаётся >=1.0 px клемпнутого поля со всех 4 сторон,
-    // а 2x анизотропия берёт +-0.5 px вдоль скользящего угла -> 0% bleed соседних тайлов,
-    // без мыла на дорогах/траве под острым углом и без просачивания mip 4!
+    // Чёткие пиксели вблизи (mag = NEAREST) + 4-уровневые trilinear-мипмапы (0..3).
+    // КРИТИЧНО для Direct3D 12: D3D12_FILTER запрещает комбинацию MAG_POINT + ANISOTROPIC (SDL3 выдаёт
+    // невалидный код 0x51 -> NVIDIA D3D12 снимает устройство с DXGI_ERROR_INVALID_CALL 0x887A0001!).
+    // Поэтому 2x анизотропию включаем только на Vulkan/Metal; на D3D12 используем валидный 0x11
+    // (MIN_LINEAR_MAG_POINT_MIP_LINEAR) без анизотропии.
+    const char* active_gpu_driver = SDL_GetGPUDeviceDriver(device_);
+    const bool is_d3d12 =
+        (active_gpu_driver != nullptr && std::string_view(active_gpu_driver) == "direct3d12");
+
     SDL_GPUSamplerCreateInfo mip_sampler_info{};
     mip_sampler_info.min_filter = SDL_GPU_FILTER_LINEAR;
     mip_sampler_info.mag_filter = SDL_GPU_FILTER_NEAREST;
@@ -339,8 +367,8 @@ io::Result<bool> VoxelRenderer::init(SDL_GPUDevice* device) {
     mip_sampler_info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
     mip_sampler_info.min_lod = 0.0f;
     mip_sampler_info.max_lod = 3.0f;
-    mip_sampler_info.enable_anisotropy = true;
-    mip_sampler_info.max_anisotropy = 2.0f;
+    mip_sampler_info.enable_anisotropy = !is_d3d12;
+    mip_sampler_info.max_anisotropy = is_d3d12 ? 1.0f : 2.0f;
     mipmapped_sampler_ = SDL_CreateGPUSampler(device_, &mip_sampler_info);
 
     if (pipeline_opaque_ == nullptr ||
@@ -665,6 +693,7 @@ io::Result<bool> VoxelRenderer::update_chunks(const std::vector<PackedChunkMesh>
     staged.reserve(updated_chunks.size());
 
     bool ok = true;
+    std::optional<ChunkGpuBuckets> failed_chunk;
     for (const auto& cm : updated_chunks) {
         ChunkGpuBuckets gpu_chunk{};
         gpu_chunk.origin = cm.origin;
@@ -675,20 +704,28 @@ io::Result<bool> VoxelRenderer::update_chunks(const std::vector<PackedChunkMesh>
              upload_bucket(cmd, copy_pass, cm.cutout, gpu_chunk.cutout, temp_transfers) &&
              upload_bucket(cmd, copy_pass, cm.translucent, gpu_chunk.translucent, temp_transfers);
         if (!ok) {
-            release_chunk_buckets(gpu_chunk);
+            failed_chunk = gpu_chunk;
             break;
         }
         staged.emplace_back(cm.chunk_pos, gpu_chunk);
     }
 
     SDL_EndGPUCopyPass(copy_pass);
-    const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
+    bool submitted = false;
+    if (ok) {
+        submitted = SDL_SubmitGPUCommandBuffer(cmd);
+    } else {
+        SDL_CancelGPUCommandBuffer(cmd);
+    }
 
     for (SDL_GPUTransferBuffer* tb : temp_transfers) {
         SDL_ReleaseGPUTransferBuffer(device_, tb);
     }
 
     if (!ok || !submitted) {
+        if (failed_chunk.has_value()) {
+            release_chunk_buckets(*failed_chunk);
+        }
         for (auto& [cpos, cb] : staged) {
             (void)cpos;
             release_chunk_buckets(cb);
@@ -728,8 +765,7 @@ io::Result<bool> VoxelRenderer::init_streaming_scene(
     }
 
     const std::uint32_t mip_levels =
-        (atlas_w >= 16 && atlas_h >= 16 && (atlas_w % 16) == 0 && (atlas_h % 16) == 0) ? 5U
-        : ((atlas_w >= 8 && atlas_h >= 8 && (atlas_w % 8) == 0 && (atlas_h % 8) == 0) ? 4U : 1U);
+        (atlas_w >= 8 && atlas_h >= 8 && (atlas_w % 8) == 0 && (atlas_h % 8) == 0) ? 4U : 1U;
 
     SDL_GPUTextureCreateInfo tex_info{};
     tex_info.type = SDL_GPU_TEXTURETYPE_2D;
@@ -876,7 +912,7 @@ io::Result<bool> VoxelRenderer::update_atlas_rows(
     std::size_t total_tb_bytes = expected;
     mips.push_back(MipRowUpload{0U, scene_stats_.atlas_width, y_start, y_height, 0ULL, {}});
 
-    const int req_align = (atlas_mip_levels_ >= 5U) ? 16 : 8;
+    const int req_align = 8;
     const bool can_mip_slice =
         (atlas_mip_levels_ > 1U &&
          (y_start % req_align) == 0 && (y_height % req_align) == 0 &&
@@ -887,7 +923,7 @@ io::Result<bool> VoxelRenderer::update_atlas_rows(
         int prev_y = y_start;
         int prev_h = y_height;
         for (std::uint32_t lvl = 1; lvl < atlas_mip_levels_; ++lvl) {
-            auto down = downsample_atlas_mip_rgba(prev_ptr, prev_w, prev_h, (lvl >= 4U) ? 2 : 4);
+            auto down = downsample_atlas_mip_rgba(prev_ptr, prev_w, prev_h, 4);
             const int mw = std::max(1, prev_w / 2);
             const int my = prev_y / 2;
             const int mh = std::max(1, prev_h / 2);
@@ -1009,6 +1045,7 @@ io::Result<bool> VoxelRenderer::update_lod_chunks(const std::vector<PackedChunkM
     staged.reserve(updated_lod_chunks.size());
 
     bool ok = true;
+    std::optional<ChunkGpuBuckets> failed_chunk;
     for (const auto& cm : updated_lod_chunks) {
         ChunkGpuBuckets gpu_chunk{};
         gpu_chunk.origin = cm.origin;
@@ -1019,20 +1056,28 @@ io::Result<bool> VoxelRenderer::update_lod_chunks(const std::vector<PackedChunkM
              upload_bucket(cmd, copy_pass, cm.cutout, gpu_chunk.cutout, temp_transfers) &&
              upload_bucket(cmd, copy_pass, cm.translucent, gpu_chunk.translucent, temp_transfers);
         if (!ok) {
-            release_chunk_buckets(gpu_chunk);
+            failed_chunk = gpu_chunk;
             break;
         }
         staged.emplace_back(cm.chunk_pos, gpu_chunk);
     }
 
     SDL_EndGPUCopyPass(copy_pass);
-    const bool submitted = SDL_SubmitGPUCommandBuffer(cmd);
+    bool submitted = false;
+    if (ok) {
+        submitted = SDL_SubmitGPUCommandBuffer(cmd);
+    } else {
+        SDL_CancelGPUCommandBuffer(cmd);
+    }
 
     for (SDL_GPUTransferBuffer* tb : temp_transfers) {
         SDL_ReleaseGPUTransferBuffer(device_, tb);
     }
 
     if (!ok || !submitted) {
+        if (failed_chunk.has_value()) {
+            release_chunk_buckets(*failed_chunk);
+        }
         for (auto& [lpos, cb] : staged) {
             (void)lpos;
             release_chunk_buckets(cb);
@@ -1395,7 +1440,7 @@ void VoxelRenderer::render(SDL_GPUCommandBuffer* cmd, const RenderFrameParams& p
             msaa_alloc_failed_ = true;
         }
     }
-    render_into_targets(
+    (void)render_into_targets(
         cmd,
         color_target_,
         depth_target_,
@@ -1445,6 +1490,28 @@ io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
     depth_info.sample_count = SDL_GPU_SAMPLECOUNT_1;
     SDL_GPUTexture* off_depth = SDL_CreateGPUTexture(device_, &depth_info);
 
+    SDL_GPUTexture* off_msaa_color = nullptr;
+    SDL_GPUTexture* off_msaa_depth = nullptr;
+    const bool want_off_msaa = params.enable_msaa && msaa_4x_supported_ &&
+                               pipeline_opaque_msaa_ != nullptr &&
+                               pipeline_cutout_msaa_ != nullptr &&
+                               pipeline_translucent_msaa_ != nullptr &&
+                               pipeline_lines_msaa_ != nullptr &&
+                               pipeline_lines_xray_msaa_ != nullptr;
+    if (want_off_msaa) {
+        SDL_GPUTextureCreateInfo mc_info = color_info;
+        mc_info.sample_count = SDL_GPU_SAMPLECOUNT_4;
+        off_msaa_color = SDL_CreateGPUTexture(device_, &mc_info);
+
+        SDL_GPUTextureCreateInfo md_info = depth_info;
+        md_info.sample_count = SDL_GPU_SAMPLECOUNT_4;
+        off_msaa_depth = SDL_CreateGPUTexture(device_, &md_info);
+        if (off_msaa_color == nullptr || off_msaa_depth == nullptr) {
+            if (off_msaa_color != nullptr) { SDL_ReleaseGPUTexture(device_, off_msaa_color); off_msaa_color = nullptr; }
+            if (off_msaa_depth != nullptr) { SDL_ReleaseGPUTexture(device_, off_msaa_depth); off_msaa_depth = nullptr; }
+        }
+    }
+
     SDL_GPUTransferBufferCreateInfo tb_info{};
     tb_info.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
     tb_info.size = static_cast<std::uint32_t>(byte_size);
@@ -1453,6 +1520,12 @@ io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
     auto cleanup = [&]() {
         if (dl_tb != nullptr) {
             SDL_ReleaseGPUTransferBuffer(device_, dl_tb);
+        }
+        if (off_msaa_color != nullptr) {
+            SDL_ReleaseGPUTexture(device_, off_msaa_color);
+        }
+        if (off_msaa_depth != nullptr) {
+            SDL_ReleaseGPUTexture(device_, off_msaa_depth);
         }
         if (off_color != nullptr) {
             SDL_ReleaseGPUTexture(device_, off_color);
@@ -1475,9 +1548,20 @@ io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
             std::string("Failed to acquire SDL_GPUCommandBuffer for HD render: ") + SDL_GetError());
     }
 
-    render_into_targets(cmd, off_color, off_depth, width, height, params);
+    if (!render_into_targets(cmd, off_color, off_depth, width, height, params, off_msaa_color, off_msaa_depth)) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        cleanup();
+        return io::make_error(
+            std::string("Failed to begin GPU render pass for HD offscreen render: ") + SDL_GetError());
+    }
 
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
+    if (copy_pass == nullptr) {
+        SDL_CancelGPUCommandBuffer(cmd);
+        cleanup();
+        return io::make_error(
+            std::string("Failed to begin GPU copy pass for HD render readback: ") + SDL_GetError());
+    }
     SDL_GPUTextureRegion src_reg{};
     src_reg.texture = off_color;
     src_reg.w = width;
@@ -1518,11 +1602,26 @@ io::Result<std::vector<std::uint8_t>> VoxelRenderer::render_offscreen_rgba(
     std::memcpy(rgba.data(), mapped, byte_size);
     SDL_UnmapGPUTransferBuffer(device_, dl_tb);
 
+    // When rendering onto a transparent background (clear alpha < 1), GPU blending produces
+    // premultiplied RGB (src_rgb * src_a) while PNG requires straight (unassociated) RGBA!
+    // Unpremultiply partially transparent pixels so stained glass & water keep true brightness.
+    if (params.clear_color[3] < 0.999f) {
+        for (std::size_t i = 0; i + 3 < rgba.size(); i += 4) {
+            const std::uint8_t a = rgba[i + 3];
+            if (a > 0U && a < 255U) {
+                const float inv_a = 255.0f / static_cast<float>(a);
+                rgba[i + 0] = static_cast<std::uint8_t>(std::min(255.0f, static_cast<float>(rgba[i + 0]) * inv_a + 0.5f));
+                rgba[i + 1] = static_cast<std::uint8_t>(std::min(255.0f, static_cast<float>(rgba[i + 1]) * inv_a + 0.5f));
+                rgba[i + 2] = static_cast<std::uint8_t>(std::min(255.0f, static_cast<float>(rgba[i + 2]) * inv_a + 0.5f));
+            }
+        }
+    }
+
     cleanup();
     return rgba;
 }
 
-void VoxelRenderer::render_into_targets(
+bool VoxelRenderer::render_into_targets(
     SDL_GPUCommandBuffer* cmd,
     SDL_GPUTexture* color_tex,
     SDL_GPUTexture* depth_tex,
@@ -1534,7 +1633,7 @@ void VoxelRenderer::render_into_targets(
     if (!initialized_ || cmd == nullptr || params.camera == nullptr ||
         color_tex == nullptr || depth_tex == nullptr ||
         width == 0 || height == 0) {
-        return;
+        return false;
     }
 
     const Camera& cam = *params.camera;
@@ -1982,6 +2081,7 @@ void VoxelRenderer::render_into_targets(
     const std::size_t depth_count = depth_lines.size();
     const std::size_t xray_count = xray_lines.size();
     const std::size_t total_line_verts = depth_count + xray_count;
+    bool lines_uploaded = false;
 
     if (total_line_verts > 0) {
         ensure_line_buffers(total_line_verts);
@@ -2006,6 +2106,7 @@ void VoxelRenderer::render_into_targets(
                     };
                     SDL_UploadToGPUBuffer(copy_pass, &src_loc, &dst_reg, true);
                     SDL_EndGPUCopyPass(copy_pass);
+                    lines_uploaded = true;
                 }
             }
         }
@@ -2049,7 +2150,7 @@ void VoxelRenderer::render_into_targets(
 
     SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &color_target, 1, &depth_target);
     if (pass == nullptr) {
-        return;
+        return false;
     }
 
     SDL_GPUViewport vp_rect{};
@@ -2121,6 +2222,9 @@ void VoxelRenderer::render_into_targets(
             std::max(params.clip_min.z, params.clip_max.z),
         };
 
+        const bool is_ortho_cam = cam.is_ortho();
+        const glm::dvec3 cam_fwd = cam.forward();
+
         auto collect_visible = [&](const std::map<world::ChunkPos, ChunkGpuBuckets>& map_ref) {
             for (const auto& [cpos, chunk] : map_ref) {
                 (void)cpos;
@@ -2154,7 +2258,12 @@ void VoxelRenderer::render_into_targets(
                     const double ddx = cx - ref_origin.x;
                     const double ddy = cy - ref_origin.y;
                     const double ddz = cz - ref_origin.z;
-                    vis_translucent_.emplace_back(ddx * ddx + ddy * ddy + ddz * ddz, &chunk);
+                    // In Ortho / 2.5D Indev, sort strictly by signed projection along cam.forward()
+                    // (larger dot = farther away along view direction -> back-to-front!).
+                    const double sort_key = is_ortho_cam
+                        ? (ddx * cam_fwd.x + ddy * cam_fwd.y + ddz * cam_fwd.z)
+                        : (ddx * ddx + ddy * ddy + ddz * ddz);
+                    vis_translucent_.emplace_back(sort_key, &chunk);
                 }
             }
         };
@@ -2174,13 +2283,13 @@ void VoxelRenderer::render_into_targets(
                 ? mipmapped_sampler_
                 : nearest_sampler_;
         SDL_GPUTextureSamplerBinding tex_binding{atlas_texture_, active_sampler};
-        SDL_BindGPUFragmentSamplers(pass, 0, &tex_binding, 1);
 
         const float fog_enabled =
             (params.enable_fog && cam.mode() == CameraMode::Perspective) ? 1.0f : 0.0f;
 
         auto bind_pass_state = [&](SDL_GPUGraphicsPipeline* pipe, float alpha_cutoff, float force_opaque, float a2c_sharpen = 0.0f) {
             SDL_BindGPUGraphicsPipeline(pass, pipe);
+            SDL_BindGPUFragmentSamplers(pass, 0, &tex_binding, 1);
             VoxelFragUniforms fu{};
             fu.sun_dir = glm::vec4(0.45f, 0.82f, 0.35f, alpha_cutoff);
             fu.fog_color = glm::vec4(
@@ -2236,12 +2345,19 @@ void VoxelRenderer::render_into_targets(
             }
         }
         if (!vis_cutout_.empty()) {
-            // При активном MSAA 4x используем Alpha-to-Coverage + sharpened alpha вместо жёсткого discard
+            // При прозрачном фоне HD PNG (clear_color[3] < 1) отключаем Alpha-to-Coverage и используем
+            // жёсткий discard + force_opaque=1.0 на pipeline_opaque_msaa_ (полная запись RGBA),
+            // иначе resolved_alpha = (k/4)*out_alpha даёт яркие ореолы при unpremultiply!
+            const bool transparent_bg = (params.clear_color[3] < 0.999f);
+            const bool use_a2c = use_msaa && !transparent_bg;
+            SDL_GPUGraphicsPipeline* cutout_pipe = use_msaa
+                ? (use_a2c ? pipeline_cutout_msaa_ : pipeline_opaque_msaa_)
+                : pipeline_cutout_;
             bind_pass_state(
-                use_msaa ? pipeline_cutout_msaa_ : pipeline_cutout_,
-                use_msaa ? 0.0f : 0.5f,
-                0.0f,
-                use_msaa ? 1.0f : 0.0f);
+                cutout_pipe,
+                use_a2c ? 0.0f : 0.5f,
+                use_a2c ? 0.0f : 1.0f,
+                use_a2c ? 1.0f : 0.0f);
             for (const ChunkGpuBuckets* chunk_ptr : vis_cutout_) {
                 draw_chunk_bucket(*chunk_ptr, chunk_ptr->cutout);
             }
@@ -2256,21 +2372,22 @@ void VoxelRenderer::render_into_targets(
     }
 
     // 4. Отрисовка 3D-сетки, рамки выделения и курсора
-    if (total_line_verts > 0 && lines_vb_ != nullptr) {
+    if (lines_uploaded && total_line_verts > 0 && lines_vb_ != nullptr) {
         LinesVertUniforms lu{};
         lu.view_proj = vp;
         lu.offset = glm::vec4(0.0f, 0.0f, 0.0f, 0.0f);
         SDL_PushGPUVertexUniformData(cmd, 0, &lu, sizeof(lu));
 
         SDL_GPUBufferBinding vb_bind{lines_vb_, 0};
-        SDL_BindGPUVertexBuffers(pass, 0, &vb_bind, 1);
 
         if (depth_count > 0) {
             SDL_BindGPUGraphicsPipeline(pass, use_msaa ? pipeline_lines_msaa_ : pipeline_lines_);
+            SDL_BindGPUVertexBuffers(pass, 0, &vb_bind, 1);
             SDL_DrawGPUPrimitives(pass, static_cast<std::uint32_t>(depth_count), 1, 0, 0);
         }
         if (xray_count > 0) {
             SDL_BindGPUGraphicsPipeline(pass, use_msaa ? pipeline_lines_xray_msaa_ : pipeline_lines_xray_);
+            SDL_BindGPUVertexBuffers(pass, 0, &vb_bind, 1);
             SDL_DrawGPUPrimitives(
                 pass,
                 static_cast<std::uint32_t>(xray_count),
@@ -2281,6 +2398,7 @@ void VoxelRenderer::render_into_targets(
     }
 
     SDL_EndGPURenderPass(pass);
+    return true;
 }
 
 } // namespace mmep::render

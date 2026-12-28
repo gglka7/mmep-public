@@ -113,8 +113,16 @@ void AppState::start_modrinth_search() {
     q.limit = 25;
     q.offset = modrinth.offset;
 
+    const bool into_session = (session != nullptr && modrinth.mount_into_session);
+    const std::uint64_t snap_doc_id =
+        (into_session && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
     {
         std::lock_guard lock(modrinth.mutex);
+        modrinth.target_mount_into_session = into_session;
+        modrinth.target_doc_id = snap_doc_id;
         modrinth.running = true;
         modrinth.worker_finished = false;
         modrinth.stage = "Поиск в Modrinth API v2...";
@@ -180,8 +188,16 @@ void AppState::start_modrinth_fetch_versions(int hit_index) {
             ? std::string{}
             : std::string(loader_index_to_slug(modrinth.loader_idx));
 
+    const bool into_session = (session != nullptr && modrinth.mount_into_session);
+    const std::uint64_t snap_doc_id =
+        (into_session && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
     {
         std::lock_guard lock(modrinth.mutex);
+        modrinth.target_mount_into_session = into_session;
+        modrinth.target_doc_id = snap_doc_id;
         modrinth.running = true;
         modrinth.worker_finished = false;
         modrinth.stage = "Загрузка версий " + title + "...";
@@ -265,9 +281,17 @@ void AppState::start_modrinth_download_and_mount(int version_index) {
         ? std::string(loader_index_to_slug(modrinth.loader_idx))
         : (!ver.loaders.empty() ? ver.loaders.front() : std::string{});
     const std::filesystem::path cache_root = modrinth_cache_dir();
+    const bool snap_mount_session = (modrinth.mount_into_session && session != nullptr);
+    const std::uint64_t snap_doc_id =
+        (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
 
     {
         std::lock_guard lock(modrinth.mutex);
+        modrinth.target_mount_into_session = snap_mount_session;
+        modrinth.target_doc_id = snap_doc_id;
         modrinth.running = true;
         modrinth.worker_finished = false;
         modrinth.stage = "Скачивание " + file.filename + "...";
@@ -308,8 +332,43 @@ void AppState::start_modrinth_download_and_mount(int version_index) {
         }
 
         if (is_mrpack) {
-            const std::filesystem::path pack_dir =
-                cache_root / "packs" / mmep::io::path_from_utf8(proj_slug + "-" + ver_label);
+            auto sanitize_dir_token = [](std::string_view raw, std::string_view fallback) -> std::string {
+                std::string out;
+                out.reserve(std::min<std::size_t>(raw.size(), 64));
+                for (unsigned char c : raw) {
+                    if (out.size() >= 64) break;
+                    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                    (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+                    out.push_back(ok ? static_cast<char>(c) : '_');
+                }
+                while (!out.empty() && (out.front() == '.' || out.front() == '-')) {
+                    out.erase(out.begin());
+                }
+                while (out.find("..") != std::string::npos) {
+                    out.replace(out.find(".."), 2, "_");
+                }
+                return out.empty() ? std::string(fallback) : out;
+            };
+            const std::filesystem::path packs_root = cache_root / "packs";
+            const std::string safe_pack_folder =
+                sanitize_dir_token(proj_slug, "modpack") + "-" + sanitize_dir_token(ver_label, "ver");
+            const std::filesystem::path pack_dir = packs_root / mmep::io::path_from_utf8(safe_pack_folder);
+            std::error_code p_ec;
+            const auto packs_canon = std::filesystem::weakly_canonical(packs_root, p_ec);
+            const auto dir_canon = std::filesystem::weakly_canonical(pack_dir, p_ec);
+            const auto rel_p = std::filesystem::relative(dir_canon, packs_canon, p_ec);
+            if (p_ec || rel_p.empty() || rel_p.is_absolute() || rel_p == "." ||
+                mmep::io::path_to_utf8(*rel_p.begin()) == "..") {
+                std::lock_guard lock(modrinth.mutex);
+                modrinth.completion_severity = StatusSeverity::Error;
+                modrinth.completion_message = "Отклонён небезопасный каталог установки .mrpack.";
+                modrinth.has_completion_notice = true;
+                modrinth.running = false;
+                modrinth.worker_finished = true;
+                modrinth.stage.clear();
+                wake_ui_loop();
+                return;
+            }
             auto on_status = [this](std::string_view st) {
                 std::lock_guard lock(modrinth.mutex);
                 modrinth.stage = std::string(st);
@@ -483,12 +542,52 @@ void AppState::start_modrinth_batch_download_missing(std::vector<std::string> mo
     const std::string game_ver = (session != nullptr)
         ? infer_world_mc_version_id()
         : modrinth.game_version;
-    const std::string loader = std::string(loader_index_to_slug(modrinth.loader_idx));
+    // Do NOT leak unrelated Modrinth catalog loader filter into per-world missing-mod recovery;
+    // infer loader from the owning local instance when available, otherwise search all loaders.
+    std::string loader;
+    if (session != nullptr && !current_world_dir.empty()) {
+        auto norm_path_key = [](const std::filesystem::path& p) {
+            std::error_code ec;
+            auto canon = std::filesystem::weakly_canonical(p, ec);
+            std::string s = mmep::io::path_to_utf8(ec ? p.lexically_normal() : canon);
+            while (s.size() > 1 && (s.back() == '/' || s.back() == '\\')) s.pop_back();
+#ifdef _WIN32
+            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+#endif
+            return s;
+        };
+        const std::string wkey = norm_path_key(current_world_dir);
+        for (const auto& inst : local_instances) {
+            for (const auto& w : inst.worlds) {
+                if (norm_path_key(w.path) == wkey) {
+                    if (inst.mod_loader.has_value() && !inst.mod_loader->empty()) {
+                        loader = *inst.mod_loader;
+                        std::transform(loader.begin(), loader.end(), loader.begin(), [](unsigned char c) {
+                            return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+                        });
+                    }
+                    break;
+                }
+            }
+            if (!loader.empty()) break;
+        }
+    } else {
+        loader = std::string(loader_index_to_slug(modrinth.loader_idx));
+    }
     const std::filesystem::path cache_root = modrinth_cache_dir();
     modrinth.mount_into_session = (session != nullptr);
+    const std::uint64_t snap_doc_id =
+        (active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
 
     {
         std::lock_guard lock(modrinth.mutex);
+        modrinth.target_mount_into_session = (session != nullptr);
+        modrinth.target_doc_id = snap_doc_id;
         modrinth.running = true;
         modrinth.worker_finished = false;
         modrinth.stage = "Пакетный поиск Modrinth (0/" + std::to_string(mod_namespaces.size()) + ")...";
@@ -540,23 +639,32 @@ void AppState::start_modrinth_batch_download_missing(std::vector<std::string> mo
             q.loader = loader;
             q.limit = 8;
 
+            auto find_confident = [&](const mmep::net::ModrinthSearchResult& sr)
+                -> const mmep::net::ModrinthProjectHit* {
+                for (const auto& h : sr.hits) {
+                    if (normalize_slug(h.slug) == ns_norm || normalize_slug(h.title) == ns_norm) {
+                        return &h;
+                    }
+                }
+                return nullptr;
+            };
+
             auto sres = mmep::net::search_modrinth(q);
-            if ((!sres || sres.value().hits.empty()) && !game_ver.empty()) {
+            const mmep::net::ModrinthProjectHit* confident_hit =
+                (sres && !sres.value().hits.empty()) ? find_confident(sres.value()) : nullptr;
+            if (confident_hit == nullptr && !game_ver.empty()) {
                 q.game_version.clear();
                 sres = mmep::net::search_modrinth(q);
+                confident_hit = (sres && !sres.value().hits.empty()) ? find_confident(sres.value()) : nullptr;
+            }
+            if (confident_hit == nullptr && !loader.empty()) {
+                q.loader.clear();
+                sres = mmep::net::search_modrinth(q);
+                confident_hit = (sres && !sres.value().hits.empty()) ? find_confident(sres.value()) : nullptr;
             }
             if (!sres || sres.value().hits.empty()) {
                 ++failed_count;
                 continue;
-            }
-
-            // Требуем уверенное совпадение slug или title (чтобы не подключать случайные чужие моды!)
-            const mmep::net::ModrinthProjectHit* confident_hit = nullptr;
-            for (const auto& h : sres.value().hits) {
-                if (normalize_slug(h.slug) == ns_norm || normalize_slug(h.title) == ns_norm) {
-                    confident_hit = &h;
-                    break;
-                }
             }
             if (confident_hit == nullptr) {
                 ++skipped_ambiguous;
@@ -567,6 +675,12 @@ void AppState::start_modrinth_batch_download_missing(std::vector<std::string> mo
             auto vres = mmep::net::fetch_modrinth_versions(pid, game_ver, loader);
             if ((!vres || vres.value().empty()) && !game_ver.empty()) {
                 vres = mmep::net::fetch_modrinth_versions(pid, {}, loader);
+            }
+            if ((!vres || vres.value().empty()) && !loader.empty()) {
+                vres = mmep::net::fetch_modrinth_versions(pid, game_ver, {});
+            }
+            if ((!vres || vres.value().empty()) && !game_ver.empty() && !loader.empty()) {
+                vres = mmep::net::fetch_modrinth_versions(pid, {}, {});
             }
             if (!vres || vres.value().empty()) {
                 ++failed_count;
@@ -666,32 +780,23 @@ void AppState::join_modrinth_icon_worker_if_needed() {
     }
     if (finished && modrinth_icon_worker_thread_.joinable()) {
         modrinth_icon_worker_thread_.join();
-        std::lock_guard lock(modrinth.icon_mutex);
-        modrinth.icon_worker_finished = false;
+        bool has_pending = false;
+        {
+            std::lock_guard lock(modrinth.icon_mutex);
+            modrinth.icon_worker_finished = false;
+            has_pending = !modrinth.icon_queue.empty();
+        }
+        if (has_pending) {
+            spawn_modrinth_icon_worker_if_needed();
+        }
     }
 }
 
-void AppState::queue_modrinth_icon_downloads(const std::vector<std::string>& urls) {
-    join_modrinth_icon_worker_if_needed();
-    bool added = false;
+void AppState::spawn_modrinth_icon_worker_if_needed() {
     bool need_spawn = false;
     {
         std::lock_guard lock(modrinth.icon_mutex);
-        for (const auto& url : urls) {
-            if (url.empty() || !mmep::net::is_safe_http_url(url)) {
-                continue;
-            }
-            if (thumbnails.has_remote_icon_entry(url) || modrinth.icon_requested.contains(url)) {
-                continue;
-            }
-            if (modrinth.icon_requested.size() > 512) {
-                modrinth.icon_requested.clear();
-            }
-            modrinth.icon_requested.insert(url);
-            modrinth.icon_queue.push_back(url);
-            added = true;
-        }
-        if (added && !modrinth.icon_worker_running) {
+        if (!modrinth.icon_queue.empty() && !modrinth.icon_worker_running && !modrinth_icon_worker_thread_.joinable()) {
             modrinth.icon_worker_running = true;
             modrinth.icon_worker_finished = false;
             modrinth.icon_cancel_requested.store(false, std::memory_order_relaxed);
@@ -701,22 +806,28 @@ void AppState::queue_modrinth_icon_downloads(const std::vector<std::string>& url
     if (!need_spawn) {
         return;
     }
-    if (modrinth_icon_worker_thread_.joinable()) {
-        modrinth_icon_worker_thread_.join();
-    }
     modrinth_icon_worker_thread_ = std::thread([this]() {
         mmep::net::HttpOptions opts{};
         opts.user_agent = "MMEP/0.0.1 (+https://github.com/gglka7/mmep-public)";
         opts.timeout_seconds = 8;
         opts.connect_timeout_seconds = 5;
         opts.cancel_flag = &modrinth.icon_cancel_requested;
+        opts.allowed_hosts = {
+            "cdn.modrinth.com",
+            "cdn-raw.modrinth.com",
+            "api.modrinth.com",
+            "raw.githubusercontent.com",
+            "avatars.githubusercontent.com",
+            "github.com",
+        };
 
-        while (!mmep::net::is_global_http_cancelled() &&
-               !modrinth.icon_cancel_requested.load(std::memory_order_relaxed)) {
+        while (true) {
             std::string url;
             {
                 std::lock_guard lock(modrinth.icon_mutex);
-                if (modrinth.icon_queue.empty()) {
+                if (mmep::net::is_global_http_cancelled() ||
+                    modrinth.icon_cancel_requested.load(std::memory_order_relaxed) ||
+                    modrinth.icon_queue.empty()) {
                     modrinth.icon_worker_running = false;
                     modrinth.icon_worker_finished = true;
                     break;
@@ -736,10 +847,41 @@ void AppState::queue_modrinth_icon_downloads(const std::vector<std::string>& url
             }
             wake_ui_loop();
         }
-        std::lock_guard lock(modrinth.icon_mutex);
-        modrinth.icon_worker_running = false;
-        modrinth.icon_worker_finished = true;
+        wake_ui_loop();
     });
+}
+
+void AppState::queue_modrinth_icon_downloads(const std::vector<std::string>& urls) {
+    join_modrinth_icon_worker_if_needed();
+    bool added = false;
+    static constexpr std::string_view kAllowedIconHosts[] = {
+        "cdn.modrinth.com",
+        "cdn-raw.modrinth.com",
+        "api.modrinth.com",
+        "raw.githubusercontent.com",
+        "avatars.githubusercontent.com",
+        "github.com",
+    };
+    {
+        std::lock_guard lock(modrinth.icon_mutex);
+        for (const auto& url : urls) {
+            if (url.empty() || !mmep::net::is_url_host_allowed(url, kAllowedIconHosts)) {
+                continue;
+            }
+            if (thumbnails.has_remote_icon_entry(url) || modrinth.icon_requested.contains(url)) {
+                continue;
+            }
+            if (modrinth.icon_requested.size() > 512) {
+                modrinth.icon_requested.clear();
+            }
+            modrinth.icon_requested.insert(url);
+            modrinth.icon_queue.push_back(url);
+            added = true;
+        }
+    }
+    if (added) {
+        spawn_modrinth_icon_worker_if_needed();
+    }
 }
 
 void AppState::start_resolve_player_names_online() {
@@ -784,6 +926,7 @@ void AppState::start_resolve_player_names_online() {
         player_lookup_worker_thread_.join();
     }
     player_lookup_worker_thread_ = std::thread([this, uuids = std::move(uuids_online), cache_file, gen]() {
+        try {
         auto norm_uuid = [](std::string_view s) {
             std::string out;
             out.reserve(32);
@@ -791,6 +934,14 @@ void AppState::start_resolve_player_names_online() {
                 if (c != '-' && c != ' ') out.push_back(static_cast<char>(std::tolower(c)));
             }
             return out;
+        };
+        auto is_strict_hex_uuid32 = [](std::string_view s) noexcept {
+            if (s.size() != 32) return false;
+            for (unsigned char c : s) {
+                const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+                if (!hex) return false;
+            }
+            return true;
         };
 
         const std::int64_t now_unix = static_cast<std::int64_t>(
@@ -832,12 +983,14 @@ void AppState::start_resolve_player_names_online() {
                 break;
             }
             const std::string key = norm_uuid(uuids[i]);
-            if (key.size() != 32) continue;
+            if (!is_strict_hex_uuid32(key)) continue;
 
             if (disk_cache.contains(key) && disk_cache[key].is_object()) {
                 const auto& ce = disk_cache[key];
-                const std::int64_t ts = ce.value("ts", std::int64_t{0});
-                const std::string nm = ce.value("name", std::string{});
+                const std::int64_t ts =
+                    (ce.contains("ts") && ce["ts"].is_number_integer()) ? ce["ts"].get<std::int64_t>() : 0;
+                const std::string nm =
+                    (ce.contains("name") && ce["name"].is_string()) ? ce["name"].get<std::string>() : std::string{};
                 const std::int64_t ttl = nm.empty() ? kNegTtlSec : kPosTtlSec;
                 if (now_unix - ts < ttl) {
                     if (!nm.empty()) {
@@ -869,8 +1022,8 @@ void AppState::start_resolve_player_names_online() {
                     const long code = r.value().status_code;
                     if (code == 200) {
                         auto j = nlohmann::json::parse(r.value().body, nullptr, false);
-                        if (j.is_object()) {
-                            found_name = j.value("name", std::string{});
+                        if (j.is_object() && j.contains("name") && j["name"].is_string()) {
+                            found_name = j["name"].get<std::string>();
                             if (!found_name.empty()) {
                                 ++via_mojang;
                             }
@@ -895,22 +1048,27 @@ void AppState::start_resolve_player_names_online() {
                 !mmep::net::is_global_http_cancelled() &&
                 !player_lookup.cancel_requested.load(std::memory_order_relaxed)) {
                 auto r = mmep::net::http_get_response(
-                    "https://playerdb.co/api/player/minecraft/" + uuids[i],
+                    "https://playerdb.co/api/player/minecraft/" + key,
                     fb_opts,
                     256ULL * 1024ULL);
                 if (r.ok()) {
                     const long code = r.value().status_code;
                     if (code == 200) {
                         auto j = nlohmann::json::parse(r.value().body, nullptr, false);
-                        if (j.is_object() && j.value("success", false) &&
+                        const bool ok_flag = j.is_object() && j.contains("success") &&
+                                             j["success"].is_boolean() && j["success"].get<bool>();
+                        if (ok_flag &&
                             j.contains("data") && j["data"].is_object() &&
-                            j["data"].contains("player") && j["data"]["player"].is_object()) {
-                            found_name = j["data"]["player"].value("username", std::string{});
+                            j["data"].contains("player") && j["data"]["player"].is_object() &&
+                            j["data"]["player"].contains("username") &&
+                            j["data"]["player"]["username"].is_string()) {
+                            found_name = j["data"]["player"]["username"].get<std::string>();
                             if (!found_name.empty()) {
                                 ++via_playerdb_fallback;
                             }
-                        } else if (j.is_object() && j.value("error", false) &&
-                                   j.value("code", std::string{}) == "minecraft.invalid_username") {
+                        } else if (j.is_object() && j.contains("error") && j["error"].is_boolean() &&
+                                   j["error"].get<bool>() && j.contains("code") && j["code"].is_string() &&
+                                   j["code"].get<std::string>() == "minecraft.invalid_username") {
                             definitive_not_found = true;
                         }
                     } else if (code == 404) {
@@ -967,6 +1125,23 @@ void AppState::start_resolve_player_names_online() {
             player_lookup.worker_finished = true;
             player_lookup.stage.clear();
         }
+        } catch (const std::exception& e) {
+            std::lock_guard lock(player_lookup.mutex);
+            player_lookup.completion_severity = StatusSeverity::Error;
+            player_lookup.completion_message = std::string("Ошибка поиска ников: ") + e.what();
+            player_lookup.has_completion_notice = true;
+            player_lookup.running = false;
+            player_lookup.worker_finished = true;
+            player_lookup.stage.clear();
+        } catch (...) {
+            std::lock_guard lock(player_lookup.mutex);
+            player_lookup.completion_severity = StatusSeverity::Error;
+            player_lookup.completion_message = "Неизвестная ошибка при поиске ников игроков.";
+            player_lookup.has_completion_notice = true;
+            player_lookup.running = false;
+            player_lookup.worker_finished = true;
+            player_lookup.stage.clear();
+        }
         wake_ui_loop();
     });
 }
@@ -978,11 +1153,49 @@ void AppState::start_mrpack_install_and_mount(const std::filesystem::path& mrpac
         return;
     }
 
-    const std::filesystem::path install_dir =
-        modrinth_cache_dir() / "packs" / mrpack_path.stem();
+    auto sanitize_pack_token = [](std::string_view raw, std::string_view fallback) -> std::string {
+        std::string out;
+        out.reserve(std::min<std::size_t>(raw.size(), 64));
+        for (unsigned char c : raw) {
+            if (out.size() >= 64) break;
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+            out.push_back(ok ? static_cast<char>(c) : '_');
+        }
+        while (!out.empty() && (out.front() == '.' || out.front() == '-')) {
+            out.erase(out.begin());
+        }
+        while (out.find("..") != std::string::npos) {
+            out.replace(out.find(".."), 2, "_");
+        }
+        return out.empty() ? std::string(fallback) : out;
+    };
+    const std::filesystem::path packs_root = modrinth_cache_dir() / "packs";
+    const std::string safe_stem = sanitize_pack_token(
+        mmep::io::path_to_utf8(mrpack_path.stem()), "modpack");
+    const std::filesystem::path install_dir = packs_root / mmep::io::path_from_utf8(safe_stem);
+    {
+        std::error_code p_ec;
+        const auto packs_canon = std::filesystem::weakly_canonical(packs_root, p_ec);
+        const auto dir_canon = std::filesystem::weakly_canonical(install_dir, p_ec);
+        const auto rel_p = std::filesystem::relative(dir_canon, packs_canon, p_ec);
+        if (p_ec || rel_p.empty() || rel_p.is_absolute() || rel_p == "." ||
+            mmep::io::path_to_utf8(*rel_p.begin()) == "..") {
+            log_status(StatusSeverity::Error, "Отклонён небезопасный путь установки .mrpack.");
+            return;
+        }
+    }
 
+    const bool into_session = (session != nullptr && modrinth.mount_into_session);
+    const std::uint64_t snap_doc_id =
+        (into_session && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
     {
         std::lock_guard lock(modrinth.mutex);
+        modrinth.target_mount_into_session = into_session;
+        modrinth.target_doc_id = snap_doc_id;
         modrinth.running = true;
         modrinth.worker_finished = false;
         modrinth.stage = "Установка " + mmep::io::path_to_utf8(mrpack_path.filename()) + "...";
@@ -1174,8 +1387,14 @@ void AppState::start_mojang_install_version(const mmep::net::MojangVersionEntry&
     }
 
     const std::filesystem::path data_dir = mojang_data_dir();
+    const std::uint64_t snap_doc_id =
+        (session != nullptr && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
     {
         std::lock_guard lock(mojang.mutex);
+        mojang.target_doc_id = snap_doc_id;
         mojang.running = true;
         mojang.worker_finished = false;
         mojang.stage = "Подготовка загрузки Minecraft " + entry.id + "...";

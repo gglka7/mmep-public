@@ -219,13 +219,34 @@ void draw_map_2d_canvas(
     const bool can_use_keys =
         !io.WantTextInput &&
         !io.KeyCtrl &&
+        !state.show_command_bar &&
+        state.rebinding_key_action < 0 &&
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
         (viewport_focused || canvas_hovered || view.dragging_pan || view.dragging_select);
     if (can_use_keys) {
-        if (ImGui::IsKeyPressed(ImGuiKey_Tab, false)) {
+        const auto& kb = state.settings.keys;
+        auto is_bound_pressed = [](int key_code) noexcept -> bool {
+            return key_code != static_cast<int>(ImGuiKey_None) &&
+                   ImGui::IsKeyPressed(static_cast<ImGuiKey>(key_code), false);
+        };
+        if (kb.cycle_viewport_mode != static_cast<int>(ImGuiKey_None) &&
+            (ImGui::IsKeyPressed(ImGuiKey_Tab, false) || is_bound_pressed(kb.cycle_viewport_mode))) {
             state.cycle_viewport_mode();
             state.camera_interaction_active = true;
-        } else if (state.settings.keys.focus_selection != static_cast<int>(ImGuiKey_None) &&
-                   ImGui::IsKeyPressed(static_cast<ImGuiKey>(state.settings.keys.focus_selection), false)) {
+        } else if (kb.open_command_bar != static_cast<int>(ImGuiKey_None) &&
+                   (is_bound_pressed(kb.open_command_bar) || ImGui::IsKeyPressed(ImGuiKey_GraveAccent, false))) {
+            state.show_command_bar = !state.show_command_bar;
+            if (state.show_command_bar) {
+                state.focus_command_bar_input = true;
+                if (state.command_bar_input.empty()) {
+                    state.command_bar_input = "/";
+                }
+            }
+        } else if (ImGui::IsKeyPressed(ImGuiKey_F3, false)) {
+            state.viewport_show_hud = !state.viewport_show_hud;
+            state.settings.show_viewport_hud = state.viewport_show_hud;
+            state.save_settings();
+        } else if (is_bound_pressed(kb.focus_selection)) {
             state.focus_map_2d_on_selection(canvas_size.x, canvas_size.y);
             state.log_status(StatusSeverity::Info, "2D-карта: фокус на области выделения.");
             state.camera_interaction_active = true;

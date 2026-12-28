@@ -181,8 +181,18 @@ void AppState::upsert_world_asset_binding(
             return;
         }
     }
-    if (settings.world_asset_bindings.size() >= 64) {
-        settings.world_asset_bindings.erase(settings.world_asset_bindings.begin());
+    // Raise cap to 256 and never evict worlds carrying camera bookmarks or explicit open-mode overrides first!
+    constexpr std::size_t kMaxWorldBindings = 256;
+    if (settings.world_asset_bindings.size() >= kMaxWorldBindings) {
+        auto victim = std::find_if(
+            settings.world_asset_bindings.begin(),
+            settings.world_asset_bindings.end(),
+            [](const WorldAssetBinding& b) {
+                return b.camera_bookmarks.empty() && b.open_mode_override == 0;
+            });
+        if (victim != settings.world_asset_bindings.end()) {
+            settings.world_asset_bindings.erase(victim);
+        }
     }
     settings.world_asset_bindings.push_back(std::move(copy));
 }
@@ -203,8 +213,18 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
     bool need_rebuild = false;
     std::error_code ec;
 
-    // 1. Явная сохранённая привязка для этого мира
-    if (const auto* b = find_world_asset_binding(world_dir)) {
+    // 1. Явная сохранённая привязка ассетов для этого мира
+    // (если WorldAssetBinding создан только ради закладок камеры или open_mode_override,
+    //  не блокируем авто-подхват инстанса лаунчера!)
+    const auto* b = find_world_asset_binding(world_dir);
+    const bool has_explicit_asset_binding =
+        (b != nullptr) &&
+        (!b->client_jar.empty() ||
+         b->isolate_global_assets ||
+         b->has_programmer_art_override ||
+         !b->mods.empty() ||
+         !b->resource_packs.empty());
+    if (has_explicit_asset_binding) {
         if (!b->client_jar.empty()) {
             const auto jp = mmep::io::path_from_utf8(b->client_jar);
             if (std::filesystem::is_regular_file(jp, ec) && !ec) {
@@ -228,9 +248,10 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
         for (const auto& mp : b->mods) {
             const auto p = mmep::io::path_from_utf8(mp.path);
             if (std::filesystem::exists(p, ec) && !ec) {
+                const std::string fname = mmep::io::path_to_utf8(p.filename());
                 mmep::assets::SourceDescriptor desc{};
-                desc.id = "local_mod:" + mmep::io::path_to_utf8(p.filename());
-                desc.display_name = mmep::io::path_to_utf8(p.filename());
+                desc.id = make_unique_source_id(local_mods, "local_mod", fname);
+                desc.display_name = fname;
                 desc.layer = mmep::assets::SourceLayer::Mod;
                 desc.path = p;
                 desc.enabled = mp.enabled;
@@ -241,9 +262,10 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
         for (const auto& rp : b->resource_packs) {
             const auto p = mmep::io::path_from_utf8(rp.path);
             if (std::filesystem::exists(p, ec) && !ec) {
+                const std::string fname = mmep::io::path_to_utf8(p.filename());
                 mmep::assets::SourceDescriptor desc{};
-                desc.id = "local_rp:" + mmep::io::path_to_utf8(p.filename());
-                desc.display_name = mmep::io::path_to_utf8(p.filename());
+                desc.id = make_unique_source_id(local_resource_packs, "local_rp", fname);
+                desc.display_name = fname;
                 desc.layer = mmep::assets::SourceLayer::ResourcePack;
                 desc.path = p;
                 desc.enabled = rp.enabled;
@@ -278,8 +300,9 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
             if (!inst.mods.empty() || !inst.resource_packs.empty()) {
                 for (const auto& m : inst.mods) {
                     if (!m.enabled) continue;
+                    const std::string base_id = m.id.empty() ? mmep::io::path_to_utf8(m.path.filename()) : m.id;
                     mmep::assets::SourceDescriptor desc{};
-                    desc.id = "inst_mod:" + (m.id.empty() ? mmep::io::path_to_utf8(m.path.filename()) : m.id);
+                    desc.id = make_unique_source_id(local_mods, "inst_mod", base_id);
                     desc.display_name = m.display_name.empty() ? mmep::io::path_to_utf8(m.path.filename()) : m.display_name;
                     desc.layer = mmep::assets::SourceLayer::Mod;
                     desc.path = m.path;
@@ -289,9 +312,10 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
                 }
                 for (const auto& rp : inst.resource_packs) {
                     if (!rp.enabled) continue;
+                    const std::string fname = mmep::io::path_to_utf8(rp.path.filename());
                     mmep::assets::SourceDescriptor desc{};
-                    desc.id = "inst_rp:" + mmep::io::path_to_utf8(rp.path.filename());
-                    desc.display_name = rp.name.empty() ? mmep::io::path_to_utf8(rp.path.filename()) : rp.name;
+                    desc.id = make_unique_source_id(local_resource_packs, "inst_rp", fname);
+                    desc.display_name = rp.name.empty() ? fname : rp.name;
                     desc.layer = mmep::assets::SourceLayer::ResourcePack;
                     desc.path = rp.path;
                     desc.enabled = true;
@@ -399,10 +423,14 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
                     return true;
                 }
                 std::size_t sub_checked = 0;
-                for (const auto& sub : std::filesystem::directory_iterator(p, pec)) {
-                    if (pec || ++sub_checked > 32) break;
-                    if (sub.is_directory(pec) && !pec &&
-                        std::filesystem::is_directory(sub.path() / "assets", pec) && !pec) {
+                auto sub_it = std::filesystem::directory_iterator(
+                    p, std::filesystem::directory_options::skip_permission_denied, pec);
+                const auto sub_end = std::filesystem::directory_iterator();
+                for (; !pec && sub_it != sub_end; sub_it.increment(pec)) {
+                    if (++sub_checked > 32) break;
+                    std::error_code fec;
+                    if (sub_it->is_directory(fec) && !fec &&
+                        std::filesystem::is_directory(sub_it->path() / "assets", fec) && !fec) {
                         return true;
                     }
                 }
@@ -434,9 +462,13 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
             const auto scan_dir = world_dir / subdir_name;
             if (!std::filesystem::is_directory(scan_dir, ec) || ec) continue;
             std::vector<std::filesystem::path> entries;
-            for (const auto& e : std::filesystem::directory_iterator(scan_dir, ec)) {
-                if (ec || entries.size() >= 64) break;
-                entries.push_back(e.path());
+            std::error_code it_ec;
+            auto it = std::filesystem::directory_iterator(
+                scan_dir, std::filesystem::directory_options::skip_permission_denied, it_ec);
+            const auto end = std::filesystem::directory_iterator();
+            for (; !it_ec && it != end; it.increment(it_ec)) {
+                if (entries.size() >= 64) break;
+                entries.push_back(it->path());
             }
             std::sort(entries.begin(), entries.end());
             for (const auto& p : entries) {
@@ -484,6 +516,12 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
                     cache_dirs.push_back(mc / "downloads");
                     cache_dirs.push_back(mc / "server-resource-packs");
                 }
+#elif defined(__APPLE__)
+                if (const std::string home = get_env_str("HOME"); !home.empty()) {
+                    const auto mc = mmep::io::path_from_utf8(home) / "Library" / "Application Support" / "minecraft";
+                    cache_dirs.push_back(mc / "downloads");
+                    cache_dirs.push_back(mc / "server-resource-packs");
+                }
 #else
                 if (const std::string home = get_env_str("HOME"); !home.empty()) {
                     const auto mc = mmep::io::path_from_utf8(home) / ".minecraft";
@@ -492,23 +530,49 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
                 }
 #endif
                 bool found_sha1_pack = false;
+                // Pass 1 (O(1) disk I/O): match filename/stem == target_sha1 directly (MC 1.20.3+ downloads/<uuid>/<sha1>)
+                // before falling back to bounded SHA-1 hashing of small legacy cache files.
+                std::vector<std::pair<std::filesystem::path, std::uintmax_t>> fallback_candidates;
                 for (const auto& cdir : cache_dirs) {
                     if (found_sha1_pack || !std::filesystem::is_directory(cdir, ec) || ec) {
                         continue;
                     }
-                    std::size_t checked = 0;
+                    std::size_t scanned = 0;
                     for (auto it = std::filesystem::recursive_directory_iterator(
                              cdir, std::filesystem::directory_options::skip_permission_denied, ec);
-                         !ec && it != std::filesystem::recursive_directory_iterator() && checked < 128;
+                         !ec && it != std::filesystem::recursive_directory_iterator() && scanned < 128;
                          it.increment(ec)) {
                         std::error_code fec;
                         if (!it->is_regular_file(fec) || fec) continue;
                         const auto fsz = it->file_size(fec);
                         if (fec || fsz < 64 || fsz > 250ULL * 1024ULL * 1024ULL) continue;
-                        ++checked;
-                        if (auto h = mmep::io::sha1_file_hex(it->path());
+                        ++scanned;
+                        const std::string fname_low = to_lower_ascii(mmep::io::path_to_utf8(it->path().filename()));
+                        const std::string stem_low = to_lower_ascii(mmep::io::path_to_utf8(it->path().stem()));
+                        if (fname_low == target_sha1 || stem_low == target_sha1) {
+                            if (auto h = mmep::io::sha1_file_hex(it->path());
+                                h && to_lower_ascii(h.value()) == target_sha1) {
+                                mount_embedded_rp(it->path(), "Серверный ресурспак (SHA-1 кэш)");
+                                found_sha1_pack = true;
+                                break;
+                            }
+                        } else if (fsz <= 16ULL * 1024ULL * 1024ULL && fallback_candidates.size() < 16) {
+                            fallback_candidates.emplace_back(it->path(), fsz);
+                        }
+                    }
+                }
+                if (!found_sha1_pack) {
+                    // Pass 2: strictly cap total synchronous SHA-1 bytes on the UI thread to 32 MiB
+                    constexpr std::uintmax_t kMaxUiThreadHashBytes = 32ULL * 1024ULL * 1024ULL;
+                    std::uintmax_t hashed_bytes = 0;
+                    for (const auto& [cand_path, cand_sz] : fallback_candidates) {
+                        if (hashed_bytes + cand_sz > kMaxUiThreadHashBytes) {
+                            continue;
+                        }
+                        hashed_bytes += cand_sz;
+                        if (auto h = mmep::io::sha1_file_hex(cand_path);
                             h && to_lower_ascii(h.value()) == target_sha1) {
-                            mount_embedded_rp(it->path(), "Серверный ресурспак (SHA-1 кэш)");
+                            mount_embedded_rp(cand_path, "Серверный ресурспак (SHA-1 кэш)");
                             found_sha1_pack = true;
                             break;
                         }
@@ -713,16 +777,18 @@ void AppState::add_mods_from_directory(const std::filesystem::path& dir_path) {
         if (!std::filesystem::is_directory(scan_dir, scan_ec) || scan_ec) {
             return found;
         }
-        for (const auto& entry : std::filesystem::directory_iterator(scan_dir, scan_ec)) {
-            if (scan_ec) {
-                break;
-            }
-            if (!entry.is_regular_file(scan_ec) || scan_ec) {
+        std::error_code it_ec;
+        auto it = std::filesystem::directory_iterator(
+            scan_dir, std::filesystem::directory_options::skip_permission_denied, it_ec);
+        const auto end = std::filesystem::directory_iterator();
+        for (; !it_ec && it != end; it.increment(it_ec)) {
+            std::error_code fec;
+            if (!it->is_regular_file(fec) || fec) {
                 continue;
             }
-            const std::string lower = to_lower_ascii(mmep::io::path_to_utf8(entry.path().filename()));
+            const std::string lower = to_lower_ascii(mmep::io::path_to_utf8(it->path().filename()));
             if (lower.ends_with(".jar") || lower.ends_with(".zip") || lower.ends_with(".jar.disabled")) {
-                found.push_back(entry.path());
+                found.push_back(it->path());
             }
         }
         std::sort(found.begin(), found.end());
@@ -832,7 +898,11 @@ void AppState::set_mod_enabled(std::size_t idx, bool enabled) {
     cancel_and_join_map_worker();
     asset_profile.mods[idx].enabled = enabled;
     persist_asset_stack_if_enabled();
+    if (session != nullptr && session_isolate_global_assets) {
+        return; // Global mods are not mounted on isolated world tabs
+    }
     if (vfs != nullptr && vfs->set_source_enabled(asset_profile.mods[idx].id, enabled)) {
+        reload_mod_adapters_from_vfs();
         vfs_indexed_files = vfs->indexed_file_count();
         reset_editor_asset_caches();
         rebuild_vfs_block_index();
@@ -854,7 +924,11 @@ void AppState::set_resource_pack_enabled(std::size_t idx, bool enabled) {
     cancel_and_join_map_worker();
     asset_profile.resource_packs[idx].enabled = enabled;
     persist_asset_stack_if_enabled();
+    if (session != nullptr && session_isolate_global_assets) {
+        return; // Global resource packs are not mounted on isolated world tabs
+    }
     if (vfs != nullptr && vfs->set_source_enabled(asset_profile.resource_packs[idx].id, enabled)) {
+        reload_mod_adapters_from_vfs();
         vfs_indexed_files = vfs->indexed_file_count();
         reset_editor_asset_caches();
         rebuild_vfs_block_index();
@@ -880,6 +954,11 @@ void AppState::move_resource_pack(std::size_t idx, int delta) {
     std::swap(
         asset_profile.resource_packs[idx],
         asset_profile.resource_packs[static_cast<std::size_t>(target)]);
+    if (selected_rp_idx == static_cast<int>(idx)) {
+        selected_rp_idx = target;
+    } else if (selected_rp_idx == target) {
+        selected_rp_idx = static_cast<int>(idx);
+    }
     persist_asset_stack_if_enabled();
     rebuild_vfs();
 }
@@ -1020,11 +1099,29 @@ void AppState::rebuild_vfs() {
     mesh_options.adapters = mod_adapters.get();
 
     vfs = std::move(fresh_vfs);
+    mounted_vfs_session_sig_ = compute_active_session_vfs_sig();
     vfs_indexed_files = vfs->indexed_file_count();
     reset_editor_asset_caches();
     rebuild_vfs_block_index();
 
     refresh_views_after_vfs_change();
+}
+
+void AppState::reload_mod_adapters_from_vfs() {
+    auto fresh_adapters = std::make_shared<mmep::assets::ModAdapterRegistry>();
+    fresh_adapters->load_builtin_defaults();
+    if (vfs != nullptr) {
+        (void)fresh_adapters->load_from_vfs(*vfs);
+    }
+    if (const char* base = SDL_GetBasePath(); base != nullptr && base[0] != '\0') {
+        (void)fresh_adapters->load_from_directory(mmep::io::path_from_utf8(base) / "adapters");
+    }
+    const auto cfg_dir = resolve_settings_file_path().parent_path();
+    if (!cfg_dir.empty()) {
+        (void)fresh_adapters->load_from_directory(cfg_dir / "adapters");
+    }
+    mod_adapters = std::move(fresh_adapters);
+    mesh_options.adapters = mod_adapters.get();
 }
 
 void AppState::reset_editor_asset_caches() {
@@ -1142,17 +1239,14 @@ void AppState::save_asset_profile(const std::filesystem::path& json_path) {
         return;
     }
 
-    std::ofstream out(json_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(serialized.value().data());
+    auto wr = mmep::io::write_file_atomic_durable(
+        json_path,
+        std::span<const std::uint8_t>(bytes, serialized.value().size()));
+    if (!wr) {
         log_status(
             StatusSeverity::Error,
-            "Не удалось открыть файл для записи: " + mmep::io::path_to_utf8(json_path));
-        return;
-    }
-
-    out.write(serialized.value().data(), static_cast<std::streamsize>(serialized.value().size()));
-    if (!out.good()) {
-        log_status(StatusSeverity::Error, "Ошибка записи файла профиля.");
+            "Ошибка атомарной записи профиля: " + wr.error().message);
         return;
     }
 
@@ -1343,6 +1437,7 @@ void AppState::clear_session_assets() {
     session_client_jar.clear();
     session_use_programmer_art.reset();
     selected_local_mod_idx = -1;
+    mark_session_modified();
     rebuild_vfs();
     log_status(StatusSeverity::Info, "Локальные ресурсы сессии сброшены (используется общий стек).");
 }
@@ -1420,11 +1515,14 @@ void AppState::add_local_mods_from_directory(const std::filesystem::path& dir_pa
         return;
     }
     std::size_t added = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(dir_path, ec)) {
-        if (ec) {
-            break;
-        }
-        if (!entry.is_regular_file(ec) || ec) {
+    std::error_code it_ec;
+    auto it = std::filesystem::directory_iterator(
+        dir_path, std::filesystem::directory_options::skip_permission_denied, it_ec);
+    const auto end = std::filesystem::directory_iterator();
+    for (; !it_ec && it != end; it.increment(it_ec)) {
+        const auto& entry = *it;
+        std::error_code fec;
+        if (!entry.is_regular_file(fec) || fec) {
             continue;
         }
         const std::string fname = mmep::io::path_to_utf8(entry.path().filename());
@@ -1531,6 +1629,7 @@ void AppState::set_local_mod_enabled(std::size_t idx, bool enabled) {
         return;
     }
     local_mods[idx].enabled = enabled;
+    mark_session_modified();
     rebuild_vfs();
 }
 
@@ -1554,6 +1653,7 @@ void AppState::move_local_mod(std::size_t idx, int delta) {
     if (selected_local_mod_idx == static_cast<int>(idx)) {
         selected_local_mod_idx = target;
     }
+    mark_session_modified();
     rebuild_vfs();
 }
 
@@ -1570,6 +1670,7 @@ void AppState::remove_local_mod(std::size_t idx) {
     if (selected_local_mod_idx >= static_cast<int>(local_mods.size())) {
         selected_local_mod_idx = static_cast<int>(local_mods.size()) - 1;
     }
+    mark_session_modified();
     rebuild_vfs();
 }
 
@@ -1584,6 +1685,7 @@ void AppState::clear_local_mods() {
     }
     local_mods.clear();
     selected_local_mod_idx = -1;
+    mark_session_modified();
     rebuild_vfs();
 }
 
@@ -1597,6 +1699,7 @@ void AppState::set_local_resource_pack_enabled(std::size_t idx, bool enabled) {
         return;
     }
     local_resource_packs[idx].enabled = enabled;
+    mark_session_modified();
     rebuild_vfs();
 }
 
@@ -1616,6 +1719,7 @@ void AppState::move_local_resource_pack(std::size_t idx, int delta) {
     std::swap(
         local_resource_packs[idx],
         local_resource_packs[static_cast<std::size_t>(target)]);
+    mark_session_modified();
     rebuild_vfs();
 }
 
@@ -1629,6 +1733,7 @@ void AppState::remove_local_resource_pack(std::size_t idx) {
         return;
     }
     local_resource_packs.erase(local_resource_packs.begin() + static_cast<std::ptrdiff_t>(idx));
+    mark_session_modified();
     rebuild_vfs();
 }
 

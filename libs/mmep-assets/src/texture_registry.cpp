@@ -4,6 +4,7 @@
 #include "mmep/assets/texture_registry.hpp"
 
 #include <nlohmann/json.hpp>
+#include <webp/decode.h>
 
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic push
@@ -28,6 +29,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#include <memory>
 
 namespace mmep::assets {
 namespace {
@@ -112,19 +115,82 @@ io::Result<DecodedTexture> decode_png_texture(
     if (png_bytes.empty()) {
         return io::make_error("Empty PNG buffer for texture: " + id);
     }
+    if (png_bytes.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        return io::make_error("PNG buffer too large for texture: " + id);
+    }
+
+    // Guard against image decompression bombs (e.g. 65536x65536 = 16 GiB RGBA) BEFORE allocating pixels!
+    // Allows large HD textures and tall animated strips (up to 16384 wide, 65536 tall, 64M total pixels = 256 MiB).
+    constexpr int kMaxPngWidth = 16384;
+    constexpr int kMaxPngHeight = 65536;
+    constexpr std::uint64_t kMaxPngPixels = 16ULL * 1024ULL * 1024ULL; // 64 MiB RGBA cap per texture
+
+    const bool is_webp =
+        png_bytes.size() >= 12 &&
+        std::memcmp(png_bytes.data(), "RIFF", 4) == 0 &&
+        std::memcmp(png_bytes.data() + 8, "WEBP", 4) == 0;
 
     int w = 0;
     int h = 0;
-    int channels = 0;
-    unsigned char* raw = stbi_load_from_memory(
-        png_bytes.data(),
-        static_cast<int>(png_bytes.size()),
-        &w,
-        &h,
-        &channels,
-        4);
-    if (raw == nullptr || w <= 0 || h <= 0) {
-        return io::make_error("Failed to decode PNG texture: " + id);
+    using RawBufPtr = std::unique_ptr<unsigned char, void(*)(void*)>;
+    RawBufPtr raw(nullptr, &std::free);
+
+    if (is_webp) {
+        int info_w = 0;
+        int info_h = 0;
+        if (!WebPGetInfo(png_bytes.data(), png_bytes.size(), &info_w, &info_h)) {
+            return io::make_error("Invalid WebP header for texture: " + id);
+        }
+        if (info_w <= 0 || info_h <= 0 || info_w > kMaxPngWidth || info_h > kMaxPngHeight ||
+            static_cast<std::uint64_t>(info_w) * static_cast<std::uint64_t>(info_h) > kMaxPngPixels) {
+            return io::make_error(
+                "WebP dimensions exceed safety limits (" + std::to_string(info_w) + "x" +
+                std::to_string(info_h) + ") for texture: " + id);
+        }
+        uint8_t* webp_rgba = WebPDecodeRGBA(png_bytes.data(), png_bytes.size(), &w, &h);
+        if (webp_rgba == nullptr || w <= 0 || h <= 0 || w > kMaxPngWidth || h > kMaxPngHeight ||
+            static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h) > kMaxPngPixels) {
+            if (webp_rgba != nullptr) {
+                WebPFree(webp_rgba);
+            }
+            return io::make_error("Failed to decode WebP texture: " + id);
+        }
+        raw = RawBufPtr(webp_rgba, [](void* p) { WebPFree(p); });
+    } else {
+        int info_w = 0;
+        int info_h = 0;
+        int info_comp = 0;
+        if (!stbi_info_from_memory(
+                png_bytes.data(),
+                static_cast<int>(png_bytes.size()),
+                &info_w,
+                &info_h,
+                &info_comp)) {
+            return io::make_error("Invalid image header for texture: " + id);
+        }
+        if (info_w <= 0 || info_h <= 0 || info_w > kMaxPngWidth || info_h > kMaxPngHeight ||
+            static_cast<std::uint64_t>(info_w) * static_cast<std::uint64_t>(info_h) > kMaxPngPixels) {
+            return io::make_error(
+                "Image dimensions exceed safety limits (" + std::to_string(info_w) + "x" +
+                std::to_string(info_h) + ") for texture: " + id);
+        }
+
+        int channels = 0;
+        unsigned char* stbi_rgba = stbi_load_from_memory(
+            png_bytes.data(),
+            static_cast<int>(png_bytes.size()),
+            &w,
+            &h,
+            &channels,
+            4);
+        if (!stbi_rgba || w <= 0 || h <= 0 || w > kMaxPngWidth || h > kMaxPngHeight ||
+            static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h) > kMaxPngPixels) {
+            if (stbi_rgba != nullptr) {
+                stbi_image_free(stbi_rgba);
+            }
+            return io::make_error("Failed to decode image texture: " + id);
+        }
+        raw = RawBufPtr(stbi_rgba, &stbi_image_free);
     }
 
     DecodedTexture tex;
@@ -136,27 +202,50 @@ io::Result<DecodedTexture> decode_png_texture(
 
     if (!mcmeta_json.empty()) {
         try {
-            const auto j = nlohmann::json::parse(mcmeta_json);
-            if (j.contains("animation") && j["animation"].is_object()) {
+            const auto j = nlohmann::json::parse(mcmeta_json, nullptr, false);
+            if (j.is_object() && j.contains("animation") && j["animation"].is_object()) {
                 const auto& anim = j["animation"];
                 tex.animation.animated = true;
-                tex.animation.frame_time = std::max(1, anim.value("frametime", 1));
-                tex.animation.interpolate = anim.value("interpolate", false);
+                if (anim.contains("frametime") && anim["frametime"].is_number_integer()) {
+                    const auto ft = anim["frametime"].get<std::int64_t>();
+                    tex.animation.frame_time = static_cast<int>(std::clamp<std::int64_t>(ft, 1, 100000));
+                }
+                if (anim.contains("interpolate") && anim["interpolate"].is_boolean()) {
+                    tex.animation.interpolate = anim["interpolate"].get<bool>();
+                }
 
-                const int req_w = anim.value("width", 0);
-                const int req_h = anim.value("height", 0);
-                if (req_w > 0 && req_h > 0 && req_w <= w && req_h <= h) {
+                int req_w = 0;
+                int req_h = 0;
+                if (anim.contains("width") && anim["width"].is_number_integer()) {
+                    const auto v = anim["width"].get<std::int64_t>();
+                    if (v > 0 && v <= w) req_w = static_cast<int>(v);
+                }
+                if (anim.contains("height") && anim["height"].is_number_integer()) {
+                    const auto v = anim["height"].get<std::int64_t>();
+                    if (v > 0 && v <= h) req_h = static_cast<int>(v);
+                }
+                if (req_w > 0 && req_h > 0) {
                     tex.frame_width = req_w;
+                    tex.frame_height = req_h;
+                } else if (req_w > 0 && req_h == 0) {
+                    tex.frame_width = req_w;
+                    tex.frame_height = (h >= req_w && (h % req_w) == 0) ? req_w : std::min(h, req_w);
+                } else if (req_h > 0 && req_w == 0) {
+                    tex.frame_width = w;
                     tex.frame_height = req_h;
                 } else if (h > w && (h % w) == 0) {
                     // Standard Minecraft vertical strip (e.g. 16x512 -> 32 frames of 16x16)
                     tex.frame_width = w;
                     tex.frame_height = w;
                 }
-                tex.animation.frame_count = std::max(1, h / tex.frame_height);
+                tex.animation.frame_count = std::max(1, h / std::max(1, tex.frame_height));
             }
         } catch (...) {
-            // Ignore malformed .mcmeta; fall back to full image
+            // Fall back to vertical strip if animated strip had malformed .mcmeta
+            if (h > w && (h % w) == 0) {
+                tex.frame_width = w;
+                tex.frame_height = w;
+            }
         }
     }
 
@@ -165,9 +254,9 @@ io::Result<DecodedTexture> decode_png_texture(
     for (int y = 0; y < tex.frame_height; ++y) {
         const std::size_t src_off = static_cast<std::size_t>(y) * static_cast<std::size_t>(w) * 4;
         const std::size_t dst_off = static_cast<std::size_t>(y) * row_bytes;
-        std::memcpy(tex.rgba_first_frame.data() + dst_off, raw + src_off, row_bytes);
+        std::memcpy(tex.rgba_first_frame.data() + dst_off, raw.get() + src_off, row_bytes);
     }
-    stbi_image_free(raw);
+    raw.reset();
 
     analyze_pixels(tex);
     return tex;
@@ -179,6 +268,9 @@ TextureRegistry::~TextureRegistry() = default;
 void TextureRegistry::clear_cache() {
     std::lock_guard lock(mutex_);
     cache_.clear();
+    procedural_sign_count_.store(0, std::memory_order_relaxed);
+    procedural_head_count_.store(0, std::memory_order_relaxed);
+    procedural_banner_count_.store(0, std::memory_order_relaxed);
 }
 
 io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_texture(
@@ -212,6 +304,26 @@ io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_texture(
 
     auto ptr = std::make_shared<const DecodedTexture>(std::move(decoded.value()));
     std::lock_guard lock(mutex_);
+    // Soft cap on cached non-procedural textures (~512 MiB) so browsing giant HD resource packs cannot OOM.
+    // Procedural mmep:* textures (signs/heads/banners) are never evicted here; callers hold shared_ptr anyway.
+    constexpr std::size_t kMaxCachedBytes = 512ULL * 1024ULL * 1024ULL;
+    std::size_t total_bytes = 0;
+    for (const auto& [k, v] : cache_) {
+        if (v) total_bytes += v->rgba_first_frame.size();
+    }
+    if (total_bytes + ptr->rgba_first_frame.size() > kMaxCachedBytes) {
+        for (auto it = cache_.begin();
+             it != cache_.end() && total_bytes + ptr->rgba_first_frame.size() > kMaxCachedBytes; ) {
+            if (!it->first.starts_with("mmep:")) {
+                if (it->second) {
+                    total_bytes -= it->second->rgba_first_frame.size();
+                }
+                it = cache_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     cache_.emplace(tex_id, ptr);
     return ptr;
 }

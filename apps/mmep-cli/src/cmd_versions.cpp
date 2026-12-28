@@ -10,6 +10,8 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -18,6 +20,12 @@
 namespace mmep::cli {
 
 int cmd_versions(int argc, char** argv) {
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h") {
+            std::cout << "Usage: mmep-cli versions [--search <query>] [--snapshots] [--all] [--limit <N>]\n";
+            return 0;
+        }
+    }
     net::VersionFilterOptions opt;
     std::size_t limit = 20;
 
@@ -34,12 +42,17 @@ int cmd_versions(int argc, char** argv) {
             opt.show_alphas = true;
             opt.show_others = true;
         } else if (arg == "--limit" && i + 1 < argc) {
-            try {
-                limit = static_cast<std::size_t>(std::stoul(argv[++i]));
-            } catch (...) {
-                spdlog::error("Invalid --limit value");
+            const std::string_view sv(argv[++i]);
+            std::int64_t parsed = 0;
+            const auto r = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+            if (r.ec != std::errc{} || r.ptr != sv.data() + sv.size() || parsed <= 0 || parsed > 100000) {
+                spdlog::error("Invalid --limit value '{}' (must be integer in 1..100000)", sv);
                 return 1;
             }
+            limit = static_cast<std::size_t>(parsed);
+        } else {
+            spdlog::error("Unknown option or missing value for versions: '{}'", arg);
+            return 1;
         }
     }
 
@@ -71,9 +84,18 @@ int cmd_versions(int argc, char** argv) {
 }
 
 int cmd_install_version(int argc, char** argv) {
-    if (argc < 3) {
+    auto print_help = []() {
         std::cout << "Usage: mmep-cli install-version <version_id> [--data-dir <mc-data-dir>]\n";
+    };
+    if (argc < 3) {
+        print_help();
         return 1;
+    }
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h") {
+            print_help();
+            return 0;
+        }
     }
 
     const std::string target_id = argv[2];
@@ -83,6 +105,9 @@ int cmd_install_version(int argc, char** argv) {
         const std::string_view arg = argv[i];
         if (arg == "--data-dir" && i + 1 < argc) {
             data_dir = io::path_from_utf8(argv[++i]);
+        } else {
+            spdlog::error("Unknown option or missing value for install-version: '{}'", arg);
+            return 1;
         }
     }
 

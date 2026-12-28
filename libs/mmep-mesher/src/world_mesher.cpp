@@ -254,6 +254,10 @@ std::string bake_composited_banner_texture(
     if (textures.find_cached_texture(key) != nullptr) {
         return key;
     }
+    constexpr std::size_t kMaxProceduralBanners = 256;
+    if (textures.procedural_banner_count() >= kMaxProceduralBanners) {
+        return cloth_base_tex;
+    }
 
     auto base_res = textures.load_texture(cloth_base_tex);
     if (!base_res || base_res.value() == nullptr) {
@@ -377,7 +381,9 @@ std::string bake_composited_banner_texture(
         if (!any) break;
     }
 
-    (void)textures.register_procedural_texture(key, w, h, std::move(canvas), assets::AlphaClass::Opaque);
+    if (textures.register_procedural_texture(key, w, h, std::move(canvas), assets::AlphaClass::Opaque) != nullptr) {
+        textures.increment_procedural_banner_count();
+    }
     return key;
 }
 
@@ -1272,14 +1278,27 @@ Vec3 compute_animatable_pivot_local(
         return {px, py, pz};
     }
     if (cat == AnimatableCategory::Chest) {
-        // Rear lid hinge pivot (y=9/16, z/x shifted 7/16 toward back edge according to facing)
+        // Rear lid hinge pivot (y=9/16, z/x shifted 7/16 toward back edge according to facing).
+        // For double chests (canonicalized onto the `left` half), shift along the seam axis by +0.5/-0.5
+        // so the hinge sits squarely on the middle seam between both halves!
+        const std::string_view ctype = prop_or("type", "single");
+        const bool is_double = (ctype == "left" || ctype == "right");
         float px = bx + 0.5f;
         float pz = bz + 0.5f;
         constexpr float kBack = 1.0f / 16.0f;
-        if (facing == "north")      pz = bz + (1.0f - kBack);
-        else if (facing == "south") pz = bz + kBack;
-        else if (facing == "east")  px = bx + kBack;
-        else if (facing == "west")  px = bx + (1.0f - kBack);
+        if (facing == "north") {
+            pz = bz + (1.0f - kBack);
+            if (is_double) px = bx + 1.0f;
+        } else if (facing == "south") {
+            pz = bz + kBack;
+            if (is_double) px = bx;
+        } else if (facing == "east") {
+            px = bx + kBack;
+            if (is_double) pz = bz + 1.0f;
+        } else if (facing == "west") {
+            px = bx + (1.0f - kBack);
+            if (is_double) pz = bz;
+        }
         return {px, by + (9.0f / 16.0f), pz};
     }
     if (cat == AnimatableCategory::FenceGate ||
@@ -1368,24 +1387,45 @@ std::map<AnimatableCategory, std::size_t> count_animatable_blocks_in_box(
             const auto& chunk = *c_res.value();
             const std::int32_t wx0 = std::max(x0, cx * 16);
             const std::int32_t wx1 = std::min(x1, cx * 16 + 15);
-            for (std::int32_t wy = y0; wy <= y1; ++wy) {
-                for (std::int32_t wz = wz0; wz <= wz1; ++wz) {
-                    const int lz = world::block_local_in_section(wz);
-                    for (std::int32_t wx = wx0; wx <= wx1; ++wx) {
-                        const auto sid = chunk.get_block(world::block_local_in_section(wx), wy, lz);
-                        if (sid == world::kAirStateId) continue;
-                        const auto& st = interner.get(sid);
-                        const auto cat = classify_animatable_block(st.id);
-                        if (cat == AnimatableCategory::None) continue;
-                        // Count 2-block doors once (by lower half)
-                        if (cat == AnimatableCategory::Door) {
-                            if (auto hit = st.properties.find("half"); hit != st.properties.end() && hit->second == "upper") {
-                                continue;
+            for (const auto& [sec_y, sec] : chunk.sections) {
+                if (!sec || !sec->has_block_states()) continue;
+                const std::int32_t sec_y0 = static_cast<std::int32_t>(sec_y) * 16;
+                const std::int32_t sec_y1 = sec_y0 + 15;
+                if (sec_y1 < y0 || sec_y0 > y1) continue;
+                if (sec->is_uniform_blocks()) {
+                    const auto only = sec->block_palette().empty() ? world::kAirStateId : sec->block_palette()[0];
+                    if (only == world::kAirStateId) continue;
+                    const auto& ust = interner.get(only);
+                    if (classify_animatable_block(ust.id) == AnimatableCategory::None) continue;
+                }
+                const std::int32_t wy0 = std::max(y0, sec_y0);
+                const std::int32_t wy1 = std::min(y1, sec_y1);
+                for (std::int32_t wy = wy0; wy <= wy1; ++wy) {
+                    const int ly = static_cast<int>(wy - sec_y0);
+                    for (std::int32_t wz = wz0; wz <= wz1; ++wz) {
+                        const int lz = world::block_local_in_section(wz);
+                        for (std::int32_t wx = wx0; wx <= wx1; ++wx) {
+                            const auto sid = sec->get_block(world::block_local_in_section(wx), ly, lz);
+                            if (sid == world::kAirStateId) continue;
+                            const auto& st = interner.get(sid);
+                            const auto cat = classify_animatable_block(st.id);
+                            if (cat == AnimatableCategory::None) continue;
+                            // Count 2-block doors once (by lower half)
+                            if (cat == AnimatableCategory::Door) {
+                                if (auto hit = st.properties.find("half"); hit != st.properties.end() && hit->second == "upper") {
+                                    continue;
+                                }
                             }
+                            // Count double chests once (by canonical left half)
+                            if (cat == AnimatableCategory::Chest) {
+                                if (auto tit = st.properties.find("type"); tit != st.properties.end() && tit->second == "right") {
+                                    continue;
+                                }
+                            }
+                            if (!passes_animatable_spatial_mask(wx, wy, wz, split_opts)) continue;
+                            if (!split_opts.id_substring.empty() && !contains_ci_ascii(st.id, split_opts.id_substring)) continue;
+                            ++counts[cat];
                         }
-                        if (!passes_animatable_spatial_mask(wx, wy, wz, split_opts)) continue;
-                        if (!split_opts.id_substring.empty() && !contains_ci_ascii(st.id, split_opts.id_substring)) continue;
-                        ++counts[cat];
                     }
                 }
             }
@@ -1429,12 +1469,19 @@ io::Result<MeshResult> mesh_snapshot_box(
         return result;
     }
 
+    const std::int32_t cut_x0 = options.has_cutaway_bounds ? std::min(options.cutaway_min.x, options.cutaway_max.x) : x0;
+    const std::int32_t cut_x1 = options.has_cutaway_bounds ? std::max(options.cutaway_min.x, options.cutaway_max.x) : x1;
+    const std::int32_t cut_y0 = options.has_cutaway_bounds ? std::min(options.cutaway_min.y, options.cutaway_max.y) : y0;
+    const std::int32_t cut_y1 = options.has_cutaway_bounds ? std::max(options.cutaway_min.y, options.cutaway_max.y) : y1;
+    const std::int32_t cut_z0 = options.has_cutaway_bounds ? std::min(options.cutaway_min.z, options.cutaway_max.z) : z0;
+    const std::int32_t cut_z1 = options.has_cutaway_bounds ? std::max(options.cutaway_min.z, options.cutaway_max.z) : z1;
+
     auto get_block_fast = [&](std::int32_t wx, std::int32_t wy, std::int32_t wz) -> world::RuntimeStateId {
         if (options.custom_y_cut_enabled && wy > options.custom_y_cut_max) {
             return world::kAirStateId;
         }
         if (options.treat_outside_bounds_as_air &&
-            (wx < x0 || wx > x1 || wz < z0 || wz > z1 || wy < y0 || wy > y1)) {
+            (wx < cut_x0 || wx > cut_x1 || wz < cut_z0 || wz > cut_z1 || wy < cut_y0 || wy > cut_y1)) {
             return world::kAirStateId;
         }
         const world::ChunkPos cp{world::block_to_chunk(wx), world::block_to_chunk(wz)};
@@ -1461,6 +1508,38 @@ io::Result<MeshResult> mesh_snapshot_box(
     std::unordered_map<world::RuntimeStateId, bool> full_cube_cache;
     std::unordered_map<world::RuntimeStateId, BlockFaceMasks> face_mask_cache;
 
+    // Helper to resolve ModAdapter block alias, property_overrides, texture aliases & alpha overrides
+    // consistently across is_full_geometry_cube, is_full_opaque_occluder, and get_opaque_face_masks.
+    auto resolve_adapter_for_occlusion = [&](const world::BlockState& st,
+                                             std::string& out_id,
+                                             std::map<std::string, std::string>& out_props,
+                                             std::optional<assets::AlphaClass>& out_alpha) -> bool {
+        out_id = st.id;
+        out_props = st.properties;
+        out_alpha = std::nullopt;
+        if (options.adapters != nullptr) {
+            if (options.adapters->is_hidden_technical_block(st.id)) {
+                return false;
+            }
+            if (const auto* alias = options.adapters->find_block_alias(st.id)) {
+                out_id = alias->target_block_id;
+                for (const auto& [pk, pv] : alias->property_overrides) {
+                    out_props[pk] = pv;
+                }
+            }
+            out_alpha = options.adapters->find_alpha_override(st.id);
+        }
+        return true;
+    };
+    auto resolve_adapter_tex = [&](const std::string& raw_tex) -> std::string {
+        if (options.adapters != nullptr && !raw_tex.empty()) {
+            if (auto talias = options.adapters->find_texture_alias(raw_tex); talias.has_value() && !talias->empty()) {
+                return std::string(*talias);
+            }
+        }
+        return raw_tex;
+    };
+
     auto is_full_geometry_cube = [&](world::RuntimeStateId sid) -> bool {
         if (sid == world::kAirStateId) {
             return false;
@@ -1475,7 +1554,14 @@ io::Result<MeshResult> mesh_snapshot_box(
             full_cube_cache.emplace(sid, false);
             return false;
         }
-        const auto app = models.resolve(st.id, st.properties, 0);
+        std::string resolve_id;
+        std::map<std::string, std::string> eff_props;
+        std::optional<assets::AlphaClass> adapter_alpha;
+        if (!resolve_adapter_for_occlusion(st, resolve_id, eff_props, adapter_alpha)) {
+            full_cube_cache.emplace(sid, false);
+            return false;
+        }
+        const auto app = models.resolve(resolve_id, eff_props, 0);
         const bool is_cube = app.is_missing_fallback
             ? (options.emit_missing_cubes && !assets::is_known_non_opaque_fallback(st.id))
             : app.is_full_opaque_cube;
@@ -1494,14 +1580,28 @@ io::Result<MeshResult> mesh_snapshot_box(
         if (st.is_air() ||
             detect_fluid_kind(st) != FluidKind::None ||
             is_block_hidden_by_filter(st, options) ||
+            is_skipped_technical_block(st.id, options) ||
             (options.animatable_split.any_category_enabled() &&
              options.animatable_split.is_category_enabled(classify_animatable_block(st.id)))) {
             full_opaque_cache.emplace(sid, false);
             return false;
         }
-        const auto app = models.resolve(st.id, st.properties, 0);
+        std::string resolve_id;
+        std::map<std::string, std::string> eff_props;
+        std::optional<assets::AlphaClass> adapter_alpha;
+        if (!resolve_adapter_for_occlusion(st, resolve_id, eff_props, adapter_alpha)) {
+            full_opaque_cache.emplace(sid, false);
+            return false;
+        }
+        if (adapter_alpha.has_value() && *adapter_alpha != assets::AlphaClass::Opaque) {
+            full_opaque_cache.emplace(sid, false);
+            return false;
+        }
+        const auto app = models.resolve(resolve_id, eff_props, 0);
         bool opaque = app.is_full_opaque_cube;
-        if (options.solid_leaves && assets::is_leaves_block_id(st.id)) {
+        if (adapter_alpha.has_value() && *adapter_alpha == assets::AlphaClass::Opaque && app.is_full_opaque_cube) {
+            opaque = true;
+        } else if (options.solid_leaves && assets::is_leaves_block_id(st.id)) {
             opaque = true;
         } else if (app.is_missing_fallback) {
             // Инвариант экспорта: если неизвестные блоки вырезаются или отделяются в MMEP_Missing_Blocks,
@@ -1514,9 +1614,10 @@ io::Result<MeshResult> mesh_snapshot_box(
             for (const auto& elem : app.parts.front().model->elements) {
                 for (const auto& f : elem.faces) {
                     if (f.has_value() && !f->texture.empty()) {
+                        const std::string resolved_ftex = resolve_adapter_tex(f->texture);
                         if (f->force_translucent && is_genuinely_translucent_block(st.id)) {
                             opaque = false;
-                        } else if (auto t = textures.load_texture(f->texture)) {
+                        } else if (auto t = textures.load_texture(resolved_ftex)) {
                             if (t.value()->alpha_class != assets::AlphaClass::Opaque) {
                                 opaque = false;
                             }
@@ -1562,9 +1663,20 @@ io::Result<MeshResult> mesh_snapshot_box(
              options.animatable_split.is_category_enabled(classify_animatable_block(st.id)))) {
             return face_mask_cache.emplace(sid, masks).first->second;
         }
-        const auto app = models.resolve(st.id, st.properties, 0);
+        std::string resolve_id;
+        std::map<std::string, std::string> eff_props;
+        std::optional<assets::AlphaClass> adapter_alpha;
+        if (!resolve_adapter_for_occlusion(st, resolve_id, eff_props, adapter_alpha)) {
+            return face_mask_cache.emplace(sid, masks).first->second;
+        }
+        if (adapter_alpha.has_value() && *adapter_alpha != assets::AlphaClass::Opaque) {
+            return face_mask_cache.emplace(sid, masks).first->second;
+        }
+        const auto app = models.resolve(resolve_id, eff_props, 0);
         if (!app.is_missing_fallback) {
             const bool is_leaves = assets::is_leaves_block_id(st.id);
+            const bool adapter_forced_opaque =
+                adapter_alpha.has_value() && *adapter_alpha == assets::AlphaClass::Opaque;
             for (const auto& part : app.parts) {
                 if (part.model == nullptr) continue;
                 for (const auto& elem : part.model->elements) {
@@ -1576,11 +1688,13 @@ io::Result<MeshResult> mesh_snapshot_box(
                         const auto& f = *elem.faces[static_cast<std::size_t>(di)];
                         if (f.texture.empty()) continue;
                         bool face_opaque = true;
-                        if (is_leaves) {
+                        if (adapter_forced_opaque) {
+                            face_opaque = true;
+                        } else if (is_leaves) {
                             face_opaque = options.solid_leaves;
                         } else if (f.force_translucent && is_genuinely_translucent_block(st.id)) {
                             face_opaque = false;
-                        } else if (auto t = textures.load_texture(f.texture)) {
+                        } else if (auto t = textures.load_texture(resolve_adapter_tex(f.texture))) {
                             face_opaque = (t.value()->alpha_class == assets::AlphaClass::Opaque);
                         }
                         if (!face_opaque) continue;
@@ -1679,16 +1793,26 @@ io::Result<MeshResult> mesh_snapshot_box(
     }
 
     // Fast Surface-Only mode for giant multi-hundred/multi-thousand chunk areas
-    const std::size_t box_w = static_cast<std::size_t>(x1 - x0 + 1);
-    const std::size_t box_h = static_cast<std::size_t>(y1 - y0 + 1);
-    const std::size_t box_l = static_cast<std::size_t>(z1 - z0 + 1);
+    const std::int64_t span_x64 = static_cast<std::int64_t>(x1) - static_cast<std::int64_t>(x0) + 1;
+    const std::int64_t span_y64 = static_cast<std::int64_t>(y1) - static_cast<std::int64_t>(y0) + 1;
+    const std::int64_t span_z64 = static_cast<std::int64_t>(z1) - static_cast<std::int64_t>(z0) + 1;
+    if (span_x64 <= 0 || span_y64 <= 0 || span_z64 <= 0) {
+        return result;
+    }
+    const std::size_t box_w = static_cast<std::size_t>(span_x64);
+    const std::size_t box_h = static_cast<std::size_t>(span_y64);
+    const std::size_t box_l = static_cast<std::size_t>(span_z64);
 
     std::vector<std::int32_t> surface_top_any;
     std::vector<std::int32_t> surface_top_opaque;
     const std::size_t surf_stride_x = box_w + 2;
     const std::size_t surf_stride_z = box_l + 2;
+    constexpr std::uint64_t kMaxSurfaceOnlyCols = 16ULL * 1024ULL * 1024ULL;
+    const bool use_surface_only = options.surface_only &&
+        static_cast<std::uint64_t>(surf_stride_x) <= kMaxSurfaceOnlyCols &&
+        static_cast<std::uint64_t>(surf_stride_z) <= (kMaxSurfaceOnlyCols / std::max<std::uint64_t>(1ULL, surf_stride_x));
 
-    if (options.surface_only) {
+    if (use_surface_only) {
         const std::int32_t kNoBlock = y0 - 1;
         const std::int32_t scan_y_hi = options.surface_skip_nether_ceiling
             ? std::min<std::int32_t>(y1, 126)
@@ -1786,19 +1910,42 @@ io::Result<MeshResult> mesh_snapshot_box(
         }
     }
 
-    // Optional Cave Culling: 6-neighbor BFS through non-opaque cells starting from sky/open air
-    const bool use_cave_cull = options.cull_caves && !options.surface_only;
-    std::vector<std::uint8_t> cave_reachable;
-    std::vector<std::uint8_t> cave_solid;
+    // Optional Cave Culling: 6-neighbor BFS through non-opaque cells starting from sky/open air.
+    // Uses compact 1-bit bitsets + flat uint32 BFS queue and gracefully disables itself above 64M cells
+    // so giant exports never trigger multi-GB OOM crashes.
+    constexpr std::uint64_t kMaxCaveCullCells = 64ULL * 1024ULL * 1024ULL; // 16 MiB bitsets max
+    bool use_cave_cull = options.cull_caves && !use_surface_only;
+    std::uint64_t cave_total_cells = 0;
+    if (use_cave_cull) {
+        const auto w64 = static_cast<std::uint64_t>(span_x64);
+        const auto h64 = static_cast<std::uint64_t>(span_y64);
+        const auto l64 = static_cast<std::uint64_t>(span_z64);
+        if (w64 > kMaxCaveCullCells || h64 > kMaxCaveCullCells || l64 > kMaxCaveCullCells ||
+            w64 > (kMaxCaveCullCells / h64) || (w64 * h64) > (kMaxCaveCullCells / l64)) {
+            use_cave_cull = false;
+        } else {
+            cave_total_cells = w64 * h64 * l64;
+        }
+    }
+
+    std::vector<std::uint64_t> cave_reachable_bits;
+    std::vector<std::uint64_t> cave_solid_bits;
+    auto test_bit = [](const std::vector<std::uint64_t>& bits, std::size_t idx) noexcept -> bool {
+        return ((bits[idx >> 6U] >> (idx & 63U)) & 1ULL) != 0ULL;
+    };
+    auto set_bit = [](std::vector<std::uint64_t>& bits, std::size_t idx) noexcept {
+        bits[idx >> 6U] |= (1ULL << (idx & 63U));
+    };
 
     auto cell_index = [&](std::size_t lx, std::size_t ly, std::size_t lz) noexcept -> std::size_t {
         return (ly * box_l + lz) * box_w + lx;
     };
 
-    if (use_cave_cull) {
-        const std::size_t total_cells = box_w * box_h * box_l;
-        cave_solid.assign(total_cells, 0);
-        cave_reachable.assign(total_cells, 0);
+    if (use_cave_cull && cave_total_cells > 0) {
+        const std::size_t total_cells = static_cast<std::size_t>(cave_total_cells);
+        const std::size_t word_count = (total_cells + 63U) >> 6U;
+        cave_solid_bits.assign(word_count, 0ULL);
+        cave_reachable_bits.assign(word_count, 0ULL);
 
         for (std::size_t ly = 0; ly < box_h; ++ly) {
             for (std::size_t lz = 0; lz < box_l; ++lz) {
@@ -1808,18 +1955,20 @@ io::Result<MeshResult> mesh_snapshot_box(
                         y0 + static_cast<std::int32_t>(ly),
                         z0 + static_cast<std::int32_t>(lz));
                     if (is_full_opaque_occluder(sid)) {
-                        cave_solid[cell_index(lx, ly, lz)] = 1;
+                        set_bit(cave_solid_bits, cell_index(lx, ly, lz));
                     }
                 }
             }
         }
 
-        std::queue<std::array<std::size_t, 3>> q;
+        const std::size_t slice_stride = box_w * box_l;
+        std::vector<std::uint32_t> bfs_q;
+        bfs_q.reserve(std::min<std::size_t>(total_cells, 65536U));
         auto seed_cell = [&](std::size_t lx, std::size_t ly, std::size_t lz) {
             const std::size_t idx = cell_index(lx, ly, lz);
-            if (!cave_solid[idx] && !cave_reachable[idx]) {
-                cave_reachable[idx] = 1;
-                q.push({lx, ly, lz});
+            if (!test_bit(cave_solid_bits, idx) && !test_bit(cave_reachable_bits, idx)) {
+                set_bit(cave_reachable_bits, idx);
+                bfs_q.push_back(static_cast<std::uint32_t>(idx));
             }
         };
 
@@ -1829,8 +1978,43 @@ io::Result<MeshResult> mesh_snapshot_box(
                 seed_cell(lx, box_h - 1, lz);
             }
         }
-        // Fallback if top layer is completely solid (e.g. closed interior room selection)
-        if (q.empty()) {
+        // Also seed from side/bottom boundary non-opaque cells whose external neighbor is non-opaque
+        // (preserves cutaway cave mouths & seamless tile boundaries without exposing sealed underground caves!)
+        const bool bottom_outside_open = !options.cull_void_bottom || y0 > options.world_min_y;
+        for (std::size_t ly = 0; ly < box_h; ++ly) {
+            const std::int32_t wy = y0 + static_cast<std::int32_t>(ly);
+            for (std::size_t lx = 0; lx < box_w; ++lx) {
+                const std::int32_t wx = x0 + static_cast<std::int32_t>(lx);
+                if (!is_full_opaque_occluder(get_block_fast(wx, wy, z0 - 1))) {
+                    seed_cell(lx, ly, 0);
+                }
+                if (!is_full_opaque_occluder(get_block_fast(wx, wy, z1 + 1))) {
+                    seed_cell(lx, ly, box_l - 1);
+                }
+            }
+            for (std::size_t lz = 0; lz < box_l; ++lz) {
+                const std::int32_t wz = z0 + static_cast<std::int32_t>(lz);
+                if (!is_full_opaque_occluder(get_block_fast(x0 - 1, wy, wz))) {
+                    seed_cell(0, ly, lz);
+                }
+                if (!is_full_opaque_occluder(get_block_fast(x1 + 1, wy, wz))) {
+                    seed_cell(box_w - 1, ly, lz);
+                }
+            }
+        }
+        if (bottom_outside_open) {
+            for (std::size_t lz = 0; lz < box_l; ++lz) {
+                const std::int32_t wz = z0 + static_cast<std::int32_t>(lz);
+                for (std::size_t lx = 0; lx < box_w; ++lx) {
+                    const std::int32_t wx = x0 + static_cast<std::int32_t>(lx);
+                    if (!is_full_opaque_occluder(get_block_fast(wx, y0 - 1, wz))) {
+                        seed_cell(lx, 0, lz);
+                    }
+                }
+            }
+        }
+        // Fallback if top & all open boundaries are completely solid (e.g. closed interior room selection)
+        if (bfs_q.empty()) {
             for (std::size_t ly = 0; ly < box_h; ++ly) {
                 for (std::size_t lx = 0; lx < box_w; ++lx) {
                     seed_cell(lx, ly, 0);
@@ -1843,9 +2027,12 @@ io::Result<MeshResult> mesh_snapshot_box(
             }
         }
 
-        while (!q.empty()) {
-            const auto [cx, cy, cz] = q.front();
-            q.pop();
+        for (std::size_t head = 0; head < bfs_q.size(); ++head) {
+            const std::size_t cur = bfs_q[head];
+            const std::size_t cy = cur / slice_stride;
+            const std::size_t rem = cur - cy * slice_stride;
+            const std::size_t cz = rem / box_w;
+            const std::size_t cx = rem - cz * box_w;
             if (cx > 0)         seed_cell(cx - 1, cy, cz);
             if (cx + 1 < box_w) seed_cell(cx + 1, cy, cz);
             if (cy > 0)         seed_cell(cx, cy - 1, cz);
@@ -1863,11 +2050,14 @@ io::Result<MeshResult> mesh_snapshot_box(
     const bool has_barrier_tex = textures.load_texture("minecraft:item/barrier").ok();
 
     for (std::int32_t wz = z0; wz <= z1; ++wz) {
+        if (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed)) {
+            return io::make_error("Meshing cancelled");
+        }
         const std::size_t gz = static_cast<std::size_t>(wz - z0 + 1);
         for (std::int32_t wx = x0; wx <= x1; ++wx) {
             std::int32_t col_y0 = y0;
             std::int32_t col_y1 = y1;
-            if (options.surface_only) {
+            if (use_surface_only) {
                 const std::size_t gx = static_cast<std::size_t>(wx - x0 + 1);
                 const std::int32_t top_any = surface_top_any[gz * surf_stride_x + gx];
                 const std::int32_t n_w = surface_top_opaque[gz * surf_stride_x + (gx - 1)];
@@ -1921,17 +2111,23 @@ io::Result<MeshResult> mesh_snapshot_box(
                     const auto clz = static_cast<std::size_t>(wz - z0);
                     const std::size_t cidx = cell_index(clx, cly, clz);
                     bool visible = false;
-                    if (!cave_solid[cidx]) {
-                        visible = (cave_reachable[cidx] != 0);
+                    if (!test_bit(cave_solid_bits, cidx)) {
+                        visible = test_bit(cave_reachable_bits, cidx);
                     } else if (cly + 1 == box_h) {
                         visible = true;
                     } else {
-                        if (clx > 0 && cave_reachable[cell_index(clx - 1, cly, clz)])         visible = true;
-                        else if (clx + 1 < box_w && cave_reachable[cell_index(clx + 1, cly, clz)]) visible = true;
-                        else if (cly > 0 && cave_reachable[cell_index(clx, cly - 1, clz)])         visible = true;
-                        else if (cly + 1 < box_h && cave_reachable[cell_index(clx, cly + 1, clz)]) visible = true;
-                        else if (clz > 0 && cave_reachable[cell_index(clx, cly, clz - 1)])         visible = true;
-                        else if (clz + 1 < box_l && cave_reachable[cell_index(clx, cly, clz + 1)]) visible = true;
+                        const bool bottom_open = !options.cull_void_bottom || y0 > options.world_min_y;
+                        if (clx > 0 ? test_bit(cave_reachable_bits, cell_index(clx - 1, cly, clz))
+                                    : !is_full_opaque_occluder(get_block_fast(wx - 1, wy, wz)))         visible = true;
+                        else if (clx + 1 < box_w ? test_bit(cave_reachable_bits, cell_index(clx + 1, cly, clz))
+                                                 : !is_full_opaque_occluder(get_block_fast(wx + 1, wy, wz))) visible = true;
+                        else if (cly > 0 ? test_bit(cave_reachable_bits, cell_index(clx, cly - 1, clz))
+                                         : (bottom_open && !is_full_opaque_occluder(get_block_fast(wx, wy - 1, wz)))) visible = true;
+                        else if (cly + 1 < box_h && test_bit(cave_reachable_bits, cell_index(clx, cly + 1, clz))) visible = true;
+                        else if (clz > 0 ? test_bit(cave_reachable_bits, cell_index(clx, cly, clz - 1))
+                                         : !is_full_opaque_occluder(get_block_fast(wx, wy, wz - 1)))         visible = true;
+                        else if (clz + 1 < box_l ? test_bit(cave_reachable_bits, cell_index(clx, cly, clz + 1))
+                                                 : !is_full_opaque_occluder(get_block_fast(wx, wy, wz + 1))) visible = true;
                     }
                     if (!visible) {
                         continue;
@@ -2214,9 +2410,18 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                 // 2. Standard JSON / Forge OBJ block models
                 // Pre-1.13 chunks (DataVersion < 1451) do not serialize computed north/east/south/west
-                // blockstate connections for fences, panes, iron bars, or walls. Synthesize them on demand.
+                // blockstate connections for fences, panes, iron bars, walls, redstone wire, or double chests.
                 const std::map<std::string, std::string>* effective_props = &st.properties;
                 std::map<std::string, std::string> dynamic_props;
+                const bool is_pre113_redstone =
+                    (st.id == "minecraft:redstone_wire") &&
+                    !st.properties.contains("north") &&
+                    !st.properties.contains("east") &&
+                    !st.properties.contains("south") &&
+                    !st.properties.contains("west");
+                const bool is_pre113_chest =
+                    (st.id == "minecraft:chest" || st.id == "minecraft:trapped_chest") &&
+                    !st.properties.contains("type");
                 const bool need_dyn_connect =
                     (is_connectable_fence_id(st.id) ||
                      is_glass_pane_or_bars(st.id) ||
@@ -2269,33 +2474,146 @@ io::Result<MeshResult> mesh_snapshot_box(
                         dynamic_props["west"]  = connects_to(wx - 1, wy, wz) ? "true" : "false";
                     }
                     effective_props = &dynamic_props;
+                } else if (is_pre113_redstone) {
+                    dynamic_props = st.properties;
+                    auto is_redstone_connectable = [&](world::RuntimeStateId n_sid) -> bool {
+                        if (n_sid == world::kAirStateId) return false;
+                        const auto& nid = block_interner.get(n_sid).id;
+                        return nid == "minecraft:redstone_wire" ||
+                               nid == "minecraft:redstone_torch" ||
+                               nid == "minecraft:redstone_wall_torch" ||
+                               nid == "minecraft:redstone_block" ||
+                               nid == "minecraft:repeater" ||
+                               nid == "minecraft:comparator" ||
+                               nid == "minecraft:lever" ||
+                               nid == "minecraft:observer" ||
+                               nid == "minecraft:daylight_detector" ||
+                               nid == "minecraft:target" ||
+                               nid == "minecraft:tripwire_hook" ||
+                               nid == "minecraft:trapped_chest" ||
+                               nid == "minecraft:lectern" ||
+                               nid == "minecraft:lightning_rod" ||
+                               nid.ends_with("_button") ||
+                               nid.ends_with("_pressure_plate");
+                    };
+                    const bool above_blocked = is_full_opaque_occluder(get_block_fast(wx, wy + 1, wz));
+                    auto rs_conn = [&](std::int32_t dx, std::int32_t dz) -> std::string {
+                        const auto side_sid = get_block_fast(wx + dx, wy, wz + dz);
+                        if (is_redstone_connectable(side_sid)) {
+                            return "side";
+                        }
+                        if (!above_blocked && is_full_opaque_occluder(side_sid)) {
+                            const auto up_sid = get_block_fast(wx + dx, wy + 1, wz + dz);
+                            if (up_sid != world::kAirStateId &&
+                                block_interner.get(up_sid).id == "minecraft:redstone_wire") {
+                                return "up";
+                            }
+                        }
+                        if (!is_full_opaque_occluder(side_sid)) {
+                            const auto dn_sid = get_block_fast(wx + dx, wy - 1, wz + dz);
+                            if (dn_sid != world::kAirStateId &&
+                                block_interner.get(dn_sid).id == "minecraft:redstone_wire") {
+                                return "side";
+                            }
+                        }
+                        return "none";
+                    };
+                    dynamic_props["north"] = rs_conn(0, -1);
+                    dynamic_props["east"]  = rs_conn(1, 0);
+                    dynamic_props["south"] = rs_conn(0, 1);
+                    dynamic_props["west"]  = rs_conn(-1, 0);
+                    effective_props = &dynamic_props;
+                } else if (is_pre113_chest) {
+                    auto fit = st.properties.find("facing");
+                    const std::string_view cf = (fit != st.properties.end()) ? std::string_view(fit->second) : "north";
+                    // Relative to chest front `cf`, compute neighbor offsets for chest's own left/right partner
+                    std::int32_t ldx = 0, ldz = 0; // Partner sits here if THIS chest is `left` (partner is `right`)
+                    if (cf == "north")      { ldx = 1;  ldz = 0; }
+                    else if (cf == "south") { ldx = -1; ldz = 0; }
+                    else if (cf == "east")  { ldx = 0;  ldz = 1; }
+                    else if (cf == "west")  { ldx = 0;  ldz = -1; }
+                    auto same_chest_at = [&](std::int32_t nx, std::int32_t nz) -> bool {
+                        const auto n_sid = get_block_fast(nx, wy, nz);
+                        if (n_sid == world::kAirStateId) return false;
+                        const auto& nst = block_interner.get(n_sid);
+                        if (nst.id != st.id) return false;
+                        auto nfit = nst.properties.find("facing");
+                        const std::string_view ncf = (nfit != nst.properties.end()) ? std::string_view(nfit->second) : "north";
+                        return ncf == cf;
+                    };
+                    const bool partner_at_left_seam = same_chest_at(wx + ldx, wz + ldz);
+                    const bool partner_at_right_seam = same_chest_at(wx - ldx, wz - ldz);
+                    if (partner_at_left_seam || partner_at_right_seam) {
+                        dynamic_props = st.properties;
+                        dynamic_props["type"] = partner_at_left_seam ? "left" : "right";
+                        effective_props = &dynamic_props;
+                    }
                 }
                 ScopedSeparatedGuard sep_guard{collector};
+                bool self_is_separated_anim = false;
+                AnimatableCategory self_anim_cat = AnimatableCategory::None;
+                world::BlockPos self_anim_group_pos{wx, wy, wz};
+                bool split_chest_lid_only = false;
+                world::BlockPos chest_lid_group_pos{wx, wy, wz};
+                Vec3 chest_lid_pivot_local{bx + 0.5f, by + (9.0f / 16.0f), bz + 0.5f};
+                std::string chest_lid_obj_name;
                 if (options.animatable_split.any_category_enabled()) {
                     const auto anim_cat = classify_animatable_block(st.id);
                     if (options.animatable_split.is_category_enabled(anim_cat) &&
                         (options.animatable_split.id_substring.empty() ||
                          contains_ci_ascii(st.id, options.animatable_split.id_substring))) {
                         world::BlockPos group_pos{wx, wy, wz};
+                        float piv_bx = bx;
                         float piv_by = by;
+                        float piv_bz = bz;
                         if (anim_cat == AnimatableCategory::Door) {
                             if (auto hit = st.properties.find("half");
                                 hit != st.properties.end() && hit->second == "upper") {
                                 group_pos.y = wy - 1;
                                 piv_by = by - 1.0f;
                             }
+                        } else if (anim_cat == AnimatableCategory::Chest) {
+                            // Group double chests (type=left + type=right) under the canonical `left` half
+                            // so both lid halves rotate together as one unified hinged lid!
+                            auto tit = effective_props->find("type");
+                            if (tit != effective_props->end() && tit->second == "right") {
+                                auto fit = effective_props->find("facing");
+                                const std::string_view f = (fit != effective_props->end()) ? std::string_view(fit->second) : "north";
+                                if (f == "north")      { group_pos.x -= 1; piv_bx -= 1.0f; }
+                                else if (f == "south") { group_pos.x += 1; piv_bx += 1.0f; }
+                                else if (f == "east")  { group_pos.z -= 1; piv_bz -= 1.0f; }
+                                else if (f == "west")  { group_pos.z += 1; piv_bz += 1.0f; }
+                            }
                         }
-                        // Evaluate spatial mask on canonical group_pos (lower half of 2-block doors)
-                        // so a boundary plane NEVER splits a door into half-static / half-animatable!
+                        // Evaluate spatial mask on canonical group_pos (lower half of 2-block doors / left half of double chests)
+                        // so a boundary plane NEVER splits a door or double chest into half-static / half-animatable!
                         if (passes_animatable_spatial_mask(group_pos.x, group_pos.y, group_pos.z, options.animatable_split)) {
-                            const Vec3 pivot_local = compute_animatable_pivot_local(anim_cat, st, bx, piv_by, bz);
+                            world::BlockState anim_st_copy;
+                            const world::BlockState* pivot_st = &st;
+                            if (effective_props != &st.properties) {
+                                anim_st_copy.id = st.id;
+                                anim_st_copy.properties = *effective_props;
+                                pivot_st = &anim_st_copy;
+                            }
+                            const Vec3 pivot_local = compute_animatable_pivot_local(anim_cat, *pivot_st, piv_bx, piv_by, piv_bz);
                             const std::string obj_name = make_separated_object_name(anim_cat, st.id, group_pos);
-                            collector.begin_separated(
-                                group_pos,
-                                obj_name,
-                                animatable_category_name(anim_cat),
-                                pivot_local,
-                                options.animatable_split.max_separated_objects);
+                            if (anim_cat == AnimatableCategory::Chest) {
+                                // Keep chest base static in the world; attach ONLY lid + lock to the rear hinge node!
+                                split_chest_lid_only = true;
+                                chest_lid_group_pos = group_pos;
+                                chest_lid_pivot_local = pivot_local;
+                                chest_lid_obj_name = obj_name;
+                            } else {
+                                self_is_separated_anim = true;
+                                self_anim_cat = anim_cat;
+                                self_anim_group_pos = group_pos;
+                                collector.begin_separated(
+                                    group_pos,
+                                    obj_name,
+                                    animatable_category_name(anim_cat),
+                                    pivot_local,
+                                    options.animatable_split.max_separated_objects);
+                            }
                         }
                     }
                 }
@@ -2369,7 +2687,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                         col[2] = static_cast<std::uint8_t>((static_cast<unsigned>(col[2]) * tint[2]) / 255U);
                     }
                     const std::string fallback_tex = use_highlight
-                        ? "mmep:missing"
+                        ? "mmep:solid_fallback"
                         : (use_colorized ? "mmep:solid_fallback" : "mmep:missing");
                     const assets::AlphaClass fallback_bucket =
                         (col[3] < 250) ? assets::AlphaClass::Translucent : assets::AlphaClass::Opaque;
@@ -2391,7 +2709,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                         }
                         const auto off = direction_offset(dir);
                         const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
-                        if (options.face_culling && !sep_missing && n_sid != world::kAirStateId) {
+                        if (options.face_culling && !sep_missing && !self_is_separated_anim && n_sid != world::kAirStateId) {
                             if (is_full_opaque_occluder(n_sid) || n_sid == sid) {
                                 ++result.stats.faces_culled;
                                 continue;
@@ -2560,31 +2878,54 @@ io::Result<MeshResult> mesh_snapshot_box(
                                     continue;
                                 }
                                 const auto off = direction_offset(world_cull_dir);
-                                const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
+                                const std::int32_t nwx = wx + off.dx;
+                                const std::int32_t nwy = wy + off.dy;
+                                const std::int32_t nwz = wz + off.dz;
+                                const auto n_sid = get_block_fast(nwx, nwy, nwz);
                                 if (n_sid != world::kAirStateId) {
-                                    bool culled = is_full_opaque_occluder(n_sid);
-                                    if (!culled) {
+                                    bool culled = false;
+                                    if (self_is_separated_anim) {
+                                        // Separated animatable blocks MUST NOT cull faces against static neighbors
+                                        // (otherwise opening doors/trapdoors/levers in Blender reveals hollow missing end-caps!).
+                                        // Only cull the internal seam between paired halves of the SAME animatable group (e.g. door upper/lower).
                                         const auto& n_st = block_interner.get(n_sid);
-                                        if (self_is_pane) {
-                                            // Cull internal pane edges between stacked/connected identical glass panes or bars
-                                            if (n_st.id == st.id) {
+                                        if (self_anim_cat == AnimatableCategory::Door &&
+                                            classify_animatable_block(n_st.id) == AnimatableCategory::Door &&
+                                            n_st.id == st.id) {
+                                            world::BlockPos n_group{nwx, nwy, nwz};
+                                            if (auto nh = n_st.properties.find("half");
+                                                nh != n_st.properties.end() && nh->second == "upper") {
+                                                n_group.y = nwy - 1;
+                                            }
+                                            if (n_group == self_anim_group_pos) {
                                                 culled = true;
                                             }
-                                        } else if (self_is_leaves) {
-                                            if (options.solid_leaves && assets::is_leaves_block_id(n_st.id)) {
-                                                culled = true;
-                                            } else if (options.deduplicate_double_sided_faces &&
-                                                       n_st.id == st.id &&
-                                                       is_negative_axis_dir(world_cull_dir)) {
-                                                // In double-sided export mode (Blender Cycles), emit only 1 shared face
-                                                // between identical adjacent leaves (+X/+Y/+Z), eliminating coplanar Z-fighting.
-                                                culled = true;
-                                            }
-                                        } else if (!self_is_opaque && app.is_full_opaque_cube) {
-                                            // Cull internal faces ONLY between identical non-opaque full cubes (glass/ice/slime),
-                                            // NEVER culling opaque snow[layers=8] or slab[type=double] against partial variants!
-                                            if (n_st.id == st.id && is_full_geometry_cube(n_sid)) {
-                                                culled = true;
+                                        }
+                                    } else {
+                                        culled = is_full_opaque_occluder(n_sid);
+                                        if (!culled) {
+                                            const auto& n_st = block_interner.get(n_sid);
+                                            if (self_is_pane) {
+                                                // Cull internal pane edges between stacked/connected identical glass panes or bars
+                                                if (n_st.id == st.id) {
+                                                    culled = true;
+                                                }
+                                            } else if (self_is_leaves) {
+                                                if (options.solid_leaves && assets::is_leaves_block_id(n_st.id)) {
+                                                    culled = true;
+                                                } else if (options.deduplicate_double_sided_faces &&
+                                                           n_st.id == st.id &&
+                                                           is_negative_axis_dir(world_cull_dir)) {
+                                                    // In double-sided export mode (Blender Cycles), emit only 1 shared face
+                                                    // between identical adjacent leaves (+X/+Y/+Z), eliminating coplanar Z-fighting.
+                                                    culled = true;
+                                                }
+                                            } else if (!self_is_opaque && app.is_full_opaque_cube) {
+                                                // Cull internal faces ONLY between identical non-opaque full cubes (glass/ice/slime),
+                                                // NEVER culling opaque snow[layers=8] or slab[type=double] against partial variants!
+                                                if (n_st.id == st.id && is_full_geometry_cube(n_sid)) {
+                                                    culled = true;
+                                                }
                                             }
                                         }
                                     }
@@ -2636,7 +2977,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             const bool is_overlay =
                                 (coplanar_layer_index > 0) ||
                                 (!is_zero_thick_plane && elem_idx > 0 && face.tintindex >= 0 && tint_kind != TintKind::None);
-                            if (options.face_culling && !is_overlay && !elem.rotation.has_value() && !self_is_pane) {
+                            if (options.face_culling && !is_overlay && !elem.rotation.has_value() && !self_is_pane && !self_is_separated_anim) {
                                 FaceMask256 quad_mask{};
                                 if (compute_quad_boundary_mask(corners, world_face_dir, false, quad_mask)) {
                                     if (options.cull_void_bottom &&
@@ -3081,7 +3422,7 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                         std::string chest_type = "single";
                         if (base_id != "ender_chest") {
-                            if (auto tit = st.properties.find("type"); tit != st.properties.end()) {
+                            if (auto tit = effective_props->find("type"); tit != effective_props->end()) {
                                 chest_type = tit->second;
                             }
                         }
@@ -3129,47 +3470,71 @@ io::Result<MeshResult> mesh_snapshot_box(
                             // Exact vanilla ChestModel proportions (zero lid UV squashing, zero Z-fighting):
                             // base y=[0..9] (9px visible below lid), lid y=[9..14] (full 5px tall),
                             // lock y=[7..11] centered on y=9 seam with flip_v_sides=true (highlight on top).
+                            // When animatable split is active for chests, keep the chest base static (with solid top cap)
+                            // and attach ONLY the lid + lock to the rear-hinge animatable node!
+                            const unsigned base_up_skip = split_chest_lid_only
+                                ? 0U
+                                : (1U << static_cast<unsigned>(assets::Direction::Up));
+                            const unsigned lid_down_skip = split_chest_lid_only
+                                ? 0U
+                                : (1U << static_cast<unsigned>(assets::Direction::Down));
+                            auto begin_lid_if_split = [&]() {
+                                if (split_chest_lid_only) {
+                                    collector.begin_separated(
+                                        chest_lid_group_pos,
+                                        chest_lid_obj_name,
+                                        animatable_category_name(AnimatableCategory::Chest),
+                                        chest_lid_pivot_local,
+                                        options.animatable_split.max_separated_objects);
+                                }
+                            };
                             if (chest_type == "left" && double_matched) {
                                 constexpr unsigned kSkipEast = (1U << static_cast<unsigned>(assets::Direction::East));
-                                constexpr unsigned kSkipUp   = (1U << static_cast<unsigned>(assets::Direction::Up));
-                                constexpr unsigned kSkipDown = (1U << static_cast<unsigned>(assets::Direction::Down));
                                 emit_chest_uv_box({1.0f, 0.0f, 1.0f}, {16.0f, 9.0f, 15.0f}, resolved_tex,
                                                   0.0f, 19.0f, 15.0f, 10.0f, 14.0f,
-                                                  facing_deg, true, kSkipEast | kSkipUp, 1.0f);
+                                                  facing_deg, true, kSkipEast | base_up_skip, 1.0f);
+                                begin_lid_if_split();
                                 emit_chest_uv_box({1.0f, 9.0f, 1.0f}, {16.0f, 14.0f, 15.0f}, resolved_tex,
                                                   0.0f, 0.0f, 15.0f, 5.0f, 14.0f,
-                                                  facing_deg, true, kSkipEast | kSkipDown, 0.0f);
+                                                  facing_deg, true, kSkipEast | lid_down_skip, 0.0f);
                                 emit_chest_uv_box({15.0f, 7.0f, 0.0f}, {16.0f, 11.0f, 1.0f}, resolved_tex,
                                                   0.0f, 0.0f, 1.0f, 4.0f, 1.0f,
                                                   facing_deg, true, kSkipEast, 0.0f);
                             } else if (chest_type == "right" && double_matched) {
                                 constexpr unsigned kSkipWest = (1U << static_cast<unsigned>(assets::Direction::West));
-                                constexpr unsigned kSkipUp   = (1U << static_cast<unsigned>(assets::Direction::Up));
-                                constexpr unsigned kSkipDown = (1U << static_cast<unsigned>(assets::Direction::Down));
                                 emit_chest_uv_box({0.0f, 0.0f, 1.0f}, {15.0f, 9.0f, 15.0f}, resolved_tex,
                                                   0.0f, 19.0f, 15.0f, 10.0f, 14.0f,
-                                                  facing_deg, true, kSkipWest | kSkipUp, 1.0f);
+                                                  facing_deg, true, kSkipWest | base_up_skip, 1.0f);
+                                begin_lid_if_split();
                                 emit_chest_uv_box({0.0f, 9.0f, 1.0f}, {15.0f, 14.0f, 15.0f}, resolved_tex,
                                                   0.0f, 0.0f, 15.0f, 5.0f, 14.0f,
-                                                  facing_deg, true, kSkipWest | kSkipDown, 0.0f);
+                                                  facing_deg, true, kSkipWest | lid_down_skip, 0.0f);
                                 emit_chest_uv_box({0.0f, 7.0f, 0.0f}, {1.0f, 11.0f, 1.0f}, resolved_tex,
                                                   0.0f, 0.0f, 1.0f, 4.0f, 1.0f,
                                                   facing_deg, true, kSkipWest, 0.0f);
                             } else {
-                                constexpr unsigned kSkipUp   = (1U << static_cast<unsigned>(assets::Direction::Up));
-                                constexpr unsigned kSkipDown = (1U << static_cast<unsigned>(assets::Direction::Down));
                                 emit_chest_uv_box({1.0f, 0.0f, 1.0f}, {15.0f, 9.0f, 15.0f}, resolved_tex,
                                                   0.0f, 19.0f, 14.0f, 10.0f, 14.0f,
-                                                  facing_deg, true, kSkipUp, 1.0f);
+                                                  facing_deg, true, base_up_skip, 1.0f);
+                                begin_lid_if_split();
                                 emit_chest_uv_box({1.0f, 9.0f, 1.0f}, {15.0f, 14.0f, 15.0f}, resolved_tex,
                                                   0.0f, 0.0f, 14.0f, 5.0f, 14.0f,
-                                                  facing_deg, true, kSkipDown, 0.0f);
+                                                  facing_deg, true, lid_down_skip, 0.0f);
                                 emit_chest_uv_box({7.0f, 7.0f, 0.0f}, {9.0f, 11.0f, 1.0f}, resolved_tex,
                                                   0.0f, 0.0f, 2.0f, 4.0f, 1.0f,
                                                   facing_deg, true, 0U, 0.0f);
                             }
                         } else {
-                            emit_builtin_box({1.0f, 0.0f, 1.0f}, {15.0f, 14.0f, 15.0f}, builtin_particle_tex);
+                            emit_builtin_box({1.0f, 0.0f, 1.0f}, {15.0f, 9.0f, 15.0f}, builtin_particle_tex);
+                            if (split_chest_lid_only) {
+                                collector.begin_separated(
+                                    chest_lid_group_pos,
+                                    chest_lid_obj_name,
+                                    animatable_category_name(AnimatableCategory::Chest),
+                                    chest_lid_pivot_local,
+                                    options.animatable_split.max_separated_objects);
+                            }
+                            emit_builtin_box({1.0f, 9.0f, 1.0f}, {15.0f, 14.0f, 15.0f}, builtin_particle_tex);
                             emit_builtin_box({7.0f, 7.0f, 0.0f}, {9.0f, 11.0f, 1.0f}, builtin_particle_tex, {220, 210, 170, 255});
                         }
                     } else if (bid.ends_with("_bed")) {
@@ -3491,9 +3856,11 @@ io::Result<MeshResult> mesh_snapshot_box(
                         else if (const auto pos3 = wood.find("_wall_sign"); pos3 != std::string_view::npos) wood = wood.substr(0, pos3);
                         else if (const auto pos4 = wood.find("_sign"); pos4 != std::string_view::npos) wood = wood.substr(0, pos4);
 
+                        // Minecraft block `rotation=0` faces South (+Z), while our local model front faces North (-Z),
+                        // so standing signs & ceiling hanging signs require +180 deg offset!
                         const float syaw = (is_wall_hs || is_wall_sign)
                             ? facing_deg
-                            : (static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f);
+                            : (180.0f + static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f);
 
                         if (is_hanging) {
                             const std::string htex = "minecraft:entity/signs/hanging/" + std::string(wood);
@@ -3574,7 +3941,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                         const bool is_wall_banner = (bid.find("wall_banner") != std::string_view::npos);
                         const float banner_yaw = is_wall_banner
                             ? facing_deg
-                            : (static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f);
+                            : (180.0f + static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f);
                         std::string_view color_sv = bid;
                         if (color_sv.starts_with("minecraft:")) color_sv.remove_prefix(10);
                         if (color_sv.ends_with("_wall_banner")) color_sv.remove_suffix(12);
@@ -3601,7 +3968,9 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                         const float z_off = is_wall_banner ? 6.5f : 0.0f;
                         const float y_off = is_wall_banner ? -12.0f : 0.0f;
-                        const float cloth_z0 = is_wall_banner ? (6.45f + z_off) : 8.72f;
+                        // Cloth hangs in front of the pole on the -Z front face (cloth_z0 = 6.45, z1 = 7.25)
+                        // so the front pattern faces outward instead of into the wooden pole!
+                        const float cloth_z0 = 6.45f + z_off;
                         const float cloth_z1 = cloth_z0 + 0.80f;
 
                         if (!banner_tex.empty()) {
@@ -3657,7 +4026,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                              bid.find("wall_head") != std::string_view::npos);
                         const float head_yaw = is_wall
                             ? facing_deg
-                            : (static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f);
+                            : (180.0f + static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f);
 
                         std::string head_tex;
                         bool is_piglin = false;
@@ -3767,8 +4136,9 @@ io::Result<MeshResult> mesh_snapshot_box(
     }
 
     // 3. World Entities (MC 1.17+ entities/r.X.Z.mca & <=1.16 chunk Entities):
-    // Paintings, Item Frames, Glow Item Frames, Boats & Chest Boats, Armor Stands, Minecarts.
-    if (options.include_entities) {
+    // Paintings, Item Frames, Glow Item Frames, Boats & Chest Boats, Armor Stands, Minecarts,
+    // Display Entities (block_display / item_display) and optional Generic Mob Markers.
+    if (options.include_entities || options.include_display_entities || options.include_generic_mob_markers) {
         auto painting_size_blocks = [](std::string_view motif) -> std::pair<int, int> {
             if (motif.starts_with("minecraft:")) motif.remove_prefix(10);
             struct PSpec { std::string_view id; int w; int h; };
@@ -3964,12 +4334,18 @@ io::Result<MeshResult> mesh_snapshot_box(
                     continue;
                 }
                 for (const auto& ent : cit->second->entities) {
-                    if (ent.invisible) {
+                    const std::string_view eid = ent.id;
+                    const bool is_item_frame_ent =
+                        (eid == "minecraft:item_frame" || eid == "minecraft:glow_item_frame");
+                    const bool is_display_ent =
+                        (eid == "minecraft:block_display" || eid == "minecraft:item_display");
+                    if (ent.invisible && !is_item_frame_ent && !is_display_ent) {
                         continue;
                     }
-                    if (ent.x < static_cast<double>(x0) - 0.5 || ent.x > static_cast<double>(x1) + 1.5 ||
-                        ent.y < static_cast<double>(y0) - 0.5 || ent.y > static_cast<double>(y1) + 1.5 ||
-                        ent.z < static_cast<double>(z0) - 0.5 || ent.z > static_cast<double>(z1) + 1.5) {
+                    // Strict half-open [x0, x1+1) bounds prevent duplicate entities along tile seams
+                    if (ent.x < static_cast<double>(x0) || ent.x >= static_cast<double>(x1) + 1.0 ||
+                        ent.y < static_cast<double>(y0) || ent.y >= static_cast<double>(y1) + 1.0 ||
+                        ent.z < static_cast<double>(z0) || ent.z >= static_cast<double>(z1) + 1.0) {
                         continue;
                     }
                     const Vec3 c_rel{
@@ -3978,8 +4354,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                         static_cast<float>(ent.z - static_cast<double>(result.origin.z)),
                     };
 
-                    const std::string_view eid = ent.id;
-                    if (eid == "minecraft:painting") {
+                    if (options.include_entities && eid == "minecraft:painting") {
                         std::string motif = ent.variant.empty() ? "kebab" : ent.variant;
                         if (motif.starts_with("minecraft:")) motif.erase(0, 10);
                         std::string motif_lower;
@@ -4028,7 +4403,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             collector.emit_quad(t, assets::AlphaClass::Opaque, corners, n, uvs, {255, 255, 255, 255});
                         }
                         ++result.stats.entities_emitted;
-                    } else if (eid == "minecraft:item_frame" || eid == "minecraft:glow_item_frame") {
+                    } else if (options.include_entities && (eid == "minecraft:item_frame" || eid == "minecraft:glow_item_frame")) {
                         // Exact vanilla Mojang template_item_frame.json / template_item_frame_map.json:
                         // 4 protruding 1px 3D birch wood rails + 0.5px recessed leather/glow backing [3..13]
                         // + 3D extruded 1px-thick voxel item OR real 3D block model rotated by ItemRotation*45deg!
@@ -4098,23 +4473,25 @@ io::Result<MeshResult> mesh_snapshot_box(
                             ? pick_tex({"minecraft:block/glow_item_frame", "minecraft:block/item_frame", "minecraft:block/birch_planks"})
                             : pick_tex({"minecraft:block/item_frame", "minecraft:block/birch_planks"});
 
-                        const float outer_h = is_map ? 8.0f : 6.0f; // 16px map frame vs 12px standard frame
-                        const float inner_h = outer_h - 1.0f;       // 14px vs 10px inner recess
-                        const float b_uv0 = is_map ? 1.0f : 3.0f;
-                        const float b_uv1 = is_map ? 15.0f : 13.0f;
-                        // 1. Recessed leather / golden-glow backing (depth 0..0.5px, exact UV [3..13] without dark corners!)
-                        emit_frame_box(-inner_h, inner_h, -inner_h, inner_h, 0.0f, 0.5f,
-                                       back_tex, {b_uv0, b_uv0, b_uv1, b_uv1}, {b_uv0, b_uv0, b_uv1, b_uv0 + 0.5f},
-                                       {b_uv0, b_uv0, b_uv0 + 0.5f, b_uv1}, false);
-                        // 2. Four 3D protruding 1px birch wood border rails (depth 0..1px, exact template_item_frame.json!)
-                        emit_frame_box(-outer_h, outer_h, -outer_h, -inner_h, 0.0f, 1.0f,
-                                       wood_tex, {2.0f, 13.0f, 14.0f, 14.0f}, {2.0f, 15.0f, 14.0f, 16.0f}, {15.0f, 13.0f, 16.0f, 14.0f});
-                        emit_frame_box(-outer_h, outer_h, inner_h, outer_h, 0.0f, 1.0f,
-                                       wood_tex, {2.0f, 2.0f, 14.0f, 3.0f}, {2.0f, 0.0f, 14.0f, 1.0f}, {15.0f, 2.0f, 16.0f, 3.0f});
-                        emit_frame_box(-outer_h, -inner_h, -inner_h, inner_h, 0.0f, 1.0f,
-                                       wood_tex, {2.0f, 3.0f, 3.0f, 13.0f}, {2.0f, 0.0f, 3.0f, 1.0f}, {15.0f, 3.0f, 16.0f, 13.0f});
-                        emit_frame_box(inner_h, outer_h, -inner_h, inner_h, 0.0f, 1.0f,
-                                       wood_tex, {13.0f, 3.0f, 14.0f, 13.0f}, {13.0f, 0.0f, 14.0f, 1.0f}, {0.0f, 3.0f, 1.0f, 13.0f});
+                        if (!ent.invisible) {
+                            const float outer_h = is_map ? 8.0f : 6.0f; // 16px map frame vs 12px standard frame
+                            const float inner_h = outer_h - 1.0f;       // 14px vs 10px inner recess
+                            const float b_uv0 = is_map ? 1.0f : 3.0f;
+                            const float b_uv1 = is_map ? 15.0f : 13.0f;
+                            // 1. Recessed leather / golden-glow backing (depth 0..0.5px, exact UV [3..13] without dark corners!)
+                            emit_frame_box(-inner_h, inner_h, -inner_h, inner_h, 0.0f, 0.5f,
+                                           back_tex, {b_uv0, b_uv0, b_uv1, b_uv1}, {b_uv0, b_uv0, b_uv1, b_uv0 + 0.5f},
+                                           {b_uv0, b_uv0, b_uv0 + 0.5f, b_uv1}, false);
+                            // 2. Four 3D protruding 1px birch wood border rails (depth 0..1px, exact template_item_frame.json!)
+                            emit_frame_box(-outer_h, outer_h, -outer_h, -inner_h, 0.0f, 1.0f,
+                                           wood_tex, {2.0f, 13.0f, 14.0f, 14.0f}, {2.0f, 15.0f, 14.0f, 16.0f}, {15.0f, 13.0f, 16.0f, 14.0f});
+                            emit_frame_box(-outer_h, outer_h, inner_h, outer_h, 0.0f, 1.0f,
+                                           wood_tex, {2.0f, 2.0f, 14.0f, 3.0f}, {2.0f, 0.0f, 14.0f, 1.0f}, {15.0f, 2.0f, 16.0f, 3.0f});
+                            emit_frame_box(-outer_h, -inner_h, -inner_h, inner_h, 0.0f, 1.0f,
+                                           wood_tex, {2.0f, 3.0f, 3.0f, 13.0f}, {2.0f, 0.0f, 3.0f, 1.0f}, {15.0f, 3.0f, 16.0f, 13.0f});
+                            emit_frame_box(inner_h, outer_h, -inner_h, inner_h, 0.0f, 1.0f,
+                                           wood_tex, {13.0f, 3.0f, 14.0f, 13.0f}, {13.0f, 0.0f, 14.0f, 1.0f}, {0.0f, 3.0f, 1.0f, 13.0f});
+                        }
 
                         // 3. Displayed Item inside the frame (3D extruded voxel sprite OR real 3D block model!)
                         if (!ent.item_id.empty()) {
@@ -4243,7 +4620,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             }
                         }
                         ++result.stats.entities_emitted;
-                    } else if (eid.ends_with("boat") || eid.ends_with("raft")) {
+                    } else if (options.include_entities && (eid.ends_with("boat") || eid.ends_with("raft"))) {
                         // Exact vanilla Mojang BoatModel (128x64), ChestBoatModel (128x128), and Bamboo RaftModel!
                         const bool has_chest = (eid.find("chest_") != std::string_view::npos);
                         const bool is_raft = eid.ends_with("raft");
@@ -4380,7 +4757,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             }
                         }
                         ++result.stats.entities_emitted;
-                    } else if (eid == "minecraft:armor_stand") {
+                    } else if (options.include_entities && eid == "minecraft:armor_stand") {
                         // Exact vanilla Mojang ArmorStandModel using 64x64 entity/armorstand/armorstand.png (or wood.png)!
                         const std::string as_tex = pick_tex({
                             "minecraft:entity/armorstand/armorstand",
@@ -4431,7 +4808,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             }
                         }
                         ++result.stats.entities_emitted;
-                    } else if (eid.find("minecart") != std::string_view::npos) {
+                    } else if (options.include_entities && eid.find("minecart") != std::string_view::npos) {
                         // Exact vanilla Mojang MinecartModel using 64x32 entity/minecart/minecart.png (or entity/minecart.png)!
                         // Lift cart by +0.005f so undercarriage sits cleanly above flat rail (y=0.0625) without coplanar Z-fighting.
                         const Vec3 mc_pos{c_rel[0], c_rel[1] + 0.005f, c_rel[2]};
@@ -4503,7 +4880,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             emit_embedded_block_model("minecraft:spawner", {}, cart_block_pt);
                         }
                         ++result.stats.entities_emitted;
-                    } else if (eid == "minecraft:end_crystal") {
+                    } else if (options.include_entities && eid == "minecraft:end_crystal") {
                         // Authentic vanilla Mojang EndCrystalModel (64x32 UV space mapped onto 128x64 end_crystal.png):
                         // optional 12x4x12 bedrock base (@2x -> 24x8x24px) + glowing 8x8x8 magenta core
                         // + two nested tilted 8x8x8 translucent glass frames!
@@ -4555,7 +4932,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                                           false, false, 0U, 0.0f, {226, 74, 218, 255}, assets::AlphaClass::Opaque);
                         }
                         ++result.stats.entities_emitted;
-                    } else if (eid == "minecraft:shulker") {
+                    } else if (options.include_entities && eid == "minecraft:shulker") {
                         // Authentic vanilla Mojang ShulkerModel (64x64 entity/shulker/shulker[_<color>].png):
                         // base (16x8x16 @ 0,28), lid (16x12x16 @ 0,0), inner head (6x6x6 @ 0,52),
                         // oriented to AttachFace (0=Down..5=East) around center of the 1x1x1 block.
@@ -4652,6 +5029,15 @@ io::Result<MeshResult> mesh_snapshot_box(
                             const auto& target_props = is_item_disp ? empty_props : ent.display_block_state.properties;
                             if (!target_block_id.empty() && target_block_id != "minecraft:air") {
                                 const auto app = models.resolve(target_block_id, target_props, 0);
+                                const TintKind disp_tint = is_item_disp
+                                    ? TintKind::None
+                                    : assets::classify_block_tint(target_block_id);
+                                const std::int32_t disp_wx = static_cast<std::int32_t>(std::floor(ent.x));
+                                const std::int32_t disp_wy = static_cast<std::int32_t>(std::floor(ent.y));
+                                const std::int32_t disp_wz = static_cast<std::int32_t>(std::floor(ent.z));
+                                const std::uint8_t disp_block_emissive = is_item_disp
+                                    ? std::uint8_t{0}
+                                    : block_emissive_level(ent.display_block_state);
                                 bool emitted_disp = false;
                                 if (!app.is_missing_fallback && !app.parts.empty()) {
                                     for (const auto& part : app.parts) {
@@ -4659,10 +5045,14 @@ io::Result<MeshResult> mesh_snapshot_box(
                                         for (const auto& elem : part.model->elements) {
                                             const Vec3 elo{elem.from[0] * kInv16, elem.from[1] * kInv16, elem.from[2] * kInv16};
                                             const Vec3 ehi{elem.to[0] * kInv16, elem.to[1] * kInv16, elem.to[2] * kInv16};
+                                            const std::uint8_t disp_emissive = std::max<std::uint8_t>(
+                                                static_cast<std::uint8_t>(std::clamp(elem.light_emission, 0, 15)),
+                                                disp_block_emissive);
                                             for (int di = 0; di < 6; ++di) {
                                                 const auto& fopt = elem.faces[static_cast<std::size_t>(di)];
                                                 if (!fopt.has_value() || fopt->texture.empty()) continue;
-                                                auto corners = build_face_corners(elo, ehi, static_cast<assets::Direction>(di));
+                                                const auto base_dir = static_cast<assets::Direction>(di);
+                                                auto corners = build_face_corners(elo, ehi, base_dir);
                                                 for (auto& p : corners) {
                                                     if (elem.rotation.has_value()) {
                                                         p = rotate_point_element(p, *elem.rotation);
@@ -4671,12 +5061,19 @@ io::Result<MeshResult> mesh_snapshot_box(
                                                     p = xform_display_pt(p);
                                                 }
                                                 auto uvs = build_face_uvs(fopt->uv, fopt->rotation);
+                                                if (part.uvlock && (part.rot_x != 0 || part.rot_y != 0 || part.rot_z != 0)) {
+                                                    apply_uvlock_to_face_uvs(uvs, base_dir, part.rot_x, part.rot_y, part.rot_z);
+                                                }
                                                 if (flip_winding) {
                                                     std::swap(corners[1], corners[3]);
                                                     std::swap(uvs[1], uvs[3]);
                                                 }
+                                                const auto col = (fopt->tintindex >= 0 && disp_tint != TintKind::None)
+                                                    ? sample_blended_tint(disp_wx, disp_wy, disp_wz, disp_tint,
+                                                                          &ent.display_block_state, fopt->tintindex)
+                                                    : std::array<std::uint8_t, 4>{255, 255, 255, 255};
                                                 const Vec3 n = compute_quad_normal(corners[0], corners[1], corners[2]);
-                                                collector.emit_quad(fopt->texture, std::nullopt, corners, n, uvs, {255, 255, 255, 255});
+                                                collector.emit_quad(fopt->texture, std::nullopt, corners, n, uvs, col, disp_emissive);
                                                 emitted_disp = true;
                                             }
                                         }
@@ -5154,6 +5551,9 @@ io::Result<MeshResult> mesh_world_box(
     snapshot.block_interner = &session.block_interner();
     snapshot.biome_interner = &session.biome_interner();
     for (std::int32_t cz = cz_min; cz <= cz_max; ++cz) {
+        if (options.cancel_flag != nullptr && options.cancel_flag->load(std::memory_order_relaxed)) {
+            return io::make_error("Meshing cancelled");
+        }
         for (std::int32_t cx = cx_min; cx <= cx_max; ++cx) {
             auto c_res = session.get_chunk_shared(world::ChunkPos{cx, cz});
             if (!c_res) {

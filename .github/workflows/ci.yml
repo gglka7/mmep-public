@@ -7,15 +7,21 @@ on:
   pull_request:
     branches: [main, dev]
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  VCPKG_BASELINE_COMMIT: d07e37a8b507a250a09696253b41e1a82df0240e
 
 jobs:
   build-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install build tools
         run: |
@@ -23,32 +29,27 @@ jobs:
             ninja-build pkg-config glslang-tools \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxkbcommon-dev \
-            libwayland-dev wayland-protocols libvulkan-dev
+            libwayland-dev wayland-protocols libegl-dev libdecor-0-dev libvulkan-dev
 
       - name: Cache vcpkg binary archives
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/vcpkg-archives
           key: vcpkg-linux-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-linux-
 
-      - name: Prepare vcpkg cache and baseline
+      - name: Prepare pinned vcpkg baseline
         run: |
           mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
           echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
-          if [ -z "${VCPKG_ROOT:-}" ] || [ ! -f "${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake" ]; then
-            if [ -f "/usr/local/share/vcpkg/scripts/buildsystems/vcpkg.cmake" ]; then
-              VCPKG_DIR="/usr/local/share/vcpkg"
-            else
-              VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
-              git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
-              "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
-            fi
-            echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
-          elif [ -d "${VCPKG_ROOT}/.git" ]; then
-            git -C "${VCPKG_ROOT}" pull --ff-only || true
+          VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
+          if [ ! -f "${VCPKG_DIR}/scripts/buildsystems/vcpkg.cmake" ]; then
+            git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
+            git -C "${VCPKG_DIR}" checkout --detach "${VCPKG_BASELINE_COMMIT}"
+            "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
           fi
+          echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
 
       - name: Configure
         run: cmake --preset linux-debug
@@ -57,19 +58,23 @@ jobs:
         run: cmake --build --preset linux-debug
 
       - name: Test
-        run: ctest --preset linux-debug
+        run: ctest --preset linux-debug --output-on-failure
 
       - name: Verify zero LGPL/GPL runtime shared library leaks
         run: |
-          if ldd build/linux-debug/apps/mmep-desktop/mmep-desktop | grep -iE 'libidn2|libgnutls|libpulse|libqt'; then
-            echo "Unexpected LGPL/GPL shared library linked!" >&2
-            exit 1
-          fi
+          for bin in build/linux-debug/apps/mmep-desktop/mmep-desktop build/linux-debug/apps/mmep-cli/mmep-cli; do
+            echo "Checking shared libraries for ${bin}:"
+            ldd "${bin}"
+            if ldd "${bin}" | grep -iE 'libidn2|libgnutls|libpulse|libqt|libgtk|libdbus|libunistring|libgmp|libnettle'; then
+              echo "Unexpected LGPL/GPL shared library linked in ${bin}!" >&2
+              exit 1
+            fi
+          done
 
   build-linux-asan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install build tools
         run: |
@@ -77,46 +82,41 @@ jobs:
             ninja-build pkg-config glslang-tools \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxkbcommon-dev \
-            libwayland-dev wayland-protocols libvulkan-dev
+            libwayland-dev wayland-protocols libegl-dev libdecor-0-dev libvulkan-dev
 
       - name: Cache vcpkg binary archives
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/vcpkg-archives
           key: vcpkg-linux-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-linux-
 
-      - name: Prepare vcpkg cache and baseline
+      - name: Prepare pinned vcpkg baseline
         run: |
           mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
           echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
-          if [ -z "${VCPKG_ROOT:-}" ] || [ ! -f "${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake" ]; then
-            if [ -f "/usr/local/share/vcpkg/scripts/buildsystems/vcpkg.cmake" ]; then
-              VCPKG_DIR="/usr/local/share/vcpkg"
-            else
-              VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
-              git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
-              "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
-            fi
-            echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
-          elif [ -d "${VCPKG_ROOT}/.git" ]; then
-            git -C "${VCPKG_ROOT}" pull --ff-only || true
+          VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
+          if [ ! -f "${VCPKG_DIR}/scripts/buildsystems/vcpkg.cmake" ]; then
+            git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
+            git -C "${VCPKG_DIR}" checkout --detach "${VCPKG_BASELINE_COMMIT}"
+            "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
           fi
+          echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
 
       - name: Configure (ASan + UBSan)
         run: cmake --preset linux-asan
 
-      - name: Build tests & CLI (ASan + UBSan)
-        run: cmake --build --preset linux-asan --target mmep-tests mmep-cli
+      - name: Build all targets (ASan + UBSan)
+        run: cmake --build --preset linux-asan
 
       - name: Test (ASan + UBSan)
-        run: ctest --preset linux-asan
+        run: ctest --preset linux-asan --output-on-failure
 
   build-linux-tsan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install build tools
         run: |
@@ -124,32 +124,27 @@ jobs:
             ninja-build pkg-config glslang-tools \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxkbcommon-dev \
-            libwayland-dev wayland-protocols libvulkan-dev
+            libwayland-dev wayland-protocols libegl-dev libdecor-0-dev libvulkan-dev
 
       - name: Cache vcpkg binary archives
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/vcpkg-archives
           key: vcpkg-linux-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-linux-
 
-      - name: Prepare vcpkg cache and baseline
+      - name: Prepare pinned vcpkg baseline
         run: |
           mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
           echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
-          if [ -z "${VCPKG_ROOT:-}" ] || [ ! -f "${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake" ]; then
-            if [ -f "/usr/local/share/vcpkg/scripts/buildsystems/vcpkg.cmake" ]; then
-              VCPKG_DIR="/usr/local/share/vcpkg"
-            else
-              VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
-              git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
-              "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
-            fi
-            echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
-          elif [ -d "${VCPKG_ROOT}/.git" ]; then
-            git -C "${VCPKG_ROOT}" pull --ff-only || true
+          VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
+          if [ ! -f "${VCPKG_DIR}/scripts/buildsystems/vcpkg.cmake" ]; then
+            git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
+            git -C "${VCPKG_DIR}" checkout --detach "${VCPKG_BASELINE_COMMIT}"
+            "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
           fi
+          echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
 
       - name: Configure (TSan)
         run: cmake --preset linux-tsan
@@ -158,33 +153,41 @@ jobs:
         run: cmake --build --preset linux-tsan --target mmep-tests
 
       - name: Test (TSan)
-        run: ctest --preset linux-tsan
+        run: ctest --preset linux-tsan --output-on-failure
 
   build-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Setup MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ecfce669b763e9f59239fb8fc5b69c2770d # v1.13.0
 
       - name: Cache vcpkg binary archives
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}\vcpkg-archives
           key: vcpkg-windows-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
             vcpkg-windows-
 
-      - name: Prepare vcpkg cache and verify shader compiler
+      - name: Prepare pinned vcpkg baseline and verify shader compiler
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $vcpkgCache = Join-Path $env:RUNNER_TEMP "vcpkg-archives"
           New-Item -ItemType Directory -Force -Path $vcpkgCache | Out-Null
           Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_DEFAULT_BINARY_CACHE=$vcpkgCache"
-          if (Test-Path (Join-Path $env:VCPKG_ROOT ".git")) {
-            git -C $env:VCPKG_ROOT pull --ff-only
+          $vcpkgDir = Join-Path $env:RUNNER_TEMP "vcpkg"
+          if (-not (Test-Path (Join-Path $vcpkgDir "scripts\buildsystems\vcpkg.cmake"))) {
+            git clone https://github.com/microsoft/vcpkg.git $vcpkgDir
+            if ($LASTEXITCODE -ne 0) { throw "git clone vcpkg failed ($LASTEXITCODE)" }
+            git -C $vcpkgDir checkout --detach $env:VCPKG_BASELINE_COMMIT
+            if ($LASTEXITCODE -ne 0) { throw "git checkout pinned vcpkg baseline failed ($LASTEXITCODE)" }
+            & (Join-Path $vcpkgDir "bootstrap-vcpkg.bat") -disableMetrics
+            if ($LASTEXITCODE -ne 0) { throw "bootstrap-vcpkg.bat failed ($LASTEXITCODE)" }
           }
+          Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_ROOT=$vcpkgDir"
           $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue
           if (-not $dxc) {
             Write-Error "Windows SDK dxc.exe not found on PATH after msvc-dev-cmd"
@@ -193,10 +196,108 @@ jobs:
           Write-Host "Found dxc.exe: $($dxc.Source)"
 
       - name: Configure
-        run: cmake --preset windows-debug
+        run: cmake --preset windows-release
 
       - name: Build
-        run: cmake --build --preset windows-debug
+        run: cmake --build --preset windows-release
 
       - name: Test
-        run: ctest --preset windows-debug
+        run: ctest --preset windows-release --output-on-failure
+
+  build-windows-arm64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup MSVC x64 -> ARM64 cross-compile environment
+        uses: ilammy/msvc-dev-cmd@0b201ecfce669b763e9f59239fb8fc5b69c2770d # v1.13.0
+        with:
+          arch: x64_arm64
+
+      - name: Cache vcpkg binary archives (Windows ARM64)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}\vcpkg-archives
+          key: vcpkg-windows-arm64-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-windows-arm64-
+
+      - name: Prepare pinned vcpkg baseline and verify shader compiler
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vcpkgCache = Join-Path $env:RUNNER_TEMP "vcpkg-archives"
+          New-Item -ItemType Directory -Force -Path $vcpkgCache | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_DEFAULT_BINARY_CACHE=$vcpkgCache"
+          $vcpkgDir = Join-Path $env:RUNNER_TEMP "vcpkg"
+          if (-not (Test-Path (Join-Path $vcpkgDir "scripts\buildsystems\vcpkg.cmake"))) {
+            git clone https://github.com/microsoft/vcpkg.git $vcpkgDir
+            if ($LASTEXITCODE -ne 0) { throw "git clone vcpkg failed ($LASTEXITCODE)" }
+            git -C $vcpkgDir checkout --detach $env:VCPKG_BASELINE_COMMIT
+            if ($LASTEXITCODE -ne 0) { throw "git checkout pinned vcpkg baseline failed ($LASTEXITCODE)" }
+            & (Join-Path $vcpkgDir "bootstrap-vcpkg.bat") -disableMetrics
+            if ($LASTEXITCODE -ne 0) { throw "bootstrap-vcpkg.bat failed ($LASTEXITCODE)" }
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "VCPKG_ROOT=$vcpkgDir"
+          $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue
+          if (-not $dxc) {
+            Write-Error "Windows SDK dxc.exe not found on PATH after msvc-dev-cmd"
+            exit 1
+          }
+          Write-Host "Found dxc.exe: $($dxc.Source)"
+
+      - name: Configure (Windows ARM64)
+        run: cmake --preset windows-arm64-release
+
+      - name: Build (Windows ARM64)
+        run: cmake --build --preset windows-arm64-release
+
+      - name: Verify ARM64 PE headers
+        shell: pwsh
+        run: |
+          foreach ($exe in @("build\windows-arm64-release\apps\mmep-desktop\mmep-desktop.exe", "build\windows-arm64-release\apps\mmep-cli\mmep-cli.exe")) {
+            $b = [System.IO.File]::ReadAllBytes($exe)
+            $peOff = [BitConverter]::ToInt32($b, 0x3C)
+            $machine = [BitConverter]::ToUInt16($b, $peOff + 4)
+            if ($machine -ne 0xAA64) {
+              throw "Expected ARM64 PE machine 0xAA64 in $exe, got 0x$($machine.ToString('X4'))"
+            }
+            Write-Host "Verified PE ARM64 (0xAA64): $exe"
+          }
+
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install build tools
+        run: brew install ninja pkg-config
+
+      - name: Cache vcpkg binary archives (macOS ARM64)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-macos-arm64-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-macos-arm64-
+
+      - name: Prepare pinned vcpkg baseline
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
+          VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
+          if [ ! -f "${VCPKG_DIR}/scripts/buildsystems/vcpkg.cmake" ]; then
+            git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
+            git -C "${VCPKG_DIR}" checkout --detach "${VCPKG_BASELINE_COMMIT}"
+            "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+          echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
+
+      - name: Configure (macOS Apple Silicon ARM64 + Metal)
+        run: cmake --preset macos-arm64-release
+
+      - name: Build (macOS ARM64)
+        run: cmake --build --preset macos-arm64-release -j
+
+      - name: Test (macOS ARM64)
+        run: ctest --preset macos-arm64-release --output-on-failure

@@ -2,7 +2,10 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/assets/asset_vfs.hpp"
+#include <map>
+#include <unordered_set>
 #include "mmep/io/hash.hpp"
+#include "mmep/io/path_utf8.hpp"
 #include "mmep/io/zip_archive.hpp"
 
 #include <nlohmann/json.hpp>
@@ -172,17 +175,23 @@ void parse_pack_mcmeta(
     const std::string& json_text,
     std::vector<OverlayRule>& overlays,
     std::vector<FilterRule>& filters) {
+    constexpr std::size_t kMaxOverlays = 64;
+    constexpr std::size_t kMaxFilters = 256;
     try {
         const auto j = nlohmann::json::parse(json_text);
 
         if (j.contains("overlays") && j["overlays"].is_object() &&
             j["overlays"].contains("entries") && j["overlays"]["entries"].is_array()) {
+            std::unordered_set<std::string> seen_dirs;
             for (const auto& entry : j["overlays"]["entries"]) {
+                if (overlays.size() >= kMaxOverlays) {
+                    break;
+                }
                 if (!entry.is_object() || !entry.contains("directory") || !entry["directory"].is_string()) {
                     continue;
                 }
                 const auto norm_dir = normalize_vfs_path(entry["directory"].get<std::string>());
-                if (!norm_dir) {
+                if (!norm_dir || !seen_dirs.insert(*norm_dir).second) {
                     continue;
                 }
                 OverlayRule rule;
@@ -196,6 +205,9 @@ void parse_pack_mcmeta(
         if (j.contains("filter") && j["filter"].is_object() &&
             j["filter"].contains("block") && j["filter"]["block"].is_array()) {
             for (const auto& entry : j["filter"]["block"]) {
+                if (filters.size() >= kMaxFilters) {
+                    break;
+                }
                 if (!entry.is_object()) {
                     continue;
                 }
@@ -248,7 +260,7 @@ bool matches_filter_rule(std::string_view vfs_path, const FilterRule& rule) {
 } // namespace
 
 std::optional<std::string> normalize_vfs_path(std::string_view raw_path) {
-    if (raw_path.empty()) {
+    if (raw_path.empty() || raw_path.find('\0') != std::string_view::npos) {
         return std::nullopt;
     }
     if (raw_path.front() == '/' || raw_path.front() == '\\') {
@@ -336,7 +348,7 @@ struct AssetVfs::SourceEntry {
         const std::string& actual_path,
         std::size_t max_bytes) const {
         if (is_directory) {
-            return io::read_file_bytes(desc.path / actual_path, max_bytes);
+            return io::read_file_bytes(desc.path / io::path_from_utf8(actual_path), max_bytes);
         }
         std::lock_guard lock(zip_mutex);
         if (!zip.has_value()) {
@@ -351,10 +363,10 @@ AssetVfs::~AssetVfs() = default;
 
 void AssetVfs::set_target_pack_format(int pack_format) {
     std::unique_lock lock(mutex_);
-    if (target_pack_format_ == pack_format) {
+    if (target_pack_format_.load(std::memory_order_relaxed) == pack_format) {
         return;
     }
-    target_pack_format_ = pack_format;
+    target_pack_format_.store(pack_format, std::memory_order_release);
     rebuild_index_locked();
 }
 
@@ -362,7 +374,7 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
     std::error_code ec;
     const bool is_dir = std::filesystem::is_directory(desc.path, ec);
     if (ec) {
-        return io::make_error("Cannot inspect asset source: " + desc.path.string() + " (" + ec.message() + ")");
+        return io::make_error("Cannot inspect asset source: " + io::path_to_utf8(desc.path) + " (" + ec.message() + ")");
     }
 
     auto src = std::make_shared<SourceEntry>();
@@ -370,24 +382,52 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
     src->is_directory = is_dir;
 
     if (is_dir) {
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(src->desc.path, ec)) {
-            if (ec) {
-                return io::make_error("Directory scan failed: " + ec.message());
+        std::error_code can_ec;
+        const auto root_canon = std::filesystem::weakly_canonical(src->desc.path, can_ec);
+        auto is_within_root = [&](const std::filesystem::path& target) -> bool {
+            if (can_ec || root_canon.empty()) {
+                return false; // Fail-closed if root cannot be canonicalized
             }
-            if (!entry.is_regular_file()) {
+            std::error_code tec;
+            const auto t_canon = std::filesystem::weakly_canonical(target, tec);
+            if (tec || t_canon.empty()) {
+                return false;
+            }
+            const auto rel_c = std::filesystem::relative(t_canon, root_canon, tec);
+            if (tec || rel_c.empty() || rel_c.is_absolute()) {
+                return false;
+            }
+            const std::string first = io::path_to_utf8(*rel_c.begin());
+            return first != "..";
+        };
+
+        std::error_code it_ec;
+        auto it = std::filesystem::recursive_directory_iterator(
+            src->desc.path,
+            std::filesystem::directory_options::skip_permission_denied,
+            it_ec);
+        const auto end = std::filesystem::recursive_directory_iterator();
+        for (; !it_ec && it != end; it.increment(it_ec)) {
+            std::error_code fec;
+            const bool is_sym = it->is_symlink(fec);
+            if (!fec && is_sym && !is_within_root(it->path())) {
                 continue;
             }
-            const auto rel = std::filesystem::relative(entry.path(), src->desc.path, ec);
-            if (ec) {
+            if (!it->is_regular_file(fec) || fec) {
                 continue;
             }
-            const std::string rel_str = rel.generic_string();
+            const auto rel = std::filesystem::relative(it->path(), src->desc.path, fec);
+            if (fec) {
+                continue;
+            }
+            std::string rel_str = io::path_to_utf8(rel);
+            std::replace(rel_str.begin(), rel_str.end(), '\\', '/');
             if (auto norm = normalize_vfs_path(rel_str)) {
                 src->entries.emplace_back(std::move(*norm), rel_str);
             }
         }
         const auto mcmeta_path = src->desc.path / "pack.mcmeta";
-        if (std::filesystem::is_regular_file(mcmeta_path, ec) && !ec) {
+        if (std::filesystem::is_regular_file(mcmeta_path, ec) && !ec && is_within_root(mcmeta_path)) {
             if (auto bytes = io::read_file_bytes(mcmeta_path, 4ULL * 1024ULL * 1024ULL)) {
                 std::string text(
                     reinterpret_cast<const char*>(bytes.value().data()),
@@ -418,18 +458,18 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
         std::vector<std::shared_ptr<SourceEntry>> nested_sources;
         if (src->desc.layer == SourceLayer::Mod) {
             constexpr std::size_t kMaxNestedJars = 16;
+            constexpr std::size_t kMaxNestedCandidates = 64;
             constexpr std::size_t kMaxNestedJarBytes = 16ULL * 1024ULL * 1024ULL;
             constexpr std::size_t kMaxTotalNestedBytes = 32ULL * 1024ULL * 1024ULL;
             std::vector<std::pair<std::string, std::string>> candidate_jars; // {raw_name, norm_name}
+            std::unordered_set<std::string> seen_nested;
             auto add_unique_nested = [&](const std::string& raw) {
+                if (candidate_jars.size() >= kMaxNestedCandidates) {
+                    return;
+                }
                 if (auto norm = normalize_vfs_path(raw)) {
-                    if (norm->ends_with(".jar")) {
-                        const bool dup = std::any_of(
-                            candidate_jars.begin(), candidate_jars.end(),
-                            [&](const auto& p) { return p.second == *norm; });
-                        if (!dup) {
-                            candidate_jars.emplace_back(raw, std::move(*norm));
-                        }
+                    if (norm->ends_with(".jar") && seen_nested.insert(*norm).second) {
+                        candidate_jars.emplace_back(raw, std::move(*norm));
                     }
                 }
             };
@@ -461,10 +501,12 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
                     } catch (...) {}
                 }
             }
-            std::size_t total_nested_bytes = 0;
+            std::size_t total_decompressed_bytes = 0;
             int nested_idx = 0;
             for (const auto& [raw_npath, norm_npath] : candidate_jars) {
-                if (nested_sources.size() >= kMaxNestedJars) break;
+                if (nested_sources.size() >= kMaxNestedJars || total_decompressed_bytes >= kMaxTotalNestedBytes) {
+                    break;
+                }
                 const std::string* entry_to_read = nullptr;
                 if (zip_res.value().contains(raw_npath)) {
                     entry_to_read = &raw_npath;
@@ -472,9 +514,13 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
                     entry_to_read = &norm_npath;
                 }
                 if (entry_to_read == nullptr) continue;
-                auto nbytes = zip_res.value().read_entry(*entry_to_read, kMaxNestedJarBytes);
+                const std::size_t remaining_budget = kMaxTotalNestedBytes - total_decompressed_bytes;
+                const std::size_t entry_cap = std::min(kMaxNestedJarBytes, remaining_budget);
+                auto nbytes = zip_res.value().read_entry(*entry_to_read, entry_cap);
                 if (!nbytes || nbytes.value().empty()) continue;
-                if (total_nested_bytes + nbytes.value().size() > kMaxTotalNestedBytes) break;
+                // Account decompressed bytes BEFORE checking has_assets so non-asset nested JARs
+                // cannot bypass the 32 MiB decompression bomb limit!
+                total_decompressed_bytes += nbytes.value().size();
                 auto nzip = io::ZipArchive::open_memory(nbytes.value());
                 if (!nzip) continue;
                 auto nlist = nzip.value().list_entries();
@@ -486,7 +532,6 @@ io::Result<bool> AssetVfs::add_path_source(SourceDescriptor desc) {
                     }
                 }
                 if (!has_assets) continue;
-                total_nested_bytes += nbytes.value().size();
                 auto nsrc = std::make_shared<SourceEntry>();
                 nsrc->desc.id = src->desc.id + "::jij:" + std::to_string(nested_idx++);
                 nsrc->desc.display_name = src->desc.display_name + " [" + raw_npath + "]";
@@ -742,6 +787,154 @@ io::Result<std::string> AssetVfs::read_string(
     return std::string(
         reinterpret_cast<const char*>(bytes.value().data()),
         bytes.value().size());
+}
+
+std::vector<std::pair<std::string, std::string>> AssetVfs::read_all_strings(
+    std::string_view vfs_path,
+    std::size_t max_bytes) const {
+    std::vector<std::pair<std::string, std::string>> out;
+    const auto norm = normalize_vfs_path(vfs_path);
+    if (!norm) {
+        return out;
+    }
+
+    struct LayerMatch {
+        std::shared_ptr<const SourceEntry> source;
+        std::string actual_path;
+    };
+    std::vector<LayerMatch> matches;
+    {
+        std::shared_lock lock(mutex_);
+        std::vector<std::shared_ptr<SourceEntry>> ordered;
+        ordered.reserve(sources_.size());
+        for (const auto& src : sources_) {
+            if (src && src->desc.enabled) {
+                ordered.push_back(src);
+            }
+        }
+        std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+            if (a->desc.layer != b->desc.layer) {
+                return static_cast<int>(a->desc.layer) < static_cast<int>(b->desc.layer);
+            }
+            if (a->desc.order_in_layer != b->desc.order_in_layer) {
+                return a->desc.order_in_layer < b->desc.order_in_layer;
+            }
+            return a->insertion_seq < b->insertion_seq;
+        });
+
+        for (const auto& src : ordered) {
+            std::optional<std::string> resolved_raw;
+            for (const auto& [entry_norm, entry_raw] : src->entries) {
+                if (entry_norm == *norm) {
+                    resolved_raw = entry_raw;
+                    break;
+                }
+            }
+            for (const auto& overlay : src->overlays) {
+                if (target_pack_format_ < overlay.min_format || target_pack_format_ > overlay.max_format) {
+                    continue;
+                }
+                const std::string target_ov = overlay.directory + "/" + *norm;
+                for (const auto& [entry_norm, entry_raw] : src->entries) {
+                    if (entry_norm == target_ov) {
+                        resolved_raw = entry_raw;
+                        break;
+                    }
+                }
+            }
+            if (resolved_raw.has_value()) {
+                matches.push_back(LayerMatch{src, std::move(*resolved_raw)});
+            }
+        }
+    }
+
+    for (const auto& m : matches) {
+        if (auto bytes = m.source->read_raw(m.actual_path, max_bytes)) {
+            out.emplace_back(
+                m.source->desc.id,
+                std::string(
+                    reinterpret_cast<const char*>(bytes.value().data()),
+                    bytes.value().size()));
+        }
+    }
+    return out;
+}
+
+std::vector<AssetVfs::LayeredDocument> AssetVfs::read_all_adapter_documents(
+    std::size_t max_bytes) const {
+    struct PendingRead {
+        std::shared_ptr<const SourceEntry> source;
+        std::string vfs_path;
+        std::string actual_path;
+    };
+    std::vector<PendingRead> pending;
+    {
+        std::shared_lock lock(mutex_);
+        const int cur_fmt = target_pack_format_.load(std::memory_order_acquire);
+        std::vector<std::shared_ptr<SourceEntry>> ordered;
+        ordered.reserve(sources_.size());
+        for (const auto& src : sources_) {
+            if (src && src->desc.enabled) {
+                ordered.push_back(src);
+            }
+        }
+        std::sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
+            if (a->desc.layer != b->desc.layer) {
+                return static_cast<int>(a->desc.layer) < static_cast<int>(b->desc.layer);
+            }
+            if (a->desc.order_in_layer != b->desc.order_in_layer) {
+                return a->desc.order_in_layer < b->desc.order_in_layer;
+            }
+            return a->insertion_seq < b->insertion_seq;
+        });
+
+        for (const auto& src : ordered) {
+            std::map<std::string, std::string> ns_adapters; // vfs_path -> actual_path
+            std::optional<std::string> root_actual;
+            auto consider_entry = [&](const std::string& vpath, const std::string& actual) {
+                if (vpath == "mmep_adapter.json") {
+                    root_actual = actual;
+                } else if (vpath.starts_with("assets/") && vpath.ends_with("/mmep_adapter.json") &&
+                           std::count(vpath.begin(), vpath.end(), '/') == 2) {
+                    ns_adapters[vpath] = actual;
+                }
+            };
+            for (const auto& [entry_norm, entry_raw] : src->entries) {
+                consider_entry(entry_norm, entry_raw);
+            }
+            for (const auto& overlay : src->overlays) {
+                if (cur_fmt < overlay.min_format || cur_fmt > overlay.max_format) {
+                    continue;
+                }
+                const std::string ov_prefix = overlay.directory + "/";
+                for (const auto& [entry_norm, entry_raw] : src->entries) {
+                    if (entry_norm.starts_with(ov_prefix)) {
+                        consider_entry(entry_norm.substr(ov_prefix.size()), entry_raw);
+                    }
+                }
+            }
+            for (auto& [vp, ap] : ns_adapters) {
+                pending.push_back(PendingRead{src, vp, std::move(ap)});
+            }
+            if (root_actual.has_value()) {
+                pending.push_back(PendingRead{src, "mmep_adapter.json", std::move(*root_actual)});
+            }
+        }
+    }
+
+    std::vector<LayeredDocument> out;
+    out.reserve(pending.size());
+    for (const auto& p : pending) {
+        if (auto bytes = p.source->read_raw(p.actual_path, max_bytes)) {
+            out.push_back(LayeredDocument{
+                p.source->desc.id,
+                p.vfs_path,
+                std::string(
+                    reinterpret_cast<const char*>(bytes.value().data()),
+                    bytes.value().size())});
+        }
+    }
+    return out;
 }
 
 std::vector<std::string> AssetVfs::list_paths(

@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -37,10 +38,15 @@ struct ScopedBenchDir {
     std::filesystem::path dir;
 
     ScopedBenchDir() {
-        const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-        dir = std::filesystem::temp_directory_path() / ("mmep_bench_" + std::to_string(ts));
         std::error_code ec;
+        const auto base = std::filesystem::temp_directory_path(ec);
+        if (ec || base.empty()) {
+            return;
+        }
+        const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+        dir = base / ("mmep_bench_" + std::to_string(ts));
         std::filesystem::remove_all(dir, ec);
+        ec.clear();
         std::filesystem::create_directories(dir, ec);
     }
 
@@ -64,30 +70,46 @@ int cmd_bench(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--chunks" && i + 1 < argc) {
-            try {
-                const int n = std::clamp(std::stoi(argv[++i]), 4, 256);
-                side_chunks = std::max(2, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n)))));
-            } catch (...) {
-                spdlog::error("Invalid --chunks value");
+            const std::string_view sv(argv[++i]);
+            int raw_n = 0;
+            const auto r = std::from_chars(sv.data(), sv.data() + sv.size(), raw_n);
+            if (r.ec != std::errc{} || r.ptr != sv.data() + sv.size() || raw_n <= 0) {
+                spdlog::error("Invalid --chunks value '{}'", sv);
                 return 1;
             }
+            const int n = std::clamp(raw_n, 4, 256);
+            side_chunks = std::max(2, static_cast<int>(std::ceil(std::sqrt(static_cast<double>(n)))));
         } else if (arg == "--threads" && i + 1 < argc) {
-            try {
-                threads = static_cast<unsigned int>(std::clamp(std::stoi(argv[++i]), 1, 64));
-            } catch (...) {
-                spdlog::error("Invalid --threads value");
+            const std::string_view sv(argv[++i]);
+            int raw_t = 0;
+            const auto r = std::from_chars(sv.data(), sv.data() + sv.size(), raw_t);
+            if (r.ec != std::errc{} || r.ptr != sv.data() + sv.size() || raw_t <= 0) {
+                spdlog::error("Invalid --threads value '{}'", sv);
                 return 1;
             }
-        } else if (arg == "--help") {
+            threads = static_cast<unsigned int>(std::clamp(raw_t, 1, 64));
+        } else if (arg == "--help" || arg == "-h") {
             std::cout << "Usage: mmep-cli bench [--chunks N] [--threads T]\n";
             return 0;
+        } else {
+            spdlog::error("Unknown option or missing value for bench: '{}'", arg);
+            return 1;
         }
     }
 
     const int total_chunks = side_chunks * side_chunks;
     ScopedBenchDir tmp;
+    if (tmp.dir.empty()) {
+        spdlog::error("Bench failed: unable to resolve temporary directory");
+        return 1;
+    }
     const auto world_dir = tmp.dir / "world";
-    std::filesystem::create_directories(world_dir / "region");
+    std::error_code dir_ec;
+    std::filesystem::create_directories(world_dir / "region", dir_ec);
+    if (dir_ec) {
+        spdlog::error("Bench failed creating world dir: {}", dir_ec.message());
+        return 1;
+    }
 
     // 1. Seed synthetic multi-layer terrain across multiple regions (including untouched region for SSD copy bench)
     const auto t_seed = std::chrono::steady_clock::now();
@@ -230,6 +252,10 @@ int cmd_bench(int argc, char** argv) {
     const world::BlockPos box_min{0, 0, 0};
     const world::BlockPos box_max{side_chunks * 16 - 1, 48, side_chunks * 16 - 1};
     auto full_mesh = mesher::mesh_snapshot_box(snap, models, textures, biomes, box_min, box_max, mopt);
+    if (!full_mesh) {
+        spdlog::error("Bench full mesh failed: {}", full_mesh.error().message);
+        return 1;
+    }
     const auto t_glb = std::chrono::steady_clock::now();
     auto glb_res = exporter::export_mesh_to_glb(full_mesh.value(), textures, tmp.dir / "bench.glb");
     const double glb_ms = elapsed_ms(t_glb);
@@ -331,10 +357,24 @@ int cmd_bench(int argc, char** argv) {
             {"autosave_incremental_ssd_savings_pct", as_saved_pct}
         }}
     };
-    (void)cp_full;
+    bool bench_ok = true;
+    auto check_bench = [&](const char* label, const auto& r) {
+        if (!r) {
+            spdlog::error("Benchmark stage '{}' failed: {}", label, r.error().message);
+            bench_ok = false;
+        }
+    };
+    check_bench("export_glb", glb_res);
+    check_bench("export_schem", schem_res);
+    check_bench("fill_box_parallel", fill_res);
+    check_bench("replace_matching_box_parallel", rep_res);
+    check_bench("save_as_world_copy_full", cp_full);
+    check_bench("save_as_world_copy_zero", cp_link);
+    check_bench("autosave_1", as1);
+    check_bench("autosave_2", as2);
 
     std::cout << report.dump(2) << '\n';
-    return 0;
+    return bench_ok ? 0 : 1;
 }
 
 } // namespace mmep::cli

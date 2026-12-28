@@ -9,14 +9,23 @@ on:
         required: false
         default: "dev"
         type: string
-      build_preset:
-        description: "CMake preset to build"
+      build_config:
+        description: "Build configuration"
         required: false
-        default: "linux-release"
+        default: "release"
         type: choice
         options:
-          - linux-release
-          - linux-debug
+          - release
+          - debug
+      target_arch:
+        description: "Target architecture (all, x64, or arm64)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - x64
+          - arm64
   push:
     tags:
       - "v*"
@@ -28,16 +37,36 @@ concurrency:
   group: release-linux-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  VCPKG_BASELINE_COMMIT: d07e37a8b507a250a09696253b41e1a82df0240e
+
 jobs:
   package-linux-portable:
-    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-22.04
+            preset_release: linux-release
+            preset_debug: linux-debug
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            preset_release: linux-arm64-release
+            preset_debug: linux-arm64-debug
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.target_arch == 'all' ||
+      inputs.target_arch == '' ||
+      inputs.target_arch == matrix.arch
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install Linux build and graphics headers
         run: |
           sudo apt-get update && sudo apt-get install -y \
-            ninja-build pkg-config glslang-tools \
+            cmake curl zip unzip tar ninja-build pkg-config glslang-tools \
             libx11-dev libxext-dev libxrandr-dev libxcursor-dev \
             libxi-dev libxfixes-dev libxkbcommon-dev \
             libwayland-dev wayland-protocols libegl-dev libdecor-0-dev libvulkan-dev
@@ -45,9 +74,11 @@ jobs:
       - name: Resolve build preset and archive label
         id: meta
         run: |
-          PRESET="${{ inputs.build_preset }}"
-          if [ -z "$PRESET" ]; then
-            PRESET="linux-release"
+          CFG="${{ inputs.build_config }}"
+          if [ "$CFG" = "debug" ]; then
+            PRESET="${{ matrix.preset_debug }}"
+          else
+            PRESET="${{ matrix.preset_release }}"
           fi
           if [[ "${{ github.ref }}" == refs/tags/* ]]; then
             LABEL="${{ github.ref_name }}"
@@ -60,33 +91,33 @@ jobs:
           SAFE_LABEL="$(echo "$LABEL" | sed 's/[^A-Za-z0-9._-]/-/g')"
           echo "preset=${PRESET}" >> "$GITHUB_OUTPUT"
           echo "label=${SAFE_LABEL}" >> "$GITHUB_OUTPUT"
-          echo "Preset: ${PRESET} | Label: ${SAFE_LABEL}"
+          echo "Arch: ${{ matrix.arch }} | Preset: ${PRESET} | Label: ${SAFE_LABEL}"
 
       - name: Cache vcpkg binary archives
-        uses: actions/cache@v4
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/vcpkg-archives
-          key: vcpkg-linux-${{ steps.meta.outputs.preset }}-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-linux-${{ matrix.arch }}-${{ steps.meta.outputs.preset }}-${{ hashFiles('vcpkg.json') }}
           restore-keys: |
-            vcpkg-linux-${{ steps.meta.outputs.preset }}-
-            vcpkg-linux-
+            vcpkg-linux-${{ matrix.arch }}-${{ steps.meta.outputs.preset }}-
+            vcpkg-linux-${{ matrix.arch }}-
 
-      - name: Prepare vcpkg cache and baseline
+      - name: Prepare pinned vcpkg baseline
         run: |
+          set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
           echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
-          if [ -z "${VCPKG_ROOT:-}" ] || [ ! -f "${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake" ]; then
-            if [ -f "/usr/local/share/vcpkg/scripts/buildsystems/vcpkg.cmake" ]; then
-              VCPKG_DIR="/usr/local/share/vcpkg"
-            else
-              VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
-              git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
-              "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
-            fi
-            echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
-          elif [ -d "${VCPKG_ROOT}/.git" ]; then
-            git -C "${VCPKG_ROOT}" pull --ff-only || true
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            echo "VCPKG_FORCE_SYSTEM_BINARIES=1" >> "$GITHUB_ENV"
+            export VCPKG_FORCE_SYSTEM_BINARIES=1
           fi
+          VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
+          if [ ! -f "${VCPKG_DIR}/scripts/buildsystems/vcpkg.cmake" ]; then
+            git clone https://github.com/microsoft/vcpkg.git "${VCPKG_DIR}"
+            git -C "${VCPKG_DIR}" checkout --detach "${VCPKG_BASELINE_COMMIT}"
+            "${VCPKG_DIR}/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+          echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
 
       - name: Configure
         run: cmake --preset "${{ steps.meta.outputs.preset }}"
@@ -101,14 +132,15 @@ jobs:
         id: stage
         run: |
           set -euo pipefail
+          ARCH="${{ matrix.arch }}"
           PRESET="${{ steps.meta.outputs.preset }}"
           LABEL="${{ steps.meta.outputs.label }}"
           BUILD_DIR="${PWD}/build/${PRESET}"
           DIST_DIR="${PWD}/dist"
-          BUNDLE_NAME="mmep-${LABEL}-linux-x64-portable"
+          BUNDLE_NAME="mmep-${LABEL}-linux-${ARCH}-portable"
           STAGE_DIR="${DIST_DIR}/${BUNDLE_NAME}"
           TAR_PATH="${DIST_DIR}/${BUNDLE_NAME}.tar.gz"
-          SHA_PATH="${DIST_DIR}/SHA256SUMS.txt"
+          SHA_PATH="${DIST_DIR}/SHA256SUMS-linux-${ARCH}.txt"
 
           rm -rf "${DIST_DIR}"
           mkdir -p "${STAGE_DIR}/blender"
@@ -116,11 +148,12 @@ jobs:
           cp "${BUILD_DIR}/apps/mmep-desktop/mmep-desktop" "${STAGE_DIR}/mmep-desktop"
           cp "${BUILD_DIR}/apps/mmep-cli/mmep-cli" "${STAGE_DIR}/mmep-cli"
 
-          if [ "${PRESET}" = "linux-release" ]; then
+          if [[ "${PRESET}" == *release ]]; then
             strip --strip-unneeded "${STAGE_DIR}/mmep-desktop" "${STAGE_DIR}/mmep-cli"
           fi
           chmod +x "${STAGE_DIR}/mmep-desktop" "${STAGE_DIR}/mmep-cli"
 
+          cp tools/blender/__init__.py "${STAGE_DIR}/blender/"
           cp tools/blender/mmep_blender_import.py "${STAGE_DIR}/blender/"
           cp tools/blender/blender_manifest.toml "${STAGE_DIR}/blender/"
           cp tools/blender/README.md "${STAGE_DIR}/blender/"
@@ -136,35 +169,47 @@ jobs:
           fi
 
           cat > "${STAGE_DIR}/PORTABLE_README.txt" <<EOF
-          MMEP Portable (${LABEL}, Linux x64)
+          MMEP Portable (${LABEL}, Linux ${ARCH})
+          НЕ ОФИЦИАЛЬНЫЙ ПРОДУКТ MINECRAFT. НЕ ОДОБРЕНО И НЕ СВЯЗАНО С MOJANG ИЛИ MICROSOFT.
           NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.
 
-          Quick Start:
-            - Launch 3D World Editor & Exporter (Vulkan / SDL3):
+          === БЫСТРЫЙ СТАРТ (RU) ===
+            - Запуск 3D-редактора и экспортёра (Vulkan / SDL3):
                 ./mmep-desktop
-            - Logs & crash reports:
-                Written next to the executable in ./logs/mmep-desktop.log (fallback: ~/.local/state/mmep/logs).
-                Crash diagnostics (crash.log) are saved next to the executable / logs folder.
-                Use Help -> "Собрать баг-репорт (.zip)" (or Log panel button) to gather sanitized logs.
-            - Declarative Mod Adapters (mmep_adapter.json v1):
-                Place custom adapter JSON files in ./adapters/*.json (see docs/MODDING_API.md).
-            - Optional CLI flags for mmep-desktop:
+            - Безопасный режим / отладка GPU:
                 ./mmep-desktop --safe-mode
-                ./mmep-desktop --world="/path/to/world" --read-only
+                ./mmep-desktop --gpu-debug
+            - Логи и баг-репорты:
+                Пишутся в ./logs/mmep-desktop.log (запасной путь: ~/.local/state/mmep/logs).
+                Собрать очищенный от личных путей баг-репорт: Справка -> «Собрать баг-репорт (.zip)».
+            - Декларативные адаптеры модов (mmep_adapter.json v1):
+                Положите свои *.json в ./adapters/ (см. docs/MODDING_API.md).
+            - Флаги запуска mmep-desktop:
+                ./mmep-desktop --world /path/to/world --read-only
                 ./mmep-desktop --dimension=minecraft:the_nether --whole-world
                 ./mmep-desktop --view=2d | --view=3d | --view=ortho | --view=indev
-            - CLI utility:
+            - Консольная утилита (CLI):
                 ./mmep-cli version
                 ./mmep-cli schem-info house.schem
                 ./mmep-cli paste-schem /path/to/world house.schem --x 0 --y 64 --z 0 --rotate 90
-            - Blender 3.6-5.x Add-on:
-                Install blender/mmep_blender_import.py via Blender Preferences -> Add-ons (see blender/README.md).
+            - Аддон для Blender 3.6–5.x:
+                Установите папку blender/ (или blender/mmep_blender_import.py) через Настройки -> Дополнения.
 
-          License: MPL-2.0 (see LICENSE, NOTICE, THIRD_PARTY_NOTICES.md).
+          === QUICK START (EN) ===
+            - Launch editor: ./mmep-desktop  (optional: --safe-mode, --gpu-debug, --world /path/to/world)
+            - Headless CLI:  ./mmep-cli --help
+            - Blender 3.6-5.x add-on: install blender/ (see blender/README.md).
+            - License: MPL-2.0 (see LICENSE, NOTICE, THIRD_PARTY_NOTICES.md).
           EOF
 
-          echo "Dynamic dependencies of mmep-desktop:"
-          ldd "${STAGE_DIR}/mmep-desktop"
+          echo "Dynamic dependencies of mmep-desktop & mmep-cli:"
+          for bin in "${STAGE_DIR}/mmep-desktop" "${STAGE_DIR}/mmep-cli"; do
+            ldd "${bin}"
+            if ldd "${bin}" | grep -iE 'libidn2|libgnutls|libpulse|libqt|libgtk|libdbus|libunistring|libgmp|libnettle'; then
+              echo "ERROR: unexpected LGPL/GPL shared library linked in ${bin}!" >&2
+              exit 1
+            fi
+          done
           echo "Verifying portable ELF DT_NEEDED hygiene & dynamic libdecor dlopen support:"
           if readelf -d "${STAGE_DIR}/mmep-desktop" | grep -E 'NEEDED.*(libdecor|libwayland|libvulkan)'; then
             echo "ERROR: hard DT_NEEDED dependency on Wayland/Vulkan/libdecor found!" >&2
@@ -189,7 +234,7 @@ jobs:
           echo "bundle_name=${BUNDLE_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Upload portable Linux archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ steps.stage.outputs.bundle_name }}
           path: |
@@ -203,13 +248,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TAG="${{ github.ref_name }}"
           TAR_PATH="${{ steps.stage.outputs.tar_path }}"
           SHA_PATH="${{ steps.stage.outputs.sha_path }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$TAR_PATH" "$SHA_PATH" --clobber
-          else
-            gh release create "$TAG" "$TAR_PATH" "$SHA_PATH" \
-              --title "MMEP $TAG" \
-              --generate-notes
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "MMEP $TAG" --generate-notes || true
           fi
+          gh release upload "$TAG" "$TAR_PATH" "$SHA_PATH" --clobber

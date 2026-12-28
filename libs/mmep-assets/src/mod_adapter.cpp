@@ -15,6 +15,22 @@
 namespace mmep::assets {
 namespace {
 
+bool is_already_normalized_id(std::string_view raw) noexcept {
+    if (raw.empty()) {
+        return false;
+    }
+    bool has_colon = false;
+    for (unsigned char c : raw) {
+        if (c >= 'A' && c <= 'Z') {
+            return false;
+        }
+        if (c == ':') {
+            has_colon = true;
+        }
+    }
+    return has_colon;
+}
+
 std::string normalize_id(std::string_view raw) {
     std::string out;
     out.reserve(raw.size() + 10);
@@ -38,6 +54,10 @@ std::optional<AdapterTintSpec> parse_tint_spec(const nlohmann::json& j) {
         low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     }
     AdapterTintSpec spec{};
+    if (low == "none") {
+        spec.kind = AdapterTintKind::None;
+        return spec;
+    }
     if (low == "grass") {
         spec.kind = AdapterTintKind::Grass;
         return spec;
@@ -159,6 +179,17 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
     if (j.is_discarded() || !j.is_object()) {
         return io::make_error("Invalid JSON in mmep_adapter: " + std::string(source_name));
     }
+    if (j.contains("schema_version")) {
+        if (!j["schema_version"].is_number_integer()) {
+            return io::make_error("Invalid schema_version type in mmep_adapter: " + std::string(source_name));
+        }
+        const int sv = j["schema_version"].get<int>();
+        if (sv < 1 || sv > 1) {
+            return io::make_error(
+                "Unsupported mmep_adapter schema_version " + std::to_string(sv) +
+                " in " + std::string(source_name));
+        }
+    }
 
     std::size_t added = 0;
 
@@ -191,6 +222,8 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
             }
             if (!rule.target_block_id.empty()) {
                 block_aliases_[key] = std::move(rule);
+                // Explicitly aliasing a block allows unhiding default-hidden technical blocks
+                hidden_technical_blocks_.erase(key);
                 ++added;
             }
         }
@@ -249,26 +282,12 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
 
 std::size_t ModAdapterRegistry::load_from_vfs(const AssetVfs& vfs) {
     std::size_t total = 0;
-    auto files = vfs.list_paths("assets", "/mmep_adapter.json");
-    std::vector<std::string> adapter_paths;
-    if (vfs.exists("mmep_adapter.json")) {
-        adapter_paths.push_back("mmep_adapter.json");
-    }
-    for (const auto& f : files) {
-        // Only direct assets/<namespace>/mmep_adapter.json
-        const std::size_t slash_count = static_cast<std::size_t>(std::count(f.begin(), f.end(), '/'));
-        if (slash_count == 2) {
-            adapter_paths.push_back(f);
-        }
-    }
-    std::sort(adapter_paths.begin(), adapter_paths.end());
-    adapter_paths.erase(std::unique(adapter_paths.begin(), adapter_paths.end()), adapter_paths.end());
-
-    for (const auto& p : adapter_paths) {
-        if (auto txt = vfs.read_string(p)) {
-            if (auto cnt = load_from_json(txt.value(), "vfs:" + p)) {
-                total += cnt.value();
-            }
+    // Merge adapters per source in strict lowest->highest layer priority order:
+    // within each source, `assets/<ns>/mmep_adapter.json` runs before root `mmep_adapter.json`,
+    // and higher-priority resource packs always override lower-priority mods.
+    for (const auto& doc : vfs.read_all_adapter_documents()) {
+        if (auto cnt = load_from_json(doc.content, "vfs:" + doc.source_id + ":" + doc.vfs_path)) {
+            total += cnt.value();
         }
     }
     return total;
@@ -280,11 +299,14 @@ std::size_t ModAdapterRegistry::load_from_directory(const std::filesystem::path&
         return 0;
     }
     std::vector<std::filesystem::path> json_files;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        if (ec) break;
+    std::error_code it_ec;
+    auto it = std::filesystem::directory_iterator(
+        dir, std::filesystem::directory_options::skip_permission_denied, it_ec);
+    const auto end = std::filesystem::directory_iterator();
+    for (; !it_ec && it != end; it.increment(it_ec)) {
         std::error_code fec;
-        if (entry.is_regular_file(fec) && !fec && entry.path().extension() == ".json") {
-            json_files.push_back(entry.path());
+        if (it->is_regular_file(fec) && !fec && it->path().extension() == ".json") {
+            json_files.push_back(it->path());
         }
     }
     std::sort(json_files.begin(), json_files.end());
@@ -307,35 +329,83 @@ std::size_t ModAdapterRegistry::load_from_directory(const std::filesystem::path&
 }
 
 const BlockAliasRule* ModAdapterRegistry::find_block_alias(std::string_view block_id) const noexcept {
-    if (auto it = block_aliases_.find(normalize_id(block_id)); it != block_aliases_.end()) {
-        return &it->second;
+    if (block_aliases_.empty() || block_id.empty()) return nullptr;
+    if (is_already_normalized_id(block_id)) {
+        if (auto it = block_aliases_.find(block_id); it != block_aliases_.end()) {
+            return &it->second;
+        }
+        return nullptr;
     }
+    try {
+        const std::string key = normalize_id(block_id);
+        if (auto it = block_aliases_.find(key); it != block_aliases_.end()) {
+            return &it->second;
+        }
+    } catch (...) {}
     return nullptr;
 }
 
 std::optional<std::string_view> ModAdapterRegistry::find_texture_alias(std::string_view texture_id) const noexcept {
-    if (auto it = texture_aliases_.find(normalize_id(texture_id)); it != texture_aliases_.end()) {
-        return it->second;
+    if (texture_aliases_.empty() || texture_id.empty()) return std::nullopt;
+    if (is_already_normalized_id(texture_id)) {
+        if (auto it = texture_aliases_.find(texture_id); it != texture_aliases_.end()) {
+            return it->second;
+        }
+        return std::nullopt;
     }
+    try {
+        const std::string key = normalize_id(texture_id);
+        if (auto it = texture_aliases_.find(key); it != texture_aliases_.end()) {
+            return it->second;
+        }
+    } catch (...) {}
     return std::nullopt;
 }
 
 const AdapterTintSpec* ModAdapterRegistry::find_block_tint(std::string_view block_id) const noexcept {
-    if (auto it = block_tints_.find(normalize_id(block_id)); it != block_tints_.end()) {
-        return &it->second;
+    if (block_tints_.empty() || block_id.empty()) return nullptr;
+    if (is_already_normalized_id(block_id)) {
+        if (auto it = block_tints_.find(block_id); it != block_tints_.end()) {
+            return &it->second;
+        }
+        return nullptr;
     }
+    try {
+        const std::string key = normalize_id(block_id);
+        if (auto it = block_tints_.find(key); it != block_tints_.end()) {
+            return &it->second;
+        }
+    } catch (...) {}
     return nullptr;
 }
 
 std::optional<AlphaClass> ModAdapterRegistry::find_alpha_override(std::string_view block_id) const noexcept {
-    if (auto it = alpha_overrides_.find(normalize_id(block_id)); it != alpha_overrides_.end()) {
-        return it->second;
+    if (alpha_overrides_.empty() || block_id.empty()) return std::nullopt;
+    if (is_already_normalized_id(block_id)) {
+        if (auto it = alpha_overrides_.find(block_id); it != alpha_overrides_.end()) {
+            return it->second;
+        }
+        return std::nullopt;
     }
+    try {
+        const std::string key = normalize_id(block_id);
+        if (auto it = alpha_overrides_.find(key); it != alpha_overrides_.end()) {
+            return it->second;
+        }
+    } catch (...) {}
     return std::nullopt;
 }
 
 bool ModAdapterRegistry::is_hidden_technical_block(std::string_view block_id) const noexcept {
-    return hidden_technical_blocks_.contains(normalize_id(block_id));
+    if (hidden_technical_blocks_.empty() || block_id.empty()) return false;
+    if (is_already_normalized_id(block_id)) {
+        return hidden_technical_blocks_.contains(block_id);
+    }
+    try {
+        return hidden_technical_blocks_.contains(normalize_id(block_id));
+    } catch (...) {
+        return false;
+    }
 }
 
 std::size_t ModAdapterRegistry::total_rule_count() const noexcept {

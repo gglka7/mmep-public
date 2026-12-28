@@ -573,23 +573,38 @@ public:
         int remaining = 256;
         constexpr int kMaxWaterScanDepth = 24;
 
-        // Идем сверху вниз по секциям чанка (std::map отсортирован по возрастанию section_y)
+        // Идем сверху вниз по секциям чанка (std::map отсортирован по возрастанию section_y).
+        // В Незере пропущенная (отсутствующая) секция между ceiling и нижней секцией эквивалентна
+        // сплошному воздуху — отмечаем passed_ceiling=true, чтобы ландшафт ниже не стирался!
+        int expected_nether_sec_y = opts_.nether_mode ? (opts_.nether_ceiling_y >> 4) : 0;
         for (auto it = chunk.sections.rbegin(); it != chunk.sections.rend() && remaining > 0; ++it) {
             const int sec_y = static_cast<int>(it->first);
             const auto& sec = it->second;
-            if (!sec || !sec->has_block_states()) {
+            const int sec_base_y = sec_y * 16;
+            if (opts_.nether_mode && sec_base_y > opts_.nether_ceiling_y) {
                 continue;
             }
-
-            const int sec_base_y = sec_y * 16;
-            int max_ly = 15;
+            if (opts_.nether_mode && sec_y < expected_nether_sec_y) {
+                for (auto& col : cols) {
+                    col.passed_ceiling = true;
+                }
+            }
+            if (!sec || !sec->has_block_states()) {
+                if (opts_.nether_mode) {
+                    for (auto& col : cols) {
+                        col.passed_ceiling = true;
+                    }
+                    expected_nether_sec_y = sec_y - 1;
+                }
+                continue;
+            }
             if (opts_.nether_mode) {
-                if (sec_base_y > opts_.nether_ceiling_y) {
-                    continue;
-                }
-                if (sec_base_y + 15 > opts_.nether_ceiling_y) {
-                    max_ly = opts_.nether_ceiling_y - sec_base_y;
-                }
+                expected_nether_sec_y = sec_y - 1;
+            }
+
+            int max_ly = 15;
+            if (opts_.nether_mode && sec_base_y + 15 > opts_.nether_ceiling_y) {
+                max_ly = opts_.nether_ceiling_y - sec_base_y;
             }
 
             // Быстрый пропуск однородных секций через ChunkSection::is_uniform_blocks()
@@ -968,7 +983,14 @@ io::Result<Map2DImage> build_world_map_2d_from_regions(
                     map_nbt_opts.chunk_geometry_only = true;
                     if (auto parsed = nbt::parse_nbt_raw(raw.value()->uncompressed_nbt, map_nbt_opts)) {
                         if (auto decoded = world::decode_chunk_nbt(
-                                parsed.value(), local_blocks, local_biomes, raw.value()->compression_id)) {
+                                parsed.value(),
+                                local_blocks,
+                                local_biomes,
+                                raw.value()->compression_id,
+                                options.legacy_fml_block_ids.get())) {
+                            // Always write into the region slot coordinate `cpos` (never untrusted NBT xPos/zPos)
+                            // so parallel region workers write strictly disjoint tiles with zero data races.
+                            decoded.value().pos = cpos;
                             const ChunkScanSummary s = canvas.scan_chunk(decoded.value(), lookup);
                             if (s.had_any_block) {
                                 ++agg.chunks_rendered;
@@ -1051,24 +1073,194 @@ io::Result<Map2DImage> build_world_map_2d(
         return io::make_error("Selected chunk range for 2D world map is empty");
     }
 
-    BlockColorLookup lookup(session.block_interner(), session.biome_interner(), models, textures, biomes);
-    Map2DCanvas canvas(bounds, bounds.chunks.size(), options);
+    // Fast path: keep clean chunks on the 8-thread RegionFileReader pipeline (1 open per .mca, zero LRU thrash)
+    // and overlay only in-memory dirty chunks (or memory-only chunks whose .mca doesn't exist on disk).
+    const auto dirty_map = session.snapshot_dirty_chunks();
+    const std::filesystem::path region_dir = session.dimension().region_dir;
 
-    std::size_t processed = 0;
-    const std::size_t total = bounds.chunks.size();
+    struct RegionTask {
+        world::RegionPos rpos;
+        std::filesystem::path path;
+        std::vector<world::ChunkPos> chunks;
+    };
+
+    std::vector<std::shared_ptr<const world::ChunkData>> memory_chunks;
+    std::map<world::RegionPos, std::vector<world::ChunkPos>> clean_by_region;
 
     for (const auto& cpos : bounds.chunks) {
+        if (auto dit = dirty_map.find(cpos); dit != dirty_map.end() && dit->second) {
+            memory_chunks.push_back(dit->second);
+            continue;
+        }
+        const world::RegionPos rpos{world::chunk_to_region(cpos.x), world::chunk_to_region(cpos.z)};
+        clean_by_region[rpos].push_back(cpos);
+    }
+
+    std::vector<RegionTask> region_tasks;
+    region_tasks.reserve(clean_by_region.size());
+    std::size_t disk_chunk_total = 0;
+
+    for (auto& [rpos, chunk_list] : clean_by_region) {
+        const auto rpath = region_dir / ("r." + std::to_string(rpos.x) + "." + std::to_string(rpos.z) + ".mca");
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(rpath, ec) && !ec) {
+            disk_chunk_total += chunk_list.size();
+            region_tasks.push_back(RegionTask{rpos, rpath, std::move(chunk_list)});
+        } else {
+            // Memory-only chunk (e.g. standalone .litematic/.schem workspace without saved .mca yet)
+            for (const auto& cpos : chunk_list) {
+                if (auto loaded = session.find_loaded_chunk_shared(cpos)) {
+                    memory_chunks.push_back(std::move(loaded));
+                }
+            }
+        }
+    }
+
+    const std::size_t total = disk_chunk_total + memory_chunks.size();
+    Map2DCanvas canvas(bounds, bounds.chunks.size(), options);
+    if (total == 0) {
+        return canvas.finalize();
+    }
+
+    std::atomic<std::size_t> done_count{0};
+    std::mutex cb_mutex;
+
+    // 1. Scan clean chunks from .mca across up to 8 parallel threads (each region file opened once)
+    if (!region_tasks.empty()) {
+        const std::size_t hw = std::max<std::size_t>(1, std::thread::hardware_concurrency());
+        const std::size_t num_workers = (region_tasks.size() >= 2)
+            ? std::min<std::size_t>({8, hw, region_tasks.size()})
+            : 1;
+
+        std::atomic<std::size_t> next_region_idx{0};
+        struct WorkerAggregate {
+            std::size_t chunks_rendered = 0;
+            bool has_y = false;
+            std::int32_t min_y = std::numeric_limits<std::int32_t>::max();
+            std::int32_t max_y = std::numeric_limits<std::int32_t>::min();
+        };
+        std::vector<WorkerAggregate> aggregates(num_workers);
+
+        auto worker_fn = [&](std::size_t worker_id) {
+            world::BlockStateInterner local_blocks;
+            world::BiomeInterner local_biomes;
+            BlockColorLookup lookup(local_blocks, local_biomes, models, textures, biomes);
+            auto& agg = aggregates[worker_id];
+
+            while (true) {
+                if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+                    return;
+                }
+                const std::size_t ridx = next_region_idx.fetch_add(1, std::memory_order_relaxed);
+                if (ridx >= region_tasks.size()) {
+                    return;
+                }
+                const auto& rtask = region_tasks[ridx];
+                world::RegionFileReader reader;
+                if (!reader.open(rtask.path, rtask.rpos)) {
+                    const std::size_t finished =
+                        done_count.fetch_add(rtask.chunks.size(), std::memory_order_relaxed) + rtask.chunks.size();
+                    if (progress_cb) {
+                        std::lock_guard lock(cb_mutex);
+                        progress_cb(std::min(finished, total), total);
+                    }
+                    continue;
+                }
+
+                std::size_t batch_done = 0;
+                for (const auto& cpos : rtask.chunks) {
+                    if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    const int lcx = world::chunk_local_in_region(cpos.x);
+                    const int lcz = world::chunk_local_in_region(cpos.z);
+                    if (auto raw = reader.read_chunk(lcx, lcz); raw && raw.value().has_value()) {
+                        nbt::ParseOptions map_nbt_opts{};
+                        map_nbt_opts.chunk_geometry_only = true;
+                        if (auto parsed = nbt::parse_nbt_raw(raw.value()->uncompressed_nbt, map_nbt_opts)) {
+                            const auto* fml_ids = options.legacy_fml_block_ids
+                                ? options.legacy_fml_block_ids.get()
+                                : (session.legacy_fml_block_ids().empty() ? nullptr : &session.legacy_fml_block_ids());
+                            if (auto decoded = world::decode_chunk_nbt(
+                                    parsed.value(), local_blocks, local_biomes, raw.value()->compression_id, fml_ids)) {
+                                decoded.value().pos = cpos;
+                                const ChunkScanSummary s = canvas.scan_chunk(decoded.value(), lookup);
+                                if (s.had_any_block) {
+                                    ++agg.chunks_rendered;
+                                    if (!agg.has_y) {
+                                        agg.has_y = true;
+                                        agg.min_y = s.min_y;
+                                        agg.max_y = s.max_y;
+                                    } else {
+                                        agg.min_y = std::min(agg.min_y, s.min_y);
+                                        agg.max_y = std::max(agg.max_y, s.max_y);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (++batch_done >= 32) {
+                        const std::size_t finished =
+                            done_count.fetch_add(batch_done, std::memory_order_relaxed) + batch_done;
+                        batch_done = 0;
+                        if (progress_cb) {
+                            std::lock_guard lock(cb_mutex);
+                            progress_cb(std::min(finished, total), total);
+                        }
+                    }
+                }
+                if (batch_done > 0) {
+                    const std::size_t finished =
+                        done_count.fetch_add(batch_done, std::memory_order_relaxed) + batch_done;
+                    if (progress_cb) {
+                        std::lock_guard lock(cb_mutex);
+                        progress_cb(std::min(finished, total), total);
+                    }
+                }
+            }
+        };
+
+        if (num_workers <= 1) {
+            worker_fn(0);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(num_workers);
+            for (std::size_t w = 0; w < num_workers; ++w) {
+                workers.emplace_back(worker_fn, w);
+            }
+            for (auto& t : workers) {
+                t.join();
+            }
+        }
+
         if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
             return io::make_error("2D map build cancelled");
         }
 
-        if (auto chunk_res = session.get_chunk(cpos); chunk_res && chunk_res.value() != nullptr) {
-            canvas.merge_summary(canvas.scan_chunk(*chunk_res.value(), lookup));
+        for (const auto& agg : aggregates) {
+            for (std::size_t i = 0; i < agg.chunks_rendered; ++i) {
+                canvas.merge_summary(ChunkScanSummary{true, agg.min_y, agg.max_y});
+            }
         }
+    }
 
-        ++processed;
-        if (progress_cb && ((processed & 31ULL) == 0 || processed == total)) {
-            progress_cb(processed, total);
+    // 2. Overlay in-memory dirty (and memory-only) chunks using WorldSession's interners
+    if (!memory_chunks.empty()) {
+        BlockColorLookup session_lookup(session.block_interner(), session.biome_interner(), models, textures, biomes);
+        std::size_t mem_done = 0;
+        for (const auto& chunk_ptr : memory_chunks) {
+            if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed)) {
+                return io::make_error("2D map build cancelled");
+            }
+            if (chunk_ptr) {
+                canvas.merge_summary(canvas.scan_chunk(*chunk_ptr, session_lookup));
+            }
+            ++mem_done;
+            if (progress_cb && ((mem_done & 31ULL) == 0 || mem_done == memory_chunks.size())) {
+                const std::size_t finished = done_count.load(std::memory_order_relaxed) + mem_done;
+                std::lock_guard lock(cb_mutex);
+                progress_cb(std::min(finished, total), total);
+            }
         }
     }
 

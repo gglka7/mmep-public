@@ -10,12 +10,15 @@
 #include <miniz.h>
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace mmep::io {
 
 struct ZipArchive::Impl {
+    mutable std::mutex mutex;
     mz_zip_archive zip{};
     std::FILE* file_handle = nullptr;
     std::vector<std::uint8_t> owned_memory;
@@ -80,7 +83,11 @@ Result<ZipArchive> ZipArchive::open_memory(std::span<const std::uint8_t> bytes) 
 }
 
 std::size_t ZipArchive::entry_count() const noexcept {
-    if (!impl_ || !impl_->initialized) {
+    if (!impl_) {
+        return 0;
+    }
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->initialized) {
         return 0;
     }
     return static_cast<std::size_t>(mz_zip_reader_get_num_files(&impl_->zip));
@@ -88,7 +95,11 @@ std::size_t ZipArchive::entry_count() const noexcept {
 
 std::vector<std::string> ZipArchive::list_entries() const {
     std::vector<std::string> names;
-    if (!impl_ || !impl_->initialized) {
+    if (!impl_) {
+        return names;
+    }
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->initialized) {
         return names;
     }
     const mz_uint count = mz_zip_reader_get_num_files(&impl_->zip);
@@ -103,36 +114,56 @@ std::vector<std::string> ZipArchive::list_entries() const {
 }
 
 bool ZipArchive::contains(std::string_view entry_name) const noexcept {
-    if (!impl_ || !impl_->initialized) {
+    if (!impl_) {
         return false;
     }
-    const std::string key(entry_name);
-    return mz_zip_reader_locate_file(&impl_->zip, key.c_str(), nullptr, 0) >= 0;
+    try {
+        std::lock_guard lock(impl_->mutex);
+        if (!impl_->initialized) {
+            return false;
+        }
+        const std::string key(entry_name);
+        return mz_zip_reader_locate_file(&impl_->zip, key.c_str(), nullptr, 0) >= 0;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool ZipArchive::has_prefix(std::string_view prefix) const noexcept {
-    if (!impl_ || !impl_->initialized) {
+    if (!impl_) {
         return false;
     }
-    const mz_uint count = mz_zip_reader_get_num_files(&impl_->zip);
-    char buf[512];
-    for (mz_uint i = 0; i < count; ++i) {
-        const mz_uint n = mz_zip_reader_get_filename(&impl_->zip, i, buf, sizeof(buf));
-        if (n == 0) {
-            continue;
+    try {
+        std::lock_guard lock(impl_->mutex);
+        if (!impl_->initialized) {
+            return false;
         }
-        const std::string_view name(buf, n - 1);
-        if (name.starts_with(prefix)) {
-            return true;
+        const mz_uint count = mz_zip_reader_get_num_files(&impl_->zip);
+        char buf[512];
+        for (mz_uint i = 0; i < count; ++i) {
+            const mz_uint n = mz_zip_reader_get_filename(&impl_->zip, i, buf, sizeof(buf));
+            if (n == 0) {
+                continue;
+            }
+            const std::string_view name(buf, n - 1);
+            if (name.starts_with(prefix)) {
+                return true;
+            }
         }
+        return false;
+    } catch (...) {
+        return false;
     }
-    return false;
 }
 
 Result<std::vector<std::uint8_t>> ZipArchive::read_entry(
     std::string_view entry_name,
     std::size_t max_bytes) const {
-    if (!impl_ || !impl_->initialized) {
+    if (!impl_) {
+        return make_error("ZIP archive is not initialized");
+    }
+    std::lock_guard lock(impl_->mutex);
+    if (!impl_->initialized) {
         return make_error("ZIP archive is not initialized");
     }
     const std::string key(entry_name);
@@ -149,18 +180,61 @@ Result<std::vector<std::uint8_t>> ZipArchive::read_entry(
         return make_error("ZIP entry exceeds size limit: " + key);
     }
 
-    std::vector<std::uint8_t> out(static_cast<std::size_t>(st.m_uncomp_size));
-    if (!out.empty()) {
-        if (!mz_zip_reader_extract_to_mem(
-                &impl_->zip,
-                static_cast<mz_uint>(idx),
-                out.data(),
-                out.size(),
-                0)) {
-            return make_error("Failed to extract ZIP entry: " + key);
+    // Stream extraction via callback so a forged header m_uncomp_size cannot trigger
+    // a header-only OOM allocation before real bytes are decompressed and verified.
+    struct StreamState {
+        std::vector<std::uint8_t> out;
+        std::size_t max_bytes = 0;
+        bool limit_exceeded = false;
+        bool alloc_failed = false;
+    };
+    StreamState state;
+    state.max_bytes = max_bytes;
+    // Cap initial preallocation conservatively based on compressed size (never blindly trust m_uncomp_size)
+    const std::size_t safe_hint = std::min<std::size_t>(
+        static_cast<std::size_t>(st.m_uncomp_size),
+        std::min<std::size_t>(
+            max_bytes,
+            std::max<std::size_t>(
+                4096ULL,
+                static_cast<std::size_t>(
+                    std::min<mz_uint64>(st.m_comp_size, 1024ULL * 1024ULL) * 4ULL))));
+    state.out.reserve(safe_hint);
+
+    auto write_cb = [](void* opaque, mz_uint64 /*file_ofs*/, const void* pBuf, std::size_t n) noexcept -> std::size_t {
+        auto* s = static_cast<StreamState*>(opaque);
+        if (s == nullptr) {
+            return 0;
         }
+        if (n > s->max_bytes || s->out.size() > s->max_bytes - n) {
+            s->limit_exceeded = true;
+            return 0;
+        }
+        try {
+            const auto* bytes = static_cast<const std::uint8_t*>(pBuf);
+            s->out.insert(s->out.end(), bytes, bytes + n);
+            return n;
+        } catch (...) {
+            s->alloc_failed = true;
+            return 0;
+        }
+    };
+
+    if (!mz_zip_reader_extract_to_callback(
+            &impl_->zip,
+            static_cast<mz_uint>(idx),
+            write_cb,
+            &state,
+            0)) {
+        if (state.limit_exceeded) {
+            return make_error("ZIP entry decompressed payload exceeds size limit: " + key);
+        }
+        if (state.alloc_failed) {
+            return make_error("Out of memory extracting ZIP entry: " + key);
+        }
+        return make_error("Failed to extract ZIP entry: " + key);
     }
-    return out;
+    return std::move(state.out);
 }
 
 Result<std::string> ZipArchive::read_entry_string(

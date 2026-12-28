@@ -11,6 +11,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -31,6 +32,10 @@
 #include <psapi.h>
 #else
 #include <unistd.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#endif
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -48,13 +53,22 @@ std::string read_env_utf8(const char* name) {
     return mmep::io::get_env_utf8(name);
 }
 
+std::atomic<std::uint64_t> g_probe_seq{1};
+
 bool is_directory_writable_for_logs(const std::filesystem::path& dir) noexcept {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec || !std::filesystem::is_directory(dir, ec) || ec) {
         return false;
     }
-    const std::filesystem::path probe = dir / ".mmep_write_probe";
+#ifdef _WIN32
+    const auto pid = static_cast<std::uint64_t>(GetCurrentProcessId());
+#else
+    const auto pid = static_cast<std::uint64_t>(::getpid());
+#endif
+    const auto seq = g_probe_seq.fetch_add(1, std::memory_order_relaxed);
+    const std::filesystem::path probe =
+        dir / (".mmep_write_probe." + std::to_string(pid) + "." + std::to_string(seq) + ".tmp");
     {
         std::ofstream ofs(probe, std::ios::out | std::ios::trunc | std::ios::binary);
         if (!ofs.is_open()) {
@@ -63,6 +77,14 @@ bool is_directory_writable_for_logs(const std::filesystem::path& dir) noexcept {
     }
     std::filesystem::remove(probe, ec);
     return true;
+}
+
+spdlog::filename_t to_spdlog_filename(const std::filesystem::path& p) {
+#if defined(_WIN32) && defined(SPDLOG_WCHAR_FILENAMES)
+    return p.wstring();
+#else
+    return mmep::io::path_to_utf8(p);
+#endif
 }
 
 std::filesystem::path resolve_default_log_path() {
@@ -84,6 +106,10 @@ std::filesystem::path resolve_default_log_path() {
 #ifdef _WIN32
     if (const std::string local_app = read_env_utf8("LOCALAPPDATA"); !local_app.empty()) {
         return mmep::io::path_from_utf8(local_app) / "mmep" / "logs" / "mmep-desktop.log";
+    }
+#elif defined(__APPLE__)
+    if (const std::string home = read_env_utf8("HOME"); !home.empty()) {
+        return mmep::io::path_from_utf8(home) / "Library" / "Logs" / "MMEP" / "mmep-desktop.log";
     }
 #else
     if (const std::string xdg_state = read_env_utf8("XDG_STATE_HOME"); !xdg_state.empty()) {
@@ -123,7 +149,7 @@ std::filesystem::path init_desktop_logging(const std::filesystem::path& explicit
         constexpr std::size_t kMaxFileSize = 5ULL * 1024ULL * 1024ULL;
         constexpr std::size_t kMaxFiles = 3;
         auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-            mmep::io::path_to_utf8(log_path),
+            to_spdlog_filename(log_path),
             kMaxFileSize,
             kMaxFiles);
         sinks.push_back(std::move(file_sink));
@@ -134,7 +160,7 @@ std::filesystem::path init_desktop_logging(const std::filesystem::path& explicit
             const std::filesystem::path fallback =
                 std::filesystem::temp_directory_path() / "mmep-desktop.log";
             auto file_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-                mmep::io::path_to_utf8(fallback),
+                to_spdlog_filename(fallback),
                 5ULL * 1024ULL * 1024ULL,
                 2);
             sinks.push_back(std::move(file_sink));
@@ -173,6 +199,13 @@ std::uint64_t get_process_rss_bytes() noexcept {
         return static_cast<std::uint64_t>(pmc.WorkingSetSize);
     }
     return 0ULL;
+#elif defined(__APPLE__)
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
+        return static_cast<std::uint64_t>(info.resident_size);
+    }
+    return 0ULL;
 #else
     std::ifstream f("/proc/self/statm");
     if (!f) {
@@ -197,6 +230,13 @@ std::uint64_t get_system_total_ram_bytes() noexcept {
     st.dwLength = sizeof(st);
     if (GlobalMemoryStatusEx(&st)) {
         return static_cast<std::uint64_t>(st.ullTotalPhys);
+    }
+    return 0ULL;
+#elif defined(__APPLE__)
+    std::uint64_t mem_bytes = 0;
+    std::size_t len = sizeof(mem_bytes);
+    if (::sysctlbyname("hw.memsize", &mem_bytes, &len, nullptr, 0) == 0) {
+        return mem_bytes;
     }
     return 0ULL;
 #else

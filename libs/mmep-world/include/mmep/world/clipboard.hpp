@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,17 +45,31 @@ struct VoxelClipboard {
     std::int32_t data_version = 3465;
     BlockPos source_offset{0, 0, 0};
 
-    [[nodiscard]] bool empty() const noexcept {
-        return width <= 0 || height <= 0 || length <= 0 || blocks.empty();
-    }
-
     [[nodiscard]] std::size_t volume() const noexcept {
         if (width <= 0 || height <= 0 || length <= 0) {
             return 0;
         }
-        return static_cast<std::size_t>(width) *
-               static_cast<std::size_t>(height) *
-               static_cast<std::size_t>(length);
+        const auto w = static_cast<std::size_t>(width);
+        const auto h = static_cast<std::size_t>(height);
+        const auto l = static_cast<std::size_t>(length);
+        constexpr std::size_t kMaxSize = std::numeric_limits<std::size_t>::max();
+        if (w > kMaxSize / h) {
+            return 0;
+        }
+        const std::size_t wh = w * h;
+        if (wh > kMaxSize / l) {
+            return 0;
+        }
+        return wh * l;
+    }
+
+    [[nodiscard]] bool has_valid_storage() const noexcept {
+        const std::size_t vol = volume();
+        return vol > 0 && blocks.size() >= vol;
+    }
+
+    [[nodiscard]] bool empty() const noexcept {
+        return !has_valid_storage();
     }
 
     [[nodiscard]] std::size_t index(std::int32_t x, std::int32_t y, std::int32_t z) const noexcept {

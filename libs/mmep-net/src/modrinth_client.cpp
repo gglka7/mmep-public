@@ -3,6 +3,7 @@
 
 #include "mmep/net/modrinth_client.hpp"
 
+#include "mmep/io/atomic_file.hpp"
 #include "mmep/io/hash.hpp"
 #include "mmep/io/path_utf8.hpp"
 
@@ -38,10 +39,43 @@ std::string trim_ascii(std::string_view sv) {
     return std::string(sv.substr(b, e - b));
 }
 
+bool is_valid_hex_string(std::string_view sv, std::size_t expected_len) noexcept {
+    if (sv.size() != expected_len) {
+        return false;
+    }
+    for (unsigned char c : sv) {
+        const bool hex = (c >= '0' && c <= '9') ||
+                         (c >= 'a' && c <= 'f') ||
+                         (c >= 'A' && c <= 'F');
+        if (!hex) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool has_valid_expected_hash(std::string_view expected_sha512, std::string_view expected_sha1) noexcept {
+    const bool has512 = !expected_sha512.empty();
+    const bool has1 = !expected_sha1.empty();
+    if (!has512 && !has1) {
+        return false;
+    }
+    if (has512 && !is_valid_hex_string(expected_sha512, 128)) {
+        return false;
+    }
+    if (has1 && !is_valid_hex_string(expected_sha1, 40)) {
+        return false;
+    }
+    return true;
+}
+
 bool verify_file_hashes(
     const std::filesystem::path& path,
     std::string_view expected_sha512,
     std::string_view expected_sha1) {
+    if (!has_valid_expected_hash(expected_sha512, expected_sha1)) {
+        return false;
+    }
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) {
         return false;
@@ -59,6 +93,32 @@ bool verify_file_hashes(
         }
     }
     return true;
+}
+
+static constexpr std::string_view kAllowedModrinthHosts[] = {
+    "cdn.modrinth.com",
+    "cdn-raw.modrinth.com",
+    "api.modrinth.com",
+    "github.com",
+    "raw.githubusercontent.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "gitlab.com",
+    "edge.forgecdn.net",
+    "mediafilez.forgecdn.net",
+};
+
+std::vector<std::string> allowed_modrinth_hosts_vec() {
+    std::vector<std::string> out;
+    out.reserve(std::size(kAllowedModrinthHosts));
+    for (std::string_view h : kAllowedModrinthHosts) {
+        out.emplace_back(h);
+    }
+    return out;
+}
+
+bool is_allowed_modrinth_download_url(std::string_view url) noexcept {
+    return is_url_host_allowed(url, kAllowedModrinthHosts);
 }
 
 io::Result<std::string> sanitize_single_filename(std::string_view name) {
@@ -90,46 +150,28 @@ void collect_asset_path_if_applicable(
     const std::string ext = to_lower_ascii(io::path_to_utf8(abs_path.extension()));
     if (top == "mods" && ext == ".jar") {
         mods_set.insert(abs_path);
-    } else if (top == "resourcepacks" && (ext == ".zip" || std::filesystem::is_directory(abs_path, ec))) {
-        rps_set.insert(abs_path);
+    } else if (top == "resourcepacks") {
+        if (ext == ".zip" || std::filesystem::is_directory(abs_path, ec)) {
+            rps_set.insert(abs_path);
+        } else {
+            // Detect unpacked resource pack directories inside overrides/resourcepacks/<pack>/...
+            auto it = rel.begin();
+            ++it;
+            if (it != rel.end()) {
+                const auto pack_dir = install_root / "resourcepacks" / *it;
+                if (std::filesystem::is_directory(pack_dir, ec) && !ec &&
+                    std::filesystem::is_regular_file(pack_dir / "pack.mcmeta", ec) && !ec) {
+                    rps_set.insert(pack_dir);
+                }
+            }
+        }
     }
 }
 
 io::Result<bool> write_bytes_atomic(
     const std::filesystem::path& target,
     std::span<const std::uint8_t> bytes) {
-    std::error_code ec;
-    if (target.has_parent_path()) {
-        std::filesystem::create_directories(target.parent_path(), ec);
-        if (ec) {
-            return io::make_error("Cannot create directory: " + ec.message());
-        }
-    }
-    auto tmp = target;
-    tmp += ".mmep.tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return io::make_error("Cannot open temporary file for write: " + io::path_to_utf8(tmp));
-        }
-        if (!bytes.empty()) {
-            out.write(
-                reinterpret_cast<const char*>(bytes.data()),
-                static_cast<std::streamsize>(bytes.size()));
-        }
-        out.flush();
-        if (!out) {
-            out.close();
-            std::filesystem::remove(tmp, ec);
-            return io::make_error("Failed writing file: " + io::path_to_utf8(target));
-        }
-    }
-    std::filesystem::rename(tmp, target, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return io::make_error("Failed finalizing extracted file: " + ec.message());
-    }
-    return true;
+    return io::write_file_atomic_durable(target, bytes);
 }
 
 } // namespace
@@ -196,18 +238,7 @@ std::string url_encode(std::string_view input) {
 }
 
 bool is_safe_http_url(std::string_view url) noexcept {
-    if (!(url.starts_with("https://") || url.starts_with("http://"))) {
-        return false;
-    }
-    if (url.size() <= 8) {
-        return false;
-    }
-    for (unsigned char c : url) {
-        if (c <= 0x20U || c == 0x7FU) {
-            return false;
-        }
-    }
-    return true;
+    return is_safe_https_url(url);
 }
 
 io::Result<std::filesystem::path> sanitize_mrpack_relative_path(std::string_view rel_path) {
@@ -600,18 +631,33 @@ io::Result<std::vector<std::filesystem::path>> extract_mrpack_overrides(
         }
     }
 
+    constexpr std::size_t kMaxOverrideEntries = 4096;
+    constexpr std::uint64_t kMaxOverrideTotalBytes = 512ULL * 1024ULL * 1024ULL;
+    if (ordered.size() > kMaxOverrideEntries) {
+        return io::make_error(
+            "mrpack overrides exceed safety entry limit (" + std::to_string(kMaxOverrideEntries) + ")");
+    }
+
     std::vector<std::filesystem::path> extracted;
     extracted.reserve(ordered.size());
+    std::uint64_t total_extracted_bytes = 0;
 
     for (const auto& [zip_entry, sub_rel] : ordered) {
         auto clean_rel = sanitize_mrpack_relative_path(sub_rel);
         if (!clean_rel) {
             return clean_rel.error();
         }
-        auto bytes = zip.read_entry(zip_entry);
+        const std::size_t remaining_budget = static_cast<std::size_t>(
+            kMaxOverrideTotalBytes - total_extracted_bytes);
+        auto bytes = zip.read_entry(zip_entry, remaining_budget);
         if (!bytes) {
             return bytes.error();
         }
+        if (bytes.value().size() > kMaxOverrideTotalBytes ||
+            total_extracted_bytes > kMaxOverrideTotalBytes - bytes.value().size()) {
+            return io::make_error("mrpack overrides exceed safety uncompressed byte budget (512 MiB)");
+        }
+        total_extracted_bytes += bytes.value().size();
         const std::filesystem::path dst = target_dir / clean_rel.value();
         auto wr = write_bytes_atomic(dst, bytes.value());
         if (!wr) {
@@ -678,8 +724,12 @@ io::Result<std::filesystem::path> download_modrinth_file(
     if (was_cached != nullptr) {
         *was_cached = false;
     }
-    if (!is_safe_http_url(file.url)) {
-        return io::make_error("Rejected unsafe Modrinth download URL: " + file.url);
+    if (!is_allowed_modrinth_download_url(file.url)) {
+        return io::make_error("Rejected unsafe or untrusted Modrinth download URL: " + file.url);
+    }
+    if (!has_valid_expected_hash(file.sha512, file.sha1)) {
+        return io::make_error(
+            "Refusing to download Modrinth file without valid SHA-512/SHA-1 hash: " + file.filename);
     }
     auto safe_name = sanitize_single_filename(file.filename);
     if (!safe_name) {
@@ -695,23 +745,23 @@ io::Result<std::filesystem::path> download_modrinth_file(
     const std::filesystem::path target_path = dest_dir / io::path_from_utf8(safe_name.value());
 
     // Reuse cached file if SHA-512 (or SHA-1) already matches
-    if ((!file.sha512.empty() || !file.sha1.empty()) &&
-        verify_file_hashes(target_path, file.sha512, file.sha1)) {
+    if (verify_file_hashes(target_path, file.sha512, file.sha1)) {
         if (was_cached != nullptr) {
             *was_cached = true;
         }
         return target_path;
     }
 
-    auto dl = http_download_file(file.url, target_path, on_progress, http_options);
+    HttpOptions verified_opts = http_options;
+    if (verified_opts.allowed_hosts.empty()) {
+        verified_opts.allowed_hosts = allowed_modrinth_hosts_vec();
+    }
+    verified_opts.verify_before_commit = [&file](const std::filesystem::path& tmp_path) {
+        return verify_file_hashes(tmp_path, file.sha512, file.sha1);
+    };
+    auto dl = http_download_file(file.url, target_path, on_progress, verified_opts);
     if (!dl) {
         return dl.error();
-    }
-
-    if (!verify_file_hashes(target_path, file.sha512, file.sha1)) {
-        std::filesystem::remove(target_path, ec);
-        return io::make_error(
-            "SHA-512/SHA-1 verification failed for Modrinth file: " + safe_name.value());
     }
 
     return target_path;
@@ -759,7 +809,11 @@ io::Result<MrpackInstallResult> install_mrpack_archive(
     std::set<std::filesystem::path> mods_set;
     std::set<std::filesystem::path> rps_set;
 
+    constexpr std::size_t kMaxMrpackFiles = 4096;
     const std::size_t total_files = result.index.files.size();
+    if (total_files > kMaxMrpackFiles) {
+        return io::make_error("mrpack index exceeds safety file limit (4096 entries)");
+    }
     for (std::size_t i = 0; i < total_files; ++i) {
         const auto& f = result.index.files[i];
         if (to_lower_ascii(f.env_client) == "unsupported") {
@@ -771,10 +825,14 @@ io::Result<MrpackInstallResult> install_mrpack_archive(
         if (!clean_rel) {
             return clean_rel.error();
         }
+        if (!has_valid_expected_hash(f.sha512, f.sha1)) {
+            return io::make_error(
+                "Refusing mrpack file entry without valid SHA-512/SHA-1 hash: " + f.path);
+        }
+
         const std::filesystem::path target_path = install_dir / clean_rel.value();
 
-        if ((!f.sha512.empty() || !f.sha1.empty()) &&
-            verify_file_hashes(target_path, f.sha512, f.sha1)) {
+        if (verify_file_hashes(target_path, f.sha512, f.sha1)) {
             result.cached_files.push_back(target_path);
             collect_asset_path_if_applicable(target_path, install_dir, mods_set, rps_set);
             continue;
@@ -788,19 +846,24 @@ io::Result<MrpackInstallResult> install_mrpack_archive(
 
         bool ok = false;
         std::string last_err;
+        HttpOptions verified_opts = http_options;
+        if (verified_opts.allowed_hosts.empty()) {
+            verified_opts.allowed_hosts = allowed_modrinth_hosts_vec();
+        }
+        if (f.file_size > 0) {
+            verified_opts.max_download_bytes = std::min(verified_opts.max_download_bytes, f.file_size);
+        }
+        verified_opts.verify_before_commit = [&f](const std::filesystem::path& tmp_path) {
+            return verify_file_hashes(tmp_path, f.sha512, f.sha1);
+        };
         for (const auto& url : f.downloads) {
-            if (!is_safe_http_url(url)) {
-                last_err = "Rejected unsafe URL: " + url;
+            if (!is_allowed_modrinth_download_url(url)) {
+                last_err = "Rejected unsafe or untrusted download URL: " + url;
                 continue;
             }
-            auto dl = http_download_file(url, target_path, on_progress, http_options);
+            auto dl = http_download_file(url, target_path, on_progress, verified_opts);
             if (!dl) {
                 last_err = dl.error().message;
-                continue;
-            }
-            if (!verify_file_hashes(target_path, f.sha512, f.sha1)) {
-                std::filesystem::remove(target_path, ec);
-                last_err = "SHA-512/SHA-1 hash mismatch for " + f.path;
                 continue;
             }
             ok = true;

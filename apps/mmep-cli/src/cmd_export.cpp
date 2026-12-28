@@ -6,6 +6,7 @@
 #include "mmep/assets/asset_vfs.hpp"
 #include "mmep/assets/biome_colors.hpp"
 #include "mmep/assets/block_model.hpp"
+#include "mmep/assets/mod_adapter.hpp"
 #include "mmep/assets/texture_registry.hpp"
 #include "mmep/export/glb_exporter.hpp"
 #include "mmep/export/obj_exporter.hpp"
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -52,7 +54,7 @@ bool parse_f32(const char* s, float& out) {
         std::size_t idx = 0;
         const std::string str(s);
         out = std::stof(str, &idx);
-        return idx == str.size();
+        return idx == str.size() && std::isfinite(out);
     } catch (...) {
         return false;
     }
@@ -72,9 +74,13 @@ void print_export_help() {
 } // namespace
 
 int cmd_export(int argc, char** argv) {
-    if (argc < 3 || std::string_view(argv[2]) == "--help") {
+    if (argc < 3) {
         print_export_help();
         return 1;
+    }
+    if (std::string_view(argv[2]) == "--help" || std::string_view(argv[2]) == "-h") {
+        print_export_help();
+        return 0;
     }
 
     const std::filesystem::path world_dir = io::path_from_utf8(argv[2]);
@@ -114,8 +120,8 @@ int cmd_export(int argc, char** argv) {
         } else if (arg == "--dim" && i + 1 < argc) {
             dimension_id = argv[++i];
         } else if (arg == "--scale" && i + 1 < argc) {
-            if (!parse_f32(argv[++i], scale) || scale <= 0.0f) {
-                spdlog::error("Invalid --scale value");
+            if (!parse_f32(argv[++i], scale) || !std::isfinite(scale) || scale <= 0.0f) {
+                spdlog::error("Invalid --scale value (must be finite and > 0)");
                 return 1;
             }
         } else if (arg == "--blend" && i + 1 < argc) {
@@ -233,9 +239,14 @@ int cmd_export(int argc, char** argv) {
             return 1;
         }
         std::vector<std::filesystem::path> found;
-        for (const auto& entry : std::filesystem::directory_iterator(mdir, ec)) {
-            if (entry.is_regular_file() && io::path_to_utf8(entry.path().filename()).ends_with(".jar")) {
-                found.push_back(entry.path());
+        for (auto it = std::filesystem::directory_iterator(
+                 mdir, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::directory_iterator();
+             it.increment(ec)) {
+            std::error_code fe_ec;
+            if (it->is_regular_file(fe_ec) && !fe_ec &&
+                to_lower_ascii(io::path_to_utf8(it->path().filename())).ends_with(".jar")) {
+                found.push_back(it->path());
             }
         }
         std::sort(found.begin(), found.end());
@@ -277,6 +288,8 @@ int cmd_export(int argc, char** argv) {
     assets::ModelResolver models(vfs);
     assets::TextureRegistry textures(vfs);
     assets::BiomeColorRegistry biomes(vfs);
+    assets::ModAdapterRegistry adapters;
+    (void)adapters.load_from_vfs(vfs);
 
     mesher::MeshOptions mopt;
     mopt.face_culling = face_culling;
@@ -284,6 +297,7 @@ int cmd_export(int argc, char** argv) {
     mopt.center_xz_origin = center_origin;
     mopt.biome_blend_radius = biome_blend;
     mopt.deduplicate_double_sided_faces = true;
+    mopt.adapters = &adapters;
 
     auto mesh_res = mesher::mesh_world_box(ws, models, textures, biomes, min_pos, max_pos, mopt);
     if (!mesh_res) {

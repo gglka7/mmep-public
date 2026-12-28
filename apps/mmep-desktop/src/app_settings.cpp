@@ -26,6 +26,8 @@
 #endif
 #include <windows.h>
 #include <dxgi.h>
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
 #else
 #include <dlfcn.h>
 #if defined(__has_include) && __has_include(<vulkan/vulkan.h>)
@@ -59,6 +61,13 @@ std::uint64_t query_total_system_ram_bytes() noexcept {
     st.dwLength = sizeof(st);
     if (GlobalMemoryStatusEx(&st)) {
         return static_cast<std::uint64_t>(st.ullTotalPhys);
+    }
+    return 8ULL * 1024ULL * 1024ULL * 1024ULL;
+#elif defined(__APPLE__)
+    std::uint64_t mem_bytes = 0;
+    std::size_t len = sizeof(mem_bytes);
+    if (::sysctlbyname("hw.memsize", &mem_bytes, &len, nullptr, 0) == 0 && mem_bytes > 0) {
+        return mem_bytes;
     }
     return 8ULL * 1024ULL * 1024ULL * 1024ULL;
 #else
@@ -119,6 +128,20 @@ GpuHardwareInfo probe_gpu_hardware_once() noexcept {
             }
         }
         FreeLibrary(mod);
+    }
+#elif defined(__APPLE__)
+    // Apple Silicon uses unified memory (Metal recommends ~65-75% of RAM as GPU working set)
+    const std::uint64_t total_ram = query_total_system_ram_bytes();
+    if (total_ram > 0) {
+        best.dedicated_vram_bytes = (total_ram * 65ULL) / 100ULL;
+        best.detected = true;
+        char brand[256]{};
+        std::size_t blen = sizeof(brand);
+        if (::sysctlbyname("machdep.cpu.brand_string", brand, &blen, nullptr, 0) == 0 && brand[0] != '\0') {
+            best.device_name = std::string(brand) + " (Metal)";
+        } else {
+            best.device_name = "Apple GPU (Metal)";
+        }
     }
 #else
 #ifdef MMEP_HAS_VULKAN_HEADER
@@ -241,7 +264,13 @@ int compute_recommended_vram_budget_mb() noexcept {
     const auto& gpu = query_gpu_hardware_info();
     if (gpu.detected && gpu.dedicated_vram_bytes > 0) {
         const std::uint64_t total_mb = gpu.dedicated_vram_bytes / (1024ULL * 1024ULL);
-        const std::uint64_t target = (total_mb * 70ULL) / 100ULL;
+        // Leave >=2.0 GiB (on >=6 GiB GPUs) / 40% headroom for OS compositor, swapchain,
+        // 4K mipmapped atlas, MSAA targets, and transient transfer buffers so Vulkan/D3D12
+        // never hit Out-of-device-local-memory before the streaming cap triggers.
+        std::uint64_t target = (total_mb * 60ULL) / 100ULL;
+        if (total_mb >= 6144ULL) {
+            target = std::min<std::uint64_t>(target, total_mb - 2048ULL);
+        }
         const std::uint64_t rounded = ((target + 128ULL) / 256ULL) * 256ULL;
         return static_cast<int>(std::clamp<std::uint64_t>(rounded, 512ULL, std::max<std::uint64_t>(512ULL, total_mb)));
     }
@@ -272,6 +301,10 @@ std::filesystem::path resolve_settings_file_path() {
 #ifdef _WIN32
     if (const std::string appdata = read_env_str("APPDATA"); !appdata.empty()) {
         return mmep::io::path_from_utf8(appdata) / "mmep" / "settings.json";
+    }
+#elif defined(__APPLE__)
+    if (const std::string home = read_env_str("HOME"); !home.empty()) {
+        return mmep::io::path_from_utf8(home) / "Library" / "Application Support" / "MMEP" / "settings.json";
     }
 #else
     if (const std::string xdg = read_env_str("XDG_CONFIG_HOME"); !xdg.empty()) {
@@ -305,6 +338,12 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
         }
         nlohmann::json j = nlohmann::json::parse(in, nullptr, false);
         if (!j.is_object()) {
+            // Preserve the corrupt settings file as a backup instead of silently overwriting it on next save!
+            in.close();
+            std::filesystem::path bak = path;
+            bak += ".corrupt.bak";
+            std::error_code bec;
+            std::filesystem::copy_file(path, bak, std::filesystem::copy_options::overwrite_existing, bec);
             return s;
         }
         const int format_version = j.value("format_version", 1);
@@ -549,7 +588,7 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
                 if (!b.world_path.empty()) {
                     s.world_asset_bindings.push_back(std::move(b));
                 }
-                if (s.world_asset_bindings.size() >= 64) break;
+                if (s.world_asset_bindings.size() >= 256) break;
             }
         }
         if (j.contains("keybindings") && j["keybindings"].is_object()) {
@@ -625,7 +664,12 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
             *loaded_ok = true;
         }
     } catch (...) {
-        spdlog::warn("Failed reading settings file {}, using defaults", mmep::io::path_to_utf8(path));
+        spdlog::warn("Failed reading settings file {}, backing up and using defaults", mmep::io::path_to_utf8(path));
+        std::filesystem::path bak = path;
+        bak += ".corrupt.bak";
+        std::error_code bec;
+        std::filesystem::copy_file(path, bak, std::filesystem::copy_options::overwrite_existing, bec);
+        s = UserSettings{};
     }
 
     return s;
@@ -877,6 +921,24 @@ std::vector<std::filesystem::path> discover_local_client_jars(
         roots.push_back(u / "curseforge" / "minecraft" / "Install" / "versions");
         roots.push_back(u / ".ftba" / "bin" / "versions");
     }
+#elif defined(__APPLE__)
+    if (const std::string home = read_env_str("HOME"); !home.empty()) {
+        const auto h = mmep::io::path_from_utf8(home);
+        const auto app_sup = h / "Library" / "Application Support";
+        roots.push_back(app_sup / "mmep" / "mc-data" / "versions");
+        roots.push_back(app_sup / "minecraft" / "versions");
+        roots.push_back(app_sup / "PrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(app_sup / "PolyMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(app_sup / "PollyMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(app_sup / "ElyPrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(app_sup / "FjordLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(app_sup / "MultiMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(app_sup / "ModrinthApp" / "meta" / "versions");
+        roots.push_back(app_sup / "com.modrinth.theseus" / "meta" / "versions");
+        roots.push_back(app_sup / "ATLauncher" / "configs" / "versions");
+        roots.push_back(app_sup / "xmcl" / "versions");
+        roots.push_back(h / "Documents" / "curseforge" / "minecraft" / "Install" / "versions");
+    }
 #else
     if (const std::string xdg_data = read_env_str("XDG_DATA_HOME"); !xdg_data.empty()) {
         const auto xd = mmep::io::path_from_utf8(xdg_data);
@@ -985,6 +1047,18 @@ std::vector<std::filesystem::path> discover_local_programmer_art_packs() {
         assets_roots.push_back(ad / "PrismLauncher" / "assets");
         assets_roots.push_back(ad / "PolyMC" / "assets");
         assets_roots.push_back(ad / "ModrinthApp" / "meta" / "assets");
+    }
+#elif defined(__APPLE__)
+    if (const std::string home = read_env_str("HOME"); !home.empty()) {
+        const auto h = mmep::io::path_from_utf8(home);
+        const auto app_sup = h / "Library" / "Application Support";
+        mmep_versions_roots.push_back(app_sup / "mmep" / "mc-data" / "versions");
+        assets_roots.push_back(app_sup / "minecraft" / "assets");
+        assets_roots.push_back(app_sup / "PrismLauncher" / "assets");
+        assets_roots.push_back(app_sup / "PolyMC" / "assets");
+        assets_roots.push_back(app_sup / "MultiMC" / "assets");
+        assets_roots.push_back(app_sup / "ModrinthApp" / "meta" / "assets");
+        assets_roots.push_back(app_sup / "com.modrinth.theseus" / "meta" / "assets");
     }
 #else
     if (const std::string xdg_data = read_env_str("XDG_DATA_HOME"); !xdg_data.empty()) {

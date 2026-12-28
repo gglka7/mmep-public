@@ -99,6 +99,7 @@ struct ChunkData {
     bool legacy_biomes_3d = false; // true for 1.15-1.17 IntArray(1024), false for 2D(256)
 
     bool dirty = false;
+    bool biomes_modified = false;         // Tracks explicit biome edits (preserves lossless legacy Level.Biomes when false)
     bool read_only_warning = false;
     bool oversized_nbt_skipped = false;   // Book-ban / NBT-bomb chunk loaded geometry-only (protected from overwrites)
     bool light_invalidation_only = false; // Neighbor chunk touched only to reset lighting cache
@@ -154,6 +155,8 @@ struct ChunkData {
         int lz1,
         BiomeId biome);
 
+    void compact_palettes();
+
     [[nodiscard]] std::size_t approximate_memory_bytes() const noexcept;
 };
 
@@ -172,6 +175,7 @@ struct ChunkData {
     const ChunkData& chunk,
     const BlockStateInterner& block_interner,
     const BiomeInterner& biome_interner,
-    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids = nullptr);
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids = nullptr,
+    bool force_light_invalidation = false);
 
 } // namespace mmep::world

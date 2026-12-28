@@ -28,6 +28,13 @@ std::uint16_t ChunkSection::find_or_add_block_palette(RuntimeStateId state) {
     for (std::size_t i = 0; i < block_palette_.size(); ++i) {
         if (block_palette_[i] == state) return static_cast<std::uint16_t>(i);
     }
+    if (block_palette_.size() == 256 && !block_indices8_.empty()) {
+        // Reclaim unused palette slots before promoting from 8-bit to 16-bit storage.
+        compact_block_palette();
+        for (std::size_t i = 0; i < block_palette_.size(); ++i) {
+            if (block_palette_[i] == state) return static_cast<std::uint16_t>(i);
+        }
+    }
     if (block_palette_.size() == 1) {
         materialize_block_storage();
     } else if (block_palette_.size() == 256 && !block_indices8_.empty()) {
@@ -106,6 +113,12 @@ std::uint16_t ChunkSection::find_or_add_biome_palette(BiomeId biome) {
     for (std::size_t i = 0; i < biome_palette_.size(); ++i) {
         if (biome_palette_[i] == biome) return static_cast<std::uint16_t>(i);
     }
+    if (biome_palette_.size() == 256 && !biome_indices8_.empty()) {
+        compact_biome_palette();
+        for (std::size_t i = 0; i < biome_palette_.size(); ++i) {
+            if (biome_palette_[i] == biome) return static_cast<std::uint16_t>(i);
+        }
+    }
     if (biome_palette_.size() == 1) {
         materialize_biome_storage();
     } else if (biome_palette_.size() == 256 && !biome_indices8_.empty()) {
@@ -165,6 +178,141 @@ std::vector<std::uint16_t> ChunkSection::export_biome_indices() const {
         return out;
     }
     return biome_indices16_;
+}
+
+void ChunkSection::compact_block_palette() {
+    if (block_palette_.size() <= 1) {
+        block_indices8_.clear();
+        block_indices8_.shrink_to_fit();
+        block_indices16_.clear();
+        block_indices16_.shrink_to_fit();
+        return;
+    }
+    const std::size_t psize = block_palette_.size();
+    std::vector<std::uint8_t> used(psize, 0);
+    if (!block_indices8_.empty()) {
+        for (std::uint8_t idx : block_indices8_) {
+            if (idx < psize) used[idx] = 1;
+        }
+    } else if (!block_indices16_.empty()) {
+        for (std::uint16_t idx : block_indices16_) {
+            if (idx < psize) used[idx] = 1;
+        }
+    } else {
+        block_palette_.resize(1);
+        return;
+    }
+
+    std::vector<std::uint16_t> remap(psize, 0);
+    std::vector<RuntimeStateId> new_palette;
+    new_palette.reserve(psize);
+    for (std::size_t i = 0; i < psize; ++i) {
+        if (used[i]) {
+            remap[i] = static_cast<std::uint16_t>(new_palette.size());
+            new_palette.push_back(block_palette_[i]);
+        }
+    }
+    if (new_palette.empty()) {
+        fill_blocks(kAirStateId);
+        return;
+    }
+    if (new_palette.size() == 1) {
+        fill_blocks(new_palette[0]);
+        return;
+    }
+    if (new_palette.size() == psize &&
+        !(new_palette.size() <= 256 && !block_indices16_.empty())) {
+        return;
+    }
+
+    if (new_palette.size() <= 256) {
+        if (!block_indices8_.empty()) {
+            for (auto& idx : block_indices8_) {
+                idx = static_cast<std::uint8_t>(idx < psize ? remap[idx] : 0);
+            }
+        } else {
+            block_indices8_.resize(kBlockCount);
+            for (std::size_t i = 0; i < kBlockCount; ++i) {
+                const std::uint16_t old_idx = block_indices16_[i];
+                block_indices8_[i] = static_cast<std::uint8_t>(old_idx < psize ? remap[old_idx] : 0);
+            }
+            block_indices16_.clear();
+            block_indices16_.shrink_to_fit();
+        }
+    } else {
+        for (auto& idx : block_indices16_) {
+            idx = (idx < psize) ? remap[idx] : 0;
+        }
+    }
+    block_palette_ = std::move(new_palette);
+}
+
+void ChunkSection::compact_biome_palette() {
+    if (biome_palette_.size() <= 1) {
+        biome_indices8_.clear();
+        biome_indices8_.shrink_to_fit();
+        biome_indices16_.clear();
+        biome_indices16_.shrink_to_fit();
+        return;
+    }
+    const std::size_t psize = biome_palette_.size();
+    std::vector<std::uint8_t> used(psize, 0);
+    if (!biome_indices8_.empty()) {
+        for (std::uint8_t idx : biome_indices8_) {
+            if (idx < psize) used[idx] = 1;
+        }
+    } else if (!biome_indices16_.empty()) {
+        for (std::uint16_t idx : biome_indices16_) {
+            if (idx < psize) used[idx] = 1;
+        }
+    } else {
+        biome_palette_.resize(1);
+        return;
+    }
+
+    std::vector<std::uint16_t> remap(psize, 0);
+    std::vector<BiomeId> new_palette;
+    new_palette.reserve(psize);
+    for (std::size_t i = 0; i < psize; ++i) {
+        if (used[i]) {
+            remap[i] = static_cast<std::uint16_t>(new_palette.size());
+            new_palette.push_back(biome_palette_[i]);
+        }
+    }
+    if (new_palette.empty()) {
+        fill_biomes(kDefaultBiomeId, biome_res_);
+        return;
+    }
+    if (new_palette.size() == 1) {
+        fill_biomes(new_palette[0], biome_res_);
+        return;
+    }
+    if (new_palette.size() == psize &&
+        !(new_palette.size() <= 256 && !biome_indices16_.empty())) {
+        return;
+    }
+
+    if (new_palette.size() <= 256) {
+        if (!biome_indices8_.empty()) {
+            for (auto& idx : biome_indices8_) {
+                idx = static_cast<std::uint8_t>(idx < psize ? remap[idx] : 0);
+            }
+        } else {
+            const std::size_t cnt = biome_indices16_.size();
+            biome_indices8_.resize(cnt);
+            for (std::size_t i = 0; i < cnt; ++i) {
+                const std::uint16_t old_idx = biome_indices16_[i];
+                biome_indices8_[i] = static_cast<std::uint8_t>(old_idx < psize ? remap[old_idx] : 0);
+            }
+            biome_indices16_.clear();
+            biome_indices16_.shrink_to_fit();
+        }
+    } else {
+        for (auto& idx : biome_indices16_) {
+            idx = (idx < psize) ? remap[idx] : 0;
+        }
+    }
+    biome_palette_ = std::move(new_palette);
 }
 
 std::size_t ChunkSection::approximate_memory_bytes() const noexcept {

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <set>
 #include <utility>
 
@@ -124,16 +125,161 @@ bool compute_is_full_opaque_cube(const BlockModel& model) noexcept {
     return false;
 }
 
+namespace {
+
+float json_float_or(const nlohmann::json& j, float def) noexcept {
+    if (j.is_number()) {
+        const float v = j.get<float>();
+        return std::isfinite(v) ? v : def;
+    }
+    return def;
+}
+
+int json_int_field(const nlohmann::json& obj, const char* key, int def) noexcept {
+    if (!obj.is_object()) return def;
+    auto it = obj.find(key);
+    if (it == obj.end() || !it->is_number()) return def;
+    if (it->is_number_integer()) {
+        const auto v = it->get<std::int64_t>();
+        return static_cast<int>(std::clamp<std::int64_t>(
+            v, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
+    }
+    const double d = it->get<double>();
+    if (!std::isfinite(d)) return def;
+    if (d <= static_cast<double>(std::numeric_limits<int>::min())) return std::numeric_limits<int>::min();
+    if (d >= static_cast<double>(std::numeric_limits<int>::max())) return std::numeric_limits<int>::max();
+    return static_cast<int>(d);
+}
+
+float json_float_field(const nlohmann::json& obj, const char* key, float def) noexcept {
+    if (!obj.is_object()) return def;
+    auto it = obj.find(key);
+    if (it != obj.end() && it->is_number()) {
+        const float v = it->get<float>();
+        return std::isfinite(v) ? v : def;
+    }
+    return def;
+}
+
+bool json_bool_field(const nlohmann::json& obj, const char* key, bool def) noexcept {
+    if (!obj.is_object()) return def;
+    auto it = obj.find(key);
+    if (it != obj.end() && it->is_boolean()) {
+        return it->get<bool>();
+    }
+    return def;
+}
+
+std::string json_string_field(const nlohmann::json& obj, const char* key) {
+    if (!obj.is_object()) return {};
+    auto it = obj.find(key);
+    if (it != obj.end() && it->is_string()) {
+        return it->get<std::string>();
+    }
+    return {};
+}
+
+std::optional<ModelElement> parse_model_element_json(const nlohmann::json& ej) {
+    if (!ej.is_object()) {
+        return std::nullopt;
+    }
+    ModelElement elem;
+    if (ej.contains("from") && ej["from"].is_array() && ej["from"].size() == 3) {
+        elem.from = {
+            json_float_or(ej["from"][0], 0.0f),
+            json_float_or(ej["from"][1], 0.0f),
+            json_float_or(ej["from"][2], 0.0f)
+        };
+    }
+    if (ej.contains("to") && ej["to"].is_array() && ej["to"].size() == 3) {
+        elem.to = {
+            json_float_or(ej["to"][0], 16.0f),
+            json_float_or(ej["to"][1], 16.0f),
+            json_float_or(ej["to"][2], 16.0f)
+        };
+    }
+    elem.shade = json_bool_field(ej, "shade", true);
+    if (ej.contains("shade_direction_override") && ej["shade_direction_override"].is_string()) {
+        elem.shade_direction_override = parse_direction(ej["shade_direction_override"].get<std::string>());
+        if (elem.shade_direction_override == Direction::Up) {
+            elem.shade = false;
+        }
+    }
+    elem.light_emission = std::clamp(json_int_field(ej, "light_emission", 0), 0, 15);
+
+    if (ej.contains("rotation") && ej["rotation"].is_object()) {
+        const auto& rj = ej["rotation"];
+        ElementRotation rot;
+        if (rj.contains("origin") && rj["origin"].is_array() && rj["origin"].size() == 3) {
+            rot.origin = {
+                json_float_or(rj["origin"][0], 8.0f),
+                json_float_or(rj["origin"][1], 8.0f),
+                json_float_or(rj["origin"][2], 8.0f)
+            };
+        }
+        if (rj.contains("x") || rj.contains("y") || rj.contains("z")) {
+            rot.is_euler = true;
+            rot.euler_deg = {
+                json_float_field(rj, "x", 0.0f),
+                json_float_field(rj, "y", 0.0f),
+                json_float_field(rj, "z", 0.0f)
+            };
+        } else {
+            if (rj.contains("axis") && rj["axis"].is_string() && !rj["axis"].get<std::string>().empty()) {
+                rot.axis = rj["axis"].get<std::string>()[0];
+            }
+            rot.angle = json_float_field(rj, "angle", 0.0f);
+        }
+        rot.rescale = json_bool_field(rj, "rescale", false);
+        elem.rotation = rot;
+    }
+
+    if (ej.contains("faces") && ej["faces"].is_object()) {
+        for (auto fit = ej["faces"].begin(); fit != ej["faces"].end(); ++fit) {
+            const auto dir = parse_direction(fit.key());
+            if (!dir || !fit.value().is_object()) {
+                continue;
+            }
+            const auto& fj = fit.value();
+            ModelFace face;
+            if (fj.contains("uv") && fj["uv"].is_array() && fj["uv"].size() == 4) {
+                face.uv = {
+                    json_float_or(fj["uv"][0], 0.0f),
+                    json_float_or(fj["uv"][1], 0.0f),
+                    json_float_or(fj["uv"][2], 16.0f),
+                    json_float_or(fj["uv"][3], 16.0f)
+                };
+            } else {
+                face.uv = compute_default_uv(elem.from, elem.to, *dir);
+            }
+            face.raw_texture = json_string_field(fj, "texture");
+            face.texture = face.raw_texture;
+            if (fj.contains("cullface") && fj["cullface"].is_string()) {
+                face.cullface = parse_direction(fj["cullface"].get<std::string>());
+            }
+            face.rotation = json_int_field(fj, "rotation", 0);
+            face.tintindex = json_int_field(fj, "tintindex", -1);
+            elem.faces[static_cast<std::size_t>(*dir)] = std::move(face);
+        }
+    }
+    return elem;
+}
+
+} // namespace
+
 ModelVariantRef parse_variant_ref(const nlohmann::json& j) {
     ModelVariantRef ref;
-    if (j.contains("model") && j["model"].is_string()) {
-        ref.model_id = normalize_resource_id(j["model"].get<std::string>());
+    if (!j.is_object()) {
+        return ref;
     }
-    ref.x = j.value("x", 0);
-    ref.y = j.value("y", 0);
-    ref.z = j.value("z", 0);
-    ref.uvlock = j.value("uvlock", false);
-    ref.weight = std::max(1, j.value("weight", 1));
+    if (const std::string m = json_string_field(j, "model"); !m.empty()) {
+        ref.model_id = normalize_resource_id(m);
+    }
+    ref.x = json_int_field(j, "x", 0);
+    ref.y = json_int_field(j, "y", 0);
+    ref.z = json_int_field(j, "z", 0);
+    ref.uvlock = json_bool_field(j, "uvlock", false);
+    ref.weight = std::max(1, json_int_field(j, "weight", 1));
     return ref;
 }
 
@@ -233,23 +379,27 @@ struct WhenCondition {
     }
 };
 
-WhenCondition parse_when_condition(const nlohmann::json& j, std::set<std::string>& relevant_out) {
+WhenCondition parse_when_condition(
+    const nlohmann::json& j,
+    std::set<std::string>& relevant_out,
+    int depth = 0) {
     WhenCondition cond;
-    if (!j.is_object() || j.empty()) {
+    constexpr int kMaxWhenDepth = 16;
+    if (depth > kMaxWhenDepth || !j.is_object() || j.empty()) {
         cond.kind = WhenCondition::Kind::Always;
         return cond;
     }
     if (j.contains("OR") && j["OR"].is_array()) {
         cond.kind = WhenCondition::Kind::OrGroup;
         for (const auto& item : j["OR"]) {
-            cond.children.push_back(parse_when_condition(item, relevant_out));
+            cond.children.push_back(parse_when_condition(item, relevant_out, depth + 1));
         }
         return cond;
     }
     if (j.contains("AND") && j["AND"].is_array()) {
         cond.kind = WhenCondition::Kind::AndGroup;
         for (const auto& item : j["AND"]) {
-            cond.children.push_back(parse_when_condition(item, relevant_out));
+            cond.children.push_back(parse_when_condition(item, relevant_out, depth + 1));
         }
         return cond;
     }
@@ -419,6 +569,14 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     if (auto it = model_cache_.find(model_id); it != model_cache_.end()) {
         return it->second;
     }
+    if (!active_model_stack_.insert(model_id).second) {
+        return io::make_error("Model reference cycle detected: " + model_id);
+    }
+    struct ActiveModelPop {
+        std::unordered_set<std::string>& stack;
+        const std::string& id;
+        ~ActiveModelPop() { stack.erase(id); }
+    } pop_guard{active_model_stack_, model_id};
 
     const std::string vfs_path = resource_location_to_vfs_path(model_id, "assets", "models", ".json");
     auto text_res = vfs_.read_string(vfs_path);
@@ -426,11 +584,10 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
         return text_res.error();
     }
 
-    nlohmann::json j;
     try {
-        j = nlohmann::json::parse(text_res.value());
-    } catch (const std::exception& e) {
-        return io::make_error("Invalid model JSON " + vfs_path + ": " + e.what());
+    nlohmann::json j = nlohmann::json::parse(text_res.value());
+    if (!j.is_object()) {
+        return io::make_error("Model JSON root is not an object: " + vfs_path);
     }
 
     auto model = std::make_shared<BlockModel>();
@@ -468,7 +625,7 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                 if (tobj.contains("sprite") && tobj["sprite"].is_string()) {
                     model->textures[it.key()] = tobj["sprite"].get<std::string>();
                 }
-                if (tobj.value("force_translucent", false)) {
+                if (json_bool_field(tobj, "force_translucent", false)) {
                     model->force_translucent_textures.insert(it.key());
                 } else {
                     model->force_translucent_textures.erase(it.key());
@@ -478,12 +635,15 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     }
 
     // 3. Parse Forge / NeoForge custom model loaders: obj, composite, elements, separate_transforms
+    // Guard against exponential DAG expansion bombs (e.g. 30-level binary composite DAG -> 2^30 elements).
+    constexpr std::size_t kMaxModelElements = 8192;
+    constexpr std::size_t kMaxModelObjTriangles = 200'000;
     if (j.contains("loader") && j["loader"].is_string()) {
         const std::string loader = j["loader"].get<std::string>();
         if ((loader == "neoforge:obj" || loader == "forge:obj") &&
             j.contains("model") && j["model"].is_string()) {
             const std::string obj_loc = j["model"].get<std::string>();
-            const bool flip_v = j.value("flip_v", true);
+            const bool flip_v = json_bool_field(j, "flip_v", true);
 
             // Try direct assets/<ns>/<path> first, then assets/<ns>/models/<path>
             std::string obj_path = resource_location_to_vfs_path(obj_loc, "assets", "", "");
@@ -492,6 +652,9 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
             }
             if (auto obj_text = vfs_.read_string(obj_path)) {
                 if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
+                    if (tris.value().size() > kMaxModelObjTriangles) {
+                        tris.value().resize(kMaxModelObjTriangles);
+                    }
                     model->obj_triangles = std::move(tris.value());
                 }
             }
@@ -502,14 +665,20 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                 if (!cit.value().is_object()) {
                     continue;
                 }
+                if (model->elements.size() >= kMaxModelElements &&
+                    model->obj_triangles.size() >= kMaxModelObjTriangles) {
+                    break;
+                }
                 const auto& cj = cit.value();
                 std::shared_ptr<BlockModel> child_model;
                 if (cj.contains("model") && cj["model"].is_string() && !cj.contains("elements")) {
                     if (auto cm = load_model_locked(cj["model"].get<std::string>(), depth + 1)) {
                         for (const auto& elem : cm.value()->elements) {
+                            if (model->elements.size() >= kMaxModelElements) break;
                             model->elements.push_back(elem);
                         }
                         for (const auto& tri : cm.value()->obj_triangles) {
+                            if (model->obj_triangles.size() >= kMaxModelObjTriangles) break;
                             model->obj_triangles.push_back(tri);
                         }
                     }
@@ -535,11 +704,14 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                     for (auto tit = cj["textures"].begin(); tit != cj["textures"].end(); ++tit) {
                         if (tit.value().is_string()) {
                             child_model->textures[tit.key()] = tit.value().get<std::string>();
+                            child_model->force_translucent_textures.erase(tit.key());
                         } else if (tit.value().is_object() && tit.value().contains("sprite") &&
                                    tit.value()["sprite"].is_string()) {
                             child_model->textures[tit.key()] = tit.value()["sprite"].get<std::string>();
-                            if (tit.value().value("force_translucent", false)) {
+                            if (json_bool_field(tit.value(), "force_translucent", false)) {
                                 child_model->force_translucent_textures.insert(tit.key());
+                            } else {
+                                child_model->force_translucent_textures.erase(tit.key());
                             }
                         }
                     }
@@ -549,7 +721,7 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                     if ((cl == "neoforge:obj" || cl == "forge:obj") &&
                         cj.contains("model") && cj["model"].is_string()) {
                         const std::string obj_loc = cj["model"].get<std::string>();
-                        const bool flip_v = cj.value("flip_v", true);
+                        const bool flip_v = json_bool_field(cj, "flip_v", true);
                         std::string obj_path = resource_location_to_vfs_path(obj_loc, "assets", "", "");
                         if (!vfs_.exists(obj_path)) {
                             obj_path = resource_location_to_vfs_path(obj_loc, "assets", "models", "");
@@ -557,6 +729,7 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                         if (auto obj_text = vfs_.read_string(obj_path)) {
                             if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
                                 for (const auto& tri : tris.value()) {
+                                    if (model->obj_triangles.size() >= kMaxModelObjTriangles) break;
                                     model->obj_triangles.push_back(tri);
                                 }
                             }
@@ -566,41 +739,14 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                 if (cj.contains("elements") && cj["elements"].is_array()) {
                     child_model->elements.clear();
                     for (const auto& ej : cj["elements"]) {
-                        if (!ej.is_object()) continue;
-                        ModelElement elem;
-                        if (ej.contains("from") && ej["from"].is_array() && ej["from"].size() == 3) {
-                            elem.from = {ej["from"][0].get<float>(), ej["from"][1].get<float>(), ej["from"][2].get<float>()};
+                        if (child_model->elements.size() >= kMaxModelElements) break;
+                        if (auto parsed_elem = parse_model_element_json(ej)) {
+                            child_model->elements.push_back(std::move(*parsed_elem));
                         }
-                        if (ej.contains("to") && ej["to"].is_array() && ej["to"].size() == 3) {
-                            elem.to = {ej["to"][0].get<float>(), ej["to"][1].get<float>(), ej["to"][2].get<float>()};
-                        }
-                        elem.shade = ej.value("shade", true);
-                        if (ej.contains("faces") && ej["faces"].is_object()) {
-                            for (auto fit = ej["faces"].begin(); fit != ej["faces"].end(); ++fit) {
-                                const auto dir = parse_direction(fit.key());
-                                if (!dir || !fit.value().is_object()) continue;
-                                const auto& fj = fit.value();
-                                ModelFace face;
-                                if (fj.contains("uv") && fj["uv"].is_array() && fj["uv"].size() == 4) {
-                                    face.uv = {fj["uv"][0].get<float>(), fj["uv"][1].get<float>(),
-                                               fj["uv"][2].get<float>(), fj["uv"][3].get<float>()};
-                                } else {
-                                    face.uv = compute_default_uv(elem.from, elem.to, *dir);
-                                }
-                                face.raw_texture = fj.value("texture", "");
-                                face.texture = face.raw_texture;
-                                if (fj.contains("cullface") && fj["cullface"].is_string()) {
-                                    face.cullface = parse_direction(fj["cullface"].get<std::string>());
-                                }
-                                face.rotation = fj.value("rotation", 0);
-                                face.tintindex = fj.value("tintindex", -1);
-                                elem.faces[static_cast<std::size_t>(*dir)] = std::move(face);
-                            }
-                        }
-                        child_model->elements.push_back(std::move(elem));
                     }
                 }
                 for (auto& elem : child_model->elements) {
+                    if (model->elements.size() >= kMaxModelElements) break;
                     for (auto& face_opt : elem.faces) {
                         if (face_opt.has_value()) {
                             const std::string_view src_ref =
@@ -616,6 +762,7 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                     model->elements.push_back(std::move(elem));
                 }
                 for (auto& tri : child_model->obj_triangles) {
+                    if (model->obj_triangles.size() >= kMaxModelObjTriangles) break;
                     model->obj_triangles.push_back(std::move(tri));
                 }
             }
@@ -635,6 +782,24 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                 for (auto tit = bj["textures"].begin(); tit != bj["textures"].end(); ++tit) {
                     if (tit.value().is_string()) {
                         model->textures[tit.key()] = tit.value().get<std::string>();
+                        model->force_translucent_textures.erase(tit.key());
+                    } else if (tit.value().is_object() && tit.value().contains("sprite") &&
+                               tit.value()["sprite"].is_string()) {
+                        model->textures[tit.key()] = tit.value()["sprite"].get<std::string>();
+                        if (json_bool_field(tit.value(), "force_translucent", false)) {
+                            model->force_translucent_textures.insert(tit.key());
+                        } else {
+                            model->force_translucent_textures.erase(tit.key());
+                        }
+                    }
+                }
+            }
+            if (bj.contains("elements") && bj["elements"].is_array()) {
+                model->elements.clear();
+                for (const auto& ej : bj["elements"]) {
+                    if (model->elements.size() >= kMaxModelElements) break;
+                    if (auto parsed_elem = parse_model_element_json(ej)) {
+                        model->elements.push_back(std::move(*parsed_elem));
                     }
                 }
             }
@@ -645,45 +810,60 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     if (j.contains("elements") && j["elements"].is_array()) {
         model->elements.clear();
         for (const auto& ej : j["elements"]) {
+            if (model->elements.size() >= kMaxModelElements) {
+                break;
+            }
             if (!ej.is_object()) {
                 continue;
             }
             ModelElement elem;
             if (ej.contains("from") && ej["from"].is_array() && ej["from"].size() == 3) {
-                elem.from = {ej["from"][0].get<float>(), ej["from"][1].get<float>(), ej["from"][2].get<float>()};
+                elem.from = {
+                    json_float_or(ej["from"][0], 0.0f),
+                    json_float_or(ej["from"][1], 0.0f),
+                    json_float_or(ej["from"][2], 0.0f)
+                };
             }
             if (ej.contains("to") && ej["to"].is_array() && ej["to"].size() == 3) {
-                elem.to = {ej["to"][0].get<float>(), ej["to"][1].get<float>(), ej["to"][2].get<float>()};
+                elem.to = {
+                    json_float_or(ej["to"][0], 16.0f),
+                    json_float_or(ej["to"][1], 16.0f),
+                    json_float_or(ej["to"][2], 16.0f)
+                };
             }
-            elem.shade = ej.value("shade", true);
+            elem.shade = json_bool_field(ej, "shade", true);
             if (ej.contains("shade_direction_override") && ej["shade_direction_override"].is_string()) {
                 elem.shade_direction_override = parse_direction(ej["shade_direction_override"].get<std::string>());
                 if (elem.shade_direction_override == Direction::Up) {
                     elem.shade = false;
                 }
             }
-            elem.light_emission = std::clamp(ej.value("light_emission", 0), 0, 15);
+            elem.light_emission = std::clamp(json_int_field(ej, "light_emission", 0), 0, 15);
 
             if (ej.contains("rotation") && ej["rotation"].is_object()) {
                 const auto& rj = ej["rotation"];
                 ElementRotation rot;
                 if (rj.contains("origin") && rj["origin"].is_array() && rj["origin"].size() == 3) {
-                    rot.origin = {rj["origin"][0].get<float>(), rj["origin"][1].get<float>(), rj["origin"][2].get<float>()};
+                    rot.origin = {
+                        json_float_or(rj["origin"][0], 8.0f),
+                        json_float_or(rj["origin"][1], 8.0f),
+                        json_float_or(rj["origin"][2], 8.0f)
+                    };
                 }
                 if (rj.contains("x") || rj.contains("y") || rj.contains("z")) {
                     rot.is_euler = true;
                     rot.euler_deg = {
-                        rj.value("x", 0.0f),
-                        rj.value("y", 0.0f),
-                        rj.value("z", 0.0f)
+                        json_float_field(rj, "x", 0.0f),
+                        json_float_field(rj, "y", 0.0f),
+                        json_float_field(rj, "z", 0.0f)
                     };
                 } else {
                     if (rj.contains("axis") && rj["axis"].is_string() && !rj["axis"].get<std::string>().empty()) {
                         rot.axis = rj["axis"].get<std::string>()[0];
                     }
-                    rot.angle = rj.value("angle", 0.0f);
+                    rot.angle = json_float_field(rj, "angle", 0.0f);
                 }
-                rot.rescale = rj.value("rescale", false);
+                rot.rescale = json_bool_field(rj, "rescale", false);
                 elem.rotation = rot;
             }
 
@@ -697,19 +877,21 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                     ModelFace face;
                     if (fj.contains("uv") && fj["uv"].is_array() && fj["uv"].size() == 4) {
                         face.uv = {
-                            fj["uv"][0].get<float>(), fj["uv"][1].get<float>(),
-                            fj["uv"][2].get<float>(), fj["uv"][3].get<float>()
+                            json_float_or(fj["uv"][0], 0.0f),
+                            json_float_or(fj["uv"][1], 0.0f),
+                            json_float_or(fj["uv"][2], 16.0f),
+                            json_float_or(fj["uv"][3], 16.0f)
                         };
                     } else {
                         face.uv = compute_default_uv(elem.from, elem.to, *dir);
                     }
-                    face.raw_texture = fj.value("texture", "");
+                    face.raw_texture = json_string_field(fj, "texture");
                     face.texture = face.raw_texture;
                     if (fj.contains("cullface") && fj["cullface"].is_string()) {
                         face.cullface = parse_direction(fj["cullface"].get<std::string>());
                     }
-                    face.rotation = fj.value("rotation", 0);
-                    face.tintindex = fj.value("tintindex", -1);
+                    face.rotation = json_int_field(fj, "rotation", 0);
+                    face.tintindex = json_int_field(fj, "tintindex", -1);
                     elem.faces[static_cast<std::size_t>(*dir)] = std::move(face);
                 }
             }
@@ -742,6 +924,9 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     std::shared_ptr<const BlockModel> const_model = std::move(model);
     model_cache_.emplace(model_id, const_model);
     return const_model;
+    } catch (const std::exception& e) {
+        return io::make_error("Invalid model JSON " + vfs_path + ": " + e.what());
+    }
 }
 
 // Cross-version vanilla block ID aliases so opening an older world (e.g. 1.20.1 `minecraft:grass`)
@@ -781,10 +966,9 @@ std::shared_ptr<const ModelResolver::ParsedBlockState> ModelResolver::load_block
         return nullptr;
     }
 
-    nlohmann::json j;
     try {
-        j = nlohmann::json::parse(text_res.value());
-    } catch (...) {
+    nlohmann::json j = nlohmann::json::parse(text_res.value());
+    if (!j.is_object()) {
         blockstate_cache_.emplace(block_id, nullptr);
         return nullptr;
     }
@@ -831,6 +1015,10 @@ std::shared_ptr<const ModelResolver::ParsedBlockState> ModelResolver::load_block
     parsed->relevant_properties.assign(relevant.begin(), relevant.end());
     blockstate_cache_.emplace(block_id, parsed);
     return parsed;
+    } catch (...) {
+        blockstate_cache_.emplace(block_id, nullptr);
+        return nullptr;
+    }
 }
 
 ResolvedBlockAppearance ModelResolver::resolve(

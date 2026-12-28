@@ -52,6 +52,12 @@ std::optional<VoxelHit> raycast_voxels_dda(
         return std::nullopt;
     }
 
+    if (!std::isfinite(ray.origin.x) || !std::isfinite(ray.origin.y) || !std::isfinite(ray.origin.z) ||
+        !std::isfinite(ray.direction.x) || !std::isfinite(ray.direction.y) || !std::isfinite(ray.direction.z) ||
+        !std::isfinite(options.max_distance)) {
+        return std::nullopt;
+    }
+
     const double dir_len = glm::length(ray.direction);
     if (!std::isfinite(dir_len) || dir_len < 1e-12) {
         return std::nullopt;
@@ -75,9 +81,9 @@ std::optional<VoxelHit> raycast_voxels_dda(
         static_cast<double>(lo.z),
     };
     const double bmax[3] = {
-        static_cast<double>(hi.x + 1),
-        static_cast<double>(hi.y + 1),
-        static_cast<double>(hi.z + 1),
+        static_cast<double>(hi.x) + 1.0,
+        static_cast<double>(hi.y) + 1.0,
+        static_cast<double>(hi.z) + 1.0,
     };
     const double orig[3] = {ray.origin.x, ray.origin.y, ray.origin.z};
     const double d[3] = {dir.x, dir.y, dir.z};

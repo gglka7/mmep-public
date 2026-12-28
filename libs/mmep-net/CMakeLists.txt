@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MPL-2.0
 # Copyright (c) 2026 MMEP Contributors
 
-find_package(CURL REQUIRED)
+find_package(CURL CONFIG QUIET)
+if(NOT CURL_FOUND)
+    find_package(CURL REQUIRED)
+endif()
 
 add_library(mmep-net STATIC
     src/http_client.cpp

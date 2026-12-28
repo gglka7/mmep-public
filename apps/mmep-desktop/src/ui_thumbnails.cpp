@@ -9,6 +9,7 @@
 #include "mmep/io/zip_archive.hpp"
 #include "mmep/world/world_metadata.hpp"
 
+#include <SDL3/SDL_events.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -160,7 +161,74 @@ void UiThumbnailCache::init(SDL_GPUDevice* device) noexcept {
     device_ = device;
 }
 
+void UiThumbnailCache::stop_meta_worker() noexcept {
+    {
+        std::lock_guard lock(meta_mutex_);
+        meta_stop_ = true;
+        meta_queue_.clear();
+        meta_queued_.clear();
+        ready_meta_.clear();
+    }
+    meta_cv_.notify_all();
+    if (meta_worker_.joinable()) {
+        meta_worker_.join();
+    }
+    std::lock_guard lock(meta_mutex_);
+    meta_stop_ = false;
+}
+
+void UiThumbnailCache::meta_worker_loop() {
+    for (;;) {
+        std::string key;
+        std::filesystem::path dir;
+        std::uint64_t gen = 0;
+        {
+            std::unique_lock lock(meta_mutex_);
+            meta_cv_.wait(lock, [this]() { return meta_stop_ || !meta_queue_.empty(); });
+            if (meta_stop_) {
+                return;
+            }
+            auto item = std::move(meta_queue_.front());
+            meta_queue_.pop_front();
+            key = std::move(item.first);
+            dir = std::move(item.second);
+            gen = meta_generation_;
+        }
+
+        CachedWorldCardMeta meta{};
+        meta.loaded = true;
+        try {
+            const auto sum = mmep::world::inspect_world_summary(dir);
+            meta.level_name = sum.level_name;
+            meta.mc_version_label = sum.mc_version_label;
+            meta.data_version = sum.data_version;
+            meta.disk_size_bytes = sum.disk_size_bytes;
+            meta.dimension_count = sum.dimension_count;
+        } catch (...) {
+            // Never let filesystem/NBT exceptions terminate the background thumbnail metadata worker
+        }
+
+        bool wake_ui = false;
+        {
+            std::lock_guard lock(meta_mutex_);
+            if (gen == meta_generation_) {
+                meta_queued_.erase(key);
+                if (!meta_stop_) {
+                    ready_meta_[std::move(key)] = {gen, std::move(meta)};
+                    wake_ui = true;
+                }
+            }
+        }
+        if (wake_ui) {
+            SDL_Event ev{};
+            ev.type = SDL_EVENT_USER;
+            SDL_PushEvent(&ev);
+        }
+    }
+}
+
 void UiThumbnailCache::shutdown() noexcept {
+    stop_meta_worker();
     if (device_ != nullptr) {
         for (auto& [k, entry] : textures_) {
             (void)k;
@@ -180,11 +248,19 @@ void UiThumbnailCache::shutdown() noexcept {
     textures_.clear();
     missing_icons_.clear();
     block_icons_.clear();
+    missing_block_icons_.clear();
     world_meta_.clear();
     device_ = nullptr;
 }
 
 void UiThumbnailCache::clear_metadata() noexcept {
+    {
+        std::lock_guard lock(meta_mutex_);
+        ++meta_generation_;
+        meta_queue_.clear();
+        meta_queued_.clear();
+        ready_meta_.clear();
+    }
     world_meta_.clear();
 }
 
@@ -238,7 +314,7 @@ SDL_GPUTexture* UiThumbnailCache::upload_rgba_pixels(
     }
     SDL_GPUCopyPass* copy_pass = SDL_BeginGPUCopyPass(cmd);
     if (copy_pass == nullptr) {
-        SDL_SubmitGPUCommandBuffer(cmd);
+        SDL_CancelGPUCommandBuffer(cmd);
         SDL_ReleaseGPUTransferBuffer(device_, tb);
         SDL_ReleaseGPUTexture(device_, tex);
         return nullptr;
@@ -399,12 +475,16 @@ ImTextureID UiThumbnailCache::get_block_icon(
             }
         }
         block_icons_.clear();
+        missing_block_icons_.clear();
         block_icons_vfs_gen_ = vfs_gen;
     }
 
     const std::string key(block_id);
     if (auto it = block_icons_.find(key); it != block_icons_.end()) {
         return static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(it->second.texture));
+    }
+    if (missing_block_icons_.contains(key)) {
+        return 0;
     }
     if (block_icons_.size() >= kMaxCachedBlockIcons) {
         return 0;
@@ -457,21 +537,31 @@ ImTextureID UiThumbnailCache::get_block_icon(
     auto dec_res = textures->load_texture(tex_id);
     if (dec_res && dec_res.value() != nullptr && dec_res.value()->frame_width > 0 && dec_res.value()->frame_height > 0) {
         const auto& dt = *dec_res.value();
-        constexpr int kIconSz = 16;
-        std::vector<std::uint8_t> icon_rgba(kIconSz * kIconSz * 4, 0);
-        for (int y = 0; y < kIconSz; ++y) {
-            const int sy = std::min(dt.frame_height - 1, (y * dt.frame_height) / kIconSz);
-            for (int x = 0; x < kIconSz; ++x) {
-                const int sx = std::min(dt.frame_width - 1, (x * dt.frame_width) / kIconSz);
-                const std::size_t si = (static_cast<std::size_t>(sy) * static_cast<std::size_t>(dt.frame_width) +
-                                        static_cast<std::size_t>(sx)) * 4ULL;
-                const std::size_t di = (static_cast<std::size_t>(y) * kIconSz + static_cast<std::size_t>(x)) * 4ULL;
-                std::memcpy(icon_rgba.data() + di, dt.rgba_first_frame.data() + si, 4);
+        const std::size_t expected_bytes =
+            static_cast<std::size_t>(dt.frame_width) * static_cast<std::size_t>(dt.frame_height) * 4ULL;
+        if (dt.rgba_first_frame.size() >= expected_bytes) {
+            constexpr int kIconSz = 16;
+            std::vector<std::uint8_t> icon_rgba(kIconSz * kIconSz * 4, 0);
+            for (int y = 0; y < kIconSz; ++y) {
+                const int sy = std::min(dt.frame_height - 1, (y * dt.frame_height) / kIconSz);
+                for (int x = 0; x < kIconSz; ++x) {
+                    const int sx = std::min(dt.frame_width - 1, (x * dt.frame_width) / kIconSz);
+                    const std::size_t si = (static_cast<std::size_t>(sy) * static_cast<std::size_t>(dt.frame_width) +
+                                            static_cast<std::size_t>(sx)) * 4ULL;
+                    const std::size_t di = (static_cast<std::size_t>(y) * kIconSz + static_cast<std::size_t>(x)) * 4ULL;
+                    std::memcpy(icon_rgba.data() + di, dt.rgba_first_frame.data() + si, 4);
+                }
             }
+            entry.texture = upload_rgba_pixels(icon_rgba.data(), kIconSz, kIconSz);
+            entry.width = kIconSz;
+            entry.height = kIconSz;
         }
-        entry.texture = upload_rgba_pixels(icon_rgba.data(), kIconSz, kIconSz);
-        entry.width = kIconSz;
-        entry.height = kIconSz;
+    }
+    if (entry.texture == nullptr) {
+        if (missing_block_icons_.size() < 8192U) {
+            missing_block_icons_.insert(key);
+        }
+        return 0;
     }
     const ImTextureID tid = static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(entry.texture));
     block_icons_.emplace(key, entry);
@@ -509,15 +599,22 @@ void UiThumbnailCache::store_remote_icon_bytes(
         return;
     }
     if (textures_.size() >= kMaxCachedThumbnails) {
-        // Evict one remote icon entry to keep GPU memory bounded
+        // Evict one remote icon entry first, falling back to any entry so GPU cache NEVER exceeds cap
+        auto evict_it = textures_.end();
         for (auto it = textures_.begin(); it != textures_.end(); ++it) {
             if (it->first.starts_with("r:")) {
-                if (it->second.texture != nullptr) {
-                    SDL_ReleaseGPUTexture(device_, it->second.texture);
-                }
-                textures_.erase(it);
+                evict_it = it;
                 break;
             }
+        }
+        if (evict_it == textures_.end()) {
+            evict_it = textures_.begin();
+        }
+        if (evict_it != textures_.end()) {
+            if (evict_it->second.texture != nullptr) {
+                SDL_ReleaseGPUTexture(device_, evict_it->second.texture);
+            }
+            textures_.erase(evict_it);
         }
     }
     if (img_bytes.empty()) {
@@ -547,20 +644,43 @@ const CachedWorldCardMeta& UiThumbnailCache::get_world_card_meta(const std::file
     if (world_dir.empty()) {
         return kEmpty;
     }
+
+    // Drain any asynchronously inspected metadata into the UI-thread map (non-blocking)
+    {
+        std::lock_guard lock(meta_mutex_);
+        if (!ready_meta_.empty()) {
+            for (auto& [rk, val] : ready_meta_) {
+                if (val.first == meta_generation_) {
+                    world_meta_[rk] = std::move(val.second);
+                }
+            }
+            ready_meta_.clear();
+        }
+    }
+
     const std::string key = mmep::io::path_to_utf8(world_dir);
     if (auto it = world_meta_.find(key); it != world_meta_.end()) {
         return it->second;
     }
 
-    CachedWorldCardMeta meta{};
-    meta.loaded = true;
-    const auto sum = mmep::world::inspect_world_summary(world_dir);
-    meta.level_name = sum.level_name;
-    meta.mc_version_label = sum.mc_version_label;
-    meta.data_version = sum.data_version;
-    meta.disk_size_bytes = sum.disk_size_bytes;
-    meta.dimension_count = sum.dimension_count;
-    return world_meta_.emplace(key, std::move(meta)).first->second;
+    // Insert immediate non-blocking placeholder and inspect world summary on background thread
+    CachedWorldCardMeta placeholder{};
+    placeholder.loaded = false;
+    placeholder.level_name = mmep::io::path_to_utf8(world_dir.filename());
+    auto [ins_it, inserted] = world_meta_.emplace(key, std::move(placeholder));
+    (void)inserted;
+
+    {
+        std::lock_guard lock(meta_mutex_);
+        if (!meta_stop_ && meta_queued_.insert(key).second) {
+            meta_queue_.emplace_back(key, world_dir);
+            if (!meta_worker_.joinable()) {
+                meta_worker_ = std::thread(&UiThumbnailCache::meta_worker_loop, this);
+            }
+            meta_cv_.notify_one();
+        }
+    }
+    return ins_it->second;
 }
 
 } // namespace mmep::desktop

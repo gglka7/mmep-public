@@ -61,26 +61,7 @@ io::Result<bool> write_rgba_png_file(
         return png.error();
     }
 
-    std::error_code ec;
-    if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path(), ec);
-        if (ec) {
-            return io::make_error("Failed creating texture directory: " + ec.message());
-        }
-    }
-
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return io::make_error("Cannot open PNG file for writing: " + io::path_to_utf8(path));
-    }
-    out.write(
-        reinterpret_cast<const char*>(png.value().data()),
-        static_cast<std::streamsize>(png.value().size()));
-    if (!out) {
-        return io::make_error("Failed writing PNG file: " + io::path_to_utf8(path));
-    }
-    io::add_session_bytes_written(static_cast<std::uint64_t>(png.value().size()));
-    return true;
+    return io::write_file_atomic_durable(path, png.value());
 }
 
 std::vector<std::uint8_t> make_missing_checkerboard_rgba() {

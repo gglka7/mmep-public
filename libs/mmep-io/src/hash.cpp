@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "mmep/io/hash.hpp"
+#include "mmep/io/path_utf8.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -328,7 +329,7 @@ std::uint32_t xxhash32(std::span<const std::uint8_t> data, std::uint32_t seed) n
 
     h32 += static_cast<std::uint32_t>(data.size());
 
-    while (p + 4 <= end) {
+    while (static_cast<std::size_t>(end - p) >= 4U) {
         h32 += read_le32(p) * kPrime3;
         h32 = std::rotl(h32, 17) * kPrime4;
         p += 4;
@@ -374,22 +375,22 @@ Result<std::vector<std::uint8_t>> read_file_bytes(
     std::error_code ec;
     const auto sz = std::filesystem::file_size(path, ec);
     if (ec) {
-        return make_error("Cannot stat file: " + path.string() + " (" + ec.message() + ")");
+        return make_error("Cannot stat file: " + path_to_utf8(path) + " (" + ec.message() + ")");
     }
     if (sz > max_bytes) {
-        return make_error("File exceeds size limit (" + std::to_string(sz) + " bytes): " + path.string());
+        return make_error("File exceeds size limit (" + std::to_string(sz) + " bytes): " + path_to_utf8(path));
     }
 
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        return make_error("Cannot open file for reading: " + path.string());
+        return make_error("Cannot open file for reading: " + path_to_utf8(path));
     }
 
     std::vector<std::uint8_t> buf(static_cast<std::size_t>(sz));
     if (!buf.empty()) {
         in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
         if (!in) {
-            return make_error("Failed reading file: " + path.string());
+            return make_error("Failed reading file: " + path_to_utf8(path));
         }
     }
     return buf;
@@ -398,7 +399,7 @@ Result<std::vector<std::uint8_t>> read_file_bytes(
 Result<std::string> sha1_file_hex(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        return make_error("Cannot open file for SHA-1: " + path.string());
+        return make_error("Cannot open file for SHA-1: " + path_to_utf8(path));
     }
     Sha1State st;
     std::array<std::uint8_t, 65536> buf{};
@@ -410,7 +411,7 @@ Result<std::string> sha1_file_hex(const std::filesystem::path& path) {
         }
     }
     if (in.bad()) {
-        return make_error("I/O error while hashing file (SHA-1): " + path.string());
+        return make_error("I/O error while hashing file (SHA-1): " + path_to_utf8(path));
     }
     return to_hex(st.finalize());
 }
@@ -418,7 +419,7 @@ Result<std::string> sha1_file_hex(const std::filesystem::path& path) {
 Result<std::string> sha512_file_hex(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
-        return make_error("Cannot open file for SHA-512: " + path.string());
+        return make_error("Cannot open file for SHA-512: " + path_to_utf8(path));
     }
     Sha512State st;
     std::array<std::uint8_t, 65536> buf{};
@@ -430,7 +431,7 @@ Result<std::string> sha512_file_hex(const std::filesystem::path& path) {
         }
     }
     if (in.bad()) {
-        return make_error("I/O error while hashing file (SHA-512): " + path.string());
+        return make_error("I/O error while hashing file (SHA-512): " + path_to_utf8(path));
     }
     return to_hex(st.finalize());
 }

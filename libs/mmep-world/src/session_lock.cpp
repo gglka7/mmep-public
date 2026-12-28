@@ -6,9 +6,13 @@
 #endif
 
 #include "mmep/world/session_lock.hpp"
+#include "mmep/io/path_utf8.hpp"
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <map>
+#include <mutex>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -30,6 +34,34 @@ namespace {
 inline constexpr std::array<std::uint8_t, 3> kSnowmanToken = {0xE2, 0x98, 0x83};
 
 #ifndef _WIN32
+// Process-local registry of currently held POSIX session.lock inodes.
+// Closing ANY fd to a file drops all process-wide F_SETLK locks on that inode, so
+// SessionLock::is_locked() MUST check this registry via stat() before ever calling open().
+std::mutex& posix_active_locks_mutex() {
+    static std::mutex mtx;
+    return mtx;
+}
+
+std::map<std::pair<dev_t, ino_t>, std::size_t>& posix_active_locks() {
+    static std::map<std::pair<dev_t, ino_t>, std::size_t> locks;
+    return locks;
+}
+
+void unregister_posix_active_lock(dev_t dev, ino_t ino) noexcept {
+    try {
+        std::lock_guard lock(posix_active_locks_mutex());
+        auto& locks = posix_active_locks();
+        if (auto it = locks.find({dev, ino}); it != locks.end()) {
+            if (it->second <= 1) {
+                locks.erase(it);
+            } else {
+                --it->second;
+            }
+        }
+    } catch (...) {
+    }
+}
+
 int try_acquire_record_lock(int fd, bool& used_ofd) noexcept {
     struct flock fl{};
     fl.l_type = F_WRLCK;
@@ -100,6 +132,7 @@ struct SessionLock::Impl {
         }
 #else
         if (fd >= 0) {
+            unregister_posix_active_lock(dev, ino);
             struct flock fl{};
             fl.l_type = F_UNLCK;
             fl.l_whence = SEEK_SET;
@@ -208,12 +241,12 @@ io::Result<SessionLock> SessionLock::acquire(const std::filesystem::path& world_
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        return io::make_error("World locked (session.lock): " + lock_path.string());
+        return io::make_error("World locked (session.lock): " + io::path_to_utf8(lock_path));
     }
     OVERLAPPED ov{};
     if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov)) {
         CloseHandle(h);
-        return io::make_error("World locked (session.lock held by another process): " + lock_path.string());
+        return io::make_error("World locked (session.lock held by another process): " + io::path_to_utf8(lock_path));
     }
     LARGE_INTEGER zero{};
     SetFilePointerEx(h, zero, nullptr, FILE_BEGIN);
@@ -227,7 +260,19 @@ io::Result<SessionLock> SessionLock::acquire(const std::filesystem::path& world_
     lock.impl_->handle = h;
     return lock;
 #else
-    const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0644);
+    // Serialize acquire() / is_locked() against the process-local active inode registry so
+    // macOS / POSIX F_SETLK fallback NEVER calls open()+close() on an inode already locked by
+    // this process (POSIX close() drops ALL process-wide F_SETLK locks on that inode!).
+    std::lock_guard reg_lock(posix_active_locks_mutex());
+    struct stat pre_st{};
+    if (::stat(lock_path.c_str(), &pre_st) == 0) {
+        const auto& active = posix_active_locks();
+        if (auto it = active.find({pre_st.st_dev, pre_st.st_ino});
+            it != active.end() && it->second > 0) {
+            return io::make_error("World locked (session.lock already held by this process)");
+        }
+    }
+    const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) {
         return io::make_error("Cannot open session.lock: " + std::string(std::strerror(errno)));
     }
@@ -261,6 +306,7 @@ io::Result<SessionLock> SessionLock::acquire(const std::filesystem::path& world_
     lock.impl_->used_ofd = used_ofd;
     lock.impl_->dev = st.st_dev;
     lock.impl_->ino = st.st_ino;
+    ++posix_active_locks()[{st.st_dev, st.st_ino}];
     return lock;
 #endif
 }
@@ -289,7 +335,18 @@ bool SessionLock::is_locked(const std::filesystem::path& world_dir) {
     CloseHandle(h);
     return !ok;
 #else
-    const int fd = ::open(lock_path.c_str(), O_RDWR);
+    std::lock_guard reg_lock(posix_active_locks_mutex());
+    struct stat st{};
+    if (::stat(lock_path.c_str(), &st) == 0) {
+        const auto& active = posix_active_locks();
+        if (auto it = active.find({st.st_dev, st.st_ino});
+            it != active.end() && it->second > 0) {
+            return true;
+        }
+    } else if (errno == ENOENT) {
+        return false;
+    }
+    const int fd = ::open(lock_path.c_str(), O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         return errno != ENOENT;
     }

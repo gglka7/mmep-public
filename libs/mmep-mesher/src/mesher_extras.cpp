@@ -12,12 +12,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mmep::mesher::detail {
@@ -25,9 +27,6 @@ namespace {
 
 constexpr std::size_t kMaxProceduralHeads = 256;
 constexpr std::size_t kMaxProceduralSigns = 512;
-
-std::atomic<std::size_t> g_procedural_head_count{0};
-std::atomic<std::size_t> g_procedural_sign_count{0};
 
 std::uint64_t fnv1a_64(std::string_view sv) noexcept {
     std::uint64_t h = 14695981039346656037ULL;
@@ -98,6 +97,19 @@ std::vector<std::filesystem::path> discover_local_skin_dirs() {
         push_if_exists(up / "curseforge" / "minecraft" / "Install" / "assets" / "skins");
         push_if_exists(up / "AppData" / "Roaming" / ".tlauncher" / "legacy" / "Minecraft" / "game" / "assets" / "skins");
     }
+#elif defined(__APPLE__)
+    if (const std::string home = io::get_env_utf8("HOME"); !home.empty()) {
+        const auto h = io::path_from_utf8(home);
+        const auto app_sup = h / "Library" / "Application Support";
+        push_if_exists(app_sup / "minecraft" / "assets" / "skins");
+        push_if_exists(app_sup / "PrismLauncher" / "assets" / "skins");
+        push_if_exists(app_sup / "PolyMC" / "assets" / "skins");
+        push_if_exists(app_sup / "MultiMC" / "assets" / "skins");
+        push_if_exists(app_sup / "ATLauncher" / "assets" / "skins");
+        push_if_exists(app_sup / "ModrinthApp" / "meta" / "assets" / "skins");
+        push_if_exists(app_sup / "com.modrinth.theseus" / "meta" / "assets" / "skins");
+        push_if_exists(h / "Documents" / "curseforge" / "minecraft" / "Install" / "assets" / "skins");
+    }
 #else
     if (const std::string home = io::get_env_utf8("HOME"); !home.empty()) {
         const auto h = io::path_from_utf8(home);
@@ -138,7 +150,11 @@ std::string extract_skin_hash_from_base64_value(std::string_view b64) {
     if (!texs.contains("SKIN") || !texs["SKIN"].is_object()) {
         return {};
     }
-    const std::string url = texs["SKIN"].value("url", std::string{});
+    const auto& skin = texs["SKIN"];
+    if (!skin.contains("url") || !skin["url"].is_string()) {
+        return {};
+    }
+    const std::string url = skin["url"].get<std::string>();
     if (url.empty()) {
         return {};
     }
@@ -313,8 +329,19 @@ void flatten_json_text_component(const nlohmann::json& j, std::string& out, int 
         const char c = named_color_to_section_code(j["color"].get<std::string>());
         if (c != '\0') append_section_code(out, c);
     }
-    if (j.value("bold", false)) append_section_code(out, 'l');
-    if (j.value("italic", false)) append_section_code(out, 'o');
+    auto json_flag_true = [](const nlohmann::json& obj, const char* key) -> bool {
+        auto it = obj.find(key);
+        if (it == obj.end()) return false;
+        if (it->is_boolean()) return it->get<bool>();
+        if (it->is_string()) {
+            const auto& s = it->get_ref<const std::string&>();
+            return s == "true" || s == "1";
+        }
+        if (it->is_number_integer()) return it->get<std::int64_t>() != 0;
+        return false;
+    };
+    if (json_flag_true(j, "bold")) append_section_code(out, 'l');
+    if (json_flag_true(j, "italic")) append_section_code(out, 'o');
     if (j.contains("text") && j["text"].is_string()) {
         out.append(j["text"].get<std::string>());
     } else if (j.contains("translate") && j["translate"].is_string()) {
@@ -709,9 +736,33 @@ ResolvedPlayerHeadSkin resolve_player_head_skin(
             const float h = (cached->frame_height * 2 == cached->frame_width) ? 32.0f : 64.0f;
             return {key, 64.0f, h};
         }
-        if (g_procedural_head_count.load(std::memory_order_relaxed) < kMaxProceduralHeads) {
+        static std::mutex s_skin_cache_mutex;
+        static std::vector<std::filesystem::path> s_cached_skin_dirs;
+        static std::chrono::steady_clock::time_point s_dirs_checked_at{};
+        static std::string s_cached_env_dir;
+        static std::unordered_set<std::string> s_missing_skin_hashes;
+
+        std::vector<std::filesystem::path> skin_dirs;
+        {
+            const std::string cur_env = io::get_env_utf8("MMEP_SKINS_DIR");
+            std::lock_guard lock(s_skin_cache_mutex);
+            const auto now = std::chrono::steady_clock::now();
+            const bool expired = (s_dirs_checked_at.time_since_epoch().count() == 0) ||
+                                 (cur_env != s_cached_env_dir) ||
+                                 (now - s_dirs_checked_at > std::chrono::seconds(30));
+            if (expired) {
+                s_cached_skin_dirs = discover_local_skin_dirs();
+                s_dirs_checked_at = now;
+                s_cached_env_dir = cur_env;
+                s_missing_skin_hashes.clear();
+            } else if (s_missing_skin_hashes.contains(skin_hash)) {
+                return fallback_skin(seed_name.empty() ? skin_hash : seed_name);
+            }
+            skin_dirs = s_cached_skin_dirs;
+        }
+
+        if (textures.procedural_head_count() < kMaxProceduralHeads) {
             const std::string prefix = skin_hash.substr(0, 2);
-            const auto skin_dirs = discover_local_skin_dirs();
             for (const auto& dir : skin_dirs) {
                 std::filesystem::path skin_file = dir / prefix / skin_hash;
                 std::error_code ec;
@@ -734,9 +785,13 @@ ResolvedPlayerHeadSkin resolve_player_head_skin(
                 auto ptr = textures.register_procedural_texture(
                     key, tw, th, std::move(rgba), assets::AlphaClass::Opaque);
                 if (ptr != nullptr) {
-                    g_procedural_head_count.fetch_add(1, std::memory_order_relaxed);
+                    textures.increment_procedural_head_count();
                     return {key, 64.0f, logical_h};
                 }
+            }
+            std::lock_guard lock(s_skin_cache_mutex);
+            if (s_missing_skin_hashes.size() < 4096U) {
+                s_missing_skin_hashes.insert(skin_hash);
             }
         }
     }
@@ -822,7 +877,7 @@ std::string bake_sign_text_overlay_texture(
     if (textures.find_cached_texture(key) != nullptr) {
         return key;
     }
-    if (g_procedural_sign_count.load(std::memory_order_relaxed) >= kMaxProceduralSigns) {
+    if (textures.procedural_sign_count() >= kMaxProceduralSigns) {
         return {};
     }
 
@@ -994,7 +1049,7 @@ std::string bake_sign_text_overlay_texture(
     auto ptr = textures.register_procedural_texture(
         key, canvas_w, canvas_h, std::move(rgba), assets::AlphaClass::Cutout);
     if (ptr != nullptr) {
-        g_procedural_sign_count.fetch_add(1, std::memory_order_relaxed);
+        textures.increment_procedural_sign_count();
         return key;
     }
     return {};

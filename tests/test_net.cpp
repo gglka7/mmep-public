@@ -151,7 +151,12 @@ TEST_CASE("Modrinth API v2 URL builders, parsers, security checks, and .mrpack i
 
     SECTION("Security guards reject unsafe URLs and zip-slip mrpack paths") {
         REQUIRE(is_safe_http_url("https://cdn.modrinth.com/data/abc/mod.jar"));
-        REQUIRE(is_safe_http_url("http://example.invalid/a.jar"));
+        REQUIRE_FALSE(is_safe_http_url("http://example.invalid/a.jar"));
+        REQUIRE_FALSE(is_safe_http_url("https://localhost/a.jar"));
+        REQUIRE_FALSE(is_safe_http_url("https://127.0.0.1/a.jar"));
+        REQUIRE_FALSE(is_safe_http_url("https://169.254.169.254/latest/meta-data"));
+        REQUIRE_FALSE(is_safe_http_url("https://[::1]/a.jar"));
+        REQUIRE_FALSE(is_safe_http_url("https://cdn.modrinth.com@127.0.0.1/a.jar"));
         REQUIRE_FALSE(is_safe_http_url("file:///etc/passwd"));
         REQUIRE_FALSE(is_safe_http_url("ftp://example.invalid/a.jar"));
         REQUIRE_FALSE(is_safe_http_url("https://example.invalid/has space.jar"));

@@ -232,6 +232,7 @@ Result<std::vector<std::uint8_t>> lz4_java_decompress(
 
     std::vector<std::uint8_t> out;
     std::size_t offset = 0;
+    bool saw_terminator = false;
 
     while (offset < input.size()) {
         if (input.size() - offset < kLz4JavaHeaderSize) {
@@ -264,6 +265,7 @@ Result<std::vector<std::uint8_t>> lz4_java_decompress(
             if (expected_checksum != 0) {
                 return make_error("Corrupt LZ4Block terminator checksum");
             }
+            saw_terminator = true;
             break;
         }
 
@@ -304,6 +306,10 @@ Result<std::vector<std::uint8_t>> lz4_java_decompress(
         if (actual_checksum != expected_checksum) {
             return make_error("LZ4Block xxHash32 checksum mismatch");
         }
+    }
+
+    if (!saw_terminator) {
+        return make_error("Truncated LZ4Block stream: missing end-of-stream terminator block");
     }
 
     return out;

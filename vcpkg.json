@@ -11,6 +11,10 @@
     "catch2",
     "stb",
     {
+      "name": "libwebp",
+      "default-features": false
+    },
+    {
       "name": "curl",
       "default-features": false,
       "features": ["ssl"]

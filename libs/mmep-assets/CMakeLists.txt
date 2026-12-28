@@ -2,6 +2,7 @@
 # Copyright (c) 2026 MMEP Contributors
 
 find_path(MMEP_STB_INCLUDE_DIR "stb_image.h" REQUIRED)
+find_package(WebP CONFIG REQUIRED)
 
 add_library(mmep-assets STATIC
     src/asset_vfs.cpp
@@ -29,4 +30,5 @@ target_link_libraries(mmep-assets
         mmep-warnings
         nlohmann_json::nlohmann_json
         spdlog::spdlog
+        WebP::webpdecoder
 )

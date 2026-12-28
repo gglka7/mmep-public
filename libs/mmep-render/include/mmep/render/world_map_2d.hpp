@@ -16,7 +16,10 @@
 #include <filesystem>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mmep::render {
@@ -36,6 +39,8 @@ struct Map2DBuildOptions {
     std::optional<world::ChunkPos> focus_chunk;
     // Опциональный режим радиуса вокруг focus_chunk (в чанках) для мгновенной 2D-карты на гигантских картах
     std::optional<int> max_radius_chunks;
+    // Таблица сопоставления числовых ID -> строковые ID модовых блоков Forge 1.7.10-1.12.2 (из level.dat/FML)
+    std::shared_ptr<const std::unordered_map<std::uint16_t, std::string>> legacy_fml_block_ids;
 };
 
 struct Map2DImage {

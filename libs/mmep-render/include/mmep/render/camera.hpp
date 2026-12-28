@@ -7,6 +7,7 @@
 
 #include <glm/glm.hpp>
 
+#include <cmath>
 #include <string_view>
 
 namespace mmep::render {
@@ -53,8 +54,16 @@ public:
     void set_fov_y_deg(float deg) noexcept;
     void set_ortho_height(double blocks_tall) noexcept;
     void set_top_down_yaw_deg(double deg) noexcept;
-    void set_position(const glm::dvec3& world_eye) noexcept { eye_ = world_eye; }
-    void set_iso_target(const glm::dvec3& target) noexcept { iso_target_ = target; }
+    void set_position(const glm::dvec3& world_eye) noexcept {
+        if (std::isfinite(world_eye.x) && std::isfinite(world_eye.y) && std::isfinite(world_eye.z)) {
+            eye_ = world_eye;
+        }
+    }
+    void set_iso_target(const glm::dvec3& target) noexcept {
+        if (std::isfinite(target.x) && std::isfinite(target.y) && std::isfinite(target.z)) {
+            iso_target_ = target;
+        }
+    }
     void set_yaw_pitch_deg(double yaw, double pitch) noexcept;
     void set_mode_raw(CameraMode new_mode) noexcept { mode_ = new_mode; }
     void translate_world(const glm::dvec3& delta) noexcept;

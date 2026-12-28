@@ -3,6 +3,7 @@
 
 #include "mmep/world/legacy_flattening.hpp"
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <string>
@@ -191,14 +192,129 @@ BlockState make_trapdoor(std::string id, std::uint8_t meta) {
     return st;
 }
 
-BlockState make_torch(std::string floor_id, std::string wall_id, std::uint8_t meta) {
+BlockState make_torch(std::string floor_id, std::string wall_id, std::uint8_t meta,
+                      std::optional<std::string> lit_val = std::nullopt) {
+    BlockState st;
     switch (meta & 0x07U) {
-        case 1: return make_state(std::move(wall_id), "facing", "east");
-        case 2: return make_state(std::move(wall_id), "facing", "west");
-        case 3: return make_state(std::move(wall_id), "facing", "south");
-        case 4: return make_state(std::move(wall_id), "facing", "north");
-        default: return make_state(std::move(floor_id));
+        case 1: st = make_state(std::move(wall_id), "facing", "east"); break;
+        case 2: st = make_state(std::move(wall_id), "facing", "west"); break;
+        case 3: st = make_state(std::move(wall_id), "facing", "south"); break;
+        case 4: st = make_state(std::move(wall_id), "facing", "north"); break;
+        default: st = make_state(std::move(floor_id)); break;
     }
+    if (lit_val.has_value()) {
+        st.properties.emplace("lit", std::move(*lit_val));
+    }
+    return st;
+}
+
+std::string_view rail_shape_from_meta(std::uint8_t m, bool allow_curves) noexcept {
+    const std::uint8_t k = allow_curves ? (m & 0x0FU) : (m & 0x07U);
+    switch (k) {
+        case 1: return "east_west";
+        case 2: return "ascending_east";
+        case 3: return "ascending_west";
+        case 4: return "ascending_north";
+        case 5: return "ascending_south";
+        case 6: return allow_curves ? "south_east" : "north_south";
+        case 7: return allow_curves ? "south_west" : "north_south";
+        case 8: return allow_curves ? "north_west" : "north_south";
+        case 9: return allow_curves ? "north_east" : "north_south";
+        default: return "north_south";
+    }
+}
+
+std::uint8_t rail_shape_to_meta(const BlockState& st, bool allow_curves) noexcept {
+    auto it = st.properties.find("shape");
+    if (it == st.properties.end()) return 0;
+    const std::string_view s = it->second;
+    if (s == "east_west") return 1;
+    if (s == "ascending_east") return 2;
+    if (s == "ascending_west") return 3;
+    if (s == "ascending_north") return 4;
+    if (s == "ascending_south") return 5;
+    if (allow_curves) {
+        if (s == "south_east") return 6;
+        if (s == "south_west") return 7;
+        if (s == "north_west") return 8;
+        if (s == "north_east") return 9;
+    }
+    return 0;
+}
+
+BlockState make_lever(std::uint8_t meta) {
+    BlockState st = make_state("minecraft:lever");
+    st.properties.emplace("powered", (meta & 0x08U) ? "true" : "false");
+    switch (meta & 0x07U) {
+        case 0: st.properties.emplace("face", "ceiling"); st.properties.emplace("facing", "east"); break;
+        case 1: st.properties.emplace("face", "wall");    st.properties.emplace("facing", "east"); break;
+        case 2: st.properties.emplace("face", "wall");    st.properties.emplace("facing", "west"); break;
+        case 3: st.properties.emplace("face", "wall");    st.properties.emplace("facing", "south"); break;
+        case 4: st.properties.emplace("face", "wall");    st.properties.emplace("facing", "north"); break;
+        case 5: st.properties.emplace("face", "floor");   st.properties.emplace("facing", "south"); break;
+        case 6: st.properties.emplace("face", "floor");   st.properties.emplace("facing", "east"); break;
+        case 7: st.properties.emplace("face", "ceiling"); st.properties.emplace("facing", "south"); break;
+        default: st.properties.emplace("face", "floor");  st.properties.emplace("facing", "north"); break;
+    }
+    return st;
+}
+
+std::uint8_t lever_meta_from_state(const BlockState& st) noexcept {
+    std::uint8_t m = 5;
+    auto fit = st.properties.find("face");
+    auto dir = st.properties.find("facing");
+    const std::string_view face = (fit != st.properties.end()) ? std::string_view(fit->second) : "floor";
+    const std::string_view facing = (dir != st.properties.end()) ? std::string_view(dir->second) : "south";
+    if (face == "ceiling") {
+        m = (facing == "east" || facing == "west") ? 0 : 7;
+    } else if (face == "floor") {
+        m = (facing == "east" || facing == "west") ? 6 : 5;
+    } else { // wall
+        if (facing == "east") m = 1;
+        else if (facing == "west") m = 2;
+        else if (facing == "south") m = 3;
+        else m = 4;
+    }
+    if (auto pit = st.properties.find("powered"); pit != st.properties.end() && pit->second == "true") {
+        m |= 0x08U;
+    }
+    return m;
+}
+
+BlockState make_button(std::string id, std::uint8_t meta) {
+    BlockState st = make_state(std::move(id));
+    st.properties.emplace("powered", (meta & 0x08U) ? "true" : "false");
+    switch (meta & 0x07U) {
+        case 0: st.properties.emplace("face", "ceiling"); st.properties.emplace("facing", "north"); break;
+        case 1: st.properties.emplace("face", "wall");    st.properties.emplace("facing", "east"); break;
+        case 2: st.properties.emplace("face", "wall");    st.properties.emplace("facing", "west"); break;
+        case 3: st.properties.emplace("face", "wall");    st.properties.emplace("facing", "south"); break;
+        case 4: st.properties.emplace("face", "wall");    st.properties.emplace("facing", "north"); break;
+        default: st.properties.emplace("face", "floor");  st.properties.emplace("facing", "north"); break;
+    }
+    return st;
+}
+
+std::uint8_t button_meta_from_state(const BlockState& st) noexcept {
+    std::uint8_t m = 5;
+    auto fit = st.properties.find("face");
+    auto dir = st.properties.find("facing");
+    const std::string_view face = (fit != st.properties.end()) ? std::string_view(fit->second) : "floor";
+    const std::string_view facing = (dir != st.properties.end()) ? std::string_view(dir->second) : "north";
+    if (face == "ceiling") {
+        m = 0;
+    } else if (face == "floor") {
+        m = 5;
+    } else {
+        if (facing == "east") m = 1;
+        else if (facing == "west") m = 2;
+        else if (facing == "south") m = 3;
+        else m = 4;
+    }
+    if (auto pit = st.properties.find("powered"); pit != st.properties.end() && pit->second == "true") {
+        m |= 0x08U;
+    }
+    return m;
 }
 
 BlockState make_stone_slab(std::uint8_t meta, bool is_double) {
@@ -385,8 +501,12 @@ BlockState legacy_block_to_modern(std::uint16_t block_id, std::uint8_t raw_meta)
         case 25: return make_state("minecraft:note_block");
         case 26: return make_state("minecraft:red_bed", "facing", std::string(swne_facing(m)),
                                    "part", (m & 0x08U) ? "head" : "foot");
-        case 27: return make_state("minecraft:powered_rail", "powered", (m & 0x08U) ? "true" : "false");
-        case 28: return make_state("minecraft:detector_rail", "powered", (m & 0x08U) ? "true" : "false");
+        case 27: return make_state("minecraft:powered_rail",
+                                   "shape", std::string(rail_shape_from_meta(m, false)),
+                                   "powered", (m & 0x08U) ? "true" : "false");
+        case 28: return make_state("minecraft:detector_rail",
+                                   "shape", std::string(rail_shape_from_meta(m, false)),
+                                   "powered", (m & 0x08U) ? "true" : "false");
         case 29: return make_state("minecraft:sticky_piston", "facing", std::string(six_facing(m)),
                                    "extended", (m & 0x08U) ? "true" : "false");
         case 30: return make_state("minecraft:cobweb");
@@ -437,18 +557,18 @@ BlockState legacy_block_to_modern(std::uint16_t block_id, std::uint8_t raw_meta)
         case 63: return make_state("minecraft:oak_sign", "rotation", std::to_string(m));
         case 64: return make_door("minecraft:oak_door", m);
         case 65: return make_state("minecraft:ladder", "facing", std::string(horizontal_facing_2345(m)));
-        case 66: return make_state("minecraft:rail");
+        case 66: return make_state("minecraft:rail", "shape", std::string(rail_shape_from_meta(m, true)));
         case 67: return make_stairs("minecraft:cobblestone_stairs", m);
         case 68: return make_state("minecraft:oak_wall_sign", "facing", std::string(horizontal_facing_2345(m)));
-        case 69: return make_state("minecraft:lever", "powered", (m & 0x08U) ? "true" : "false");
+        case 69: return make_lever(m);
         case 70: return make_state("minecraft:stone_pressure_plate");
         case 71: return make_door("minecraft:iron_door", m);
         case 72: return make_state("minecraft:oak_pressure_plate");
         case 73: return make_state("minecraft:redstone_ore", "lit", "false");
         case 74: return make_state("minecraft:redstone_ore", "lit", "true");
-        case 75: return make_torch("minecraft:redstone_torch", "minecraft:redstone_wall_torch", m);
-        case 76: return make_torch("minecraft:redstone_torch", "minecraft:redstone_wall_torch", m);
-        case 77: return make_state("minecraft:stone_button");
+        case 75: return make_torch("minecraft:redstone_torch", "minecraft:redstone_wall_torch", m, std::string("false"));
+        case 76: return make_torch("minecraft:redstone_torch", "minecraft:redstone_wall_torch", m, std::string("true"));
+        case 77: return make_button("minecraft:stone_button", m);
         case 78: return make_state("minecraft:snow", "layers", std::to_string((m & 0x07U) + 1));
         case 79: return make_state("minecraft:ice");
         case 80: return make_state("minecraft:snow_block");
@@ -464,8 +584,16 @@ BlockState legacy_block_to_modern(std::uint16_t block_id, std::uint8_t raw_meta)
         case 90: return make_state("minecraft:nether_portal", "axis", (m == 2) ? "z" : "x");
         case 91: return make_state("minecraft:jack_o_lantern", "facing", std::string(swne_facing(m)));
         case 92: return make_state("minecraft:cake", "bites", std::to_string(m < 7 ? m : 0));
-        case 93: return make_state("minecraft:repeater", "facing", std::string(swne_facing(m)), "lit", "false");
-        case 94: return make_state("minecraft:repeater", "facing", std::string(swne_facing(m)), "lit", "true");
+        case 93: {
+            BlockState st = make_state("minecraft:repeater", "facing", std::string(swne_facing(m)), "lit", "false");
+            st.properties.emplace("delay", std::to_string(((m >> 2U) & 0x03U) + 1U));
+            return st;
+        }
+        case 94: {
+            BlockState st = make_state("minecraft:repeater", "facing", std::string(swne_facing(m)), "lit", "true");
+            st.properties.emplace("delay", std::to_string(((m >> 2U) & 0x03U) + 1U));
+            return st;
+        }
         case 95: return make_colored("_stained_glass", m);
         case 96: return make_trapdoor("minecraft:oak_trapdoor", m);
         case 97: {
@@ -483,8 +611,34 @@ BlockState legacy_block_to_modern(std::uint16_t block_id, std::uint8_t raw_meta)
             };
             return make_state(std::string(kSb[m & 0x03U]));
         }
-        case 99: return make_state("minecraft:brown_mushroom_block");
-        case 100: return make_state("minecraft:red_mushroom_block");
+        case 99:
+        case 100: {
+            const std::uint8_t mv = m & 0x0FU;
+            if (mv == 10 || mv == 15) {
+                BlockState st = make_state("minecraft:mushroom_stem");
+                st.properties.emplace("north", "true");
+                st.properties.emplace("south", "true");
+                st.properties.emplace("east", "true");
+                st.properties.emplace("west", "true");
+                st.properties.emplace("up", mv == 15 ? "true" : "false");
+                st.properties.emplace("down", mv == 15 ? "true" : "false");
+                return st;
+            }
+            BlockState st = make_state(block_id == 99 ? "minecraft:brown_mushroom_block" : "minecraft:red_mushroom_block");
+            const bool up = (mv >= 1 && mv <= 9) || mv == 14;
+            const bool down = (mv == 14);
+            const bool north = (mv == 1 || mv == 2 || mv == 3 || mv == 14);
+            const bool south = (mv == 7 || mv == 8 || mv == 9 || mv == 14);
+            const bool west = (mv == 1 || mv == 4 || mv == 7 || mv == 14);
+            const bool east = (mv == 3 || mv == 6 || mv == 9 || mv == 14);
+            st.properties.emplace("up", up ? "true" : "false");
+            st.properties.emplace("down", down ? "true" : "false");
+            st.properties.emplace("north", north ? "true" : "false");
+            st.properties.emplace("south", south ? "true" : "false");
+            st.properties.emplace("west", west ? "true" : "false");
+            st.properties.emplace("east", east ? "true" : "false");
+            return st;
+        }
         case 101: return make_state("minecraft:iron_bars");
         case 102: return make_state("minecraft:glass_pane");
         case 103: return make_state("minecraft:melon");
@@ -546,8 +700,14 @@ BlockState legacy_block_to_modern(std::uint16_t block_id, std::uint8_t raw_meta)
         case 140: return make_state("minecraft:flower_pot");
         case 141: return make_state("minecraft:carrots", "age", std::to_string(m & 0x07U));
         case 142: return make_state("minecraft:potatoes", "age", std::to_string(m & 0x07U));
-        case 143: return make_state("minecraft:oak_button");
-        case 144: return make_state("minecraft:skeleton_skull");
+        case 143: return make_button("minecraft:oak_button", m);
+        case 144: {
+            const std::uint8_t mv = m & 0x07U;
+            if (mv >= 2 && mv <= 5) {
+                return make_state("minecraft:skeleton_wall_skull", "facing", std::string(horizontal_facing_2345(mv)));
+            }
+            return make_state("minecraft:skeleton_skull");
+        }
         case 145: {
             const std::uint8_t dmg = (m >> 2U) & 0x03U;
             const char* aid = (dmg == 1) ? "minecraft:chipped_anvil"
@@ -557,9 +717,17 @@ BlockState legacy_block_to_modern(std::uint16_t block_id, std::uint8_t raw_meta)
         case 146: return make_state("minecraft:trapped_chest", "facing", std::string(horizontal_facing_2345(m)));
         case 147: return make_state("minecraft:light_weighted_pressure_plate");
         case 148: return make_state("minecraft:heavy_weighted_pressure_plate");
-        case 149: return make_state("minecraft:comparator", "facing", std::string(swne_facing(m)), "powered", "false");
-        case 150: return make_state("minecraft:comparator", "facing", std::string(swne_facing(m)), "powered", "true");
-        case 151: return make_state("minecraft:daylight_detector", "inverted", "false");
+        case 149: {
+            BlockState st = make_state("minecraft:comparator", "facing", std::string(swne_facing(m)), "powered", "false");
+            st.properties.emplace("mode", (m & 0x04U) ? "subtract" : "compare");
+            return st;
+        }
+        case 150: {
+            BlockState st = make_state("minecraft:comparator", "facing", std::string(swne_facing(m)), "powered", "true");
+            st.properties.emplace("mode", (m & 0x04U) ? "subtract" : "compare");
+            return st;
+        }
+        case 151: return make_state("minecraft:daylight_detector", "inverted", "false", "power", std::to_string(m));
         case 152: return make_state("minecraft:redstone_block");
         case 153: return make_state("minecraft:nether_quartz_ore");
         case 154: return make_state("minecraft:hopper", "facing", (m & 0x07U) == 1 ? "down" : std::string(six_facing(m)));
@@ -570,7 +738,9 @@ BlockState legacy_block_to_modern(std::uint16_t block_id, std::uint8_t raw_meta)
             if (m == 4) return make_state("minecraft:quartz_pillar", "axis", "z");
             return make_state("minecraft:quartz_block");
         case 156: return make_stairs("minecraft:quartz_stairs", m);
-        case 157: return make_state("minecraft:activator_rail");
+        case 157: return make_state("minecraft:activator_rail",
+                                    "shape", std::string(rail_shape_from_meta(m, false)),
+                                    "powered", (m & 0x08U) ? "true" : "false");
         case 158: return make_state("minecraft:dropper", "facing", std::string(six_facing(m)));
         case 159: return make_colored("_terracotta", m);
         case 160: return make_colored("_stained_glass_pane", m);
@@ -608,7 +778,7 @@ BlockState legacy_block_to_modern(std::uint16_t block_id, std::uint8_t raw_meta)
         }
         case 176: return make_state("minecraft:white_banner", "rotation", std::to_string(m));
         case 177: return make_state("minecraft:white_wall_banner", "facing", std::string(horizontal_facing_2345(m)));
-        case 178: return make_state("minecraft:daylight_detector", "inverted", "true");
+        case 178: return make_state("minecraft:daylight_detector", "inverted", "true", "power", std::to_string(m));
         case 179:
             if (m == 1) return make_state("minecraft:chiseled_red_sandstone");
             if (m == 2) return make_state("minecraft:cut_red_sandstone");
@@ -814,16 +984,22 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
         auto it = st.properties.find("facing");
         return LegacyBlockIdMeta{65, facing_to_2345(it != st.properties.end() ? std::string_view(it->second) : "north")};
     }
-    if (id == "minecraft:rail") return LegacyBlockIdMeta{66, 0};
+    if (id == "minecraft:rail") return LegacyBlockIdMeta{66, rail_shape_to_meta(st, true)};
     if (id == "minecraft:powered_rail") {
-        auto it = st.properties.find("powered");
-        return LegacyBlockIdMeta{27, (it != st.properties.end() && it->second == "true") ? std::uint8_t{8} : std::uint8_t{0}};
+        std::uint8_t m = rail_shape_to_meta(st, false);
+        if (auto it = st.properties.find("powered"); it != st.properties.end() && it->second == "true") m |= 8U;
+        return LegacyBlockIdMeta{27, m};
     }
     if (id == "minecraft:detector_rail") {
-        auto it = st.properties.find("powered");
-        return LegacyBlockIdMeta{28, (it != st.properties.end() && it->second == "true") ? std::uint8_t{8} : std::uint8_t{0}};
+        std::uint8_t m = rail_shape_to_meta(st, false);
+        if (auto it = st.properties.find("powered"); it != st.properties.end() && it->second == "true") m |= 8U;
+        return LegacyBlockIdMeta{28, m};
     }
-    if (id == "minecraft:activator_rail") return LegacyBlockIdMeta{157, 0};
+    if (id == "minecraft:activator_rail") {
+        std::uint8_t m = rail_shape_to_meta(st, false);
+        if (auto it = st.properties.find("powered"); it != st.properties.end() && it->second == "true") m |= 8U;
+        return LegacyBlockIdMeta{157, m};
+    }
     if (id == "minecraft:dispenser") {
         auto it = st.properties.find("facing");
         return LegacyBlockIdMeta{23, six_facing_to_meta(it != st.properties.end() ? std::string_view(it->second) : "north")};
@@ -871,16 +1047,13 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
         auto it = st.properties.find("facing");
         return LegacyBlockIdMeta{68, facing_to_2345(it != st.properties.end() ? std::string_view(it->second) : "north")};
     }
-    if (id == "minecraft:lever") {
-        auto it = st.properties.find("powered");
-        return LegacyBlockIdMeta{69, (it != st.properties.end() && it->second == "true") ? std::uint8_t{8} : std::uint8_t{0}};
-    }
+    if (id == "minecraft:lever") return LegacyBlockIdMeta{69, lever_meta_from_state(st)};
     if (id == "minecraft:stone_pressure_plate") return LegacyBlockIdMeta{70, 0};
     if (id == "minecraft:oak_pressure_plate") return LegacyBlockIdMeta{72, 0};
     if (id == "minecraft:light_weighted_pressure_plate") return LegacyBlockIdMeta{147, 0};
     if (id == "minecraft:heavy_weighted_pressure_plate") return LegacyBlockIdMeta{148, 0};
-    if (id == "minecraft:stone_button") return LegacyBlockIdMeta{77, 0};
-    if (id == "minecraft:oak_button") return LegacyBlockIdMeta{143, 0};
+    if (id == "minecraft:stone_button") return LegacyBlockIdMeta{77, button_meta_from_state(st)};
+    if (id == "minecraft:oak_button") return LegacyBlockIdMeta{143, button_meta_from_state(st)};
     if (id == "minecraft:carved_pumpkin" || id == "minecraft:pumpkin") {
         auto it = st.properties.find("facing");
         return LegacyBlockIdMeta{86, swne_to_meta(it != st.properties.end() ? std::string_view(it->second) : "south")};
@@ -898,13 +1071,21 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
         auto it_f = st.properties.find("facing");
         auto it_l = st.properties.find("lit");
         const std::uint16_t rid = (it_l != st.properties.end() && it_l->second == "true") ? 94 : 93;
-        return LegacyBlockIdMeta{rid, swne_to_meta(it_f != st.properties.end() ? std::string_view(it_f->second) : "south")};
+        std::uint8_t m = swne_to_meta(it_f != st.properties.end() ? std::string_view(it_f->second) : "south");
+        const int delay = std::clamp(parse_prop_int(st, "delay", 1), 1, 4);
+        m |= static_cast<std::uint8_t>((delay - 1) << 2U);
+        return LegacyBlockIdMeta{rid, m};
     }
     if (id == "minecraft:comparator") {
         auto it_f = st.properties.find("facing");
         auto it_p = st.properties.find("powered");
-        const std::uint16_t cid = (it_p != st.properties.end() && it_p->second == "true") ? 150 : 149;
-        return LegacyBlockIdMeta{cid, swne_to_meta(it_f != st.properties.end() ? std::string_view(it_f->second) : "south")};
+        auto it_m = st.properties.find("mode");
+        const bool powered = (it_p != st.properties.end() && it_p->second == "true");
+        const std::uint16_t cid = powered ? 150 : 149;
+        std::uint8_t m = swne_to_meta(it_f != st.properties.end() ? std::string_view(it_f->second) : "south");
+        if (it_m != st.properties.end() && it_m->second == "subtract") m |= 4U;
+        if (powered) m |= 8U;
+        return LegacyBlockIdMeta{cid, m};
     }
     if (id == "minecraft:oak_trapdoor" || id == "minecraft:iron_trapdoor") {
         std::uint8_t m = 0;
@@ -923,8 +1104,38 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
     if (id == "minecraft:infested_mossy_stone_bricks") return LegacyBlockIdMeta{97, 3};
     if (id == "minecraft:infested_cracked_stone_bricks") return LegacyBlockIdMeta{97, 4};
     if (id == "minecraft:infested_chiseled_stone_bricks") return LegacyBlockIdMeta{97, 5};
-    if (id == "minecraft:brown_mushroom_block") return LegacyBlockIdMeta{99, 14};
-    if (id == "minecraft:red_mushroom_block") return LegacyBlockIdMeta{100, 14};
+    if (id == "minecraft:mushroom_stem") {
+        auto it_u = st.properties.find("up");
+        const bool all_six = (it_u != st.properties.end() && it_u->second == "true");
+        return LegacyBlockIdMeta{99, all_six ? std::uint8_t{15} : std::uint8_t{10}};
+    }
+    if (id == "minecraft:brown_mushroom_block" || id == "minecraft:red_mushroom_block") {
+        const std::uint16_t mid = (id == "minecraft:brown_mushroom_block") ? 99 : 100;
+        auto prop_true = [&](const char* k, bool def) {
+            auto it = st.properties.find(k);
+            return (it == st.properties.end()) ? def : (it->second == "true");
+        };
+        const bool up = prop_true("up", true);
+        const bool down = prop_true("down", true);
+        const bool n = prop_true("north", true);
+        const bool s = prop_true("south", true);
+        const bool w = prop_true("west", true);
+        const bool e = prop_true("east", true);
+        std::uint8_t mv = 14;
+        if (!up && !down && !n && !s && !w && !e) mv = 0;
+        else if (up && !down) {
+            if (n && w && !s && !e) mv = 1;
+            else if (n && !w && !s && !e) mv = 2;
+            else if (n && e && !s && !w) mv = 3;
+            else if (!n && w && !s && !e) mv = 4;
+            else if (!n && !w && !s && !e) mv = 5;
+            else if (!n && e && !s && !w) mv = 6;
+            else if (s && w && !n && !e) mv = 7;
+            else if (s && !w && !n && !e) mv = 8;
+            else if (s && e && !n && !w) mv = 9;
+        }
+        return LegacyBlockIdMeta{mid, mv};
+    }
     if (id == "minecraft:pumpkin_stem") return LegacyBlockIdMeta{104, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x07)};
     if (id == "minecraft:melon_stem") return LegacyBlockIdMeta{105, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x07)};
     if (id == "minecraft:vine") {
@@ -986,7 +1197,17 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
     if (id == "minecraft:carrots") return LegacyBlockIdMeta{141, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x07)};
     if (id == "minecraft:potatoes") return LegacyBlockIdMeta{142, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x07)};
     if (id == "minecraft:beetroots") return LegacyBlockIdMeta{207, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x03)};
-    if (id == "minecraft:skeleton_skull") return LegacyBlockIdMeta{144, 0};
+    if (id == "minecraft:skeleton_skull" || id == "minecraft:wither_skeleton_skull" ||
+        id == "minecraft:zombie_head" || id == "minecraft:player_head" ||
+        id == "minecraft:creeper_head" || id == "minecraft:dragon_head") {
+        return LegacyBlockIdMeta{144, 1};
+    }
+    if (id == "minecraft:skeleton_wall_skull" || id == "minecraft:wither_skeleton_wall_skull" ||
+        id == "minecraft:zombie_wall_head" || id == "minecraft:player_wall_head" ||
+        id == "minecraft:creeper_wall_head" || id == "minecraft:dragon_wall_head") {
+        auto it = st.properties.find("facing");
+        return LegacyBlockIdMeta{144, facing_to_2345(it != st.properties.end() ? std::string_view(it->second) : "north")};
+    }
     if (id == "minecraft:anvil" || id == "minecraft:chipped_anvil" || id == "minecraft:damaged_anvil") {
         auto it = st.properties.find("facing");
         std::uint8_t m = swne_to_meta(it != st.properties.end() ? std::string_view(it->second) : "south");
@@ -1000,7 +1221,8 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
     }
     if (id == "minecraft:daylight_detector") {
         auto it = st.properties.find("inverted");
-        return LegacyBlockIdMeta{(it != st.properties.end() && it->second == "true") ? std::uint16_t{178} : std::uint16_t{151}, 0};
+        const auto pwr = static_cast<std::uint8_t>(parse_prop_int(st, "power", 0) & 0x0F);
+        return LegacyBlockIdMeta{(it != st.properties.end() && it->second == "true") ? std::uint16_t{178} : std::uint16_t{151}, pwr};
     }
     if (id == "minecraft:sunflower" || id == "minecraft:lilac" || id == "minecraft:tall_grass" ||
         id == "minecraft:large_fern" || id == "minecraft:rose_bush" || id == "minecraft:peony") {
@@ -1031,17 +1253,23 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
     if (id == "minecraft:jungle_door") return LegacyBlockIdMeta{195, door_meta_from_state(st)};
     if (id == "minecraft:acacia_door") return LegacyBlockIdMeta{196, door_meta_from_state(st)};
     if (id == "minecraft:dark_oak_door") return LegacyBlockIdMeta{197, door_meta_from_state(st)};
-    if (id == "minecraft:redstone_ore") return LegacyBlockIdMeta{73, 0};
+    if (id == "minecraft:redstone_ore") {
+        auto it = st.properties.find("lit");
+        return LegacyBlockIdMeta{(it != st.properties.end() && it->second == "true") ? std::uint16_t{74} : std::uint16_t{73}, 0};
+    }
     if (id == "minecraft:snow") {
         const int layers = parse_prop_int(st, "layers", 1);
         return LegacyBlockIdMeta{78, static_cast<std::uint8_t>((layers > 0 ? layers - 1 : 0) & 0x07)};
     }
     if (id == "minecraft:ice") return LegacyBlockIdMeta{79, 0};
     if (id == "minecraft:snow_block") return LegacyBlockIdMeta{80, 0};
-    if (id == "minecraft:cactus") return LegacyBlockIdMeta{81, 0};
+    if (id == "minecraft:cactus") return LegacyBlockIdMeta{81, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x0F)};
     if (id == "minecraft:clay") return LegacyBlockIdMeta{82, 0};
-    if (id == "minecraft:sugar_cane") return LegacyBlockIdMeta{83, 0};
-    if (id == "minecraft:jukebox") return LegacyBlockIdMeta{84, 0};
+    if (id == "minecraft:sugar_cane") return LegacyBlockIdMeta{83, static_cast<std::uint8_t>(parse_prop_int(st, "age", 0) & 0x0F)};
+    if (id == "minecraft:jukebox") {
+        auto it = st.properties.find("has_record");
+        return LegacyBlockIdMeta{84, (it != st.properties.end() && it->second == "true") ? std::uint8_t{1} : std::uint8_t{0}};
+    }
     if (id == "minecraft:oak_fence") return LegacyBlockIdMeta{85, 0};
     if (id == "minecraft:netherrack") return LegacyBlockIdMeta{87, 0};
     if (id == "minecraft:soul_sand") return LegacyBlockIdMeta{88, 0};
@@ -1079,7 +1307,14 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
     if (id == "minecraft:nether_quartz_ore") return LegacyBlockIdMeta{153, 0};
     if (id == "minecraft:quartz_block") return LegacyBlockIdMeta{155, 0};
     if (id == "minecraft:chiseled_quartz_block") return LegacyBlockIdMeta{155, 1};
-    if (id == "minecraft:quartz_pillar") return LegacyBlockIdMeta{155, 2};
+    if (id == "minecraft:quartz_pillar") {
+        auto it = st.properties.find("axis");
+        if (it != st.properties.end()) {
+            if (it->second == "x") return LegacyBlockIdMeta{155, 3};
+            if (it->second == "z") return LegacyBlockIdMeta{155, 4};
+        }
+        return LegacyBlockIdMeta{155, 2};
+    }
     if (id == "minecraft:quartz_stairs") return LegacyBlockIdMeta{156, stairs_meta_from_state(st)};
     if (id == "minecraft:acacia_stairs") return LegacyBlockIdMeta{163, stairs_meta_from_state(st)};
     if (id == "minecraft:dark_oak_stairs") return LegacyBlockIdMeta{164, stairs_meta_from_state(st)};
@@ -1094,6 +1329,8 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
     if (id == "minecraft:coal_block") return LegacyBlockIdMeta{173, 0};
     if (id == "minecraft:packed_ice") return LegacyBlockIdMeta{174, 0};
     if (id == "minecraft:red_sandstone") return LegacyBlockIdMeta{179, 0};
+    if (id == "minecraft:chiseled_red_sandstone") return LegacyBlockIdMeta{179, 1};
+    if (id == "minecraft:cut_red_sandstone") return LegacyBlockIdMeta{179, 2};
     if (id == "minecraft:red_sandstone_stairs") return LegacyBlockIdMeta{180, stairs_meta_from_state(st)};
     if (id == "minecraft:spruce_fence") return LegacyBlockIdMeta{188, 0};
     if (id == "minecraft:birch_fence") return LegacyBlockIdMeta{189, 0};
@@ -1121,7 +1358,10 @@ std::optional<LegacyBlockIdMeta> modern_block_to_legacy(const BlockState& st) no
         if (id.size() > 10 && id.starts_with("minecraft:") && id.substr(10).starts_with(w)) {
             const std::string_view tail = id.substr(10 + w.size());
             if (tail == "_planks") return LegacyBlockIdMeta{5, i};
-            if (tail == "_sapling") return LegacyBlockIdMeta{6, i};
+            if (tail == "_sapling") {
+                const std::uint8_t sb = (parse_prop_int(st, "stage", 0) > 0) ? 8U : 0U;
+                return LegacyBlockIdMeta{6, static_cast<std::uint8_t>(i | sb)};
+            }
             if (tail == "_log") {
                 const std::uint8_t ab = axis_to_log_bits(st);
                 if (i < 4) return LegacyBlockIdMeta{17, static_cast<std::uint8_t>(i | ab)};

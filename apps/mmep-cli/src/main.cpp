@@ -95,7 +95,11 @@ int cmd_inspect_nbt(const std::filesystem::path& path, std::uint32_t max_depth) 
         spdlog::error("summarize failed: {}", json_str.error().message);
         return 1;
     }
-    auto j = nlohmann::json::parse(json_str.value());
+    auto j = nlohmann::json::parse(json_str.value(), nullptr, false);
+    if (!j.is_object()) {
+        spdlog::error("inspect-nbt failed: invalid JSON summary");
+        return 1;
+    }
     j["file"] = mmep::io::path_to_utf8(path.filename());
     j["compression"] = mmep::nbt::compression_kind_name(comp);
     std::cout << j.dump(2) << '\n';
@@ -168,7 +172,8 @@ int cmd_inspect_mca(const std::filesystem::path& path, int target_cx, int target
 }
 
 int cmd_inspect_world(const std::filesystem::path& world_dir) {
-    if (!std::filesystem::is_directory(world_dir)) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(world_dir, ec) || ec) {
         spdlog::error("World directory not found: {}", mmep::io::path_to_utf8(world_dir));
         return 1;
     }
@@ -176,14 +181,19 @@ int cmd_inspect_world(const std::filesystem::path& world_dir) {
     const bool locked = mmep::world::SessionLock::is_locked(world_dir);
     const auto modern_26_region = world_dir / "dimensions" / "minecraft" / "overworld" / "region";
     const auto classic_region = world_dir / "region";
-    const bool is_26_layout = std::filesystem::is_directory(modern_26_region);
+    const bool is_26_layout = std::filesystem::is_directory(modern_26_region, ec) && !ec;
+    ec.clear();
     const auto active_region_dir = is_26_layout ? modern_26_region : classic_region;
 
     std::size_t region_count = 0;
-    if (std::filesystem::is_directory(active_region_dir)) {
-        for (const auto& entry : std::filesystem::directory_iterator(active_region_dir)) {
-            if (entry.is_regular_file() &&
-                mmep::world::parse_region_filename(entry.path()).has_value()) {
+    if (std::filesystem::is_directory(active_region_dir, ec) && !ec) {
+        for (auto it = std::filesystem::directory_iterator(
+                 active_region_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::directory_iterator();
+             it.increment(ec)) {
+            std::error_code fe_ec;
+            if (it->is_regular_file(fe_ec) && !fe_ec &&
+                mmep::world::parse_region_filename(it->path()).has_value()) {
                 ++region_count;
             }
         }
@@ -197,7 +207,8 @@ int cmd_inspect_world(const std::filesystem::path& world_dir) {
     };
 
     const auto level_dat = world_dir / "level.dat";
-    if (std::filesystem::is_regular_file(level_dat)) {
+    ec.clear();
+    if (std::filesystem::is_regular_file(level_dat, ec) && !ec) {
         if (auto nbt = mmep::nbt::read_nbt_file(level_dat)) {
             if (const auto* root = nbt.value().tag.as_compound()) {
                 if (const auto* data = root->get_compound("Data")) {
@@ -267,6 +278,7 @@ int cmd_scan_instances(int argc, char** argv) {
 } // namespace
 
 int main(int argc, char** argv) {
+    try {
     mmep::io::init_console_utf8();
     const std::vector<std::string> utf8_args = mmep::io::get_cli_args_utf8(argc, argv);
     std::vector<char*> utf8_argv;
@@ -291,6 +303,10 @@ int main(int argc, char** argv) {
     }
 
     const std::string_view cmd = argv[1];
+    if (cmd == "--help" || cmd == "-h" || cmd == "help") {
+        print_usage();
+        return 0;
+    }
     if (cmd == "inspect-jar" && argc >= 3) {
         return cmd_inspect_jar(mmep::io::path_from_utf8(argv[2]));
     }
@@ -334,22 +350,42 @@ int main(int argc, char** argv) {
         std::uint32_t depth = 6;
         if (argc >= 4) {
             std::string_view sv(argv[3]);
-            std::from_chars(sv.data(), sv.data() + sv.size(), depth);
+            const auto [ptr, fec] = std::from_chars(sv.data(), sv.data() + sv.size(), depth);
+            if (fec != std::errc{} || ptr != sv.data() + sv.size()) {
+                spdlog::error("Invalid max_depth value: {}", sv);
+                return 1;
+            }
         }
         return cmd_inspect_nbt(mmep::io::path_from_utf8(argv[2]), depth);
     }
     if (cmd == "inspect-mca" && argc >= 3) {
         int cx = -1;
         int cz = -1;
-        if (argc >= 5) {
+        if (argc == 4 || argc > 5) {
+            spdlog::error("Usage: mmep-cli inspect-mca <file.mca> [<cx> <cz>]");
+            return 1;
+        }
+        if (argc == 5) {
             std::string_view sx(argv[3]);
             std::string_view sz(argv[4]);
-            std::from_chars(sx.data(), sx.data() + sx.size(), cx);
-            std::from_chars(sz.data(), sz.data() + sz.size(), cz);
+            const auto [px, ecx] = std::from_chars(sx.data(), sx.data() + sx.size(), cx);
+            const auto [pz, ecz] = std::from_chars(sz.data(), sz.data() + sz.size(), cz);
+            if (ecx != std::errc{} || px != sx.data() + sx.size() ||
+                ecz != std::errc{} || pz != sz.data() + sz.size()) {
+                spdlog::error("Invalid chunk coordinates: {} {}", sx, sz);
+                return 1;
+            }
         }
         return cmd_inspect_mca(mmep::io::path_from_utf8(argv[2]), cx, cz);
     }
 
     print_usage();
     return 1;
+    } catch (const std::exception& e) {
+        spdlog::error("Unhandled CLI exception: {}", e.what());
+        return 1;
+    } catch (...) {
+        spdlog::error("Unknown unhandled CLI exception");
+        return 1;
+    }
 }

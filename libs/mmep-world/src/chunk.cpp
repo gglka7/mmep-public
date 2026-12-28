@@ -7,6 +7,7 @@
 #include "mmep/world/palette_codec.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <unordered_map>
@@ -110,7 +111,15 @@ void ChunkData::set_block(int lx, int world_y, int lz, RuntimeStateId state) {
         sec->fill_biomes(kDefaultBiomeId, default_biome_resolution);
     } else {
         if (it->second->get_block(lx, block_local_in_section(world_y), lz) == state) return;
-        sec = it->second->clone_mutable();
+        // True Copy-on-Write: mutate in place when exclusively owned by this ChunkData
+        // (undo/redo snapshots hold their own shared_ptr, bumping use_count() > 1).
+        // Acquire fence pairs with release-decrement from any thread that dropped the prior reference (ARM64 safety).
+        if (it->second.use_count() == 1) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            sec = std::const_pointer_cast<ChunkSection>(it->second);
+        } else {
+            sec = it->second->clone_mutable();
+        }
     }
     sec->set_block(lx, block_local_in_section(world_y), lz, state);
     sections[sy8] = std::move(sec);
@@ -141,12 +150,32 @@ void ChunkData::set_biome(int lx, int world_y, int lz, BiomeId biome) {
         sec = std::make_shared<ChunkSection>();
         sec->fill_biomes(biome, default_biome_resolution);
     } else {
-        sec = it->second->clone_mutable();
+        if (it->second->get_biome(lx, block_local_in_section(world_y), lz) == biome) return;
+        if (it->second.use_count() == 1) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            sec = std::const_pointer_cast<ChunkSection>(it->second);
+        } else {
+            sec = it->second->clone_mutable();
+        }
         sec->set_biome(lx, block_local_in_section(world_y), lz, biome);
     }
     sections[sy8] = std::move(sec);
     dirty = true;
+    biomes_modified = true;
     ++edit_revision;
+}
+
+void ChunkData::compact_palettes() {
+    for (auto& [sy, sec_ptr] : sections) {
+        (void)sy;
+        if (!sec_ptr || sec_ptr.use_count() != 1) {
+            continue;
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        auto mutable_sec = std::const_pointer_cast<ChunkSection>(sec_ptr);
+        mutable_sec->compact_block_palette();
+        mutable_sec->compact_biome_palette();
+    }
 }
 
 bool ChunkData::remove_block_entity_at(BlockPos target) {
@@ -346,8 +375,52 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
     const std::int32_t sy_min = std::clamp(block_to_section_y(y0), -128, 127);
     const std::int32_t sy_max = std::clamp(block_to_section_y(y1), -128, 127);
     const bool full_xz = (lx0 == 0 && lx1 == 15 && lz0 == 0 && lz1 == 15);
+    const std::int32_t chunk_wx0 = pos.x * 16;
+    const std::int32_t chunk_wz0 = pos.z * 16;
 
-    std::vector<BlockPos> removed_be_positions;
+    // Erases only block entities and scheduled ticks inside [b_x0..b_x1, b_y0..b_y1, b_z0..b_z1]
+    // whose underlying block actually changed (preserving untouched chests/signs/ticks).
+    auto erase_be_and_ticks_if = [&](std::int32_t b_x0,
+                                     std::int32_t b_x1,
+                                     std::int32_t b_y0,
+                                     std::int32_t b_y1,
+                                     std::int32_t b_z0,
+                                     std::int32_t b_z1,
+                                     const auto& pos_changed_pred) {
+        if (!block_entities.empty()) {
+            const std::size_t before_be = block_entities.size();
+            std::erase_if(block_entities, [&](const RawBlockEntity& be) {
+                if (be.pos.x < b_x0 || be.pos.x > b_x1 ||
+                    be.pos.y < b_y0 || be.pos.y > b_y1 ||
+                    be.pos.z < b_z0 || be.pos.z > b_z1) {
+                    return false;
+                }
+                return pos_changed_pred(be.pos.x, be.pos.y, be.pos.z);
+            });
+            res.block_entities_removed += (before_be - block_entities.size());
+        }
+        for (const char* key : {"block_ticks", "fluid_ticks", "TileTicks", "LiquidTicks"}) {
+            auto* tag = passthrough_root.get(key);
+            auto* lst = tag ? tag->as_list() : nullptr;
+            if (lst == nullptr || lst->items.empty()) {
+                continue;
+            }
+            std::erase_if(lst->items, [&](const nbt::NbtTag& item) {
+                const auto* c = item.as_compound();
+                if (!c) return false;
+                const auto tx = c->get_int("x");
+                const auto ty = c->get_int("y");
+                const auto tz = c->get_int("z");
+                if (!tx || !ty || !tz) return false;
+                if (*tx < b_x0 || *tx > b_x1 ||
+                    *ty < b_y0 || *ty > b_y1 ||
+                    *tz < b_z0 || *tz > b_z1) {
+                    return false;
+                }
+                return pos_changed_pred(*tx, *ty, *tz);
+            });
+        }
+    };
 
     for (std::int32_t sy = sy_min; sy <= sy_max; ++sy) {
         const std::int32_t sec_base_y = sy * 16;
@@ -358,6 +431,12 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
         }
         const bool full_sec = full_xz && (ly0 == 0 && ly1 == 15);
         const auto sy8 = static_cast<std::int8_t>(sy);
+        const std::int32_t box_wx0 = chunk_wx0 + lx0;
+        const std::int32_t box_wx1 = chunk_wx0 + lx1;
+        const std::int32_t box_wy0 = sec_base_y + ly0;
+        const std::int32_t box_wy1 = sec_base_y + ly1;
+        const std::int32_t box_wz0 = chunk_wz0 + lz0;
+        const std::int32_t box_wz1 = chunk_wz0 + lz1;
 
         auto it = sections.find(sy8);
         if (it == sections.end() || !it->second) {
@@ -379,6 +458,9 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
                     }
                 }
             }
+            erase_be_and_ticks_if(
+                box_wx0, box_wx1, box_wy0, box_wy1, box_wz0, box_wz1,
+                [](std::int32_t, std::int32_t, std::int32_t) { return true; });
             sections[sy8] = std::move(sec);
             dirty = true;
             continue;
@@ -404,20 +486,12 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
         if (full_sec && cur.is_uniform_blocks()) {
             auto mut = cur.clone_mutable();
             mut->fill_blocks(to_state);
+            erase_be_and_ticks_if(
+                chunk_wx0, chunk_wx0 + 15, sec_base_y, sec_base_y + 15, chunk_wz0, chunk_wz0 + 15,
+                [](std::int32_t, std::int32_t, std::int32_t) { return true; });
             sections[sy8] = std::move(mut);
             res.blocks_changed += ChunkSection::kBlockCount;
             dirty = true;
-            if (!block_entities.empty()) {
-                const std::int32_t wx0 = pos.x * 16;
-                const std::int32_t wz0 = pos.z * 16;
-                const std::size_t before_be = block_entities.size();
-                std::erase_if(block_entities, [&](const RawBlockEntity& be) {
-                    return be.pos.x >= wx0 && be.pos.x <= wx0 + 15 &&
-                           be.pos.y >= sec_base_y && be.pos.y <= sec_base_y + 15 &&
-                           be.pos.z >= wz0 && be.pos.z <= wz0 + 15;
-                });
-                res.block_entities_removed += (before_be - block_entities.size());
-            }
             continue;
         }
 
@@ -433,30 +507,22 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
                 }
             }
             if (changed_here > 0) {
+                erase_be_and_ticks_if(
+                    chunk_wx0, chunk_wx0 + 15, sec_base_y, sec_base_y + 15, chunk_wz0, chunk_wz0 + 15,
+                    [&](std::int32_t wx, std::int32_t wy, std::int32_t wz) {
+                        return cur.get_block(wx - chunk_wx0, wy - sec_base_y, wz - chunk_wz0) != to_state;
+                    });
                 auto mut = cur.clone_mutable();
                 mut->fill_blocks(to_state);
                 sections[sy8] = std::move(mut);
                 res.blocks_changed += changed_here;
                 dirty = true;
-                if (!block_entities.empty()) {
-                    const std::int32_t wx0 = pos.x * 16;
-                    const std::int32_t wz0 = pos.z * 16;
-                    const std::size_t before_be = block_entities.size();
-                    std::erase_if(block_entities, [&](const RawBlockEntity& be) {
-                        return be.pos.x >= wx0 && be.pos.x <= wx0 + 15 &&
-                               be.pos.y >= sec_base_y && be.pos.y <= sec_base_y + 15 &&
-                               be.pos.z >= wz0 && be.pos.z <= wz0 + 15;
-                    });
-                    res.block_entities_removed += (before_be - block_entities.size());
-                }
             }
             continue;
         }
 
         std::shared_ptr<ChunkSection> mut;
-        const bool track_be = !block_entities.empty();
         for (int ly = ly0; ly <= ly1; ++ly) {
-            const std::int32_t wy = sec_base_y + ly;
             for (int lz = lz0; lz <= lz1; ++lz) {
                 for (int lx = lx0; lx <= lx1; ++lx) {
                     const RuntimeStateId old_sid = cur.get_block(lx, ly, lz);
@@ -468,13 +534,17 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
                     }
                     mut->set_block(lx, ly, lz, to_state);
                     ++res.blocks_changed;
-                    if (track_be) {
-                        removed_be_positions.push_back(BlockPos{pos.x * 16 + lx, wy, pos.z * 16 + lz});
-                    }
                 }
             }
         }
         if (mut) {
+            erase_be_and_ticks_if(
+                box_wx0, box_wx1, box_wy0, box_wy1, box_wz0, box_wz1,
+                [&](std::int32_t wx, std::int32_t wy, std::int32_t wz) {
+                    const RuntimeStateId old_sid =
+                        cur.get_block(wx - chunk_wx0, wy - sec_base_y, wz - chunk_wz0);
+                    return old_sid != to_state && match_pred(old_sid);
+                });
             sections[sy8] = std::move(mut);
             dirty = true;
         }
@@ -486,17 +556,6 @@ ChunkData::LocalEditResult ChunkData::replace_local_box(
         if (lx1 == 15) border_dirty_mask |= kChunkBorderEast;
         if (lz0 == 0)  border_dirty_mask |= kChunkBorderNorth;
         if (lz1 == 15) border_dirty_mask |= kChunkBorderSouth;
-        remove_scheduled_ticks_in_box(
-            BlockPos{pos.x * 16 + lx0, y0, pos.z * 16 + lz0},
-            BlockPos{pos.x * 16 + lx1, y1, pos.z * 16 + lz1});
-    }
-    if (!removed_be_positions.empty() && !block_entities.empty()) {
-        std::sort(removed_be_positions.begin(), removed_be_positions.end());
-        const std::size_t before_be = block_entities.size();
-        std::erase_if(block_entities, [&](const RawBlockEntity& be) {
-            return std::binary_search(removed_be_positions.begin(), removed_be_positions.end(), be.pos);
-        });
-        res.block_entities_removed += (before_be - block_entities.size());
     }
     return res;
 }
@@ -548,28 +607,55 @@ std::size_t ChunkData::fill_biome_local_box(
             sections[sy8] = std::move(mut);
             changed += ChunkSection::kBlockCount;
             dirty = true;
+            biomes_modified = true;
             continue;
         }
 
         std::shared_ptr<ChunkSection> mut;
-        const int step = (cur.biome_resolution() == BiomeResolution::Grid4x4x4) ? 4 : 1;
-        for (int ly = ly0; ly <= ly1; ly += step) {
-            for (int lz = lz0; lz <= lz1; lz += step) {
-                for (int lx = lx0; lx <= lx1; lx += step) {
-                    if (cur.get_biome(lx, ly, lz) == biome) {
-                        continue;
+        if (cur.biome_resolution() == BiomeResolution::Grid4x4x4) {
+            const int bx0 = lx0 >> 2;
+            const int bx1 = lx1 >> 2;
+            const int by0 = ly0 >> 2;
+            const int by1 = ly1 >> 2;
+            const int bz0 = lz0 >> 2;
+            const int bz1 = lz1 >> 2;
+            for (int by = by0; by <= by1; ++by) {
+                const int ly = by * 4;
+                for (int bz = bz0; bz <= bz1; ++bz) {
+                    const int lz = bz * 4;
+                    for (int bx = bx0; bx <= bx1; ++bx) {
+                        const int lx = bx * 4;
+                        if (cur.get_biome(lx, ly, lz) == biome) {
+                            continue;
+                        }
+                        if (!mut) {
+                            mut = cur.clone_mutable();
+                        }
+                        mut->set_biome(lx, ly, lz, biome);
+                        changed += 64ULL;
                     }
-                    if (!mut) {
-                        mut = cur.clone_mutable();
+                }
+            }
+        } else {
+            for (int ly = ly0; ly <= ly1; ++ly) {
+                for (int lz = lz0; lz <= lz1; ++lz) {
+                    for (int lx = lx0; lx <= lx1; ++lx) {
+                        if (cur.get_biome(lx, ly, lz) == biome) {
+                            continue;
+                        }
+                        if (!mut) {
+                            mut = cur.clone_mutable();
+                        }
+                        mut->set_biome(lx, ly, lz, biome);
+                        ++changed;
                     }
-                    mut->set_biome(lx, ly, lz, biome);
-                    changed += static_cast<std::size_t>(step * step * step);
                 }
             }
         }
         if (mut) {
             sections[sy8] = std::move(mut);
             dirty = true;
+            biomes_modified = true;
         }
     }
     if (changed > 0) {
@@ -611,7 +697,7 @@ io::Result<ChunkData> decode_legacy_level_chunk(
     }
 
     for (const auto& [k, v] : level.entries) {
-        if (k != "Sections" && k != "TileEntities" && k != "Biomes") {
+        if (k != "Sections" && k != "TileEntities") {
             chunk.passthrough_root.set(k, v);
         }
     }
@@ -944,7 +1030,8 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
     const ChunkData& chunk,
     const BlockStateInterner& block_interner,
     const BiomeInterner& biome_interner,
-    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids) {
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids,
+    bool force_light_invalidation) {
     nbt::NbtCompound level = chunk.passthrough_root;
     level.set("xPos", nbt::NbtTag(chunk.pos.x));
     level.set("zPos", nbt::NbtTag(chunk.pos.z));
@@ -964,7 +1051,7 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
         }
     }
     std::unordered_map<RuntimeStateId, LegacyBlockIdMeta> pre_flat_state_cache;
-    const bool invalidate_light = chunk.dirty || chunk.light_invalidation_only;
+    const bool invalidate_light = chunk.dirty || chunk.light_invalidation_only || force_light_invalidation;
     if (chunk.dirty && !is_pre_flattening) {
         level.entries.erase("Heightmaps");
         level.entries.erase("HeightMap");
@@ -1137,9 +1224,14 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
 
                 const auto indices = sec.export_block_indices();
                 if (chunk.storage_format == ChunkStorageFormat::Anvil113To115) {
-                    auto packed = pack_palette_indices_spanning(indices, pal.size(), 4, true);
-                    if (!packed) return packed.error();
-                    sec_nbt.set("BlockStates", nbt::NbtTag(std::move(packed.value())));
+                    if (pal.size() <= 1) {
+                        // MC 1.13-1.15.2 PalettedContainer requires 256 longs (4096 * 4 bits) even for single-entry palettes.
+                        sec_nbt.set("BlockStates", nbt::NbtTag(nbt::LongArray(256, 0)));
+                    } else {
+                        auto packed = pack_palette_indices_spanning(indices, pal.size(), 4, true);
+                        if (!packed) return packed.error();
+                        sec_nbt.set("BlockStates", nbt::NbtTag(std::move(packed.value())));
+                    }
                 } else {
                     if (pal.size() == 1) {
                         sec_nbt.set("BlockStates", nbt::NbtTag(nbt::LongArray(256, 0)));
@@ -1181,39 +1273,56 @@ io::Result<nbt::NamedTag> encode_legacy_level_chunk(
         return kDefaultBiomeId;
     };
 
-    if (chunk.storage_format == ChunkStorageFormat::AnvilPreFlattening) {
-        nbt::ByteArray b256(256, 1);
-        for (int lz = 0; lz < 16; ++lz) {
-            for (int lx = 0; lx < 16; ++lx) {
-                const BiomeId bid = sample_legacy_biome(lx, 0, lz);
-                const std::int32_t lid = biome_name_to_legacy_id(biome_interner.get(bid));
-                b256[static_cast<std::size_t>(lz * 16 + lx)] = static_cast<std::int8_t>(lid & 0xFF);
+    // Preserve original Level.Biomes losslessly when biomes were NOT modified (avoids 4x4 downsampling
+    // of 1x1 column biomes in 1.2-1.14 and preserves modded/extended-height 1.17 biome arrays).
+    const bool has_existing_biomes = (level.get("Biomes") != nullptr);
+    if (chunk.biomes_modified || !has_existing_biomes) {
+        if (chunk.storage_format == ChunkStorageFormat::AnvilPreFlattening) {
+            nbt::ByteArray b256(256, 1);
+            for (int lz = 0; lz < 16; ++lz) {
+                for (int lx = 0; lx < 16; ++lx) {
+                    const BiomeId bid = sample_legacy_biome(lx, 0, lz);
+                    const std::int32_t lid = biome_name_to_legacy_id(biome_interner.get(bid));
+                    b256[static_cast<std::size_t>(lz * 16 + lx)] = static_cast<std::int8_t>(lid & 0xFF);
+                }
             }
-        }
-        level.set("Biomes", nbt::NbtTag(std::move(b256)));
-    } else if (chunk.legacy_biomes_3d || chunk.data_version >= kMin3DBiomeDataVersion) {
-        nbt::IntArray b1024(1024, 1);
-        for (int by = 0; by < 64; ++by) {
-            const std::int32_t wy = by * 4;
-            for (int bz = 0; bz < 4; ++bz) {
-                for (int bx = 0; bx < 4; ++bx) {
-                    const BiomeId bid = sample_legacy_biome(bx * 4, wy, bz * 4);
-                    b1024[static_cast<std::size_t>(by * 16 + bz * 4 + bx)] =
+            level.set("Biomes", nbt::NbtTag(std::move(b256)));
+        } else if (chunk.legacy_biomes_3d || chunk.data_version >= kMin3DBiomeDataVersion) {
+            // Preserve extended 1.17 biome array sizes (>1024 entries for tall/negative-Y worlds)
+            std::size_t target_len = 1024;
+            if (const auto* existing_b = level.get("Biomes");
+                existing_b != nullptr && existing_b->as_int_array() != nullptr &&
+                existing_b->as_int_array()->size() >= 1024 &&
+                (existing_b->as_int_array()->size() % 16) == 0) {
+                target_len = existing_b->as_int_array()->size();
+            }
+            const int by_count = static_cast<int>(target_len / 16);
+            const std::int32_t base_y = (target_len > 1024 && !chunk.sections.empty())
+                ? std::min<std::int32_t>(0, static_cast<std::int32_t>(chunk.sections.begin()->first) * 16)
+                : 0;
+            nbt::IntArray b3d(target_len, 1);
+            for (int by = 0; by < by_count; ++by) {
+                const std::int32_t wy = base_y + by * 4;
+                for (int bz = 0; bz < 4; ++bz) {
+                    for (int bx = 0; bx < 4; ++bx) {
+                        const BiomeId bid = sample_legacy_biome(bx * 4, wy, bz * 4);
+                        b3d[static_cast<std::size_t>(by * 16 + bz * 4 + bx)] =
+                            biome_name_to_legacy_id(biome_interner.get(bid));
+                    }
+                }
+            }
+            level.set("Biomes", nbt::NbtTag(std::move(b3d)));
+        } else {
+            nbt::IntArray b256(256, 1);
+            for (int lz = 0; lz < 16; ++lz) {
+                for (int lx = 0; lx < 16; ++lx) {
+                    const BiomeId bid = sample_legacy_biome(lx, 0, lz);
+                    b256[static_cast<std::size_t>(lz * 16 + lx)] =
                         biome_name_to_legacy_id(biome_interner.get(bid));
                 }
             }
+            level.set("Biomes", nbt::NbtTag(std::move(b256)));
         }
-        level.set("Biomes", nbt::NbtTag(std::move(b1024)));
-    } else {
-        nbt::IntArray b256(256, 1);
-        for (int lz = 0; lz < 16; ++lz) {
-            for (int lx = 0; lx < 16; ++lx) {
-                const BiomeId bid = sample_legacy_biome(lx, 0, lz);
-                b256[static_cast<std::size_t>(lz * 16 + lx)] =
-                    biome_name_to_legacy_id(biome_interner.get(bid));
-            }
-        }
-        level.set("Biomes", nbt::NbtTag(std::move(b256)));
     }
 
     nbt::NbtList te_list;
@@ -1405,12 +1514,12 @@ std::vector<WorldEntity> parse_entities_nbt_list(
         WorldEntity e{};
         e.id = normalize_entity_id(*id_str);
         if (host_parent != nullptr) {
+            // Minecraft Passengers inherit their vehicle's live world position; their stored NBT `Pos`
+            // is stale (often [0,0,0] from spawn time in BDStudio/Axiom display assemblies) and must NOT override host_parent!
             e.x = host_parent->x;
             e.y = host_parent->y;
             e.z = host_parent->z;
-        }
-
-        if (const auto* pos = c->get_list("Pos"); pos != nullptr && pos->size() >= 3) {
+        } else if (const auto* pos = c->get_list("Pos"); pos != nullptr && pos->size() >= 3) {
             if (auto px = read_num(pos->items[0]); px && std::isfinite(*px)) e.x = *px;
             if (auto py = read_num(pos->items[1]); py && std::isfinite(*py)) e.y = *py;
             if (auto pz = read_num(pos->items[2]); pz && std::isfinite(*pz)) e.z = *pz;
@@ -1706,9 +1815,11 @@ io::Result<nbt::NamedTag> encode_chunk_nbt(
     const ChunkData& chunk,
     const BlockStateInterner& block_interner,
     const BiomeInterner& biome_interner,
-    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids) {
+    const std::unordered_map<std::uint16_t, std::string>* fml_block_ids,
+    bool force_light_invalidation) {
     if (chunk.storage_format != ChunkStorageFormat::Modern118Plus) {
-        return encode_legacy_level_chunk(chunk, block_interner, biome_interner, fml_block_ids);
+        return encode_legacy_level_chunk(
+            chunk, block_interner, biome_interner, fml_block_ids, force_light_invalidation);
     }
 
     nbt::NbtCompound root = chunk.passthrough_root;
@@ -1717,7 +1828,7 @@ io::Result<nbt::NamedTag> encode_chunk_nbt(
     root.set("zPos", nbt::NbtTag(chunk.pos.z));
     root.set("yPos", nbt::NbtTag(chunk.y_pos));
 
-    const bool invalidate_light = chunk.dirty || chunk.light_invalidation_only;
+    const bool invalidate_light = chunk.dirty || chunk.light_invalidation_only || force_light_invalidation;
     if (chunk.dirty) {
         root.entries.erase("Heightmaps");
     }

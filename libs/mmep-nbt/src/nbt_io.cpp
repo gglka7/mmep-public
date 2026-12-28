@@ -129,6 +129,9 @@ public:
     }
 
     [[nodiscard]] io::Result<bool> account_alloc(std::size_t bytes) noexcept {
+        if (bytes > std::numeric_limits<std::size_t>::max() - total_alloc_bytes_) {
+            return io::make_error("NBT allocated payload overflowed max_total_alloc_bytes limit");
+        }
         total_alloc_bytes_ += bytes;
         if (max_total_alloc_bytes_ > 0 && total_alloc_bytes_ > max_total_alloc_bytes_) {
             return io::make_error("NBT allocated payload exceeds max_total_alloc_bytes limit");
@@ -404,12 +407,16 @@ public:
                 if (count > remaining()) {
                     return io::make_error("Truncated NBT List payload");
                 }
-                if (count > max_total_tags_ || total_tags_ > max_total_tags_ ||
-                    count > (max_total_tags_ - total_tags_)) {
+                if (max_total_tags_ > 0 &&
+                    (count > max_total_tags_ || total_tags_ > max_total_tags_ ||
+                     count > (max_total_tags_ - total_tags_))) {
                     return io::make_error("NBT List length exceeds max_total_tags limit");
                 }
-                if (count > (max_total_alloc_bytes_ / sizeof(NbtTag))) {
+                if (max_total_alloc_bytes_ > 0 && count > (max_total_alloc_bytes_ / sizeof(NbtTag))) {
                     return io::make_error("NBT List allocation exceeds max_total_alloc_bytes limit");
+                }
+                if (count > std::numeric_limits<std::size_t>::max() / sizeof(NbtTag)) {
+                    return io::make_error("NBT List allocation size overflow");
                 }
                 if (auto ac = account_alloc(count * sizeof(NbtTag)); !ac) {
                     return ac.error();
@@ -443,6 +450,11 @@ public:
                         auto sk = skip_payload(child_type, depth + 1);
                         if (!sk) return sk.error();
                         continue;
+                    }
+                    if (auto ac = account_alloc(
+                            key.value().size() + sizeof(std::string) + sizeof(NbtTag) + 32ULL);
+                        !ac) {
+                        return ac.error();
                     }
                     const bool enter_level =
                         chunk_geometry_only_ && depth == 0 &&
@@ -587,6 +599,9 @@ public:
                     return io::make_error("NBT List exceeds INT32_MAX");
                 }
                 const TagType elem_type = list.items.empty() ? list.element_type : list.items.front().type();
+                if (!list.items.empty() && elem_type == TagType::End) {
+                    return io::make_error("Non-empty NBT List cannot have TAG_End element type");
+                }
                 write_u8(static_cast<std::uint8_t>(elem_type));
                 write_be32(static_cast<std::uint32_t>(list.items.size()));
                 for (const auto& item : list.items) {

@@ -18,6 +18,7 @@ namespace mmep::exporter {
 struct SchemExportOptions {
     bool vanilla_only = false; // If true, skips non-minecraft:* blocks (for vanilla Mine-imator 2.1)
     bool include_block_entities = true;
+    bool include_biomes = true;
     std::string schematic_name = "MMEP Export";
 };
 

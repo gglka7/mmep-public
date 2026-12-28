@@ -50,7 +50,9 @@ if(MMEP_BUILD_DESKTOP)
         file(TO_CMAKE_PATH "$ENV{WindowsSDKVersion}" _mmep_win_sdk_ver)
         string(REGEX REPLACE "/+$" "" _mmep_win_sdk_dir "${_mmep_win_sdk_dir}")
         string(REGEX REPLACE "/+$" "" _mmep_win_sdk_ver "${_mmep_win_sdk_ver}")
-        list(APPEND MMEP_DXC_HINTS "${_mmep_win_sdk_dir}/bin/${_mmep_win_sdk_ver}/x64")
+        list(APPEND MMEP_DXC_HINTS
+            "${_mmep_win_sdk_dir}/bin/${_mmep_win_sdk_ver}/x64"
+            "${_mmep_win_sdk_dir}/bin/${_mmep_win_sdk_ver}/arm64")
     endif()
     if(DEFINED ENV{VULKAN_SDK})
         file(TO_CMAKE_PATH "$ENV{VULKAN_SDK}" _mmep_vk_sdk)
@@ -58,10 +60,18 @@ if(MMEP_BUILD_DESKTOP)
     endif()
     find_program(MMEP_DXC NAMES dxc dxc.exe HINTS ${MMEP_DXC_HINTS})
 
-    if(NOT MMEP_GLSLANG_VALIDATOR AND NOT MMEP_DXC)
+    set(MMEP_HAS_METAL_SHADERS OFF)
+    if(EXISTS "${MMEP_SHADER_SRC_DIR}/voxel.vert.metal" AND
+       EXISTS "${MMEP_SHADER_SRC_DIR}/voxel.frag.metal" AND
+       EXISTS "${MMEP_SHADER_SRC_DIR}/lines.vert.metal" AND
+       EXISTS "${MMEP_SHADER_SRC_DIR}/lines.frag.metal")
+        set(MMEP_HAS_METAL_SHADERS ON)
+    endif()
+
+    if(NOT MMEP_GLSLANG_VALIDATOR AND NOT MMEP_DXC AND NOT (APPLE AND MMEP_HAS_METAL_SHADERS))
         message(FATAL_ERROR
-            "mmep-render requires glslangValidator (Linux/Vulkan: install glslang-tools) "
-            "or dxc (Windows SDK) to compile GPU shaders.")
+            "mmep-render requires glslangValidator (Linux/Vulkan: install glslang-tools), "
+            "dxc (Windows SDK), or Apple Metal MSL shaders (macOS) to build GPU shaders.")
     endif()
 
     set(MMEP_SHADER_DEPS)
@@ -126,6 +136,22 @@ if(MMEP_BUILD_DESKTOP)
             "-DVOXEL_FRAG_DXIL=${VOXEL_FRAG_DXIL}"
             "-DLINES_VERT_DXIL=${LINES_VERT_DXIL}"
             "-DLINES_FRAG_DXIL=${LINES_FRAG_DXIL}"
+        )
+    endif()
+
+    if(MMEP_HAS_METAL_SHADERS)
+        message(STATUS "mmep-render: embedding native Apple Metal MSL shaders")
+        list(APPEND MMEP_SHADER_DEPS
+            "${MMEP_SHADER_SRC_DIR}/voxel.vert.metal"
+            "${MMEP_SHADER_SRC_DIR}/voxel.frag.metal"
+            "${MMEP_SHADER_SRC_DIR}/lines.vert.metal"
+            "${MMEP_SHADER_SRC_DIR}/lines.frag.metal"
+        )
+        list(APPEND MMEP_EMBED_ARGS
+            "-DVOXEL_VERT_MSL=${MMEP_SHADER_SRC_DIR}/voxel.vert.metal"
+            "-DVOXEL_FRAG_MSL=${MMEP_SHADER_SRC_DIR}/voxel.frag.metal"
+            "-DLINES_VERT_MSL=${MMEP_SHADER_SRC_DIR}/lines.vert.metal"
+            "-DLINES_FRAG_MSL=${MMEP_SHADER_SRC_DIR}/lines.frag.metal"
         )
     endif()
 

@@ -18,6 +18,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <shared_mutex>
@@ -118,6 +119,26 @@ public:
     [[nodiscard]] const DimensionInfo& dimension() const noexcept { return dimension_; }
     [[nodiscard]] bool is_read_only() const noexcept { return options_.read_only; }
     [[nodiscard]] bool is_safe_copy_mode() const noexcept { return options_.safe_copy_mode; }
+    [[nodiscard]] bool allow_proto_chunk_edits() const noexcept { return options_.allow_proto_chunk_edits; }
+    [[nodiscard]] bool is_chunk_editable(const ChunkData& chunk) const noexcept {
+        return !options_.read_only &&
+               !chunk.read_only_warning &&
+               (options_.allow_proto_chunk_edits || !chunk.is_proto_chunk());
+    }
+    [[nodiscard]] bool holds_session_lock() const noexcept {
+        return session_lock_.has_value() && session_lock_->holds_lock();
+    }
+    [[nodiscard]] io::Result<bool> verify_session_lock() const {
+        if (!session_lock_.has_value()) {
+            return true;
+        }
+        auto main_ok = session_lock_->verify_still_owned();
+        if (!main_ok) return main_ok;
+        if (sibling_session_lock_.has_value()) {
+            return sibling_session_lock_->verify_still_owned();
+        }
+        return true;
+    }
     void set_safe_copy_mode(bool enabled) noexcept { options_.safe_copy_mode = enabled; }
     void set_world_copy_mode(WorldCopyMode mode) noexcept { options_.world_copy_mode = mode; }
     void set_incremental_autosave(bool enabled) noexcept { options_.incremental_autosave = enabled; }
@@ -146,6 +167,8 @@ public:
     [[nodiscard]] io::Result<std::shared_ptr<ChunkData>> get_chunk_shared(ChunkPos pos);
     // Lock/I/O-free lookup of already loaded chunks (never reads .mca from disk or mutates LRU)
     [[nodiscard]] std::shared_ptr<const ChunkData> find_loaded_chunk_shared(ChunkPos pos) const noexcept;
+    // Snapshots all currently dirty in-memory chunks (for fast 2D map overlay without thrashing LRU)
+    [[nodiscard]] std::map<ChunkPos, std::shared_ptr<const ChunkData>> snapshot_dirty_chunks() const;
     [[nodiscard]] std::shared_ptr<const ChunkSection> get_section_snapshot(
         ChunkPos pos,
         std::int8_t section_y);
@@ -163,7 +186,9 @@ public:
     void clear_clean_cache();
     void set_max_undo_bytes(std::size_t bytes);
     [[nodiscard]] std::size_t undo_memory_bytes() const noexcept;
-    [[nodiscard]] std::uint64_t edit_revision() const noexcept { return edit_revision_; }
+    [[nodiscard]] std::uint64_t edit_revision() const noexcept {
+        return edit_revision_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const std::vector<ChunkPos>& last_undo_redo_chunks() const noexcept {
         return last_undo_redo_chunks_;
     }
@@ -176,13 +201,16 @@ public:
     void begin_transaction(std::string label);
     void commit_transaction();
     void rollback_transaction();
-    [[nodiscard]] bool has_active_transaction() const noexcept { return active_tx_.has_value(); }
-    // Low-level hooks for high-throughput bulk/clipboard editors mutating a cached ChunkData* directly
+    [[nodiscard]] bool has_active_transaction() const noexcept {
+        return has_active_tx_.load(std::memory_order_acquire);
+    }
+    // Low-level hooks for high-throughput bulk/clipboard editors
     void record_chunk_for_transaction(ChunkPos pos, const ChunkData& chunk);
     void notify_chunk_mutated(ChunkPos pos);
+    void publish_mutated_chunk(ChunkPos pos, std::shared_ptr<ChunkData> chunk);
 
     [[nodiscard]] io::Result<bool> set_block(BlockPos pos, RuntimeStateId state);
-    [[nodiscard]] io::Result<bool> set_block_entity(const RawBlockEntity& be);
+    [[nodiscard]] io::Result<bool> set_block_entity(const RawBlockEntity& be, bool record_undo = true);
     [[nodiscard]] io::Result<bool> set_biome(BlockPos pos, BiomeId biome);
     [[nodiscard]] io::Result<EditStats> fill_box(BlockPos min_pos, BlockPos max_pos, RuntimeStateId state);
     [[nodiscard]] io::Result<EditStats> replace_box(
@@ -210,10 +238,18 @@ public:
         const BulkEditOptions& opts = {});
 
     // Undo / Redo
-    [[nodiscard]] bool can_undo() const noexcept { return !undo_stack_.empty(); }
-    [[nodiscard]] bool can_redo() const noexcept { return !redo_stack_.empty(); }
-    [[nodiscard]] std::size_t undo_count() const noexcept { return undo_stack_.size(); }
-    [[nodiscard]] std::size_t redo_count() const noexcept { return redo_stack_.size(); }
+    [[nodiscard]] bool can_undo() const noexcept {
+        return undo_count_.load(std::memory_order_acquire) > 0;
+    }
+    [[nodiscard]] bool can_redo() const noexcept {
+        return redo_count_.load(std::memory_order_acquire) > 0;
+    }
+    [[nodiscard]] std::size_t undo_count() const noexcept {
+        return undo_count_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::size_t redo_count() const noexcept {
+        return redo_count_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] io::Result<bool> undo();
     [[nodiscard]] io::Result<bool> redo();
 
@@ -241,6 +277,8 @@ private:
     struct ChunkSnapshot {
         std::map<std::int8_t, std::shared_ptr<const ChunkSection>> sections;
         std::vector<RawBlockEntity> block_entities;
+        std::map<std::string, nbt::NbtTag> scheduled_ticks;
+        bool biomes_modified = false;
         bool was_dirty = false;
     };
 
@@ -264,7 +302,9 @@ private:
     void sync_dirty_tracking_locked(CacheEntry& entry) noexcept;
     void ensure_chunk_cached_locked(ChunkPos pos, const std::shared_ptr<ChunkData>& chunk);
     void evict_lru_if_needed_locked(std::optional<ChunkPos> pinned_pos = std::nullopt);
-    void trim_undo_stack_to_budget();
+    [[nodiscard]] std::size_t undo_memory_bytes_locked() const noexcept;
+    void trim_undo_stack_to_budget_locked();
+    void commit_transaction_locked();
     void expand_valid_y_from_chunk(const ChunkData& chunk) noexcept;
     void record_chunk_before_mutation(ChunkPos pos, const ChunkData& chunk);
     [[nodiscard]] std::vector<ChunkPos> collect_box_target_chunks(
@@ -284,10 +324,12 @@ private:
     DimensionInfo dimension_;
     WorldSessionOptions options_;
     std::int32_t world_data_version_ = 0;
+    std::int64_t autosave_session_token_ = 0;
     std::atomic<std::int32_t> min_valid_y_{-64};
     std::atomic<std::int32_t> max_valid_y_{319};
     std::unordered_map<std::uint16_t, std::string> legacy_fml_block_ids_;
     std::optional<SessionLock> session_lock_;
+    std::optional<SessionLock> sibling_session_lock_;
 
     BlockStateInterner block_interner_;
     BiomeInterner biome_interner_;
@@ -295,16 +337,23 @@ private:
     mutable std::shared_mutex cache_mutex_;
     std::map<ChunkPos, CacheEntry> chunks_;
     std::list<ChunkPos> lru_order_; // front = most recently used, back = eviction candidate
+    std::set<ChunkPos> tx_pinned_chunks_; // protected by cache_mutex_; mirrors active_tx_->before keys
     std::atomic<std::size_t> cached_bytes_{0};
     std::atomic<std::size_t> loaded_chunk_count_{0};
     std::atomic<std::size_t> dirty_chunk_count_{0};
     std::atomic<std::size_t> oversized_chunks_protected_{0};
     std::set<RegionPos> backed_up_regions_;
+    std::set<ChunkPos> backed_up_mcc_chunks_;
 
+    // Lock order: ALWAYS lock tx_mutex_ BEFORE cache_mutex_.
+    mutable std::mutex tx_mutex_;
     std::optional<TransactionRecord> active_tx_;
     std::deque<TransactionRecord> undo_stack_;
     std::deque<TransactionRecord> redo_stack_;
-    std::uint64_t edit_revision_ = 0;
+    std::atomic<std::size_t> undo_count_{0};
+    std::atomic<std::size_t> redo_count_{0};
+    std::atomic<bool> has_active_tx_{false};
+    std::atomic<std::uint64_t> edit_revision_{0};
     std::vector<ChunkPos> last_undo_redo_chunks_;
 };
 

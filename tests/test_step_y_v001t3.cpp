@@ -398,7 +398,7 @@ TEST_CASE("Step Y: OBJ exporter emits binary R=G=B=A _alpha.png mask for cutout"
     const auto obj_path = tmp.dir / "leaf.obj";
     REQUIRE(mmep::exporter::export_mesh_to_obj(mesh, textures, obj_path).ok());
 
-    const auto alpha_path = tmp.dir / "textures" / "mmep_test_leaf_alpha.png";
+    const auto alpha_path = tmp.dir / "textures" / "mmep_test_leaf_cutout_alpha.png";
     REQUIRE(std::filesystem::exists(alpha_path));
     std::ifstream in(alpha_path, std::ios::binary);
     REQUIRE(in.good());

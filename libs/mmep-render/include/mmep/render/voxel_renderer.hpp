@@ -231,7 +231,7 @@ private:
         std::vector<SDL_GPUTransferBuffer*>& temp_transfers);
 
     void ensure_line_buffers(std::size_t required_vertices);
-    void render_into_targets(
+    [[nodiscard]] bool render_into_targets(
         SDL_GPUCommandBuffer* cmd,
         SDL_GPUTexture* color_tex,
         SDL_GPUTexture* depth_tex,

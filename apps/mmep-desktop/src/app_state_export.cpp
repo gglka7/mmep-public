@@ -149,6 +149,7 @@ void AppState::apply_export_preset(ExportPreset preset) {
             mesh_options.biome_blend_radius = 2;
             mesh_options.include_fluids = true;
             mesh_options.emit_missing_cubes = true;
+            mesh_options.missing_block_mode = mmep::mesher::MissingBlockMode::Include;
             glb_options.scale = 1.0f;
             glb_options.atlas_gutter_px = 4;
             glb_options.embed_textures = true;
@@ -163,6 +164,7 @@ void AppState::apply_export_preset(ExportPreset preset) {
             mesh_options.biome_blend_radius = 2;
             mesh_options.include_fluids = true;
             mesh_options.emit_missing_cubes = true;
+            mesh_options.missing_block_mode = mmep::mesher::MissingBlockMode::Include;
             obj_options.scale = 1.0f;
             obj_options.export_textures = true;
             obj_options.flip_v = true;
@@ -184,6 +186,7 @@ void AppState::apply_export_preset(ExportPreset preset) {
             mesh_options.biome_blend_radius = 2;
             mesh_options.include_fluids = true;
             mesh_options.emit_missing_cubes = true;
+            mesh_options.missing_block_mode = mmep::mesher::MissingBlockMode::Include;
             glb_options.scale = 1.0f;
             glb_options.atlas_gutter_px = 4;
             glb_options.embed_textures = true;
@@ -210,8 +213,11 @@ ExportEstimate AppState::estimate_current_export() const noexcept {
 
     const int tile_c = std::clamp(export_tile_chunks, 4, 64);
     if (export_split_tiles && export_format != ExportFormat::SchemV2) {
-        est.tiles_x = static_cast<int>((span_cx + tile_c - 1) / tile_c);
-        est.tiles_z = static_cast<int>((span_cz + tile_c - 1) / tile_c);
+        const std::int64_t tile_blocks = static_cast<std::int64_t>(tile_c) * 16LL;
+        est.tiles_x = static_cast<int>(std::max<std::int64_t>(
+            1, ((static_cast<std::int64_t>(hi.x) - lo.x) / tile_blocks) + 1));
+        est.tiles_z = static_cast<int>(std::max<std::int64_t>(
+            1, ((static_cast<std::int64_t>(hi.z) - lo.z) / tile_blocks) + 1));
         est.total_tiles = std::max(1, est.tiles_x * est.tiles_z);
     } else {
         est.tiles_x = 1;
@@ -280,19 +286,23 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
     const bool do_tiles = export_split_tiles && (fmt != ExportFormat::SchemV2);
     const int tile_chunks = std::clamp(export_tile_chunks, 4, 64);
     mmep::mesher::MeshOptions m_opts = mesh_options;
+    std::shared_ptr<const mmep::assets::AssetVfs> vfs_snap = vfs;
+    std::shared_ptr<const mmep::assets::ModAdapterRegistry> adapters_snap = mod_adapters;
+    m_opts.adapters = adapters_snap.get();
+    m_opts.cancel_flag = &job.cancel_requested;
     m_opts.world_min_y = session->min_valid_y();
     // При экспорте ВСЕГДА оставляем нижнюю грань на уровне пустоты и делаем сплошной срез по границе бокса,
     // чтобы в Blender не было полых стен или открытого дна!
     m_opts.cull_void_bottom = false;
     m_opts.treat_outside_bounds_as_air = true;
-    // Для Blender / Cycles (OBJ и GLB) убираем дублирующиеся копланарные грани крестов (сталактиты/цветы)
-    // и общих граней листвы, чтобы полностью исключить рябь (Z-fighting) и чёрные пиксели теней!
-    m_opts.deduplicate_double_sided_faces = (fmt == ExportFormat::Obj || fmt == ExportFormat::Glb);
+    // Для .schem дедупликация не применяется; для OBJ/GLB уважаем явный выбор пользователя в Export Studio.
+    if (fmt == ExportFormat::SchemV2) {
+        m_opts.deduplicate_double_sided_faces = false;
+    }
     const mmep::exporter::GlbExportOptions g_opts = glb_options;
     const mmep::exporter::ObjExportOptions o_opts = obj_options;
     const mmep::exporter::SchemExportOptions s_opts = schem_options;
     mmep::world::WorldSession* session_ptr = session.get();
-    const mmep::assets::AssetVfs* vfs_ptr = vfs.get();
     last_export_path = output_path;
 
     {
@@ -309,13 +319,17 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
         worker_thread_.join();
     }
     worker_thread_ = std::thread(
-        [this, session_ptr, vfs_ptr, lo, hi, fmt, do_tiles, tile_chunks, m_opts, g_opts, o_opts, s_opts, output_path]() {
+        [this, session_ptr, vfs_snap = std::move(vfs_snap), adapters_snap = std::move(adapters_snap),
+         lo, hi, fmt, do_tiles, tile_chunks, m_opts, g_opts, o_opts, s_opts, output_path]() mutable {
+            (void)adapters_snap;
+            const mmep::assets::AssetVfs* vfs_ptr = vfs_snap.get();
             const auto t0 = std::chrono::steady_clock::now();
 
             StatusSeverity sev = StatusSeverity::Success;
             std::string summary;
             std::string notice;
 
+            try {
             if (fmt == ExportFormat::SchemV2) {
                 auto res = mmep::exporter::export_world_box_to_schem_v2(
                     *session_ptr, lo, hi, output_path, s_opts);
@@ -388,6 +402,10 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                         }
                         mmep::mesher::MeshOptions tile_mopts = m_opts;
                         tile_mopts.center_xz_origin = false; // Сохраняем мировое стыкование тайлов!
+                        // Cutaway walls ONLY on the outer selection bounds [lo..hi], NEVER on internal tile seams!
+                        tile_mopts.has_cutaway_bounds = true;
+                        tile_mopts.cutaway_min = lo;
+                        tile_mopts.cutaway_max = hi;
 
                         auto mesh_res = mmep::mesher::mesh_world_box(
                             *session_ptr, models, textures, biomes, t_lo, t_hi, tile_mopts);
@@ -403,18 +421,18 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                         const auto tile_path = parent_dir / mmep::io::path_from_utf8(
                             stem + "_x" + std::to_string(tx) + "_z" + std::to_string(tz) + ext);
 
-                        // Смещение тайла относительно общего начала экспорта, чтобы все тайлы
-                        // стыковались шов-в-шов в Blender, а не накладывались в (0, 0, 0)!
-                        const float origin_x = m_opts.center_xz_origin
-                            ? (static_cast<float>(lo.x + hi.x + 1) * 0.5f)
-                            : static_cast<float>(lo.x);
-                        const float origin_y = static_cast<float>(lo.y);
-                        const float origin_z = m_opts.center_xz_origin
-                            ? (static_cast<float>(lo.z + hi.z + 1) * 0.5f)
-                            : static_cast<float>(lo.z);
-                        const float dx_blocks = static_cast<float>(t_lo.x) - origin_x;
-                        const float dy_blocks = static_cast<float>(t_lo.y) - origin_y;
-                        const float dz_blocks = static_cast<float>(t_lo.z) - origin_z;
+                        // Смещение тайла относительно общего начала экспорта в double/int64,
+                        // чтобы на дальних координатах |X,Z| > 16.7M не терялась точность float!
+                        const double origin_x = m_opts.center_xz_origin
+                            ? (static_cast<double>(static_cast<std::int64_t>(lo.x) + static_cast<std::int64_t>(hi.x) + 1LL) * 0.5)
+                            : static_cast<double>(lo.x);
+                        const double origin_y = static_cast<double>(lo.y);
+                        const double origin_z = m_opts.center_xz_origin
+                            ? (static_cast<double>(static_cast<std::int64_t>(lo.z) + static_cast<std::int64_t>(hi.z) + 1LL) * 0.5)
+                            : static_cast<double>(lo.z);
+                        const float dx_blocks = static_cast<float>(static_cast<double>(t_lo.x) - origin_x);
+                        const float dy_blocks = static_cast<float>(static_cast<double>(t_lo.y) - origin_y);
+                        const float dz_blocks = static_cast<float>(static_cast<double>(t_lo.z) - origin_z);
 
                         if (fmt == ExportFormat::Glb) {
                             mmep::exporter::GlbExportOptions tile_g_opts = g_opts;
@@ -474,8 +492,16 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                 auto mesh_res = mmep::mesher::mesh_world_box(
                     *session_ptr, models, textures, biomes, lo, hi, m_opts);
                 if (!mesh_res) {
-                    sev = StatusSeverity::Error;
-                    notice = "Ошибка мешинга: " + mesh_res.error().message;
+                    if (job.cancel_requested.load(std::memory_order_relaxed)) {
+                        sev = StatusSeverity::Warning;
+                        notice = "Экспорт отменён пользователем.";
+                    } else {
+                        sev = StatusSeverity::Error;
+                        notice = "Ошибка мешинга: " + mesh_res.error().message;
+                    }
+                } else if (job.cancel_requested.load(std::memory_order_relaxed)) {
+                    sev = StatusSeverity::Warning;
+                    notice = "Экспорт отменён пользователем.";
                 } else {
                     {
                         std::lock_guard lock(job.mutex);
@@ -529,6 +555,13 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                         }
                     }
                 }
+            }
+            } catch (const std::exception& e) {
+                sev = StatusSeverity::Error;
+                notice = std::string("Внутренняя ошибка экспорта: ") + e.what();
+            } catch (...) {
+                sev = StatusSeverity::Error;
+                notice = "Неизвестная внутренняя ошибка экспорта.";
             }
 
             {
