@@ -171,7 +171,10 @@ Result<bool> write_file_atomic_durable(
 
     std::size_t written_total = 0;
     while (written_total < data.size()) {
-        const ssize_t n = ::write(fd, data.data() + written_total, data.size() - written_total);
+        // Chunk POSIX ::write() to 1 GiB so macOS XNU never fails with EINVAL for buffers > INT_MAX.
+        constexpr std::size_t kMaxPosixWriteChunk = 0x40000000ULL;
+        const std::size_t to_write = std::min(data.size() - written_total, kMaxPosixWriteChunk);
+        const ssize_t n = ::write(fd, data.data() + written_total, to_write);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -243,21 +246,45 @@ Result<bool> clone_or_link_file(
     }
 
     // Never unlink src if dst already refers to the exact same file/inode!
-    if (std::filesystem::exists(dst, ec) && !ec) {
+    const bool dst_existed = std::filesystem::exists(dst, ec) && !ec;
+    if (dst_existed) {
         std::error_code eq_ec;
         if (std::filesystem::equivalent(src, dst, eq_ec) && !eq_ec) {
             return true;
         }
-        std::filesystem::remove(dst, ec);
     }
 
 #if defined(__linux__) && defined(FICLONE)
     {
+        // Fast-path when device pair is already known not to support FICLONE (e.g. ext4):
+        // skip creating and unlinking an empty dst inode when hardlink is allowed!
+        if (allow_hardlink) {
+            struct stat s_st{};
+            struct stat p_st{};
+            const auto p_dir = parent.empty() ? std::filesystem::path(".") : parent;
+            if (::stat(src.c_str(), &s_st) == 0 && ::stat(p_dir.c_str(), &p_st) == 0 &&
+                is_reflink_known_unsupported(s_st.st_dev, p_st.st_dev)) {
+                const auto tmp_link = make_temp_sibling(dst);
+                std::filesystem::create_hard_link(src, tmp_link, ec);
+                if (!ec) {
+                    std::filesystem::rename(tmp_link, dst, ec);
+                    if (!ec) {
+                        if (used_zero_copy != nullptr) {
+                            *used_zero_copy = true;
+                        }
+                        return true;
+                    }
+                    std::error_code rm_ec;
+                    std::filesystem::remove(tmp_link, rm_ec);
+                }
+            }
+        }
         const int src_fd = ::open(src.c_str(), O_RDONLY | O_CLOEXEC);
         if (src_fd >= 0) {
             struct stat src_st{};
             const bool have_src_stat = (::fstat(src_fd, &src_st) == 0);
-            const int dst_fd = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            const auto tmp_dst = dst_existed ? make_temp_sibling(dst) : dst;
+            const int dst_fd = ::open(tmp_dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
             if (dst_fd >= 0) {
                 struct stat dst_st{};
                 const bool have_dst_stat = (::fstat(dst_fd, &dst_st) == 0);
@@ -271,6 +298,14 @@ Result<bool> clone_or_link_file(
                     if (rc == 0) {
                         ::close(dst_fd);
                         ::close(src_fd);
+                        if (tmp_dst != dst) {
+                            std::filesystem::rename(tmp_dst, dst, ec);
+                            if (ec) {
+                                std::error_code rm_ec;
+                                std::filesystem::remove(tmp_dst, rm_ec);
+                                return make_error("Failed finalizing reflink target: " + ec.message());
+                            }
+                        }
                         if (used_zero_copy != nullptr) {
                             *used_zero_copy = true;
                         }
@@ -283,18 +318,25 @@ Result<bool> clone_or_link_file(
                     }
                 }
 
-                // 2. If hardlink is explicitly allowed, clean up empty dst and try hardlink before copying bytes
+                // 2. If hardlink is explicitly allowed, clean up temp dst and try atomic hardlink+rename
                 if (allow_hardlink) {
                     ::close(dst_fd);
                     ::close(src_fd);
                     std::error_code rm_ec;
-                    std::filesystem::remove(dst, rm_ec);
-                    std::filesystem::create_hard_link(src, dst, ec);
+                    std::filesystem::remove(tmp_dst, rm_ec);
+                    const auto hl_path = dst_existed ? make_temp_sibling(dst) : dst;
+                    std::filesystem::create_hard_link(src, hl_path, ec);
                     if (!ec) {
-                        if (used_zero_copy != nullptr) {
-                            *used_zero_copy = true;
+                        if (hl_path != dst) {
+                            std::filesystem::rename(hl_path, dst, ec);
                         }
-                        return true;
+                        if (!ec) {
+                            if (used_zero_copy != nullptr) {
+                                *used_zero_copy = true;
+                            }
+                            return true;
+                        }
+                        std::filesystem::remove(hl_path, rm_ec);
                     }
                     ec.clear();
                 } else if (have_src_stat) {
@@ -322,16 +364,24 @@ Result<bool> clone_or_link_file(
                     const int close_rc = ::close(dst_fd);
                     ::close(src_fd);
                     if (cfr_ok && close_rc == 0 && remaining == 0) {
+                        if (tmp_dst != dst) {
+                            std::filesystem::rename(tmp_dst, dst, ec);
+                            if (ec) {
+                                std::error_code rm_ec;
+                                std::filesystem::remove(tmp_dst, rm_ec);
+                                return make_error("Failed finalizing copy_file_range target: " + ec.message());
+                            }
+                        }
                         add_session_bytes_written(copied);
                         return true;
                     }
                     std::error_code rm_ec;
-                    std::filesystem::remove(dst, rm_ec);
+                    std::filesystem::remove(tmp_dst, rm_ec);
                 } else {
                     ::close(dst_fd);
                     ::close(src_fd);
                     std::error_code rm_ec;
-                    std::filesystem::remove(dst, rm_ec);
+                    std::filesystem::remove(tmp_dst, rm_ec);
                 }
             } else {
                 ::close(src_fd);
@@ -339,33 +389,63 @@ Result<bool> clone_or_link_file(
         }
     }
 #elif defined(__APPLE__)
-    // Try true APFS zero-write CoW clonefile() first
-    if (::clonefile(src.c_str(), dst.c_str(), 0) == 0) {
-        if (used_zero_copy != nullptr) {
-            *used_zero_copy = true;
+    // Try true APFS zero-write CoW clonefile() into temp sibling then atomic rename if dst exists
+    {
+        const auto cl_dst = dst_existed ? make_temp_sibling(dst) : dst;
+        if (::clonefile(src.c_str(), cl_dst.c_str(), 0) == 0) {
+            if (cl_dst == dst || (std::filesystem::rename(cl_dst, dst, ec), !ec)) {
+                if (used_zero_copy != nullptr) {
+                    *used_zero_copy = true;
+                }
+                return true;
+            }
+            std::error_code rm_ec;
+            std::filesystem::remove(cl_dst, rm_ec);
+            ec.clear();
         }
-        return true;
     }
     if (allow_hardlink) {
-        std::filesystem::create_hard_link(src, dst, ec);
+        const auto hl_dst = dst_existed ? make_temp_sibling(dst) : dst;
+        std::filesystem::create_hard_link(src, hl_dst, ec);
         if (!ec) {
-            if (used_zero_copy != nullptr) {
-                *used_zero_copy = true;
+            if (hl_dst == dst || (std::filesystem::rename(hl_dst, dst, ec), !ec)) {
+                if (used_zero_copy != nullptr) {
+                    *used_zero_copy = true;
+                }
+                return true;
             }
-            return true;
+            std::error_code rm_ec;
+            std::filesystem::remove(hl_dst, rm_ec);
         }
         ec.clear();
     }
 #else
     if (allow_hardlink) {
-        std::filesystem::create_hard_link(src, dst, ec);
-        if (!ec) {
-            if (used_zero_copy != nullptr) {
-                *used_zero_copy = true;
+        if (dst_existed) {
+            const auto hl_dst = make_temp_sibling(dst);
+            std::filesystem::create_hard_link(src, hl_dst, ec);
+            if (!ec) {
+                std::filesystem::rename(hl_dst, dst, ec);
+                if (!ec) {
+                    if (used_zero_copy != nullptr) {
+                        *used_zero_copy = true;
+                    }
+                    return true;
+                }
+                std::error_code rm_ec;
+                std::filesystem::remove(hl_dst, rm_ec);
             }
-            return true;
+            ec.clear();
+        } else {
+            std::filesystem::create_hard_link(src, dst, ec);
+            if (!ec) {
+                if (used_zero_copy != nullptr) {
+                    *used_zero_copy = true;
+                }
+                return true;
+            }
+            ec.clear();
         }
-        ec.clear();
     }
 #endif
 

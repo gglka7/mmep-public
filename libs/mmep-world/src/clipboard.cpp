@@ -537,7 +537,7 @@ io::Result<VoxelClipboard> copy_box_from_session(
         return io::make_error("Empty copy selection");
     }
     if (w > 32767 || h > 32767 || l > 32767 || (w * h * l) > kMaxClipboardVolume) {
-        return io::make_error("Selection exceeds clipboard volume safety limit (64M blocks)");
+        return io::make_error("Selection exceeds clipboard volume safety limit (256M blocks)");
     }
 
     VoxelClipboard clip;
@@ -899,7 +899,7 @@ io::Result<PasteStats> paste_clipboard_into_session(
                 continue;
             }
             RawBlockEntity raw{wp, cbe.id, std::move(wire.value())};
-            auto be_res = session.set_block_entity(raw);
+            auto be_res = session.set_block_entity(raw, opts.record_undo);
             if (be_res && be_res.value()) {
                 ++stats.block_entities_pasted;
                 touched_chunks.insert(cpos);
@@ -935,18 +935,33 @@ io::Result<std::size_t> write_clipboard_as_temp_world(
         return io::make_error("Failed to create temp structure world dir: " + ec.message());
     }
 
+    // Guard 64-bit bounds against int32_t overflow for extreme anchors
+    const std::int64_t x0_64 = static_cast<std::int64_t>(anchor.x);
+    const std::int64_t y0_64 = static_cast<std::int64_t>(anchor.y);
+    const std::int64_t z0_64 = static_cast<std::int64_t>(anchor.z);
+    const std::int64_t x1_64 = x0_64 + static_cast<std::int64_t>(clip.width) - 1;
+    const std::int64_t y1_64 = y0_64 + static_cast<std::int64_t>(clip.height) - 1;
+    const std::int64_t z1_64 = z0_64 + static_cast<std::int64_t>(clip.length) - 1;
+    constexpr std::int64_t kI32Min = std::numeric_limits<std::int32_t>::min();
+    constexpr std::int64_t kI32Max = std::numeric_limits<std::int32_t>::max();
+    if (x0_64 < kI32Min || x1_64 > kI32Max ||
+        y0_64 < -2032 || y1_64 > 2031 ||
+        z0_64 < kI32Min || z1_64 > kI32Max) {
+        return io::make_error("Structure temp world placement coordinates exceed valid world bounds");
+    }
+
     // Allow structures taller than 384 blocks or with negative anchors without silent Y-truncation
-    const std::int32_t eff_y0 = (clip.height <= 384 && anchor.y >= -64 && anchor.y + clip.height - 1 <= 319)
+    const std::int32_t eff_y0 = (clip.height <= 384 && anchor.y >= -64 && y1_64 <= 319)
         ? anchor.y
         : ((clip.height <= 384 && anchor.y >= -64) ? std::max<std::int32_t>(-64, 319 - clip.height + 1) : anchor.y);
     const std::int32_t min_y = std::min<std::int32_t>(-64, (eff_y0 & ~15));
-    const std::int32_t max_y = std::max<std::int32_t>(319, eff_y0 + clip.height - 1);
+    const std::int32_t max_y = std::max<std::int32_t>(319, static_cast<std::int32_t>(static_cast<std::int64_t>(eff_y0) + clip.height - 1));
     const std::int32_t chunk_y_pos = block_to_section_y(min_y);
     const std::int32_t x0 = anchor.x;
     const std::int32_t y0 = eff_y0;
     const std::int32_t z0 = anchor.z;
-    const std::int32_t x1 = x0 + clip.width - 1;
-    const std::int32_t z1 = z0 + clip.length - 1;
+    const std::int32_t x1 = static_cast<std::int32_t>(x1_64);
+    const std::int32_t z1 = static_cast<std::int32_t>(z1_64);
 
     BlockStateInterner b_int;
     BiomeInterner bm_int;

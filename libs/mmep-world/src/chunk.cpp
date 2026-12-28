@@ -697,7 +697,7 @@ io::Result<ChunkData> decode_legacy_level_chunk(
     }
 
     for (const auto& [k, v] : level.entries) {
-        if (k != "Sections" && k != "TileEntities" && k != "Biomes") {
+        if (k != "Sections" && k != "TileEntities") {
             chunk.passthrough_root.set(k, v);
         }
     }

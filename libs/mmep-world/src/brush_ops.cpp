@@ -365,26 +365,68 @@ io::Result<BrushResult> apply_smooth_brush(
     BrushResult result{};
     std::set<ChunkPos> touched_chunks;
 
-    for (int ly = 1; ly < dim - 1; ++ly) {
-        const std::int32_t wy = base_y + ly;
-        for (int lz = 1; lz < dim - 1; ++lz) {
-            const std::int32_t wz = base_z + lz;
-            for (int lx = 1; lx < dim - 1; ++lx) {
-                const std::size_t idx = cell_idx(lx, ly, lz);
-                if (!chunk_writable[idx] || cur[idx] == initial[idx]) {
+    const std::int32_t wx_min = base_x + 1;
+    const std::int32_t wx_max = base_x + dim - 2;
+    const std::int32_t wz_min = base_z + 1;
+    const std::int32_t wz_max = base_z + dim - 2;
+    const std::int32_t cx0 = block_to_chunk(wx_min);
+    const std::int32_t cx1 = block_to_chunk(wx_max);
+    const std::int32_t cz0 = block_to_chunk(wz_min);
+    const std::int32_t cz1 = block_to_chunk(wz_max);
+
+    for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+        const std::int32_t z_lo = std::max(wz_min, cz * 16);
+        const std::int32_t z_hi = std::min(wz_max, cz * 16 + 15);
+        for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+            const std::int32_t x_lo = std::max(wx_min, cx * 16);
+            const std::int32_t x_hi = std::min(wx_max, cx * 16 + 15);
+            const ChunkPos cpos{cx, cz};
+
+            auto chunk_res = session.get_chunk_shared(cpos);
+            if (!chunk_res || !chunk_res.value() || !session.is_chunk_editable(*chunk_res.value())) {
+                continue;
+            }
+            std::shared_ptr<ChunkData> orig_chunk = std::move(chunk_res.value());
+            std::shared_ptr<ChunkData> writable_chunk;
+
+            for (int ly = 1; ly < dim - 1; ++ly) {
+                const std::int32_t wy = base_y + ly;
+                if (wy < session.min_valid_y() || wy > session.max_valid_y()) {
                     continue;
                 }
-                const BlockPos pos{base_x + lx, wy, wz};
-                auto set_res = session.set_block(pos, cur[idx]);
-                if (!set_res) {
-                    if (auto_tx) session.rollback_transaction();
-                    return set_res.error();
+                for (std::int32_t wz = z_lo; wz <= z_hi; ++wz) {
+                    const int lz_grid = static_cast<int>(wz - base_z);
+                    const int clz = block_local_in_section(wz);
+                    for (std::int32_t wx = x_lo; wx <= x_hi; ++wx) {
+                        const int lx_grid = static_cast<int>(wx - base_x);
+                        const std::size_t idx = cell_idx(lx_grid, ly, lz_grid);
+                        if (!chunk_writable[idx] || cur[idx] == initial[idx]) {
+                            continue;
+                        }
+                        const int clx = block_local_in_section(wx);
+                        const ChunkData& view = writable_chunk ? *writable_chunk : *orig_chunk;
+                        if (view.get_block(clx, wy, clz) == cur[idx]) {
+                            continue;
+                        }
+                        if (!writable_chunk) {
+                            session.record_chunk_for_transaction(cpos, *orig_chunk);
+                            writable_chunk = std::make_shared<ChunkData>(*orig_chunk);
+                        }
+                        const BlockPos pos{wx, wy, wz};
+                        writable_chunk->set_block(clx, wy, clz, cur[idx]);
+                        if (writable_chunk->remove_block_entity_at(pos)) {
+                            ++result.stats.block_entities_removed;
+                        }
+                        ++result.stats.blocks_changed;
+                        expand_dirty(result, pos);
+                    }
                 }
-                if (set_res.value()) {
-                    ++result.stats.blocks_changed;
-                    touched_chunks.insert(ChunkPos{block_to_chunk(pos.x), block_to_chunk(pos.z)});
-                    expand_dirty(result, pos);
-                }
+            }
+
+            if (writable_chunk) {
+                writable_chunk->compact_palettes();
+                session.publish_mutated_chunk(cpos, std::move(writable_chunk));
+                touched_chunks.insert(cpos);
             }
         }
     }

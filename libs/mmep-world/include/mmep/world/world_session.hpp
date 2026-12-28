@@ -210,7 +210,7 @@ public:
     void publish_mutated_chunk(ChunkPos pos, std::shared_ptr<ChunkData> chunk);
 
     [[nodiscard]] io::Result<bool> set_block(BlockPos pos, RuntimeStateId state);
-    [[nodiscard]] io::Result<bool> set_block_entity(const RawBlockEntity& be);
+    [[nodiscard]] io::Result<bool> set_block_entity(const RawBlockEntity& be, bool record_undo = true);
     [[nodiscard]] io::Result<bool> set_biome(BlockPos pos, BiomeId biome);
     [[nodiscard]] io::Result<EditStats> fill_box(BlockPos min_pos, BlockPos max_pos, RuntimeStateId state);
     [[nodiscard]] io::Result<EditStats> replace_box(
@@ -277,6 +277,8 @@ private:
     struct ChunkSnapshot {
         std::map<std::int8_t, std::shared_ptr<const ChunkSection>> sections;
         std::vector<RawBlockEntity> block_entities;
+        std::map<std::string, nbt::NbtTag> scheduled_ticks;
+        bool biomes_modified = false;
         bool was_dirty = false;
     };
 
@@ -341,6 +343,7 @@ private:
     std::atomic<std::size_t> dirty_chunk_count_{0};
     std::atomic<std::size_t> oversized_chunks_protected_{0};
     std::set<RegionPos> backed_up_regions_;
+    std::set<ChunkPos> backed_up_mcc_chunks_;
 
     // Lock order: ALWAYS lock tx_mutex_ BEFORE cache_mutex_.
     mutable std::mutex tx_mutex_;

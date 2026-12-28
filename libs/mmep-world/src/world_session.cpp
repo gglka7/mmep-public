@@ -133,6 +133,13 @@ io::Result<bool> invalidate_poi_region(
 } // namespace
 
 std::filesystem::path normalize_world_dir_path(std::filesystem::path p) {
+    if (!p.empty() && p.is_relative()) {
+        std::error_code ec;
+        auto abs = std::filesystem::absolute(p, ec);
+        if (!ec && !abs.empty()) {
+            p = std::move(abs);
+        }
+    }
     p = p.lexically_normal();
     while (!p.empty() && !p.has_filename() && p.has_parent_path() && p.parent_path() != p) {
         p = p.parent_path();
@@ -362,7 +369,7 @@ io::Result<std::unique_ptr<WorldSession>> WorldSession::open(
 
 void WorldSession::expand_valid_y_from_chunk(const ChunkData& chunk) noexcept {
     for (const auto& [sy, sec] : chunk.sections) {
-        if (!sec) {
+        if (!sec || !sec->has_block_states()) {
             continue;
         }
         const std::int32_t base_y = static_cast<std::int32_t>(sy) * 16;
@@ -858,14 +865,28 @@ WorldSession::ChunkSnapshot WorldSession::capture_snapshot(const ChunkData& chun
     ChunkSnapshot snap;
     snap.sections = chunk.sections; // O(1) COW shared_ptr copy!
     snap.block_entities = chunk.block_entities;
+    snap.biomes_modified = chunk.biomes_modified;
     snap.was_dirty = chunk.dirty;
+    for (const char* tk : {"block_ticks", "fluid_ticks", "TileTicks", "LiquidTicks"}) {
+        if (const auto* tag = chunk.passthrough_root.get(tk)) {
+            snap.scheduled_ticks.emplace(tk, *tag);
+        }
+    }
     return snap;
 }
 
 void WorldSession::apply_snapshot(ChunkData& chunk, const ChunkSnapshot& snap) {
     chunk.sections = snap.sections;
     chunk.block_entities = snap.block_entities;
+    chunk.biomes_modified = snap.biomes_modified;
     chunk.dirty = snap.was_dirty;
+    for (const char* tk : {"block_ticks", "fluid_ticks", "TileTicks", "LiquidTicks"}) {
+        if (auto it = snap.scheduled_ticks.find(tk); it != snap.scheduled_ticks.end()) {
+            chunk.passthrough_root.set(tk, it->second);
+        } else {
+            chunk.passthrough_root.entries.erase(tk);
+        }
+    }
 }
 
 void WorldSession::record_chunk_before_mutation(ChunkPos pos, const ChunkData& chunk) {
@@ -952,6 +973,9 @@ io::Result<bool> WorldSession::set_block(BlockPos pos, RuntimeStateId state) {
     if (options_.read_only) {
         return io::make_error("Cannot edit world opened in read-only mode");
     }
+    if (pos.y < min_valid_y() || pos.y > max_valid_y()) {
+        return false;
+    }
 
     const bool auto_tx = !has_active_transaction();
     if (auto_tx) {
@@ -1019,12 +1043,12 @@ io::Result<bool> WorldSession::set_block(BlockPos pos, RuntimeStateId state) {
     return true;
 }
 
-io::Result<bool> WorldSession::set_block_entity(const RawBlockEntity& be) {
+io::Result<bool> WorldSession::set_block_entity(const RawBlockEntity& be, bool record_undo) {
     if (options_.read_only) {
         return io::make_error("Cannot edit world opened in read-only mode");
     }
 
-    const bool auto_tx = !has_active_transaction();
+    const bool auto_tx = record_undo && !has_active_transaction();
     if (auto_tx) {
         begin_transaction("Set BlockEntity");
     }
@@ -1090,6 +1114,9 @@ io::Result<bool> WorldSession::set_block_entity(const RawBlockEntity& be) {
 io::Result<bool> WorldSession::set_biome(BlockPos pos, BiomeId biome) {
     if (options_.read_only) {
         return io::make_error("Cannot edit world opened in read-only mode");
+    }
+    if (pos.y < min_valid_y() || pos.y > max_valid_y()) {
+        return false;
     }
 
     const bool auto_tx = !has_active_transaction();
@@ -1182,10 +1209,13 @@ io::Result<EditStats> WorldSession::fill_box_parallel(
 
     const std::int32_t x0 = std::min(min_pos.x, max_pos.x);
     const std::int32_t x1 = std::max(min_pos.x, max_pos.x);
-    const std::int32_t y0 = std::min(min_pos.y, max_pos.y);
-    const std::int32_t y1 = std::max(min_pos.y, max_pos.y);
+    const std::int32_t y0 = std::max(std::min(min_pos.y, max_pos.y), min_valid_y());
+    const std::int32_t y1 = std::min(std::max(min_pos.y, max_pos.y), max_valid_y());
     const std::int32_t z0 = std::min(min_pos.z, max_pos.z);
     const std::int32_t z1 = std::max(min_pos.z, max_pos.z);
+    if (y0 > y1) {
+        return EditStats{};
+    }
 
     const std::int32_t cx0 = block_to_chunk(x0);
     const std::int32_t cx1 = block_to_chunk(x1);
@@ -1365,10 +1395,13 @@ io::Result<EditStats> WorldSession::replace_matching_box_parallel(
 
     const std::int32_t x0 = std::min(min_pos.x, max_pos.x);
     const std::int32_t x1 = std::max(min_pos.x, max_pos.x);
-    const std::int32_t y0 = std::min(min_pos.y, max_pos.y);
-    const std::int32_t y1 = std::max(min_pos.y, max_pos.y);
+    const std::int32_t y0 = std::max(std::min(min_pos.y, max_pos.y), min_valid_y());
+    const std::int32_t y1 = std::min(std::max(min_pos.y, max_pos.y), max_valid_y());
     const std::int32_t z0 = std::min(min_pos.z, max_pos.z);
     const std::int32_t z1 = std::max(min_pos.z, max_pos.z);
+    if (y0 > y1) {
+        return EditStats{};
+    }
 
     const std::int32_t cx0 = block_to_chunk(x0);
     const std::int32_t cx1 = block_to_chunk(x1);
@@ -1543,10 +1576,13 @@ io::Result<EditStats> WorldSession::set_biome_box_parallel(
 
     const std::int32_t x0 = std::min(min_pos.x, max_pos.x);
     const std::int32_t x1 = std::max(min_pos.x, max_pos.x);
-    const std::int32_t y0 = std::min(min_pos.y, max_pos.y);
-    const std::int32_t y1 = std::max(min_pos.y, max_pos.y);
+    const std::int32_t y0 = std::max(std::min(min_pos.y, max_pos.y), min_valid_y());
+    const std::int32_t y1 = std::min(std::max(min_pos.y, max_pos.y), max_valid_y());
     const std::int32_t z0 = std::min(min_pos.z, max_pos.z);
     const std::int32_t z1 = std::max(min_pos.z, max_pos.z);
+    if (y0 > y1) {
+        return EditStats{};
+    }
 
     const std::int32_t cx0 = block_to_chunk(x0);
     const std::int32_t cx1 = block_to_chunk(x1);
@@ -2013,16 +2049,24 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
             const auto poi_path = region_file_path(dimension_.poi_dir, rpos);
             bool poi_created = false;
             (void)create_atomic_backup_file(poi_path, poi_created);
-            // Also back up external .mcc chunk files belonging to dirty chunks in this region
+            backed_up_regions_.insert(rpos);
+        }
+
+        // Back up external .mcc chunk files independently of backed_up_regions_ so newly edited
+        // oversized chunks in an already-backed-up region still get their own .mmep.bak!
+        if (options_.create_region_backup_on_save) {
             if (const auto dit_bak = dirty_by_region.find(rpos); dit_bak != dirty_by_region.end()) {
                 for (ChunkPos cpos : dit_bak->second) {
+                    if (backed_up_mcc_chunks_.contains(cpos)) {
+                        continue;
+                    }
                     const auto mcc_path = dimension_.region_dir /
                         ("c." + std::to_string(cpos.x) + "." + std::to_string(cpos.z) + ".mcc");
                     bool mcc_created = false;
                     (void)create_atomic_backup_file(mcc_path, mcc_created);
+                    backed_up_mcc_chunks_.insert(cpos);
                 }
             }
-            backed_up_regions_.insert(rpos);
         }
 
         std::map<RegionChunkKey, std::optional<RawChunkPayload>> updates;
@@ -2623,7 +2667,9 @@ io::Result<std::size_t> WorldSession::restore_autosave_snapshot(
         }
     }
 
-    std::size_t restored = 0;
+    // Two-phase atomic restore: decode ALL snapshot chunks before mutating cache_ or clearing Undo!
+    std::vector<std::pair<ChunkPos, std::shared_ptr<ChunkData>>> decoded_chunks;
+    decoded_chunks.reserve(info.chunks.size());
     for (const ChunkPos cpos : info.chunks) {
         const auto cpath = autosave_chunk_file(snapshot_dir, cpos);
         auto parsed = nbt::read_nbt_file(cpath);
@@ -2646,12 +2692,16 @@ io::Result<std::size_t> WorldSession::restore_autosave_snapshot(
         chunk_ptr->border_dirty_mask =
             kChunkBorderWest | kChunkBorderEast | kChunkBorderNorth | kChunkBorderSouth;
         load_chunk_entities_if_missing(*chunk_ptr, RegionPos{chunk_to_region(cpos.x), chunk_to_region(cpos.z)});
-        {
-            std::unique_lock lock(cache_mutex_);
+        decoded_chunks.emplace_back(cpos, std::move(chunk_ptr));
+    }
+
+    {
+        std::unique_lock lock(cache_mutex_);
+        for (const auto& [cpos, chunk_ptr] : decoded_chunks) {
             ensure_chunk_cached_locked(cpos, chunk_ptr);
         }
-        ++restored;
     }
+    const std::size_t restored = decoded_chunks.size();
 
     {
         std::lock_guard tx_lock(tx_mutex_);

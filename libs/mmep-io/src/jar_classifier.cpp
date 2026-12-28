@@ -93,11 +93,13 @@ void parse_mods_toml_metadata(const std::string& content, JarInspection& out) {
     }
 }
 
+constexpr std::size_t kMaxJarMetaBytes = 4ULL * 1024ULL * 1024ULL;
+
 void parse_version_json(const ZipArchive& archive, JarInspection& out) {
     if (!archive.contains("version.json")) {
         return;
     }
-    auto text = archive.read_entry_string("version.json");
+    auto text = archive.read_entry_string("version.json", kMaxJarMetaBytes);
     if (!text) {
         return;
     }
@@ -150,7 +152,7 @@ JarInspection classify_archive(const ZipArchive& archive) {
     // 1. Modrinth modpack (.mrpack)
     if (archive.contains("modrinth.index.json")) {
         info.kind = JarKind::ModrinthModpack;
-        if (auto text = archive.read_entry_string("modrinth.index.json")) {
+        if (auto text = archive.read_entry_string("modrinth.index.json", kMaxJarMetaBytes)) {
             try {
                 const auto j = nlohmann::json::parse(text.value());
                 if (j.contains("name") && j["name"].is_string()) {
@@ -171,7 +173,7 @@ JarInspection classify_archive(const ZipArchive& archive) {
     // 2. Fabric mod
     if (archive.contains("fabric.mod.json")) {
         info.kind = JarKind::ModFabric;
-        if (auto text = archive.read_entry_string("fabric.mod.json")) {
+        if (auto text = archive.read_entry_string("fabric.mod.json", kMaxJarMetaBytes)) {
             try {
                 const auto j = nlohmann::json::parse(text.value());
                 if (j.contains("id") && j["id"].is_string()) {
@@ -191,7 +193,7 @@ JarInspection classify_archive(const ZipArchive& archive) {
     // 3. Quilt mod
     if (archive.contains("quilt.mod.json")) {
         info.kind = JarKind::ModQuilt;
-        if (auto text = archive.read_entry_string("quilt.mod.json")) {
+        if (auto text = archive.read_entry_string("quilt.mod.json", kMaxJarMetaBytes)) {
             try {
                 const auto j = nlohmann::json::parse(text.value());
                 if (j.contains("quilt_loader") && j["quilt_loader"].is_object()) {
@@ -215,7 +217,7 @@ JarInspection classify_archive(const ZipArchive& archive) {
     // 4. NeoForge mod
     if (archive.contains("META-INF/neoforge.mods.toml")) {
         info.kind = JarKind::ModNeoForge;
-        if (auto text = archive.read_entry_string("META-INF/neoforge.mods.toml")) {
+        if (auto text = archive.read_entry_string("META-INF/neoforge.mods.toml", kMaxJarMetaBytes)) {
             parse_mods_toml_metadata(text.value(), info);
         }
         return info;
@@ -224,7 +226,7 @@ JarInspection classify_archive(const ZipArchive& archive) {
     // 5. Forge mod (modern or legacy mcmod.info)
     if (archive.contains("META-INF/mods.toml")) {
         info.kind = JarKind::ModForge;
-        if (auto text = archive.read_entry_string("META-INF/mods.toml")) {
+        if (auto text = archive.read_entry_string("META-INF/mods.toml", kMaxJarMetaBytes)) {
             parse_mods_toml_metadata(text.value(), info);
         }
         return info;
