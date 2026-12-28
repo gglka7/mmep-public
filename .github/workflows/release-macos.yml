@@ -118,8 +118,21 @@ jobs:
             exit 1
           fi
 
-          file "${STAGE_DIR}/mmep-desktop" "${STAGE_DIR}/mmep-cli"
-          otool -L "${STAGE_DIR}/mmep-desktop"
+          for bin in "${STAGE_DIR}/mmep-desktop" "${STAGE_DIR}/mmep-cli"; do
+            FILE_OUT="$(file "${bin}")"
+            echo "${FILE_OUT}"
+            if ! echo "${FILE_OUT}" | grep -q "arm64"; then
+              echo "ERROR: Expected arm64 Mach-O binary for ${bin}, got: ${FILE_OUT}" >&2
+              exit 1
+            fi
+            OTOOL_OUT="$(otool -L "${bin}")"
+            echo "${OTOOL_OUT}"
+            if echo "${OTOOL_OUT}" | grep -Eq '(/opt/homebrew|/usr/local|@rpath)'; then
+              echo "ERROR: Non-portable dynamic library dependency detected in ${bin}:" >&2
+              echo "${OTOOL_OUT}" >&2
+              exit 1
+            fi
+          done
 
           cp tools/blender/__init__.py "${STAGE_DIR}/blender/"
           cp tools/blender/mmep_blender_import.py "${STAGE_DIR}/blender/"

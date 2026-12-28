@@ -2709,7 +2709,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                         }
                         const auto off = direction_offset(dir);
                         const auto n_sid = get_block_fast(wx + off.dx, wy + off.dy, wz + off.dz);
-                        if (options.face_culling && !sep_missing && n_sid != world::kAirStateId) {
+                        if (options.face_culling && !sep_missing && !self_is_separated_anim && n_sid != world::kAirStateId) {
                             if (is_full_opaque_occluder(n_sid) || n_sid == sid) {
                                 ++result.stats.faces_culled;
                                 continue;

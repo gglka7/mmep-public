@@ -8,6 +8,7 @@ MMEP's C++20 core, CLI, and desktop application (`MPL-2.0`) use the following pe
 - **nlohmann/json** — MIT License (https://github.com/nlohmann/json)
 - **spdlog** — MIT License (https://github.com/gabime/spdlog)
 - **stb** (`stb_image`, `stb_image_write`) — MIT / Public Domain (https://github.com/nothings/stb)
+- **libwebp** (`webpdecoder`, built with `"default-features": false` for Modrinth WebP project icons) — BSD-3-Clause License (https://chromium.googlesource.com/webm/libwebp)
 - **libcurl** (built with `"default-features": false, "features": ["ssl"]` to avoid transitive LGPL/GPL IDN/TLS backends) — curl License (MIT-like, https://curl.se/)
 - **OpenSSL 3** (TLS backend via vcpkg) — Apache License 2.0 (https://www.openssl.org/)
 - **SDL3** — zlib License (https://www.libsdl.org/)

@@ -5,6 +5,7 @@
 
 #include "ui_icons.hpp"
 #include "ui_layout.hpp"
+#include "ui_layout_internal.hpp"
 #include "ui_panels.hpp"
 
 #include "mmep/io/path_utf8.hpp"
@@ -1148,9 +1149,7 @@ void draw_export_studio_workspace(
                 ImGui::TextColored(colors.status_ok, "%s", last_sum.c_str());
                 if (!state.last_export_path.empty()) {
                     if (draw_icon_small_button(UiIcon::Folder, "Открыть папку экспорта", colors)) {
-                        const auto pdir = state.last_export_path.parent_path();
-                        const std::string url = "file://" + mmep::io::path_to_utf8(pdir);
-                        (void)SDL_OpenURL(url.c_str());
+                        (void)open_path_in_os(state.last_export_path.parent_path(), &state);
                     }
                 }
             }

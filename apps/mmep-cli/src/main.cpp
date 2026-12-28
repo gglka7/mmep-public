@@ -361,7 +361,11 @@ int main(int argc, char** argv) {
     if (cmd == "inspect-mca" && argc >= 3) {
         int cx = -1;
         int cz = -1;
-        if (argc >= 5) {
+        if (argc == 4 || argc > 5) {
+            spdlog::error("Usage: mmep-cli inspect-mca <file.mca> [<cx> <cz>]");
+            return 1;
+        }
+        if (argc == 5) {
             std::string_view sx(argv[3]);
             std::string_view sz(argv[4]);
             const auto [px, ecx] = std::from_chars(sx.data(), sx.data() + sx.size(), cx);

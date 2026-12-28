@@ -5,6 +5,7 @@
 
 #include "ui_icons.hpp"
 #include "ui_layout.hpp"
+#include "ui_layout_internal.hpp"
 #include "ui_panels.hpp"
 
 #include "mmep/io/path_utf8.hpp"
@@ -87,10 +88,7 @@ void open_parent_folder_os(const std::filesystem::path& file_path, AppState& sta
     std::error_code ec;
     const std::filesystem::path dir =
         std::filesystem::is_directory(file_path, ec) ? file_path : file_path.parent_path();
-    const std::string url = "file://" + mmep::io::path_to_utf8(dir);
-    if (!SDL_OpenURL(url.c_str())) {
-        state.log_status(StatusSeverity::Info, "Путь: " + mmep::io::path_to_utf8(dir));
-    }
+    (void)open_path_in_os(dir, &state);
 }
 
 void draw_mods_tab_prism(SDL_Window* window, AppState& state, const UiColors& colors, float body_h) {
@@ -744,7 +742,7 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
                     ImGui::PushID(static_cast<int>(i));
                     ImGui::BeginDisabled(non_stream_busy || mj_busy);
                     if (draw_icon_small_button(UiIcon::Check, is_cur ? "Активен" : "Подключить", colors, is_cur)) {
-                        state.set_vanilla_jar(jar);
+                        state.set_vanilla_jar(jar, true);
                     }
                     ImGui::EndDisabled();
                     ImGui::SameLine(0.0f, 6.0f);
@@ -1082,7 +1080,7 @@ void draw_client_jar_tab_prism(SDL_Window* window, AppState& state, const UiColo
         const std::string lbtn = "Применить из лаунчера (" + selected_entry->id + ")";
         const float lw = std::min(380.0f, ImGui::CalcTextSize(lbtn.c_str()).x + 42.0f);
         if (draw_icon_button(UiIcon::Check, lbtn.c_str(), colors, true, ImVec2(lw, 30.0f))) {
-            state.set_vanilla_jar(sel_launcher_jar);
+            state.set_vanilla_jar(sel_launcher_jar, true);
         }
         ImGui::SameLine(0.0f, 6.0f);
     }
@@ -2009,6 +2007,9 @@ void draw_instances_tab_prism(SDL_Window* window, AppState& state, const UiColor
                                 state.apply_instance_assets(inst);
                             }
                             state.open_world(inst.worlds[wi].path);
+                            if (state.active_workspace == StudioWorkspace::Resources) {
+                                state.set_studio_workspace(StudioWorkspace::Overview);
+                            }
                             ImGui::CloseCurrentPopup();
                         }
                         ImGui::PopID();

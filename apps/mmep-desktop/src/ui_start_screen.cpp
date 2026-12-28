@@ -23,10 +23,7 @@ namespace {
 
 void open_dir_in_os(const std::filesystem::path& dir, AppState& state) {
     if (dir.empty()) return;
-    const std::string url = "file://" + mmep::io::path_to_utf8(dir);
-    if (!SDL_OpenURL(url.c_str())) {
-        state.log_status(StatusSeverity::Info, "Папка: " + mmep::io::path_to_utf8(dir));
-    }
+    (void)open_path_in_os(dir, &state);
 }
 
 ImVec4 mc_version_badge_color(std::string_view ver_label, std::int32_t dv) noexcept {

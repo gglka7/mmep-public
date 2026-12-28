@@ -20,6 +20,12 @@
 namespace mmep::cli {
 
 int cmd_versions(int argc, char** argv) {
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h") {
+            std::cout << "Usage: mmep-cli versions [--search <query>] [--snapshots] [--all] [--limit <N>]\n";
+            return 0;
+        }
+    }
     net::VersionFilterOptions opt;
     std::size_t limit = 20;
 
@@ -78,9 +84,18 @@ int cmd_versions(int argc, char** argv) {
 }
 
 int cmd_install_version(int argc, char** argv) {
-    if (argc < 3) {
+    auto print_help = []() {
         std::cout << "Usage: mmep-cli install-version <version_id> [--data-dir <mc-data-dir>]\n";
+    };
+    if (argc < 3) {
+        print_help();
         return 1;
+    }
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h") {
+            print_help();
+            return 0;
+        }
     }
 
     const std::string target_id = argv[2];
@@ -90,6 +105,9 @@ int cmd_install_version(int argc, char** argv) {
         const std::string_view arg = argv[i];
         if (arg == "--data-dir" && i + 1 < argc) {
             data_dir = io::path_from_utf8(argv[++i]);
+        } else {
+            spdlog::error("Unknown option or missing value for install-version: '{}'", arg);
+            return 1;
         }
     }
 

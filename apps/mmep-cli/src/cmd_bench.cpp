@@ -357,10 +357,24 @@ int cmd_bench(int argc, char** argv) {
             {"autosave_incremental_ssd_savings_pct", as_saved_pct}
         }}
     };
-    (void)cp_full;
+    bool bench_ok = true;
+    auto check_bench = [&](const char* label, const auto& r) {
+        if (!r) {
+            spdlog::error("Benchmark stage '{}' failed: {}", label, r.error().message);
+            bench_ok = false;
+        }
+    };
+    check_bench("export_glb", glb_res);
+    check_bench("export_schem", schem_res);
+    check_bench("fill_box_parallel", fill_res);
+    check_bench("replace_matching_box_parallel", rep_res);
+    check_bench("save_as_world_copy_full", cp_full);
+    check_bench("save_as_world_copy_zero", cp_link);
+    check_bench("autosave_1", as1);
+    check_bench("autosave_2", as2);
 
     std::cout << report.dump(2) << '\n';
-    return 0;
+    return bench_ok ? 0 : 1;
 }
 
 } // namespace mmep::cli

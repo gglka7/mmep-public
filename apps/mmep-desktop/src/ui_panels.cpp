@@ -4,6 +4,7 @@
 #include "ui_panels.hpp"
 
 #include "ui_icons.hpp"
+#include "ui_layout_internal.hpp"
 #include "ui_theme.hpp"
 
 #include "mmep/io/path_utf8.hpp"
@@ -727,6 +728,7 @@ void draw_inspector_editor_3d(SDL_Window* window, AppState& state, const UiColor
                 state.selection_min.x + (hi.x - lo.x),
                 state.selection_min.y + (hi.y - lo.y),
                 state.selection_min.z + (hi.z - lo.z)};
+            state.mark_session_modified();
         }
         if (ImGui::SmallButton("Настройки камеры и клавиш (Ctrl+,)")) {
             state.preferences_tab = 1;
@@ -1036,35 +1038,47 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     struct FilterPickerCache {
         int scope = -1;
         std::uint64_t vfs_gen = 0;
+        std::uint64_t doc_id = 0;
         const void* session_ptr = nullptr;
         std::size_t interner_size = 0;
         std::size_t missing_count_size = 0;
-        std::uint64_t missing_total = 0;
+        std::uint64_t missing_hash = 0;
         std::map<std::string, std::size_t> missing_counts;
         std::vector<std::string> blocks;
     };
     static FilterPickerCache s_picker_cache;
 
     std::size_t missing_size = 0;
-    std::uint64_t missing_total = 0;
+    std::uint64_t missing_hash = 14695981039346656037ULL;
     {
         std::lock_guard lock(state.job.mutex);
         missing_size = state.job.last_mesh_stats.missing_block_counts.size();
         for (const auto& [mid, cnt] : state.job.last_mesh_stats.missing_block_counts) {
-            (void)mid;
-            missing_total += cnt;
+            for (unsigned char ch : mid) {
+                missing_hash ^= static_cast<std::uint64_t>(ch);
+                missing_hash *= 1099511628211ULL;
+            }
+            missing_hash ^= static_cast<std::uint64_t>(cnt) + 0x9E3779B97F4A7C15ULL;
+            missing_hash *= 1099511628211ULL;
         }
     }
+    const std::uint64_t cur_doc_id =
+        (state.active_doc_idx >= 0 &&
+         state.active_doc_idx < static_cast<int>(state.open_docs.size()) &&
+         state.open_docs[static_cast<std::size_t>(state.active_doc_idx)] != nullptr)
+            ? state.open_docs[static_cast<std::size_t>(state.active_doc_idx)]->id
+            : 0ULL;
     const void* cur_session_ptr = static_cast<const void*>(state.session.get());
     const std::size_t cur_interner_size =
         (state.session != nullptr) ? state.session->block_interner().size() : 0;
 
     if (s_picker_cache.scope != state.filter_picker_scope ||
         s_picker_cache.vfs_gen != state.vfs_generation ||
+        s_picker_cache.doc_id != cur_doc_id ||
         s_picker_cache.session_ptr != cur_session_ptr ||
         s_picker_cache.interner_size != cur_interner_size ||
         s_picker_cache.missing_count_size != missing_size ||
-        s_picker_cache.missing_total != missing_total) {
+        s_picker_cache.missing_hash != missing_hash) {
         std::map<std::string, std::size_t> fresh_missing_counts;
         {
             std::lock_guard lock(state.job.mutex);
@@ -1120,10 +1134,11 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         }
         s_picker_cache.scope = state.filter_picker_scope;
         s_picker_cache.vfs_gen = state.vfs_generation;
+        s_picker_cache.doc_id = cur_doc_id;
         s_picker_cache.session_ptr = cur_session_ptr;
         s_picker_cache.interner_size = cur_interner_size;
         s_picker_cache.missing_count_size = missing_size;
-        s_picker_cache.missing_total = missing_total;
+        s_picker_cache.missing_hash = missing_hash;
         s_picker_cache.missing_counts = std::move(fresh_missing_counts);
         s_picker_cache.blocks = std::move(rebuilt);
     }
@@ -1696,8 +1711,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                     }
                     ImGui::SameLine(0.0f, 4.0f);
                     if (draw_icon_small_button(UiIcon::Folder, "Папка мира", colors)) {
-                        const std::string url = "file://" + mmep::io::path_to_utf8(state.current_world_dir);
-                        (void)SDL_OpenURL(url.c_str());
+                        (void)open_path_in_os(state.current_world_dir, &state);
                     }
                     ImGui::EndDisabled();
 
@@ -1966,6 +1980,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
 
                         // Кешируем счётчики и отфильтрованный список игроков (избегаем O(N) прохода 2000+ игроков каждый кадр)
                         struct PlayersUiCache {
+                            std::uint64_t doc_id = 0;
                             const void* session_ptr = nullptr;
                             const void* data_ptr = nullptr;
                             std::size_t count = 0;
@@ -1983,14 +1998,21 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
 
                         const bool pl_busy = state.is_player_lookup_running();
                         const double now_pl_t = ImGui::GetTime();
+                        const std::uint64_t pl_doc_id =
+                            (state.active_doc_idx >= 0 &&
+                             state.active_doc_idx < static_cast<int>(state.open_docs.size()) &&
+                             state.open_docs[static_cast<std::size_t>(state.active_doc_idx)] != nullptr)
+                                ? state.open_docs[static_cast<std::size_t>(state.active_doc_idx)]->id
+                                : 0ULL;
                         const void* pl_sess = static_cast<const void*>(state.session.get());
                         const void* pl_data = static_cast<const void*>(state.world_players.data());
                         const bool need_counts_rebuild =
+                            (s_pl_cache.doc_id != pl_doc_id) ||
                             (s_pl_cache.session_ptr != pl_sess) ||
                             (s_pl_cache.data_ptr != pl_data) ||
                             (s_pl_cache.count != state.world_players.size()) ||
                             (s_pl_cache.was_busy != pl_busy) ||
-                            ((now_pl_t - s_pl_cache.last_refresh_time) >= 0.5);
+                            (pl_busy && (now_pl_t - s_pl_cache.last_refresh_time) >= 0.5);
                         if (need_counts_rebuild) {
                             s_pl_cache.cnt_online = 0;
                             s_pl_cache.cnt_offline = 0;
@@ -2009,6 +2031,7 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                 }
                             }
                             s_pl_cache.account_filter = -1; // force visible_indices refresh below
+                            s_pl_cache.doc_id = pl_doc_id;
                             s_pl_cache.session_ptr = pl_sess;
                             s_pl_cache.data_ptr = pl_data;
                             s_pl_cache.count = state.world_players.size();
@@ -2118,6 +2141,8 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                 max_list_h,
                                 std::max(1.0f, static_cast<float>(visible_indices.size())) * row_h + pad_h);
                             int tp_idx = -1;
+                            static int s_alias_edit_player_idx = -1;
+                            bool open_alias_popup = false;
                             if (ImGui::BeginChild("##WorldPlayersList", ImVec2(0.0f, plist_h), ImGuiChildFlags_Borders)) {
                                 if (visible_indices.empty()) {
                                     ImGui::TextDisabled("Нет игроков по выбранному фильтру.");
@@ -2134,25 +2159,11 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                             }
                                             ImGui::SameLine(0.0f, 4.0f);
                                             if (ImGui::SmallButton("Метка")) {
-                                                ImGui::OpenPopup("##AliasPlayerPop");
+                                                s_alias_edit_player_idx = static_cast<int>(pi);
+                                                open_alias_popup = true;
                                             }
                                             if (ImGui::IsItemHovered()) {
                                                 ImGui::SetTooltip("Задать локальную UI-метку игрока (оригинал и сохран мира НЕ изменяются!)");
-                                            }
-                                            if (ImGui::BeginPopup("##AliasPlayerPop")) {
-                                                const std::string& orig = p.original_name.empty() ? p.name : p.original_name;
-                                                ImGui::TextDisabled("Оригинальное имя (только чтение): %s", orig.c_str());
-                                                ImGui::TextDisabled("Локальная метка в MMEP (не меняет сохран):");
-                                                ImGui::SetNextItemWidth(190.0f);
-                                                input_text_string("##PlayerCustomAlias", p.custom_alias);
-                                                if (ImGui::SmallButton("Сбросить")) {
-                                                    p.custom_alias.clear();
-                                                }
-                                                ImGui::SameLine();
-                                                if (ImGui::SmallButton("Готово")) {
-                                                    ImGui::CloseCurrentPopup();
-                                                }
-                                                ImGui::EndPopup();
                                             }
                                             ImGui::SameLine(0.0f, 5.0f);
                                             // Понятный цветной бейдж типа аккаунта вместо непонятных [v3]/[v4]
@@ -2194,6 +2205,30 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                 }
                             }
                             ImGui::EndChild();
+                            if (open_alias_popup) {
+                                ImGui::OpenPopup("##AliasPlayerPop");
+                            }
+                            if (s_alias_edit_player_idx >= 0 &&
+                                static_cast<std::size_t>(s_alias_edit_player_idx) < state.world_players.size()) {
+                                if (ImGui::BeginPopup("##AliasPlayerPop")) {
+                                    auto& ep = state.world_players[static_cast<std::size_t>(s_alias_edit_player_idx)];
+                                    const std::string& orig = ep.original_name.empty() ? ep.name : ep.original_name;
+                                    ImGui::TextDisabled("Оригинальное имя (только чтение): %s", orig.c_str());
+                                    ImGui::TextDisabled("Локальная метка в MMEP (не меняет сохран):");
+                                    ImGui::SetNextItemWidth(190.0f);
+                                    input_text_string("##PlayerCustomAlias", ep.custom_alias);
+                                    if (ImGui::SmallButton("Сбросить")) {
+                                        ep.custom_alias.clear();
+                                    }
+                                    ImGui::SameLine();
+                                    if (ImGui::SmallButton("Готово")) {
+                                        ImGui::CloseCurrentPopup();
+                                    }
+                                    ImGui::EndPopup();
+                                }
+                            } else {
+                                s_alias_edit_player_idx = -1;
+                            }
                             if (tp_idx >= 0) {
                                 state.teleport_to_player(static_cast<std::size_t>(tp_idx));
                             }
@@ -3013,33 +3048,18 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                             ImGui::PopID();
                         };
 
+                        // Render all local resource packs strictly in true priority order [0..N-1]
+                        // so ^ / v buttons always match visual order (embedded packs tagged inline with [Встр.])!
                         auto is_embedded_rp = [](const mmep::assets::SourceDescriptor& rp) -> bool {
                             return rp.id.starts_with("embedded_rp") || rp.id.starts_with("world_rp");
                         };
-                        bool has_embedded_rps = false;
-                        for (const auto& rp : state.local_resource_packs) {
-                            if (is_embedded_rp(rp)) {
-                                has_embedded_rps = true;
-                                break;
-                            }
-                        }
-                        if (has_embedded_rps) {
-                            ImGui::TextColored(colors.accent, "Встроенные паки карты / сервера");
-                            for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
-                                if (is_embedded_rp(state.local_resource_packs[i])) {
-                                    draw_rp_row(i, state.local_resource_packs.size(), state.local_resource_packs[i], true);
-                                }
-                            }
-                            ImGui::Separator();
-                        }
-                        bool any_manual_local = false;
                         for (std::size_t i = 0; i < state.local_resource_packs.size(); ++i) {
-                            if (!is_embedded_rp(state.local_resource_packs[i])) {
-                                any_manual_local = true;
-                                draw_rp_row(i, state.local_resource_packs.size(), state.local_resource_packs[i], true);
+                            auto rp_view = state.local_resource_packs[i];
+                            if (is_embedded_rp(rp_view)) {
+                                rp_view.display_name = "[Встр.] " + rp_view.display_name;
                             }
+                            draw_rp_row(i, state.local_resource_packs.size(), rp_view, true);
                         }
-                        (void)any_manual_local;
                         if (!state.session_isolate_global_assets) {
                             for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
                                 draw_rp_row(i, state.asset_profile.resource_packs.size(), state.asset_profile.resource_packs[i], false);

@@ -19,7 +19,7 @@
 namespace mmep::cli {
 
 int cmd_gen_bench_world(int argc, char** argv) {
-    if (argc < 3 || std::string_view(argv[2]) == "--help") {
+    auto print_help = []() {
         std::cout
             << "Usage: mmep-cli gen-bench-world <out_dir> [options]\n"
             << "Options:\n"
@@ -27,7 +27,16 @@ int cmd_gen_bench_world(int argc, char** argv) {
             << "  --chunks <N>    Approximate chunk count for standard/legacy presets (default: 64)\n"
             << "  --regions <R>   Grid side in .mca regions for megaworld preset (default: 5 -> 5x5 = 25 regions)\n"
             << "  --seed <S>      Deterministic RNG seed (default: 202604)\n";
-        return argc < 3 ? 1 : 0;
+    };
+    if (argc < 3) {
+        print_help();
+        return 1;
+    }
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h") {
+            print_help();
+            return 0;
+        }
     }
 
     world::BenchWorldOptions opts{};
@@ -56,6 +65,9 @@ int cmd_gen_bench_world(int argc, char** argv) {
         } else if (auto v = take_val("--seed")) {
             try { opts.seed = std::stoull(std::string(*v)); }
             catch (...) { spdlog::error("Invalid --seed"); return 1; }
+        } else {
+            spdlog::error("Unknown option or missing value for gen-bench-world: '{}'", arg);
+            return 1;
         }
     }
 

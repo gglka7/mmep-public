@@ -1,6 +1,6 @@
 # MMEP
 
-Open-source standalone 3D world editor and mod-aware 3D exporter for **Minecraft: Java Edition (1.2–26.4+)**, written independently from scratch in C++20 from open format specifications with **SDL3 + SDL_GPU (Vulkan / Direct3D 12)** and **Dear ImGui**.
+Open-source standalone 3D world editor and mod-aware 3D exporter for **Minecraft: Java Edition (1.2–26.4+)**, written independently from scratch in C++20 from open format specifications with **SDL3 + SDL_GPU (Vulkan / Direct3D 12 / Apple Metal)** and **Dear ImGui**.
 
 > **NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.**
 
@@ -42,7 +42,7 @@ cmake --build --preset linux-release -j
 ctest --preset linux-release --output-on-failure
 
 # Windows x64 / ARM64 (Direct3D 12 + optional Vulkan)
-cmake --preset windows-release        # or windows-arm64-release (native or x64->ARM64 cross-compile)
+cmake --preset windows-release        # or windows-arm64-release (x64->ARM64 cross-compile via VCPKG_HOST_TRIPLET=x64-windows)
 cmake --build --preset windows-release
 ctest --preset windows-release --output-on-failure
 

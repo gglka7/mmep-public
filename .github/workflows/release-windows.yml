@@ -60,7 +60,7 @@ jobs:
             crt_arch: arm64
             pe_machine: "0xAA64"
             preset_release: windows-arm64-release
-            preset_debug: windows-arm64-release
+            preset_debug: windows-arm64-debug
             is_cross: true
     if: >-
       github.event_name != 'workflow_dispatch' ||
@@ -240,7 +240,8 @@ jobs:
             Copy-Item -Path $helperExe -Destination $stageDir
           }
 
-          $vcpkgBinSub = if ($preset -eq "windows-debug") { "vcpkg_installed\$triplet\debug\bin\*.dll" } else { "vcpkg_installed\$triplet\bin\*.dll" }
+          $isDebugPreset = $preset -like "*-debug"
+          $vcpkgBinSub = if ($isDebugPreset) { "vcpkg_installed\$triplet\debug\bin\*.dll" } else { "vcpkg_installed\$triplet\bin\*.dll" }
           $dllSources = @(
             (Join-Path $buildDir "apps\mmep-desktop\*.dll"),
             (Join-Path $buildDir "apps\mmep-cli\*.dll"),
@@ -254,17 +255,45 @@ jobs:
             }
           }
 
-          if ($preset -ne "windows-debug" -and -not [string]::IsNullOrWhiteSpace($env:VCToolsRedistDir)) {
+          if (-not $isDebugPreset) {
+            if ([string]::IsNullOrWhiteSpace($env:VCToolsRedistDir)) {
+              throw "VCToolsRedistDir is not set — cannot bundle MSVC CRT redistributable DLLs for $arch!"
+            }
             $crtBase = Join-Path $env:VCToolsRedistDir $crtArch
-            if (Test-Path $crtBase) {
-              $crtDirs = Get-ChildItem -Path $crtBase -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue
-              foreach ($dir in $crtDirs) {
-                Get-ChildItem -Path $dir.FullName -Filter "*.dll" | ForEach-Object {
-                  Copy-Item -Path $_.FullName -Destination $stageDir -Force
-                }
+            if (-not (Test-Path $crtBase)) {
+              throw "Missing MSVC CRT redist directory for ${arch}: $crtBase"
+            }
+            $crtDirs = Get-ChildItem -Path $crtBase -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue
+            $crtCopied = 0
+            foreach ($dir in $crtDirs) {
+              Get-ChildItem -Path $dir.FullName -Filter "*.dll" | ForEach-Object {
+                Copy-Item -Path $_.FullName -Destination $stageDir -Force
+                $crtCopied++
               }
             }
+            if ($crtCopied -eq 0) {
+              throw "No MSVC CRT redist DLLs found under $crtBase for $arch!"
+            }
+            Write-Host "Bundled $crtCopied MSVC CRT DLLs for $arch from $crtBase."
           }
+
+          # Verify PE machine type (0x8664 / 0xAA64) on ALL staged executables (including helpers) and ALL DLLs!
+          $stagedBins = Get-ChildItem -Path $stageDir -File | Where-Object { $_.Extension -ieq ".exe" -or $_.Extension -ieq ".dll" }
+          foreach ($binFile in $stagedBins) {
+            $eb = [System.IO.File]::ReadAllBytes($binFile.FullName)
+            if ($eb.Length -lt 0x40 -or $eb[0] -ne 0x4D -or $eb[1] -ne 0x5A) {
+              throw "Invalid MZ/PE header in staged binary: $($binFile.Name)"
+            }
+            $peOff = [BitConverter]::ToInt32($eb, 0x3C)
+            if ($peOff -lt 0 -or ($peOff + 6) -gt $eb.Length) {
+              throw "Corrupt PE header offset in staged binary: $($binFile.Name)"
+            }
+            $machine = [BitConverter]::ToUInt16($eb, $peOff + 4)
+            if ($machine -ne $expectedMachine) {
+              throw "PE architecture mismatch in $($binFile.Name): expected 0x$($expectedMachine.ToString('X4')), got 0x$($machine.ToString('X4'))"
+            }
+          }
+          Write-Host "Verified PE machine type 0x$($expectedMachine.ToString('X4')) across all $($stagedBins.Count) staged .exe/.dll binaries."
 
           foreach ($doc in @("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "README.md")) {
             if (Test-Path $doc) {

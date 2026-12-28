@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -53,7 +54,7 @@ bool parse_f32(const char* s, float& out) {
         std::size_t idx = 0;
         const std::string str(s);
         out = std::stof(str, &idx);
-        return idx == str.size();
+        return idx == str.size() && std::isfinite(out);
     } catch (...) {
         return false;
     }
@@ -119,8 +120,8 @@ int cmd_export(int argc, char** argv) {
         } else if (arg == "--dim" && i + 1 < argc) {
             dimension_id = argv[++i];
         } else if (arg == "--scale" && i + 1 < argc) {
-            if (!parse_f32(argv[++i], scale) || scale <= 0.0f) {
-                spdlog::error("Invalid --scale value");
+            if (!parse_f32(argv[++i], scale) || !std::isfinite(scale) || scale <= 0.0f) {
+                spdlog::error("Invalid --scale value (must be finite and > 0)");
                 return 1;
             }
         } else if (arg == "--blend" && i + 1 < argc) {
@@ -244,7 +245,7 @@ int cmd_export(int argc, char** argv) {
              it.increment(ec)) {
             std::error_code fe_ec;
             if (it->is_regular_file(fe_ec) && !fe_ec &&
-                io::path_to_utf8(it->path().filename()).ends_with(".jar")) {
+                to_lower_ascii(io::path_to_utf8(it->path().filename())).ends_with(".jar")) {
                 found.push_back(it->path());
             }
         }

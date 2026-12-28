@@ -257,7 +257,7 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
             ImGui::SeparatorText("Видеопамять (VRAM)");
             if (begin_pref_table("##PrefVramTbl")) {
                 pref_row("Адаптивный лимит VRAM",
-                         "Автоматически выделяет ~70% от реальной видеопамяти вашей видеокарты.", [&]() {
+                         "Автоматически выделяет ~60% от реальной видеопамяти вашей видеокарты.", [&]() {
                     if (ImGui::Checkbox("Авто (по видеокарте)##PrefAutoVram", &state.settings.auto_gpu_vram)) {
                         state.apply_settings_to_runtime();
                     }

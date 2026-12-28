@@ -213,8 +213,18 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
     bool need_rebuild = false;
     std::error_code ec;
 
-    // 1. Явная сохранённая привязка для этого мира
-    if (const auto* b = find_world_asset_binding(world_dir)) {
+    // 1. Явная сохранённая привязка ассетов для этого мира
+    // (если WorldAssetBinding создан только ради закладок камеры или open_mode_override,
+    //  не блокируем авто-подхват инстанса лаунчера!)
+    const auto* b = find_world_asset_binding(world_dir);
+    const bool has_explicit_asset_binding =
+        (b != nullptr) &&
+        (!b->client_jar.empty() ||
+         b->isolate_global_assets ||
+         b->has_programmer_art_override ||
+         !b->mods.empty() ||
+         !b->resource_packs.empty());
+    if (has_explicit_asset_binding) {
         if (!b->client_jar.empty()) {
             const auto jp = mmep::io::path_from_utf8(b->client_jar);
             if (std::filesystem::is_regular_file(jp, ec) && !ec) {

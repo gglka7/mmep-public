@@ -88,8 +88,7 @@ void open_log_folder_in_os(AppState& state) {
         return;
     }
     const std::filesystem::path dir = state.active_log_path.parent_path();
-    const std::string url = "file://" + mmep::io::path_to_utf8(dir);
-    if (!SDL_OpenURL(url.c_str())) {
+    if (!open_path_in_os(dir, nullptr)) {
         state.log_status(
             StatusSeverity::Info,
             "Папка логов: " + mmep::io::path_to_utf8(dir));
@@ -986,7 +985,7 @@ void process_pending_dialogs(AppState& state) {
                 state.scan_and_add_instance(ev.path);
                 break;
             case DialogAction::SelectVanillaJar:
-                state.set_vanilla_jar(ev.path);
+                state.set_vanilla_jar(ev.path, true);
                 break;
             case DialogAction::SelectSessionVanillaJar:
                 state.set_session_vanilla_jar(ev.path);
@@ -1688,8 +1687,7 @@ bool draw_desktop_ui(
                 if (!state.toast_open_dir.empty()) {
                     ImGui::SameLine(0.0f, 10.0f);
                     if (ImGui::SmallButton("Открыть папку##ToastOpenDir")) {
-                        const std::string url = "file://" + mmep::io::path_to_utf8(state.toast_open_dir);
-                        (void)SDL_OpenURL(url.c_str());
+                        (void)open_path_in_os(state.toast_open_dir, &state);
                     }
                 }
             }
@@ -1700,6 +1698,53 @@ bool draw_desktop_ui(
     }
 
     return keep_running;
+}
+
+std::string make_file_url_from_path(const std::filesystem::path& path) {
+    std::error_code ec;
+    const auto abs_p = std::filesystem::absolute(path, ec);
+    std::string utf8 = mmep::io::path_to_utf8(ec ? path : abs_p);
+    std::replace(utf8.begin(), utf8.end(), '\\', '/');
+    std::string out = "file://";
+    if (utf8.size() >= 2 &&
+        ((utf8[0] >= 'A' && utf8[0] <= 'Z') || (utf8[0] >= 'a' && utf8[0] <= 'z')) &&
+        utf8[1] == ':') {
+        out.push_back('/');
+    } else if (utf8.empty() || utf8.front() != '/') {
+        out.push_back('/');
+    }
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    for (std::size_t i = 0; i < utf8.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(utf8[i]);
+        const bool is_drive_colon = (i == 1 && c == ':' &&
+            ((utf8[0] >= 'A' && utf8[0] <= 'Z') || (utf8[0] >= 'a' && utf8[0] <= 'z')));
+        const bool unreserved =
+            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '/' ||
+            is_drive_colon;
+        if (unreserved) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4U) & 0x0FU]);
+            out.push_back(kHex[c & 0x0FU]);
+        }
+    }
+    return out;
+}
+
+bool open_path_in_os(const std::filesystem::path& path, AppState* state) {
+    if (path.empty()) {
+        return false;
+    }
+    const std::string url = make_file_url_from_path(path);
+    if (SDL_OpenURL(url.c_str())) {
+        return true;
+    }
+    if (state != nullptr) {
+        state->log_status(StatusSeverity::Info, "Путь: " + mmep::io::path_to_utf8(path));
+    }
+    return false;
 }
 
 } // namespace mmep::desktop
