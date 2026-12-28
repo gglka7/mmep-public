@@ -429,6 +429,32 @@ UiFonts load_desktop_fonts(ImGuiIO& io, float base_size_px) {
         "Z:/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "Z:/usr/share/fonts/TTF/DejaVuSans.ttf",
     };
+#elif defined(__APPLE__)
+    const std::vector<std::filesystem::path> sans_candidates = {
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/Library/Fonts/Arial.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Supplemental/Verdana.ttf",
+        "/System/Library/Fonts/Supplemental/Tahoma.ttf",
+    };
+
+    const std::vector<std::filesystem::path> mono_candidates = {
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        "/System/Library/Fonts/Monaco.ttf",
+    };
+
+    const std::vector<std::filesystem::path> fallback_symbol_candidates = {
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+    };
 #else
     const std::vector<std::filesystem::path> sans_candidates = {
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",

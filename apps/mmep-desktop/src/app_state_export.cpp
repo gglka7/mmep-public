@@ -283,6 +283,9 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
     const bool do_tiles = export_split_tiles && (fmt != ExportFormat::SchemV2);
     const int tile_chunks = std::clamp(export_tile_chunks, 4, 64);
     mmep::mesher::MeshOptions m_opts = mesh_options;
+    std::shared_ptr<const mmep::assets::AssetVfs> vfs_snap = vfs;
+    std::shared_ptr<const mmep::assets::ModAdapterRegistry> adapters_snap = mod_adapters;
+    m_opts.adapters = adapters_snap.get();
     m_opts.world_min_y = session->min_valid_y();
     // При экспорте ВСЕГДА оставляем нижнюю грань на уровне пустоты и делаем сплошной срез по границе бокса,
     // чтобы в Blender не было полых стен или открытого дна!
@@ -296,7 +299,6 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
     const mmep::exporter::ObjExportOptions o_opts = obj_options;
     const mmep::exporter::SchemExportOptions s_opts = schem_options;
     mmep::world::WorldSession* session_ptr = session.get();
-    const mmep::assets::AssetVfs* vfs_ptr = vfs.get();
     last_export_path = output_path;
 
     {
@@ -313,13 +315,17 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
         worker_thread_.join();
     }
     worker_thread_ = std::thread(
-        [this, session_ptr, vfs_ptr, lo, hi, fmt, do_tiles, tile_chunks, m_opts, g_opts, o_opts, s_opts, output_path]() {
+        [this, session_ptr, vfs_snap = std::move(vfs_snap), adapters_snap = std::move(adapters_snap),
+         lo, hi, fmt, do_tiles, tile_chunks, m_opts, g_opts, o_opts, s_opts, output_path]() mutable {
+            (void)adapters_snap;
+            const mmep::assets::AssetVfs* vfs_ptr = vfs_snap.get();
             const auto t0 = std::chrono::steady_clock::now();
 
             StatusSeverity sev = StatusSeverity::Success;
             std::string summary;
             std::string notice;
 
+            try {
             if (fmt == ExportFormat::SchemV2) {
                 auto res = mmep::exporter::export_world_box_to_schem_v2(
                     *session_ptr, lo, hi, output_path, s_opts);
@@ -537,6 +543,13 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                         }
                     }
                 }
+            }
+            } catch (const std::exception& e) {
+                sev = StatusSeverity::Error;
+                notice = std::string("Внутренняя ошибка экспорта: ") + e.what();
+            } catch (...) {
+                sev = StatusSeverity::Error;
+                notice = "Неизвестная внутренняя ошибка экспорта.";
             }
 
             {

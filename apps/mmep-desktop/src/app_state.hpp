@@ -847,8 +847,8 @@ public:
     std::filesystem::path last_export_path;
     HdScreenshotConfig hd_screenshot{};
 
-    // Асинхронные диалоги и журнал
-    DialogQueue dialog_queue;
+    // Асинхронные диалоги (shared_ptr предотвращает UAF, если OS-диалог вернётся после закрытия окна) и журнал
+    std::shared_ptr<DialogQueue> dialog_queue = std::make_shared<DialogQueue>();
     std::deque<StatusEntry> status_log;
     static constexpr std::size_t kMaxLogEntries = 128;
 

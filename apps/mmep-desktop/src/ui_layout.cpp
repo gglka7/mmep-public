@@ -34,18 +34,22 @@ namespace mmep::desktop {
 namespace {
 
 struct DialogCallbackContext {
-    DialogQueue* queue = nullptr;
+    std::weak_ptr<DialogQueue> queue;
     DialogAction action = DialogAction::None;
 };
 
 void SDLCALL on_sdl_dialog_completed(void* userdata, const char* const* filelist, int filter) {
     (void)filter;
     std::unique_ptr<DialogCallbackContext> ctx(static_cast<DialogCallbackContext*>(userdata));
-    if (ctx == nullptr || ctx->queue == nullptr) {
+    if (ctx == nullptr) {
+        return;
+    }
+    auto queue = ctx->queue.lock();
+    if (!queue) {
         return;
     }
     if (filelist == nullptr || filelist[0] == nullptr) {
-        ctx->queue->push_cancelled(ctx->action);
+        queue->push_cancelled(ctx->action);
         return;
     }
     std::vector<std::filesystem::path> all;
@@ -53,9 +57,9 @@ void SDLCALL on_sdl_dialog_completed(void* userdata, const char* const* filelist
         all.push_back(mmep::io::path_from_utf8(filelist[i]));
     }
     if (all.size() > 1) {
-        ctx->queue->push_many(ctx->action, std::move(all));
+        queue->push_many(ctx->action, std::move(all));
     } else if (!all.empty()) {
-        ctx->queue->push(ctx->action, std::move(all.front()));
+        queue->push(ctx->action, std::move(all.front()));
     }
 }
 
@@ -796,7 +800,7 @@ std::string format_unix_datetime_local(std::int64_t unix_sec) {
 }
 
 void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action) {
-    auto* ctx = new DialogCallbackContext{&state.dialog_queue, action};
+    auto* ctx = new DialogCallbackContext{state.dialog_queue, action};
 
     static const SDL_DialogFileFilter kJarFilters[] = {
         {"Minecraft / Mod JAR & ZIP", "jar;zip"},
@@ -952,7 +956,10 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
 }
 
 void process_pending_dialogs(AppState& state) {
-    const auto events = state.dialog_queue.drain();
+    if (!state.dialog_queue) {
+        return;
+    }
+    const auto events = state.dialog_queue->drain();
     for (const auto& ev : events) {
         if (ev.cancelled) {
             if (ev.action == DialogAction::SaveWorldCopyFolder) {

@@ -1066,6 +1066,14 @@ void AppState::clear_edit_layer(std::uint64_t layer_id) {
 }
 
 void AppState::merge_down_edit_layer(std::uint64_t layer_id) {
+    if (session != nullptr) {
+        if (is_streaming_3d_running()) {
+            cancel_and_join_worker();
+        } else if (is_job_running()) {
+            log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед объединением слоя.");
+            return;
+        }
+    }
     const auto* layer = edit_layers.find_layer(layer_id);
     const std::string lname = layer ? layer->name : std::string{};
     if (session != nullptr) {
