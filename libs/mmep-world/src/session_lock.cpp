@@ -47,11 +47,6 @@ std::map<std::pair<dev_t, ino_t>, std::size_t>& posix_active_locks() {
     return locks;
 }
 
-void register_posix_active_lock(dev_t dev, ino_t ino) {
-    std::lock_guard lock(posix_active_locks_mutex());
-    ++posix_active_locks()[{dev, ino}];
-}
-
 void unregister_posix_active_lock(dev_t dev, ino_t ino) noexcept {
     try {
         std::lock_guard lock(posix_active_locks_mutex());
@@ -65,13 +60,6 @@ void unregister_posix_active_lock(dev_t dev, ino_t ino) noexcept {
         }
     } catch (...) {
     }
-}
-
-bool is_posix_active_lock_held_by_self(dev_t dev, ino_t ino) {
-    std::lock_guard lock(posix_active_locks_mutex());
-    const auto& locks = posix_active_locks();
-    auto it = locks.find({dev, ino});
-    return it != locks.end() && it->second > 0;
 }
 
 int try_acquire_record_lock(int fd, bool& used_ofd) noexcept {
@@ -272,6 +260,18 @@ io::Result<SessionLock> SessionLock::acquire(const std::filesystem::path& world_
     lock.impl_->handle = h;
     return lock;
 #else
+    // Serialize acquire() / is_locked() against the process-local active inode registry so
+    // macOS / POSIX F_SETLK fallback NEVER calls open()+close() on an inode already locked by
+    // this process (POSIX close() drops ALL process-wide F_SETLK locks on that inode!).
+    std::lock_guard reg_lock(posix_active_locks_mutex());
+    struct stat pre_st{};
+    if (::stat(lock_path.c_str(), &pre_st) == 0) {
+        const auto& active = posix_active_locks();
+        if (auto it = active.find({pre_st.st_dev, pre_st.st_ino});
+            it != active.end() && it->second > 0) {
+            return io::make_error("World locked (session.lock already held by this process)");
+        }
+    }
     const int fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) {
         return io::make_error("Cannot open session.lock: " + std::string(std::strerror(errno)));
@@ -306,7 +306,7 @@ io::Result<SessionLock> SessionLock::acquire(const std::filesystem::path& world_
     lock.impl_->used_ofd = used_ofd;
     lock.impl_->dev = st.st_dev;
     lock.impl_->ino = st.st_ino;
-    register_posix_active_lock(st.st_dev, st.st_ino);
+    ++posix_active_locks()[{st.st_dev, st.st_ino}];
     return lock;
 #endif
 }
@@ -335,9 +335,12 @@ bool SessionLock::is_locked(const std::filesystem::path& world_dir) {
     CloseHandle(h);
     return !ok;
 #else
+    std::lock_guard reg_lock(posix_active_locks_mutex());
     struct stat st{};
     if (::stat(lock_path.c_str(), &st) == 0) {
-        if (is_posix_active_lock_held_by_self(st.st_dev, st.st_ino)) {
+        const auto& active = posix_active_locks();
+        if (auto it = active.find({st.st_dev, st.st_ino});
+            it != active.end() && it->second > 0) {
             return true;
         }
     } else if (errno == ENOENT) {

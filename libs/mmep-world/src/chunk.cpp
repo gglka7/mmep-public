@@ -7,6 +7,7 @@
 #include "mmep/world/palette_codec.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <unordered_map>
@@ -112,9 +113,13 @@ void ChunkData::set_block(int lx, int world_y, int lz, RuntimeStateId state) {
         if (it->second->get_block(lx, block_local_in_section(world_y), lz) == state) return;
         // True Copy-on-Write: mutate in place when exclusively owned by this ChunkData
         // (undo/redo snapshots hold their own shared_ptr, bumping use_count() > 1).
-        sec = (it->second.use_count() == 1)
-            ? std::const_pointer_cast<ChunkSection>(it->second)
-            : it->second->clone_mutable();
+        // Acquire fence pairs with release-decrement from any thread that dropped the prior reference (ARM64 safety).
+        if (it->second.use_count() == 1) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            sec = std::const_pointer_cast<ChunkSection>(it->second);
+        } else {
+            sec = it->second->clone_mutable();
+        }
     }
     sec->set_block(lx, block_local_in_section(world_y), lz, state);
     sections[sy8] = std::move(sec);
@@ -146,9 +151,12 @@ void ChunkData::set_biome(int lx, int world_y, int lz, BiomeId biome) {
         sec->fill_biomes(biome, default_biome_resolution);
     } else {
         if (it->second->get_biome(lx, block_local_in_section(world_y), lz) == biome) return;
-        sec = (it->second.use_count() == 1)
-            ? std::const_pointer_cast<ChunkSection>(it->second)
-            : it->second->clone_mutable();
+        if (it->second.use_count() == 1) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            sec = std::const_pointer_cast<ChunkSection>(it->second);
+        } else {
+            sec = it->second->clone_mutable();
+        }
         sec->set_biome(lx, block_local_in_section(world_y), lz, biome);
     }
     sections[sy8] = std::move(sec);
@@ -163,6 +171,7 @@ void ChunkData::compact_palettes() {
         if (!sec_ptr || sec_ptr.use_count() != 1) {
             continue;
         }
+        std::atomic_thread_fence(std::memory_order_acquire);
         auto mutable_sec = std::const_pointer_cast<ChunkSection>(sec_ptr);
         mutable_sec->compact_block_palette();
         mutable_sec->compact_biome_palette();

@@ -135,7 +135,11 @@ std::string extract_skin_hash_from_base64_value(std::string_view b64) {
     if (!texs.contains("SKIN") || !texs["SKIN"].is_object()) {
         return {};
     }
-    const std::string url = texs["SKIN"].value("url", std::string{});
+    const auto& skin = texs["SKIN"];
+    if (!skin.contains("url") || !skin["url"].is_string()) {
+        return {};
+    }
+    const std::string url = skin["url"].get<std::string>();
     if (url.empty()) {
         return {};
     }
@@ -310,8 +314,19 @@ void flatten_json_text_component(const nlohmann::json& j, std::string& out, int 
         const char c = named_color_to_section_code(j["color"].get<std::string>());
         if (c != '\0') append_section_code(out, c);
     }
-    if (j.value("bold", false)) append_section_code(out, 'l');
-    if (j.value("italic", false)) append_section_code(out, 'o');
+    auto json_flag_true = [](const nlohmann::json& obj, const char* key) -> bool {
+        auto it = obj.find(key);
+        if (it == obj.end()) return false;
+        if (it->is_boolean()) return it->get<bool>();
+        if (it->is_string()) {
+            const auto& s = it->get_ref<const std::string&>();
+            return s == "true" || s == "1";
+        }
+        if (it->is_number_integer()) return it->get<std::int64_t>() != 0;
+        return false;
+    };
+    if (json_flag_true(j, "bold")) append_section_code(out, 'l');
+    if (json_flag_true(j, "italic")) append_section_code(out, 'o');
     if (j.contains("text") && j["text"].is_string()) {
         out.append(j["text"].get<std::string>());
     } else if (j.contains("translate") && j["translate"].is_string()) {

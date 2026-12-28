@@ -781,12 +781,12 @@ io::Result<PasteStats> paste_clipboard_into_session(
     for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
         for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
             const ChunkPos cpos{cx, cz};
-            auto c_res = session.get_chunk(cpos);
-            if (!c_res || c_res.value() == nullptr || !session.is_chunk_editable(*c_res.value())) {
+            auto c_res = session.get_chunk_shared(cpos);
+            if (!c_res || !c_res.value() || !session.is_chunk_editable(*c_res.value())) {
                 if (!opts.skip_missing_chunks) {
                     if (managed_tx) session.rollback_transaction();
                     if (!c_res) return c_res.error();
-                    if (c_res.value() != nullptr && c_res.value()->is_proto_chunk() &&
+                    if (c_res.value() && c_res.value()->is_proto_chunk() &&
                         !session.allow_proto_chunk_edits()) {
                         return io::make_error(
                             "Refusing to paste into ungenerated proto-chunk (Status='" +
@@ -799,15 +799,14 @@ io::Result<PasteStats> paste_clipboard_into_session(
                 continue;
             }
 
-            ChunkData* chunk = c_res.value();
+            std::shared_ptr<ChunkData> orig_chunk = std::move(c_res.value());
+            std::shared_ptr<ChunkData> writable_chunk;
             const std::int32_t wx_lo = std::max(x0, cx * 16);
             const std::int32_t wx_hi = std::min(x1, cx * 16 + 15);
             const std::int32_t wz_lo = std::max(z0, cz * 16);
             const std::int32_t wz_hi = std::min(z1, cz * 16 + 15);
             const std::int32_t valid_y_min = session.min_valid_y();
             const std::int32_t valid_y_max = session.max_valid_y();
-
-            bool chunk_mutated = false;
 
             for (std::int32_t wy = y0; wy <= y1; ++wy) {
                 const std::int32_t ly = wy - y0;
@@ -832,35 +831,38 @@ io::Result<PasteStats> paste_clipboard_into_session(
 
                         const int clx = block_local_in_section(wx);
                         const RuntimeStateId target_sid = resolved_states[pid];
-                        if (chunk->get_block(clx, wy, clz) != target_sid) {
-                            if (!chunk_mutated) {
-                                session.record_chunk_for_transaction(cpos, *chunk);
-                                chunk_mutated = true;
+                        const ChunkData& cur_view = writable_chunk ? *writable_chunk : *orig_chunk;
+                        if (cur_view.get_block(clx, wy, clz) != target_sid) {
+                            if (!writable_chunk) {
+                                session.record_chunk_for_transaction(cpos, *orig_chunk);
+                                writable_chunk = std::make_shared<ChunkData>(*orig_chunk);
                             }
                             const BlockPos wp{wx, wy, wz};
-                            chunk->set_block(clx, wy, clz, target_sid);
-                            chunk->remove_block_entity_at(wp);
+                            writable_chunk->set_block(clx, wy, clz, target_sid);
+                            writable_chunk->remove_block_entity_at(wp);
                             ++stats.blocks_pasted;
                             expand_dirty(wp);
                         }
 
                         if (do_biomes) {
                             const std::uint32_t bpid = clip.biomes[idx];
+                            const ChunkData& biome_view = writable_chunk ? *writable_chunk : *orig_chunk;
                             if (bpid < resolved_biomes.size() &&
-                                chunk->get_biome(clx, wy, clz) != resolved_biomes[bpid]) {
-                                if (!chunk_mutated) {
-                                    session.record_chunk_for_transaction(cpos, *chunk);
-                                    chunk_mutated = true;
+                                biome_view.get_biome(clx, wy, clz) != resolved_biomes[bpid]) {
+                                if (!writable_chunk) {
+                                    session.record_chunk_for_transaction(cpos, *orig_chunk);
+                                    writable_chunk = std::make_shared<ChunkData>(*orig_chunk);
                                 }
-                                chunk->set_biome(clx, wy, clz, resolved_biomes[bpid]);
+                                writable_chunk->set_biome(clx, wy, clz, resolved_biomes[bpid]);
                             }
                         }
                     }
                 }
             }
 
-            if (chunk_mutated) {
-                session.notify_chunk_mutated(cpos);
+            if (writable_chunk) {
+                writable_chunk->compact_palettes();
+                session.publish_mutated_chunk(cpos, std::move(writable_chunk));
                 touched_chunks.insert(cpos);
             }
         }

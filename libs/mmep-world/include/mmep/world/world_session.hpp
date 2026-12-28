@@ -204,9 +204,10 @@ public:
     [[nodiscard]] bool has_active_transaction() const noexcept {
         return has_active_tx_.load(std::memory_order_acquire);
     }
-    // Low-level hooks for high-throughput bulk/clipboard editors mutating a cached ChunkData* directly
+    // Low-level hooks for high-throughput bulk/clipboard editors
     void record_chunk_for_transaction(ChunkPos pos, const ChunkData& chunk);
     void notify_chunk_mutated(ChunkPos pos);
+    void publish_mutated_chunk(ChunkPos pos, std::shared_ptr<ChunkData> chunk);
 
     [[nodiscard]] io::Result<bool> set_block(BlockPos pos, RuntimeStateId state);
     [[nodiscard]] io::Result<bool> set_block_entity(const RawBlockEntity& be);
@@ -321,6 +322,7 @@ private:
     DimensionInfo dimension_;
     WorldSessionOptions options_;
     std::int32_t world_data_version_ = 0;
+    std::int64_t autosave_session_token_ = 0;
     std::atomic<std::int32_t> min_valid_y_{-64};
     std::atomic<std::int32_t> max_valid_y_{319};
     std::unordered_map<std::uint16_t, std::string> legacy_fml_block_ids_;

@@ -142,6 +142,23 @@ io::Result<StructureImportResult> decode_litematic_nbt(
             (w64 * h64) > (kMaxStructureVolume / l64)) {
             return io::make_error("Litematic region dimensions exceed safety limit");
         }
+        const auto* pal_list = rcomp->get_list("BlockStatePalette");
+        const auto* packed_longs = rcomp->get("BlockStates") ? rcomp->get("BlockStates")->as_long_array() : nullptr;
+        if (!pal_list || pal_list->items.empty() || !packed_longs) {
+            continue;
+        }
+        const std::uint64_t rvol = static_cast<std::uint64_t>(w64) *
+                                   static_cast<std::uint64_t>(h64) *
+                                   static_cast<std::uint64_t>(l64);
+        std::size_t bits = 2;
+        while ((1ULL << bits) < pal_list->items.size() && bits < 31) {
+            ++bits;
+        }
+        const std::uint64_t needed_longs = (rvol * static_cast<std::uint64_t>(bits) + 63ULL) / 64ULL;
+        if (packed_longs->size() < needed_longs) {
+            return io::make_error("Corrupt Litematic: truncated BlockStates array for region dimensions");
+        }
+
         pr.w = static_cast<std::int32_t>(w64);
         pr.h = static_cast<std::int32_t>(h64);
         pr.l = static_cast<std::int32_t>(l64);
@@ -332,6 +349,13 @@ io::Result<StructureImportResult> decode_vanilla_nbt_structure(
     const auto* blocks_list = root.get_list("blocks");
     if (!blocks_list) {
         return io::make_error("Vanilla structure .nbt missing 'blocks' list");
+    }
+    if (vol64 > 65536LL && blocks_list->items.empty()) {
+        return io::make_error("Vanilla structure .nbt declares huge volume with empty blocks list");
+    }
+    if (vol64 > 1'048'576LL &&
+        static_cast<std::uint64_t>(blocks_list->items.size()) * 4096ULL < static_cast<std::uint64_t>(vol64)) {
+        return io::make_error("Vanilla structure .nbt bounding box is implausibly sparse for its declared volume");
     }
 
     StructureImportResult res;

@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <fstream>
+#include <random>
 #include <set>
 #include <thread>
 #include <mutex>
@@ -19,6 +20,34 @@
 
 namespace mmep::world {
 namespace {
+
+// Acquire-fence COW helper for weak memory models (ARM64 / Apple Silicon):
+// use_count() uses memory_order_relaxed, so synchronize with releasing readers before mutating in place.
+template <typename T>
+inline void cow_ensure_unique(std::shared_ptr<T>& ptr) {
+    if (ptr.use_count() > 1) {
+        ptr = std::make_shared<T>(*ptr);
+    } else {
+        std::atomic_thread_fence(std::memory_order_acquire);
+    }
+}
+
+std::int64_t generate_autosave_session_token() {
+    std::uint64_t v = 0;
+    try {
+        std::random_device rd;
+        v = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd());
+    } catch (...) {
+        v = 0;
+    }
+    const auto now_ns = static_cast<std::uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count());
+    v ^= (now_ns * 0x9E3779B97F4A7C15ULL);
+    if (v == 0) {
+        v = 1;
+    }
+    return static_cast<std::int64_t>(v);
+}
 
 std::filesystem::path region_file_path(const std::filesystem::path& region_dir, RegionPos rpos) {
     return region_dir / ("r." + std::to_string(rpos.x) + "." + std::to_string(rpos.z) + ".mca");
@@ -327,6 +356,7 @@ io::Result<std::unique_ptr<WorldSession>> WorldSession::open(
         session->max_valid_y_ = 319;
     }
 
+    session->autosave_session_token_ = generate_autosave_session_token();
     return session;
 }
 
@@ -787,13 +817,24 @@ void WorldSession::notify_chunk_mutated(ChunkPos pos) {
     edit_revision_.fetch_add(1, std::memory_order_release);
 }
 
+void WorldSession::publish_mutated_chunk(ChunkPos pos, std::shared_ptr<ChunkData> chunk) {
+    if (!chunk) {
+        return;
+    }
+    {
+        std::unique_lock lock(cache_mutex_);
+        ensure_chunk_cached_locked(pos, std::move(chunk));
+    }
+    edit_revision_.fetch_add(1, std::memory_order_release);
+}
+
 io::Result<RuntimeStateId> WorldSession::get_block(BlockPos pos) {
     const ChunkPos cpos{block_to_chunk(pos.x), block_to_chunk(pos.z)};
-    auto chunk_res = get_chunk(cpos);
+    auto chunk_res = get_chunk_shared(cpos);
     if (!chunk_res) {
         return chunk_res.error();
     }
-    if (chunk_res.value() == nullptr) {
+    if (!chunk_res.value()) {
         return kAirStateId;
     }
     return chunk_res.value()->get_block(
@@ -802,11 +843,11 @@ io::Result<RuntimeStateId> WorldSession::get_block(BlockPos pos) {
 
 io::Result<BiomeId> WorldSession::get_biome(BlockPos pos) {
     const ChunkPos cpos{block_to_chunk(pos.x), block_to_chunk(pos.z)};
-    auto chunk_res = get_chunk(cpos);
+    auto chunk_res = get_chunk_shared(cpos);
     if (!chunk_res) {
         return chunk_res.error();
     }
-    if (chunk_res.value() == nullptr) {
+    if (!chunk_res.value()) {
         return kDefaultBiomeId;
     }
     return chunk_res.value()->get_biome(
@@ -900,9 +941,7 @@ void WorldSession::rollback_transaction() {
     tx_pinned_chunks_.clear();
     for (const auto& [cpos, before_snap] : tx.before) {
         if (auto it = chunks_.find(cpos); it != chunks_.end() && it->second.chunk) {
-            if (it->second.chunk.use_count() > 1) {
-                it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
-            }
+            cow_ensure_unique(it->second.chunk);
             apply_snapshot(*it->second.chunk, before_snap);
             update_cached_bytes_locked(it->second);
         }
@@ -961,16 +1000,12 @@ io::Result<bool> WorldSession::set_block(BlockPos pos, RuntimeStateId state) {
         auto it = chunks_.find(cpos);
         if (it != chunks_.end() && it->second.chunk) {
             chunk.reset();
-            if (it->second.chunk.use_count() > 1) {
-                it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
-            }
+            cow_ensure_unique(it->second.chunk);
             it->second.chunk->set_block(lx, pos.y, lz, state);
             it->second.chunk->remove_block_entity_at(pos);
             update_cached_bytes_locked(it->second);
         } else {
-            if (chunk.use_count() > 1) {
-                chunk = std::make_shared<ChunkData>(*chunk);
-            }
+            cow_ensure_unique(chunk);
             chunk->set_block(lx, pos.y, lz, state);
             chunk->remove_block_entity_at(pos);
             ensure_chunk_cached_locked(cpos, chunk);
@@ -1029,18 +1064,14 @@ io::Result<bool> WorldSession::set_block_entity(const RawBlockEntity& be) {
         auto it = chunks_.find(cpos);
         if (it != chunks_.end() && it->second.chunk) {
             chunk.reset();
-            if (it->second.chunk.use_count() > 1) {
-                it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
-            }
+            cow_ensure_unique(it->second.chunk);
             it->second.chunk->remove_block_entity_at(be.pos);
             it->second.chunk->block_entities.push_back(be);
             it->second.chunk->dirty = true;
             ++it->second.chunk->edit_revision;
             update_cached_bytes_locked(it->second);
         } else {
-            if (chunk.use_count() > 1) {
-                chunk = std::make_shared<ChunkData>(*chunk);
-            }
+            cow_ensure_unique(chunk);
             chunk->remove_block_entity_at(be.pos);
             chunk->block_entities.push_back(be);
             chunk->dirty = true;
@@ -1100,15 +1131,11 @@ io::Result<bool> WorldSession::set_biome(BlockPos pos, BiomeId biome) {
         auto it = chunks_.find(cpos);
         if (it != chunks_.end() && it->second.chunk) {
             chunk.reset();
-            if (it->second.chunk.use_count() > 1) {
-                it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
-            }
+            cow_ensure_unique(it->second.chunk);
             it->second.chunk->set_biome(lx, pos.y, lz, biome);
             update_cached_bytes_locked(it->second);
         } else {
-            if (chunk.use_count() > 1) {
-                chunk = std::make_shared<ChunkData>(*chunk);
-            }
+            cow_ensure_unique(chunk);
             chunk->set_biome(lx, pos.y, lz, biome);
             ensure_chunk_cached_locked(cpos, chunk);
         }
@@ -1723,9 +1750,7 @@ io::Result<bool> WorldSession::undo() {
                 if (chunk_ptr == it->second.chunk) {
                     chunk_ptr.reset();
                 }
-                if (it->second.chunk.use_count() > 1) {
-                    it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
-                }
+                cow_ensure_unique(it->second.chunk);
                 apply_snapshot(*it->second.chunk, tx.before.at(cpos));
                 it->second.chunk->dirty = true;
                 ++it->second.chunk->edit_revision;
@@ -1734,9 +1759,7 @@ io::Result<bool> WorldSession::undo() {
                 touch_lru_locked(cpos);
                 update_cached_bytes_locked(it->second);
             } else {
-                if (chunk_ptr.use_count() > 1) {
-                    chunk_ptr = std::make_shared<ChunkData>(*chunk_ptr);
-                }
+                cow_ensure_unique(chunk_ptr);
                 apply_snapshot(*chunk_ptr, tx.before.at(cpos));
                 chunk_ptr->dirty = true;
                 ++chunk_ptr->edit_revision;
@@ -1799,9 +1822,7 @@ io::Result<bool> WorldSession::redo() {
                 if (chunk_ptr == it->second.chunk) {
                     chunk_ptr.reset();
                 }
-                if (it->second.chunk.use_count() > 1) {
-                    it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
-                }
+                cow_ensure_unique(it->second.chunk);
                 apply_snapshot(*it->second.chunk, tx.after.at(cpos));
                 it->second.chunk->dirty = true;
                 ++it->second.chunk->edit_revision;
@@ -1810,9 +1831,7 @@ io::Result<bool> WorldSession::redo() {
                 touch_lru_locked(cpos);
                 update_cached_bytes_locked(it->second);
             } else {
-                if (chunk_ptr.use_count() > 1) {
-                    chunk_ptr = std::make_shared<ChunkData>(*chunk_ptr);
-                }
+                cow_ensure_unique(chunk_ptr);
                 apply_snapshot(*chunk_ptr, tx.after.at(cpos));
                 chunk_ptr->dirty = true;
                 ++chunk_ptr->edit_revision;
@@ -1928,14 +1947,14 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
     }
 
     std::map<RegionPos, std::vector<ChunkPos>> dirty_by_region;
-    std::map<ChunkPos, std::shared_ptr<ChunkData>> dirty_chunks_snap;
+    std::map<ChunkPos, std::pair<std::shared_ptr<ChunkData>, std::uint64_t>> dirty_chunks_snap;
     {
         std::shared_lock lock(cache_mutex_);
         for (const auto& [cpos, entry] : chunks_) {
             if (entry.chunk && entry.chunk->dirty) {
                 const RegionPos rpos{chunk_to_region(cpos.x), chunk_to_region(cpos.z)};
                 dirty_by_region[rpos].push_back(cpos);
-                dirty_chunks_snap.emplace(cpos, entry.chunk);
+                dirty_chunks_snap.emplace(cpos, std::make_pair(entry.chunk, entry.chunk->edit_revision));
             }
         }
     }
@@ -2010,7 +2029,7 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
         const auto dit = dirty_by_region.find(rpos);
         if (dit != dirty_by_region.end()) {
             for (ChunkPos cpos : dit->second) {
-                const ChunkData& chunk = *dirty_chunks_snap.at(cpos);
+                const ChunkData& chunk = *dirty_chunks_snap.at(cpos).first;
                 auto nbt_res = encode_chunk_nbt(
                     chunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
                 if (!nbt_res) {
@@ -2061,13 +2080,15 @@ io::Result<SaveStats> WorldSession::save_dirty_chunks(bool allow_overwrite_in_sa
             {
                 std::unique_lock lock(cache_mutex_);
                 for (ChunkPos cpos : dit->second) {
+                    const std::uint64_t saved_rev = dirty_chunks_snap.at(cpos).second;
                     if (auto it = chunks_.find(cpos); it != chunks_.end() && it->second.chunk) {
-                        if (it->second.chunk.use_count() > 1) {
-                            it->second.chunk = std::make_shared<ChunkData>(*it->second.chunk);
+                        // Only clear dirty flags if no newer edit occurred while writing .mca to disk.
+                        if (it->second.chunk->edit_revision == saved_rev) {
+                            cow_ensure_unique(it->second.chunk);
+                            it->second.chunk->dirty = false;
+                            it->second.chunk->border_dirty_mask = 0;
+                            sync_dirty_tracking_locked(it->second);
                         }
-                        it->second.chunk->dirty = false;
-                        it->second.chunk->border_dirty_mask = 0;
-                        sync_dirty_tracking_locked(it->second);
                     }
                 }
             }
@@ -2262,14 +2283,14 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
     }
 
     std::map<RegionPos, std::vector<ChunkPos>> dirty_by_region;
-    std::map<ChunkPos, std::shared_ptr<ChunkData>> dirty_chunks_snap;
+    std::map<ChunkPos, std::pair<std::shared_ptr<ChunkData>, std::uint64_t>> dirty_chunks_snap;
     {
         std::shared_lock lock(cache_mutex_);
         for (const auto& [cpos, entry] : chunks_) {
             if (entry.chunk && entry.chunk->dirty) {
                 const RegionPos rpos{chunk_to_region(cpos.x), chunk_to_region(cpos.z)};
                 dirty_by_region[rpos].push_back(cpos);
-                dirty_chunks_snap.emplace(cpos, entry.chunk);
+                dirty_chunks_snap.emplace(cpos, std::make_pair(entry.chunk, entry.chunk->edit_revision));
             }
         }
     }
@@ -2288,7 +2309,7 @@ io::Result<SaveStats> WorldSession::save_as_world_copy(
         const auto dit = dirty_by_region.find(rpos);
         if (dit != dirty_by_region.end()) {
             for (ChunkPos cpos : dit->second) {
-                const ChunkData& chunk = *dirty_chunks_snap.at(cpos);
+                const ChunkData& chunk = *dirty_chunks_snap.at(cpos).first;
                 auto nbt_res = encode_chunk_nbt(
                     chunk, block_interner_, biome_interner_, &legacy_fml_block_ids_);
                 if (!nbt_res) {
@@ -2448,12 +2469,17 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
         if (std::filesystem::is_regular_file(prev_manifest, ec) && !ec) {
             if (auto parsed = nbt::read_nbt_file(prev_manifest)) {
                 if (const auto* root = parsed.value().tag.as_compound()) {
-                    const auto* xs = root->get("chunk_x") ? root->get("chunk_x")->as_int_array() : nullptr;
-                    const auto* zs = root->get("chunk_z") ? root->get("chunk_z")->as_int_array() : nullptr;
-                    const auto* revs = root->get("chunk_rev") ? root->get("chunk_rev")->as_long_array() : nullptr;
-                    if (xs && zs && revs && xs->size() == zs->size() && xs->size() == revs->size()) {
-                        for (std::size_t i = 0; i < xs->size(); ++i) {
-                            prev_revisions[ChunkPos{(*xs)[i], (*zs)[i]}] = (*revs)[i];
+                    const auto* prev_dim = root->get_string("dimension_id");
+                    const auto prev_token = root->get_long("session_token");
+                    if (prev_dim != nullptr && *prev_dim == dimension_.id &&
+                        prev_token.has_value() && *prev_token == autosave_session_token_) {
+                        const auto* xs = root->get("chunk_x") ? root->get("chunk_x")->as_int_array() : nullptr;
+                        const auto* zs = root->get("chunk_z") ? root->get("chunk_z")->as_int_array() : nullptr;
+                        const auto* revs = root->get("chunk_rev") ? root->get("chunk_rev")->as_long_array() : nullptr;
+                        if (xs && zs && revs && xs->size() == zs->size() && xs->size() == revs->size()) {
+                            for (std::size_t i = 0; i < xs->size(); ++i) {
+                                prev_revisions[ChunkPos{(*xs)[i], (*zs)[i]}] = (*revs)[i];
+                            }
                         }
                     }
                 }
@@ -2526,6 +2552,7 @@ io::Result<std::size_t> WorldSession::write_autosave_snapshot(
     nbt::NbtCompound manifest_compound;
     manifest_compound.set("format_version", nbt::NbtTag(std::int32_t{2}));
     manifest_compound.set("dimension_id", nbt::NbtTag(dimension_.id));
+    manifest_compound.set("session_token", nbt::NbtTag(autosave_session_token_));
     manifest_compound.set("saved_at_unix", nbt::NbtTag(now_unix));
     manifest_compound.set("chunk_x", nbt::NbtTag(std::move(xs)));
     manifest_compound.set("chunk_z", nbt::NbtTag(std::move(zs)));
