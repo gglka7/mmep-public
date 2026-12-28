@@ -80,11 +80,21 @@ public:
     [[nodiscard]] const std::vector<std::string>& loaded_sources() const noexcept { return loaded_sources_; }
 
 private:
-    std::unordered_map<std::string, BlockAliasRule> block_aliases_;
-    std::unordered_map<std::string, std::string> texture_aliases_;
-    std::unordered_map<std::string, AdapterTintSpec> block_tints_;
-    std::unordered_map<std::string, AlphaClass> alpha_overrides_;
-    std::unordered_set<std::string> hidden_technical_blocks_;
+    struct TransparentStringHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+        std::size_t operator()(const std::string& s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+
+    std::unordered_map<std::string, BlockAliasRule, TransparentStringHash, std::equal_to<>> block_aliases_;
+    std::unordered_map<std::string, std::string, TransparentStringHash, std::equal_to<>> texture_aliases_;
+    std::unordered_map<std::string, AdapterTintSpec, TransparentStringHash, std::equal_to<>> block_tints_;
+    std::unordered_map<std::string, AlphaClass, TransparentStringHash, std::equal_to<>> alpha_overrides_;
+    std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> hidden_technical_blocks_;
     std::vector<std::string> loaded_sources_;
 };
 

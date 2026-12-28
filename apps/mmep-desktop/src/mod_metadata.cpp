@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <fstream>
 #include <sstream>
 #include <string_view>
 
@@ -70,7 +71,39 @@ std::string extract_toml_string_field(std::string_view text, std::string_view ke
     std::string line;
     bool in_mods_section = !require_mods_section;
     bool saw_mods_section = false;
+    // Multiline TOML string state ('''...''' or """...""") so [headers], #comments, and key=val inside
+    // multiline descriptions never corrupt section parsing or truncate subsequent fields!
+    std::string multiline_delim;
+    bool collecting_target = false;
+    std::string collected_value;
+
     while (std::getline(iss, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (!multiline_delim.empty()) {
+            const std::size_t close_pos = line.find(multiline_delim);
+            if (close_pos != std::string::npos) {
+                if (collecting_target) {
+                    if (!collected_value.empty()) collected_value.push_back('\n');
+                    collected_value.append(line.substr(0, close_pos));
+                    const std::string trimmed = trim_ws(collected_value);
+                    multiline_delim.clear();
+                    collecting_target = false;
+                    if (!trimmed.empty() && trimmed.find("${") == std::string::npos) {
+                        return trimmed;
+                    }
+                    collected_value.clear();
+                } else {
+                    multiline_delim.clear();
+                }
+            } else if (collecting_target) {
+                if (!collected_value.empty()) collected_value.push_back('\n');
+                collected_value.append(line);
+            }
+            continue;
+        }
+
         const std::string clean = trim_ws(strip_toml_comment_quoted(line));
         if (clean.empty()) {
             continue;
@@ -79,7 +112,6 @@ std::string extract_toml_string_field(std::string_view text, std::string_view ke
             if (require_mods_section) {
                 if (clean == "[[mods]]") {
                     if (saw_mods_section) {
-                        // Only inspect the first [[mods]] block for primary mod metadata
                         break;
                     }
                     in_mods_section = true;
@@ -90,24 +122,41 @@ std::string extract_toml_string_field(std::string_view text, std::string_view ke
             }
             continue;
         }
-        if (!in_mods_section) {
-            continue;
-        }
+
         const std::size_t eq = clean.find('=');
         if (eq == std::string::npos) {
             continue;
         }
         const std::string k = trim_ws(std::string_view(clean).substr(0, eq));
-        if (k != key) {
+        std::string v = trim_ws(std::string_view(clean).substr(eq + 1));
+
+        // Detect opening of a multiline literal (''') or basic (""") string even on non-matching keys
+        // so we skip all lines inside it before resuming header/key parsing!
+        const bool starts_ml_basic = v.starts_with("\"\"\"");
+        const bool starts_ml_lit = v.starts_with("'''");
+        if (starts_ml_basic || starts_ml_lit) {
+            const std::string delim = starts_ml_basic ? "\"\"\"" : "'''";
+            const std::size_t close_pos = v.find(delim, 3);
+            if (close_pos == std::string::npos) {
+                multiline_delim = delim;
+                collecting_target = (in_mods_section && k == key);
+                collected_value = collecting_target ? v.substr(3) : std::string{};
+                continue;
+            }
+            if (in_mods_section && k == key) {
+                const std::string inner = trim_ws(std::string_view(v).substr(3, close_pos - 3));
+                if (!inner.empty() && inner.find("${") == std::string::npos) {
+                    return inner;
+                }
+            }
             continue;
         }
-        std::string v = trim_ws(std::string_view(clean).substr(eq + 1));
-        if (v.size() >= 6 &&
-            ((v.starts_with("\"\"\"") && v.ends_with("\"\"\"")) ||
-             (v.starts_with("'''") && v.ends_with("'''")))) {
-            v = v.substr(3, v.size() - 6);
-        } else if (v.size() >= 2 &&
-                   ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
+
+        if (!in_mods_section || k != key) {
+            continue;
+        }
+        if (v.size() >= 2 &&
+            ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
             v = v.substr(1, v.size() - 2);
         }
         if (!v.empty() && v.find("${") == std::string::npos) {
@@ -150,8 +199,51 @@ ModFileMetadata inspect_local_mod_metadata(const std::filesystem::path& path) {
     if (std::filesystem::is_directory(path, ec) && !ec) {
         meta.is_directory = true;
         meta.loader = "Папка";
-        if (std::filesystem::exists(path / "pack.mcmeta", ec) && !ec) {
+        const auto mcmeta = path / "pack.mcmeta";
+        if (std::filesystem::is_regular_file(mcmeta, ec) && !ec) {
             meta.loader = "ResourcePack";
+            const auto sz = std::filesystem::file_size(mcmeta, ec);
+            if (!ec && sz > 0 && sz <= kMaxModMetadataEntryBytes) {
+                std::ifstream ifs(mcmeta, std::ios::binary);
+                std::string text(static_cast<std::size_t>(sz), '\0');
+                if (ifs && ifs.read(text.data(), static_cast<std::streamsize>(text.size()))) {
+                    try {
+                        const auto j = nlohmann::json::parse(text, nullptr, false);
+                        if (j.is_object() && j.contains("pack") && j["pack"].is_object()) {
+                            const auto& pk = j["pack"];
+                            if (pk.contains("description") && pk["description"].is_string()) {
+                                meta.description = pk["description"].get<std::string>();
+                            } else if (pk.contains("description") && pk["description"].is_object() &&
+                                       pk["description"].contains("text") && pk["description"]["text"].is_string()) {
+                                meta.description = pk["description"]["text"].get<std::string>();
+                            }
+                            if (pk.contains("pack_format") && pk["pack_format"].is_number_integer()) {
+                                meta.version = "format " + std::to_string(pk["pack_format"].get<int>());
+                            }
+                        }
+                    } catch (...) {}
+                }
+            }
+        }
+        const auto assets_dir = path / "assets";
+        if (std::filesystem::is_directory(assets_dir, ec) && !ec) {
+            std::size_t visited = 0;
+            std::error_code it_ec;
+            for (auto it = std::filesystem::recursive_directory_iterator(
+                     assets_dir, std::filesystem::directory_options::skip_permission_denied, it_ec);
+                 !it_ec && it != std::filesystem::recursive_directory_iterator() && visited < 4096;
+                 it.increment(it_ec)) {
+                std::error_code fec;
+                if (!it->is_regular_file(fec) || fec) continue;
+                ++visited;
+                std::string rel = mmep::io::path_to_utf8(it->path().lexically_relative(path));
+                std::replace(rel.begin(), rel.end(), '\\', '/');
+                if (rel.find("/textures/block/") != std::string::npos && rel.ends_with(".png")) {
+                    ++meta.texture_count;
+                } else if (rel.find("/models/block/") != std::string::npos && rel.ends_with(".json")) {
+                    ++meta.model_count;
+                }
+            }
         }
         return meta;
     }

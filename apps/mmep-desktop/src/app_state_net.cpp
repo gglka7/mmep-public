@@ -113,8 +113,16 @@ void AppState::start_modrinth_search() {
     q.limit = 25;
     q.offset = modrinth.offset;
 
+    const bool into_session = (session != nullptr && modrinth.mount_into_session);
+    const std::uint64_t snap_doc_id =
+        (into_session && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
     {
         std::lock_guard lock(modrinth.mutex);
+        modrinth.target_mount_into_session = into_session;
+        modrinth.target_doc_id = snap_doc_id;
         modrinth.running = true;
         modrinth.worker_finished = false;
         modrinth.stage = "Поиск в Modrinth API v2...";
@@ -180,8 +188,16 @@ void AppState::start_modrinth_fetch_versions(int hit_index) {
             ? std::string{}
             : std::string(loader_index_to_slug(modrinth.loader_idx));
 
+    const bool into_session = (session != nullptr && modrinth.mount_into_session);
+    const std::uint64_t snap_doc_id =
+        (into_session && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
     {
         std::lock_guard lock(modrinth.mutex);
+        modrinth.target_mount_into_session = into_session;
+        modrinth.target_doc_id = snap_doc_id;
         modrinth.running = true;
         modrinth.worker_finished = false;
         modrinth.stage = "Загрузка версий " + title + "...";
@@ -526,7 +542,40 @@ void AppState::start_modrinth_batch_download_missing(std::vector<std::string> mo
     const std::string game_ver = (session != nullptr)
         ? infer_world_mc_version_id()
         : modrinth.game_version;
-    const std::string loader = std::string(loader_index_to_slug(modrinth.loader_idx));
+    // Do NOT leak unrelated Modrinth catalog loader filter into per-world missing-mod recovery;
+    // infer loader from the owning local instance when available, otherwise search all loaders.
+    std::string loader;
+    if (session != nullptr && !current_world_dir.empty()) {
+        auto norm_path_key = [](const std::filesystem::path& p) {
+            std::error_code ec;
+            auto canon = std::filesystem::weakly_canonical(p, ec);
+            std::string s = mmep::io::path_to_utf8(ec ? p.lexically_normal() : canon);
+            while (s.size() > 1 && (s.back() == '/' || s.back() == '\\')) s.pop_back();
+#ifdef _WIN32
+            std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+#endif
+            return s;
+        };
+        const std::string wkey = norm_path_key(current_world_dir);
+        for (const auto& inst : local_instances) {
+            for (const auto& w : inst.worlds) {
+                if (norm_path_key(w.path) == wkey) {
+                    if (inst.mod_loader.has_value() && !inst.mod_loader->empty()) {
+                        loader = *inst.mod_loader;
+                        std::transform(loader.begin(), loader.end(), loader.begin(), [](unsigned char c) {
+                            return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+                        });
+                    }
+                    break;
+                }
+            }
+            if (!loader.empty()) break;
+        }
+    } else {
+        loader = std::string(loader_index_to_slug(modrinth.loader_idx));
+    }
     const std::filesystem::path cache_root = modrinth_cache_dir();
     modrinth.mount_into_session = (session != nullptr);
     const std::uint64_t snap_doc_id =
@@ -590,23 +639,32 @@ void AppState::start_modrinth_batch_download_missing(std::vector<std::string> mo
             q.loader = loader;
             q.limit = 8;
 
+            auto find_confident = [&](const mmep::net::ModrinthSearchResult& sr)
+                -> const mmep::net::ModrinthProjectHit* {
+                for (const auto& h : sr.hits) {
+                    if (normalize_slug(h.slug) == ns_norm || normalize_slug(h.title) == ns_norm) {
+                        return &h;
+                    }
+                }
+                return nullptr;
+            };
+
             auto sres = mmep::net::search_modrinth(q);
-            if ((!sres || sres.value().hits.empty()) && !game_ver.empty()) {
+            const mmep::net::ModrinthProjectHit* confident_hit =
+                (sres && !sres.value().hits.empty()) ? find_confident(sres.value()) : nullptr;
+            if (confident_hit == nullptr && !game_ver.empty()) {
                 q.game_version.clear();
                 sres = mmep::net::search_modrinth(q);
+                confident_hit = (sres && !sres.value().hits.empty()) ? find_confident(sres.value()) : nullptr;
+            }
+            if (confident_hit == nullptr && !loader.empty()) {
+                q.loader.clear();
+                sres = mmep::net::search_modrinth(q);
+                confident_hit = (sres && !sres.value().hits.empty()) ? find_confident(sres.value()) : nullptr;
             }
             if (!sres || sres.value().hits.empty()) {
                 ++failed_count;
                 continue;
-            }
-
-            // Требуем уверенное совпадение slug или title (чтобы не подключать случайные чужие моды!)
-            const mmep::net::ModrinthProjectHit* confident_hit = nullptr;
-            for (const auto& h : sres.value().hits) {
-                if (normalize_slug(h.slug) == ns_norm || normalize_slug(h.title) == ns_norm) {
-                    confident_hit = &h;
-                    break;
-                }
             }
             if (confident_hit == nullptr) {
                 ++skipped_ambiguous;
@@ -617,6 +675,12 @@ void AppState::start_modrinth_batch_download_missing(std::vector<std::string> mo
             auto vres = mmep::net::fetch_modrinth_versions(pid, game_ver, loader);
             if ((!vres || vres.value().empty()) && !game_ver.empty()) {
                 vres = mmep::net::fetch_modrinth_versions(pid, {}, loader);
+            }
+            if ((!vres || vres.value().empty()) && !loader.empty()) {
+                vres = mmep::net::fetch_modrinth_versions(pid, game_ver, {});
+            }
+            if ((!vres || vres.value().empty()) && !game_ver.empty() && !loader.empty()) {
+                vres = mmep::net::fetch_modrinth_versions(pid, {}, {});
             }
             if (!vres || vres.value().empty()) {
                 ++failed_count;
@@ -716,42 +780,23 @@ void AppState::join_modrinth_icon_worker_if_needed() {
     }
     if (finished && modrinth_icon_worker_thread_.joinable()) {
         modrinth_icon_worker_thread_.join();
-        std::lock_guard lock(modrinth.icon_mutex);
-        modrinth.icon_worker_finished = false;
+        bool has_pending = false;
+        {
+            std::lock_guard lock(modrinth.icon_mutex);
+            modrinth.icon_worker_finished = false;
+            has_pending = !modrinth.icon_queue.empty();
+        }
+        if (has_pending) {
+            spawn_modrinth_icon_worker_if_needed();
+        }
     }
 }
 
-void AppState::queue_modrinth_icon_downloads(const std::vector<std::string>& urls) {
-    join_modrinth_icon_worker_if_needed();
-    bool added = false;
+void AppState::spawn_modrinth_icon_worker_if_needed() {
     bool need_spawn = false;
-    static constexpr std::string_view kAllowedIconHosts[] = {
-        "cdn.modrinth.com",
-        "cdn-raw.modrinth.com",
-        "api.modrinth.com",
-        "raw.githubusercontent.com",
-        "avatars.githubusercontent.com",
-        "github.com",
-    };
     {
         std::lock_guard lock(modrinth.icon_mutex);
-        for (const auto& url : urls) {
-            if (url.empty() || !mmep::net::is_url_host_allowed(url, kAllowedIconHosts)) {
-                continue;
-            }
-            if (thumbnails.has_remote_icon_entry(url) || modrinth.icon_requested.contains(url)) {
-                continue;
-            }
-            if (modrinth.icon_requested.size() > 512) {
-                modrinth.icon_requested.clear();
-            }
-            modrinth.icon_requested.insert(url);
-            modrinth.icon_queue.push_back(url);
-            added = true;
-        }
-        // Only spawn a new worker when the previous worker thread has already been joined
-        // (avoids blocking the UI thread in join() when a previous worker is still finishing).
-        if (added && !modrinth.icon_worker_running && !modrinth_icon_worker_thread_.joinable()) {
+        if (!modrinth.icon_queue.empty() && !modrinth.icon_worker_running && !modrinth_icon_worker_thread_.joinable()) {
             modrinth.icon_worker_running = true;
             modrinth.icon_worker_finished = false;
             modrinth.icon_cancel_requested.store(false, std::memory_order_relaxed);
@@ -776,12 +821,13 @@ void AppState::queue_modrinth_icon_downloads(const std::vector<std::string>& url
             "github.com",
         };
 
-        while (!mmep::net::is_global_http_cancelled() &&
-               !modrinth.icon_cancel_requested.load(std::memory_order_relaxed)) {
+        while (true) {
             std::string url;
             {
                 std::lock_guard lock(modrinth.icon_mutex);
-                if (modrinth.icon_queue.empty()) {
+                if (mmep::net::is_global_http_cancelled() ||
+                    modrinth.icon_cancel_requested.load(std::memory_order_relaxed) ||
+                    modrinth.icon_queue.empty()) {
                     modrinth.icon_worker_running = false;
                     modrinth.icon_worker_finished = true;
                     break;
@@ -801,10 +847,41 @@ void AppState::queue_modrinth_icon_downloads(const std::vector<std::string>& url
             }
             wake_ui_loop();
         }
-        std::lock_guard lock(modrinth.icon_mutex);
-        modrinth.icon_worker_running = false;
-        modrinth.icon_worker_finished = true;
+        wake_ui_loop();
     });
+}
+
+void AppState::queue_modrinth_icon_downloads(const std::vector<std::string>& urls) {
+    join_modrinth_icon_worker_if_needed();
+    bool added = false;
+    static constexpr std::string_view kAllowedIconHosts[] = {
+        "cdn.modrinth.com",
+        "cdn-raw.modrinth.com",
+        "api.modrinth.com",
+        "raw.githubusercontent.com",
+        "avatars.githubusercontent.com",
+        "github.com",
+    };
+    {
+        std::lock_guard lock(modrinth.icon_mutex);
+        for (const auto& url : urls) {
+            if (url.empty() || !mmep::net::is_url_host_allowed(url, kAllowedIconHosts)) {
+                continue;
+            }
+            if (thumbnails.has_remote_icon_entry(url) || modrinth.icon_requested.contains(url)) {
+                continue;
+            }
+            if (modrinth.icon_requested.size() > 512) {
+                modrinth.icon_requested.clear();
+            }
+            modrinth.icon_requested.insert(url);
+            modrinth.icon_queue.push_back(url);
+            added = true;
+        }
+    }
+    if (added) {
+        spawn_modrinth_icon_worker_if_needed();
+    }
 }
 
 void AppState::start_resolve_player_names_online() {
@@ -1109,8 +1186,16 @@ void AppState::start_mrpack_install_and_mount(const std::filesystem::path& mrpac
         }
     }
 
+    const bool into_session = (session != nullptr && modrinth.mount_into_session);
+    const std::uint64_t snap_doc_id =
+        (into_session && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
     {
         std::lock_guard lock(modrinth.mutex);
+        modrinth.target_mount_into_session = into_session;
+        modrinth.target_doc_id = snap_doc_id;
         modrinth.running = true;
         modrinth.worker_finished = false;
         modrinth.stage = "Установка " + mmep::io::path_to_utf8(mrpack_path.filename()) + "...";
@@ -1302,8 +1387,14 @@ void AppState::start_mojang_install_version(const mmep::net::MojangVersionEntry&
     }
 
     const std::filesystem::path data_dir = mojang_data_dir();
+    const std::uint64_t snap_doc_id =
+        (session != nullptr && active_doc_idx >= 0 && active_doc_idx < static_cast<int>(open_docs.size()) &&
+         open_docs[static_cast<std::size_t>(active_doc_idx)] != nullptr)
+            ? open_docs[static_cast<std::size_t>(active_doc_idx)]->id
+            : 0ULL;
     {
         std::lock_guard lock(mojang.mutex);
+        mojang.target_doc_id = snap_doc_id;
         mojang.running = true;
         mojang.worker_finished = false;
         mojang.stage = "Подготовка загрузки Minecraft " + entry.id + "...";

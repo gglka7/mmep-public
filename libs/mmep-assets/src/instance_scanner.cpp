@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <fstream>
 #include <set>
@@ -169,10 +170,14 @@ void scan_mods_folder(const std::filesystem::path& mods_dir, std::vector<Discove
             continue;
         }
         const std::string fname = io::path_to_utf8(entry.path().filename());
+        std::string fname_low = fname;
+        for (char& ch : fname_low) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
         bool enabled = true;
-        if (fname.ends_with(".jar")) {
+        if (fname_low.ends_with(".jar")) {
             enabled = true;
-        } else if (fname.ends_with(".jar.disabled")) {
+        } else if (fname_low.ends_with(".jar.disabled")) {
             enabled = false;
         } else {
             continue;
@@ -223,7 +228,11 @@ void scan_resourcepacks_folder(
         const auto& entry = *it;
         std::error_code fec;
         const std::string fname = io::path_to_utf8(entry.path().filename());
-        if (entry.is_regular_file(fec) && !fec && fname.ends_with(".zip")) {
+        std::string fname_low = fname;
+        for (char& ch : fname_low) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        if (entry.is_regular_file(fec) && !fec && fname_low.ends_with(".zip")) {
             out.push_back(DiscoveredResourcePack{fname, entry.path(), false});
         } else if (entry.is_directory(fec) && !fec &&
                    std::filesystem::is_regular_file(entry.path() / "pack.mcmeta", fec) && !fec) {
@@ -296,12 +305,15 @@ std::optional<std::filesystem::path> find_vanilla_jar_in_versions(
         std::size_t i = 0;
         while (i < s.size() && part < 3) {
             if (s[i] < '0' || s[i] > '9') return false;
-            int val = 0;
-            while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
-                val = val * 10 + (s[i] - '0');
-                ++i;
+            std::size_t j = i;
+            while (j < s.size() && s[j] >= '0' && s[j] <= '9') {
+                ++j;
             }
+            int val = 0;
+            const auto fc = std::from_chars(s.data() + i, s.data() + j, val);
+            if (fc.ec != std::errc{} || val < 0) return false;
             out_v[static_cast<std::size_t>(part++)] = val;
+            i = j;
             if (i < s.size()) {
                 if (s[i] == '.') ++i;
                 else return false;
@@ -365,7 +377,12 @@ std::string_view launcher_kind_name(LauncherKind kind) noexcept {
     return "custom";
 }
 
-io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::path& instance_dir) {
+io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::path& raw_instance_dir) {
+    std::filesystem::path instance_dir = raw_instance_dir.lexically_normal();
+    while (!instance_dir.empty() && !instance_dir.has_filename() &&
+           instance_dir.has_parent_path() && instance_dir.parent_path() != instance_dir) {
+        instance_dir = instance_dir.parent_path();
+    }
     std::error_code ec;
     if (!std::filesystem::is_directory(instance_dir, ec) || ec) {
         return io::make_error("Instance directory does not exist: " + io::path_to_utf8(instance_dir));
@@ -551,6 +568,43 @@ std::vector<DiscoveredInstance> discover_local_instances(
         try_scan_children(*userprofile / "curseforge" / "minecraft" / "Instances", LauncherKind::CurseForge);
         try_scan_children(*userprofile / ".ftba" / "instances", LauncherKind::FTBApp);
         try_scan_children(*userprofile / "ATLauncher" / "instances", LauncherKind::ATLauncher);
+    }
+#elif defined(__APPLE__)
+    if (auto home = get_env_path("HOME")) {
+        const auto app_sup = *home / "Library" / "Application Support";
+        try_scan_single(app_sup / "minecraft", LauncherKind::OfficialMinecraft);
+        try_scan_children(app_sup / "PrismLauncher" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(app_sup / "PolyMC" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(app_sup / "PollyMC" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(app_sup / "ElyPrismLauncher" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(app_sup / "FjordLauncher" / "instances", LauncherKind::PrismLauncher);
+        try_scan_children(app_sup / "MultiMC" / "instances", LauncherKind::MultiMC);
+        try_scan_children(app_sup / "multimc" / "instances", LauncherKind::MultiMC);
+        try_scan_children(app_sup / "ModrinthApp" / "profiles", LauncherKind::ModrinthApp);
+        try_scan_children(app_sup / "com.modrinth.theseus" / "profiles", LauncherKind::ModrinthApp);
+        try_scan_children(app_sup / "ATLauncher" / "instances", LauncherKind::ATLauncher);
+        try_scan_children(app_sup / "gdlauncher_next" / "instances", LauncherKind::GDLauncher);
+        try_scan_children(app_sup / "gdlauncher_carbon" / "data" / "instances", LauncherKind::GDLauncher);
+        try_scan_children(app_sup / "xmcl" / "instances", LauncherKind::XMCL);
+        try_scan_children(*home / "Documents" / "curseforge" / "minecraft" / "Instances", LauncherKind::CurseForge);
+        try_scan_children(*home / "curseforge" / "minecraft" / "Instances", LauncherKind::CurseForge);
+        try_scan_children(*home / ".ftba" / "instances", LauncherKind::FTBApp);
+        const auto mc_vers = app_sup / "minecraft" / "versions";
+        if (std::filesystem::is_directory(mc_vers, ec) && !ec) {
+            std::error_code it_ec;
+            auto it = std::filesystem::directory_iterator(
+                mc_vers, std::filesystem::directory_options::skip_permission_denied, it_ec);
+            const auto end = std::filesystem::directory_iterator();
+            for (; !it_ec && it != end; it.increment(it_ec)) {
+                const auto& entry = *it;
+                std::error_code fec;
+                if (entry.is_directory(fec) && !fec &&
+                    (std::filesystem::is_directory(entry.path() / "saves", fec) ||
+                     std::filesystem::is_directory(entry.path() / "mods", fec))) {
+                    try_scan_single(entry.path(), LauncherKind::OfficialMinecraft);
+                }
+            }
+        }
     }
 #else
     auto scan_xdg_data_root = [&](const std::filesystem::path& data_root) {

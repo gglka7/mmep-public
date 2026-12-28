@@ -4,10 +4,12 @@
 #include "mmep/assets/obj_loader.hpp"
 
 #include <array>
+#include <charconv>
 #include <cmath>
-#include <cstdlib>
-#include <sstream>
+#include <cstddef>
+#include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace mmep::assets {
 namespace {
@@ -32,48 +34,159 @@ int resolve_obj_index(int raw_idx, std::size_t count) noexcept {
     return -1;
 }
 
-bool parse_int_token(const std::string& tok, int& out) {
+bool parse_int_token(std::string_view tok, int& out) noexcept {
     if (tok.empty()) {
         return false;
     }
-    try {
-        std::size_t used = 0;
-        out = std::stoi(tok, &used);
-        return used == tok.size();
-    } catch (...) {
+    int v = 0;
+    const auto res = std::from_chars(tok.data(), tok.data() + tok.size(), v);
+    if (res.ec != std::errc{} || res.ptr != tok.data() + tok.size()) {
         return false;
     }
+    out = v;
+    return true;
+}
+
+// Locale-independent pure-ASCII floating-point parser (immune to LC_NUMERIC="," in ru_RU/de_DE/fr_FR).
+bool parse_finite_float(std::string_view tok, float& out) noexcept {
+    if (tok.empty()) {
+        return false;
+    }
+    std::size_t i = 0;
+    const std::size_t n = tok.size();
+    bool neg = false;
+    if (tok[i] == '-') {
+        neg = true;
+        ++i;
+    } else if (tok[i] == '+') {
+        ++i;
+    }
+    if (i >= n) {
+        return false;
+    }
+
+    double mantissa = 0.0;
+    bool has_digits = false;
+    int frac_digits = 0;
+    int sig_digits = 0;
+    while (i < n && tok[i] >= '0' && tok[i] <= '9') {
+        has_digits = true;
+        if (sig_digits < 18) {
+            mantissa = mantissa * 10.0 + static_cast<double>(tok[i] - '0');
+            if (mantissa > 0.0) ++sig_digits;
+        } else {
+            ++frac_digits; // track power-of-10 shift for excess integer digits
+        }
+        ++i;
+    }
+    int exp10 = frac_digits;
+    if (i < n && tok[i] == '.') {
+        ++i;
+        while (i < n && tok[i] >= '0' && tok[i] <= '9') {
+            has_digits = true;
+            if (sig_digits < 18) {
+                mantissa = mantissa * 10.0 + static_cast<double>(tok[i] - '0');
+                if (mantissa > 0.0) ++sig_digits;
+                --exp10;
+            }
+            ++i;
+        }
+    }
+    if (!has_digits) {
+        return false;
+    }
+    if (i < n && (tok[i] == 'e' || tok[i] == 'E')) {
+        ++i;
+        bool eneg = false;
+        if (i < n && tok[i] == '-') {
+            eneg = true;
+            ++i;
+        } else if (i < n && tok[i] == '+') {
+            ++i;
+        }
+        if (i >= n || tok[i] < '0' || tok[i] > '9') {
+            return false;
+        }
+        int ev = 0;
+        while (i < n && tok[i] >= '0' && tok[i] <= '9') {
+            if (ev < 10000) {
+                ev = ev * 10 + (tok[i] - '0');
+            }
+            ++i;
+        }
+        exp10 += eneg ? -ev : ev;
+    }
+    if (i != n) {
+        return false;
+    }
+
+    double val = mantissa;
+    if (val != 0.0 && exp10 != 0) {
+        if (exp10 > 308) {
+            return false;
+        }
+        if (exp10 < -324) {
+            val = 0.0;
+        } else {
+            val *= std::pow(10.0, static_cast<double>(exp10));
+        }
+    }
+    if (neg) {
+        val = -val;
+    }
+    const float fv = static_cast<float>(val);
+    if (!std::isfinite(fv)) {
+        return false;
+    }
+    out = fv;
+    return true;
+}
+
+bool next_ws_token(std::string_view line, std::size_t& pos, std::string_view& tok_out) noexcept {
+    const std::size_t n = line.size();
+    while (pos < n && (line[pos] == ' ' || line[pos] == '\t' || line[pos] == '\r' || line[pos] == '\v' || line[pos] == '\f')) {
+        ++pos;
+    }
+    if (pos >= n) {
+        return false;
+    }
+    const std::size_t start = pos;
+    while (pos < n && line[pos] != ' ' && line[pos] != '\t' && line[pos] != '\r' && line[pos] != '\v' && line[pos] != '\f') {
+        ++pos;
+    }
+    tok_out = line.substr(start, pos - start);
+    return true;
 }
 
 FaceVertexRef parse_face_token(
-    const std::string& token,
+    std::string_view token,
     std::size_t v_count,
     std::size_t vt_count,
-    std::size_t vn_count) {
+    std::size_t vn_count) noexcept {
     FaceVertexRef ref;
     const auto s1 = token.find('/');
-    const std::string p0 = (s1 == std::string::npos) ? token : token.substr(0, s1);
+    const std::string_view p0 = (s1 == std::string_view::npos) ? token : token.substr(0, s1);
 
     int raw_v = 0;
     if (parse_int_token(p0, raw_v)) {
         ref.v_idx = resolve_obj_index(raw_v, v_count);
     }
 
-    if (s1 == std::string::npos) {
+    if (s1 == std::string_view::npos) {
         return ref;
     }
 
     const auto s2 = token.find('/', s1 + 1);
-    const std::string p1 = (s2 == std::string::npos)
-                               ? token.substr(s1 + 1)
-                               : token.substr(s1 + 1, s2 - s1 - 1);
+    const std::string_view p1 = (s2 == std::string_view::npos)
+                                    ? token.substr(s1 + 1)
+                                    : token.substr(s1 + 1, s2 - s1 - 1);
     int raw_vt = 0;
     if (parse_int_token(p1, raw_vt)) {
         ref.vt_idx = resolve_obj_index(raw_vt, vt_count);
     }
 
-    if (s2 != std::string::npos) {
-        const std::string p2 = token.substr(s2 + 1);
+    if (s2 != std::string_view::npos) {
+        const std::string_view p2 = token.substr(s2 + 1);
         int raw_vn = 0;
         if (parse_int_token(p2, raw_vn)) {
             ref.vn_idx = resolve_obj_index(raw_vn, vn_count);
@@ -103,19 +216,6 @@ std::array<float, 3> compute_face_normal(
     return {nx / len, ny / len, nz / len};
 }
 
-bool parse_finite_float(const std::string& tok, float& out) noexcept {
-    if (tok.empty()) {
-        return false;
-    }
-    char* end = nullptr;
-    const float v = std::strtof(tok.c_str(), &end);
-    if (end == tok.c_str() || *end != '\0' || !std::isfinite(v)) {
-        return false;
-    }
-    out = v;
-    return true;
-}
-
 } // namespace
 
 io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_text, bool flip_v) {
@@ -127,25 +227,34 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
     std::vector<std::array<float, 2>> texcoords;
     std::vector<std::array<float, 3>> normals;
     std::vector<ObjTriangle> triangles;
+    std::vector<FaceVertexRef> poly;
+    poly.reserve(8);
 
     std::string current_material;
-    std::istringstream iss{std::string(obj_text)};
-    std::string line;
+    std::size_t line_start = 0;
+    const std::size_t text_len = obj_text.size();
 
-    while (std::getline(iss, line)) {
-        if (const auto hash = line.find('#'); hash != std::string::npos) {
-            line.resize(hash);
+    while (line_start < text_len) {
+        std::size_t line_end = obj_text.find('\n', line_start);
+        if (line_end == std::string_view::npos) {
+            line_end = text_len;
         }
-        std::istringstream ls(line);
-        std::string cmd;
-        if (!(ls >> cmd)) {
+        std::string_view line = obj_text.substr(line_start, line_end - line_start);
+        line_start = (line_end < text_len) ? (line_end + 1) : text_len;
+
+        if (const auto hash = line.find('#'); hash != std::string_view::npos) {
+            line = line.substr(0, hash);
+        }
+        std::size_t pos = 0;
+        std::string_view cmd;
+        if (!next_ws_token(line, pos, cmd)) {
             continue;
         }
 
         if (cmd == "v") {
-            std::string sx, sy, sz;
+            std::string_view sx, sy, sz;
             float x = 0.0f, y = 0.0f, z = 0.0f;
-            if (ls >> sx >> sy >> sz) {
+            if (next_ws_token(line, pos, sx) && next_ws_token(line, pos, sy) && next_ws_token(line, pos, sz)) {
                 if (!parse_finite_float(sx, x) || !parse_finite_float(sy, y) || !parse_finite_float(sz, z)) {
                     return io::make_error("Wavefront OBJ contains non-finite or malformed vertex position");
                 }
@@ -155,9 +264,9 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
                 positions.push_back({x, y, z});
             }
         } else if (cmd == "vt") {
-            std::string su, sv;
+            std::string_view su, sv;
             float u = 0.0f, v = 0.0f;
-            if (ls >> su >> sv) {
+            if (next_ws_token(line, pos, su) && next_ws_token(line, pos, sv)) {
                 if (!parse_finite_float(su, u) || !parse_finite_float(sv, v)) {
                     return io::make_error("Wavefront OBJ contains non-finite or malformed texture coordinate");
                 }
@@ -167,9 +276,9 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
                 texcoords.push_back({u, flip_v ? (1.0f - v) : v});
             }
         } else if (cmd == "vn") {
-            std::string sx, sy, sz;
+            std::string_view sx, sy, sz;
             float x = 0.0f, y = 0.0f, z = 0.0f;
-            if (ls >> sx >> sy >> sz) {
+            if (next_ws_token(line, pos, sx) && next_ws_token(line, pos, sy) && next_ws_token(line, pos, sz)) {
                 if (!parse_finite_float(sx, x) || !parse_finite_float(sy, y) || !parse_finite_float(sz, z)) {
                     return io::make_error("Wavefront OBJ contains non-finite or malformed normal");
                 }
@@ -179,11 +288,14 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
                 normals.push_back({x, y, z});
             }
         } else if (cmd == "usemtl") {
-            ls >> current_material;
+            std::string_view mtl;
+            if (next_ws_token(line, pos, mtl)) {
+                current_material.assign(mtl.data(), mtl.size());
+            }
         } else if (cmd == "f") {
-            std::vector<FaceVertexRef> poly;
-            std::string tok;
-            while (ls >> tok) {
+            poly.clear();
+            std::string_view tok;
+            while (next_ws_token(line, pos, tok)) {
                 auto ref = parse_face_token(tok, positions.size(), texcoords.size(), normals.size());
                 if (ref.v_idx >= 0) {
                     if (poly.size() >= kMaxObjFaceVerts) {

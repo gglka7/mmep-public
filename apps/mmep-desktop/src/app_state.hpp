@@ -382,6 +382,7 @@ struct MojangDownloaderState {
     mutable std::mutex mutex;
     bool running = false;
     bool worker_finished = false;
+    std::uint64_t target_doc_id = 0; // Исходная вкладка (0 = глобальный профиль)
     std::string stage;
     std::uint64_t progress_now = 0;
     std::uint64_t progress_total = 0;
@@ -1140,6 +1141,8 @@ private:
     void cancel_and_join_map_worker();
     void join_modrinth_worker_if_needed();
     void join_modrinth_icon_worker_if_needed();
+    void spawn_modrinth_icon_worker_if_needed();
+    void reload_mod_adapters_from_vfs();
     void join_player_lookup_worker_if_needed();
     void cancel_and_join_player_lookup_worker();
     void join_mojang_worker_if_needed();

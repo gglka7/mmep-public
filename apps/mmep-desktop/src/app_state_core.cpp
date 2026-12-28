@@ -3411,6 +3411,11 @@ void AppState::poll_background_job() {
         rebuild_vfs();
     }
 
+    if (!mount_mods.empty() || !mount_rps.empty()) {
+        std::lock_guard lock(modrinth.mutex);
+        modrinth.target_mount_into_session = false;
+        modrinth.target_doc_id = 0;
+    }
     if (has_mr_notice) {
         log_status(mr_sev, std::move(mr_msg));
     }
@@ -3422,6 +3427,7 @@ void AppState::poll_background_job() {
     std::optional<mmep::net::ManifestFetchResult> ready_manifest;
     std::optional<std::filesystem::path> ready_client_jar;
     std::optional<std::filesystem::path> ready_pa_zip;
+    std::uint64_t mojang_target_doc_id = 0;
     {
         std::lock_guard lock(mojang.mutex);
         if (mojang.has_completion_notice) {
@@ -3436,7 +3442,9 @@ void AppState::poll_background_job() {
         }
         if (mojang.ready_client_jar.has_value()) {
             ready_client_jar = std::move(mojang.ready_client_jar);
+            mojang_target_doc_id = mojang.target_doc_id;
             mojang.ready_client_jar.reset();
+            mojang.target_doc_id = 0;
         }
         if (mojang.ready_programmer_art_zip.has_value()) {
             ready_pa_zip = std::move(mojang.ready_programmer_art_zip);
@@ -3472,7 +3480,32 @@ void AppState::poll_background_job() {
             discovered_client_jars.end()) {
             discovered_client_jars.insert(discovered_client_jars.begin(), *ready_client_jar);
         }
-        set_vanilla_jar(*ready_client_jar);
+        if (mojang_target_doc_id == 0) {
+            // Started outside a world tab -> update global default client.jar
+            set_vanilla_jar(*ready_client_jar, true);
+        } else if (session != nullptr && active_id == mojang_target_doc_id) {
+            set_vanilla_jar(*ready_client_jar, false);
+        } else {
+            // Route client.jar strictly to the original stashed tab so another world isn't overwritten!
+            for (auto& d : open_docs) {
+                if (d != nullptr && d->id == mojang_target_doc_id) {
+                    d->session_client_jar = *ready_client_jar;
+                    WorldAssetBinding b{};
+                    if (const auto* existing = find_world_asset_binding(d->world_dir)) {
+                        b = *existing;
+                    }
+                    b.world_path = mmep::io::path_to_utf8(d->world_dir);
+                    b.client_jar = mmep::io::path_to_utf8(*ready_client_jar);
+                    upsert_world_asset_binding(d->world_dir, b);
+                    save_settings();
+                    log_status(
+                        StatusSeverity::Success,
+                        "Подключен client.jar для вкладки \"" + d->display_name + "\": " +
+                            format_client_jar_label(*ready_client_jar));
+                    break;
+                }
+            }
+        }
     }
 }
 

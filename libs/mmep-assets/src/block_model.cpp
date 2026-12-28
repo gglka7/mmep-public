@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <set>
 #include <utility>
 
@@ -137,10 +138,17 @@ float json_float_or(const nlohmann::json& j, float def) noexcept {
 int json_int_field(const nlohmann::json& obj, const char* key, int def) noexcept {
     if (!obj.is_object()) return def;
     auto it = obj.find(key);
-    if (it != obj.end() && it->is_number()) {
-        return it->get<int>();
+    if (it == obj.end() || !it->is_number()) return def;
+    if (it->is_number_integer()) {
+        const auto v = it->get<std::int64_t>();
+        return static_cast<int>(std::clamp<std::int64_t>(
+            v, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
     }
-    return def;
+    const double d = it->get<double>();
+    if (!std::isfinite(d)) return def;
+    if (d <= static_cast<double>(std::numeric_limits<int>::min())) return std::numeric_limits<int>::min();
+    if (d >= static_cast<double>(std::numeric_limits<int>::max())) return std::numeric_limits<int>::max();
+    return static_cast<int>(d);
 }
 
 float json_float_field(const nlohmann::json& obj, const char* key, float def) noexcept {
@@ -169,6 +177,92 @@ std::string json_string_field(const nlohmann::json& obj, const char* key) {
         return it->get<std::string>();
     }
     return {};
+}
+
+std::optional<ModelElement> parse_model_element_json(const nlohmann::json& ej) {
+    if (!ej.is_object()) {
+        return std::nullopt;
+    }
+    ModelElement elem;
+    if (ej.contains("from") && ej["from"].is_array() && ej["from"].size() == 3) {
+        elem.from = {
+            json_float_or(ej["from"][0], 0.0f),
+            json_float_or(ej["from"][1], 0.0f),
+            json_float_or(ej["from"][2], 0.0f)
+        };
+    }
+    if (ej.contains("to") && ej["to"].is_array() && ej["to"].size() == 3) {
+        elem.to = {
+            json_float_or(ej["to"][0], 16.0f),
+            json_float_or(ej["to"][1], 16.0f),
+            json_float_or(ej["to"][2], 16.0f)
+        };
+    }
+    elem.shade = json_bool_field(ej, "shade", true);
+    if (ej.contains("shade_direction_override") && ej["shade_direction_override"].is_string()) {
+        elem.shade_direction_override = parse_direction(ej["shade_direction_override"].get<std::string>());
+        if (elem.shade_direction_override == Direction::Up) {
+            elem.shade = false;
+        }
+    }
+    elem.light_emission = std::clamp(json_int_field(ej, "light_emission", 0), 0, 15);
+
+    if (ej.contains("rotation") && ej["rotation"].is_object()) {
+        const auto& rj = ej["rotation"];
+        ElementRotation rot;
+        if (rj.contains("origin") && rj["origin"].is_array() && rj["origin"].size() == 3) {
+            rot.origin = {
+                json_float_or(rj["origin"][0], 8.0f),
+                json_float_or(rj["origin"][1], 8.0f),
+                json_float_or(rj["origin"][2], 8.0f)
+            };
+        }
+        if (rj.contains("x") || rj.contains("y") || rj.contains("z")) {
+            rot.is_euler = true;
+            rot.euler_deg = {
+                json_float_field(rj, "x", 0.0f),
+                json_float_field(rj, "y", 0.0f),
+                json_float_field(rj, "z", 0.0f)
+            };
+        } else {
+            if (rj.contains("axis") && rj["axis"].is_string() && !rj["axis"].get<std::string>().empty()) {
+                rot.axis = rj["axis"].get<std::string>()[0];
+            }
+            rot.angle = json_float_field(rj, "angle", 0.0f);
+        }
+        rot.rescale = json_bool_field(rj, "rescale", false);
+        elem.rotation = rot;
+    }
+
+    if (ej.contains("faces") && ej["faces"].is_object()) {
+        for (auto fit = ej["faces"].begin(); fit != ej["faces"].end(); ++fit) {
+            const auto dir = parse_direction(fit.key());
+            if (!dir || !fit.value().is_object()) {
+                continue;
+            }
+            const auto& fj = fit.value();
+            ModelFace face;
+            if (fj.contains("uv") && fj["uv"].is_array() && fj["uv"].size() == 4) {
+                face.uv = {
+                    json_float_or(fj["uv"][0], 0.0f),
+                    json_float_or(fj["uv"][1], 0.0f),
+                    json_float_or(fj["uv"][2], 16.0f),
+                    json_float_or(fj["uv"][3], 16.0f)
+                };
+            } else {
+                face.uv = compute_default_uv(elem.from, elem.to, *dir);
+            }
+            face.raw_texture = json_string_field(fj, "texture");
+            face.texture = face.raw_texture;
+            if (fj.contains("cullface") && fj["cullface"].is_string()) {
+                face.cullface = parse_direction(fj["cullface"].get<std::string>());
+            }
+            face.rotation = json_int_field(fj, "rotation", 0);
+            face.tintindex = json_int_field(fj, "tintindex", -1);
+            elem.faces[static_cast<std::size_t>(*dir)] = std::move(face);
+        }
+    }
+    return elem;
 }
 
 } // namespace
@@ -610,11 +704,14 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                     for (auto tit = cj["textures"].begin(); tit != cj["textures"].end(); ++tit) {
                         if (tit.value().is_string()) {
                             child_model->textures[tit.key()] = tit.value().get<std::string>();
+                            child_model->force_translucent_textures.erase(tit.key());
                         } else if (tit.value().is_object() && tit.value().contains("sprite") &&
                                    tit.value()["sprite"].is_string()) {
                             child_model->textures[tit.key()] = tit.value()["sprite"].get<std::string>();
                             if (json_bool_field(tit.value(), "force_translucent", false)) {
                                 child_model->force_translucent_textures.insert(tit.key());
+                            } else {
+                                child_model->force_translucent_textures.erase(tit.key());
                             }
                         }
                     }
@@ -643,50 +740,9 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                     child_model->elements.clear();
                     for (const auto& ej : cj["elements"]) {
                         if (child_model->elements.size() >= kMaxModelElements) break;
-                        if (!ej.is_object()) continue;
-                        ModelElement elem;
-                        if (ej.contains("from") && ej["from"].is_array() && ej["from"].size() == 3) {
-                            elem.from = {
-                                json_float_or(ej["from"][0], 0.0f),
-                                json_float_or(ej["from"][1], 0.0f),
-                                json_float_or(ej["from"][2], 0.0f)
-                            };
+                        if (auto parsed_elem = parse_model_element_json(ej)) {
+                            child_model->elements.push_back(std::move(*parsed_elem));
                         }
-                        if (ej.contains("to") && ej["to"].is_array() && ej["to"].size() == 3) {
-                            elem.to = {
-                                json_float_or(ej["to"][0], 16.0f),
-                                json_float_or(ej["to"][1], 16.0f),
-                                json_float_or(ej["to"][2], 16.0f)
-                            };
-                        }
-                        elem.shade = json_bool_field(ej, "shade", true);
-                        if (ej.contains("faces") && ej["faces"].is_object()) {
-                            for (auto fit = ej["faces"].begin(); fit != ej["faces"].end(); ++fit) {
-                                const auto dir = parse_direction(fit.key());
-                                if (!dir || !fit.value().is_object()) continue;
-                                const auto& fj = fit.value();
-                                ModelFace face;
-                                if (fj.contains("uv") && fj["uv"].is_array() && fj["uv"].size() == 4) {
-                                    face.uv = {
-                                        json_float_or(fj["uv"][0], 0.0f),
-                                        json_float_or(fj["uv"][1], 0.0f),
-                                        json_float_or(fj["uv"][2], 16.0f),
-                                        json_float_or(fj["uv"][3], 16.0f)
-                                    };
-                                } else {
-                                    face.uv = compute_default_uv(elem.from, elem.to, *dir);
-                                }
-                                face.raw_texture = json_string_field(fj, "texture");
-                                face.texture = face.raw_texture;
-                                if (fj.contains("cullface") && fj["cullface"].is_string()) {
-                                    face.cullface = parse_direction(fj["cullface"].get<std::string>());
-                                }
-                                face.rotation = json_int_field(fj, "rotation", 0);
-                                face.tintindex = json_int_field(fj, "tintindex", -1);
-                                elem.faces[static_cast<std::size_t>(*dir)] = std::move(face);
-                            }
-                        }
-                        child_model->elements.push_back(std::move(elem));
                     }
                 }
                 for (auto& elem : child_model->elements) {
@@ -726,6 +782,24 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                 for (auto tit = bj["textures"].begin(); tit != bj["textures"].end(); ++tit) {
                     if (tit.value().is_string()) {
                         model->textures[tit.key()] = tit.value().get<std::string>();
+                        model->force_translucent_textures.erase(tit.key());
+                    } else if (tit.value().is_object() && tit.value().contains("sprite") &&
+                               tit.value()["sprite"].is_string()) {
+                        model->textures[tit.key()] = tit.value()["sprite"].get<std::string>();
+                        if (json_bool_field(tit.value(), "force_translucent", false)) {
+                            model->force_translucent_textures.insert(tit.key());
+                        } else {
+                            model->force_translucent_textures.erase(tit.key());
+                        }
+                    }
+                }
+            }
+            if (bj.contains("elements") && bj["elements"].is_array()) {
+                model->elements.clear();
+                for (const auto& ej : bj["elements"]) {
+                    if (model->elements.size() >= kMaxModelElements) break;
+                    if (auto parsed_elem = parse_model_element_json(ej)) {
+                        model->elements.push_back(std::move(*parsed_elem));
                     }
                 }
             }

@@ -13,6 +13,7 @@
 #include <ws2tcpip.h>
 #include <process.h>
 #else
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -23,6 +24,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -227,7 +229,7 @@ std::size_t write_to_bounded_string_cb(char* ptr, std::size_t size, std::size_t 
 }
 
 struct FileWriteState {
-    std::ofstream* stream = nullptr;
+    std::FILE* file = nullptr;
     std::uint64_t bytes_written = 0;
     std::uint64_t max_bytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
     bool overflowed = false;
@@ -236,30 +238,41 @@ struct FileWriteState {
 
 std::size_t write_to_file_cb(char* ptr, std::size_t size, std::size_t nmemb, void* userdata) noexcept {
     auto* st = static_cast<FileWriteState*>(userdata);
-    if (st == nullptr || st->stream == nullptr) {
+    if (st == nullptr || st->file == nullptr) {
         return 0;
     }
-    try {
-        if (size > 0 && nmemb > std::numeric_limits<std::size_t>::max() / size) {
-            st->overflowed = true;
-            return 0;
-        }
-        const std::size_t total = size * nmemb;
-        if (total > st->max_bytes || st->bytes_written > st->max_bytes - total) {
-            st->overflowed = true;
-            return 0;
-        }
-        st->stream->write(ptr, static_cast<std::streamsize>(total));
-        if (!(*st->stream)) {
-            st->failed = true;
-            return 0;
-        }
-        st->bytes_written += total;
-        return total;
-    } catch (...) {
+    if (size > 0 && nmemb > std::numeric_limits<std::size_t>::max() / size) {
+        st->overflowed = true;
+        return 0;
+    }
+    const std::size_t total = size * nmemb;
+    if (total > st->max_bytes || st->bytes_written > st->max_bytes - total) {
+        st->overflowed = true;
+        return 0;
+    }
+    if (total > 0 && std::fwrite(ptr, 1, total, st->file) != total) {
         st->failed = true;
         return 0;
     }
+    st->bytes_written += total;
+    return total;
+}
+
+std::FILE* open_exclusive_temp_file(const std::filesystem::path& tmp_path) noexcept {
+#ifdef _WIN32
+    return _wfopen(tmp_path.c_str(), L"wb");
+#else
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        return nullptr;
+    }
+    std::FILE* f = ::fdopen(fd, "wb");
+    if (f == nullptr) {
+        ::close(fd);
+        return nullptr;
+    }
+    return f;
+#endif
 }
 
 struct XferContext {
@@ -570,15 +583,20 @@ io::Result<std::uint64_t> http_download_file(
         }
     }
 
-    const std::filesystem::path tmp_path = make_unique_tmp_path(target_path);
+    std::filesystem::path tmp_path;
     std::string current_url(url);
     FileWriteState st;
     st.max_bytes = options.max_download_bytes;
 
     for (int hop = 0; hop <= kMaxSafeRedirects; ++hop) {
+        if (!tmp_path.empty()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+        }
+        tmp_path = make_unique_tmp_path(target_path);
+
         CurlPtr curl(curl_easy_init());
         if (!curl) {
-            std::filesystem::remove(tmp_path, ec);
             return io::make_error("curl_easy_init failed");
         }
 
@@ -589,13 +607,11 @@ io::Result<std::uint64_t> http_download_file(
         st.failed = false;
 
         {
-            std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-            if (!out) {
-                std::error_code rm_ec;
-                std::filesystem::remove(tmp_path, rm_ec);
+            std::FILE* out = open_exclusive_temp_file(tmp_path);
+            if (out == nullptr) {
                 return io::make_error("Cannot open temporary file for download: " + io::path_to_utf8(tmp_path));
             }
-            st.stream = &out;
+            st.file = out;
 
             XferContext xfer{on_progress ? &on_progress : nullptr, options.cancel_flag};
             apply_common_options(curl.get(), current_url, options);
@@ -613,15 +629,17 @@ io::Result<std::uint64_t> http_download_file(
             curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &xfer);
 
             const CURLcode rc = curl_easy_perform(curl.get());
-            out.flush();
+            const bool flush_ok = (std::fflush(out) == 0);
+            const bool close_ok = (std::fclose(out) == 0);
+            st.file = nullptr;
             if (st.overflowed) {
-                out.close();
-                std::filesystem::remove(tmp_path, ec);
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
                 return io::make_error("Downloaded file exceeded maximum allowed size (" + current_url + ")");
             }
-            if (rc != CURLE_OK || st.failed || !out) {
-                out.close();
-                std::filesystem::remove(tmp_path, ec);
+            if (rc != CURLE_OK || st.failed || !flush_ok || !close_ok) {
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
                 return io::make_error(
                     "HTTP download failed (" + current_url + "): " + curl_easy_strerror(rc));
             }
@@ -637,7 +655,8 @@ io::Result<std::uint64_t> http_download_file(
 
         if (is_redirect_status(status_code) && !next_redirect.empty()) {
             if (hop == kMaxSafeRedirects) {
-                std::filesystem::remove(tmp_path, ec);
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
                 return io::make_error("HTTP redirect limit exceeded (" + std::string(url) + ")");
             }
             if (!is_url_permitted(next_redirect, options)) {
@@ -650,7 +669,8 @@ io::Result<std::uint64_t> http_download_file(
         }
 
         if (status_code < 200L || status_code >= 300L) {
-            std::filesystem::remove(tmp_path, ec);
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
             return io::make_error(
                 "HTTP download failed (" + current_url + "): HTTP status " + std::to_string(status_code));
         }

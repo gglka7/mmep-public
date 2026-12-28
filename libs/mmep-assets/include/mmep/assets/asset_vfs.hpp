@@ -5,6 +5,7 @@
 
 #include "mmep/io/result.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -56,7 +57,9 @@ public:
 
     // Target resource pack format number (used to activate matching pack.mcmeta overlays).
     void set_target_pack_format(int pack_format);
-    [[nodiscard]] int target_pack_format() const noexcept { return target_pack_format_; }
+    [[nodiscard]] int target_pack_format() const noexcept {
+        return target_pack_format_.load(std::memory_order_acquire);
+    }
 
     // Adds a ZIP/JAR file or filesystem directory as a VFS layer.
     [[nodiscard]] io::Result<bool> add_path_source(SourceDescriptor desc);
@@ -91,6 +94,16 @@ public:
         std::string_view vfs_path,
         std::size_t max_bytes = 4ULL * 1024ULL * 1024ULL) const;
 
+    struct LayeredDocument {
+        std::string source_id;
+        std::string vfs_path;
+        std::string content;
+    };
+    // Reads per-layer adapter documents in strict lowest->highest source priority order:
+    // within each source, `assets/<ns>/mmep_adapter.json` precedes root `mmep_adapter.json`.
+    [[nodiscard]] std::vector<LayeredDocument> read_all_adapter_documents(
+        std::size_t max_bytes = 4ULL * 1024ULL * 1024ULL) const;
+
     // Lists all active virtual paths matching prefix and optional suffix (sorted, deduplicated).
     [[nodiscard]] std::vector<std::string> list_paths(
         std::string_view prefix,
@@ -102,7 +115,7 @@ private:
     void rebuild_index_locked();
 
     mutable std::shared_mutex mutex_;
-    int target_pack_format_ = 46; // Default modern format; overridden per opened world version
+    std::atomic<int> target_pack_format_{46}; // Default modern format; overridden per opened world version
     std::uint64_t next_insertion_seq_ = 1;
     std::vector<std::shared_ptr<SourceEntry>> sources_;
 

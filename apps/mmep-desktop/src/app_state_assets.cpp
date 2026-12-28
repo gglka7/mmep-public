@@ -506,6 +506,12 @@ void AppState::apply_world_asset_binding_on_open(const std::filesystem::path& wo
                     cache_dirs.push_back(mc / "downloads");
                     cache_dirs.push_back(mc / "server-resource-packs");
                 }
+#elif defined(__APPLE__)
+                if (const std::string home = get_env_str("HOME"); !home.empty()) {
+                    const auto mc = mmep::io::path_from_utf8(home) / "Library" / "Application Support" / "minecraft";
+                    cache_dirs.push_back(mc / "downloads");
+                    cache_dirs.push_back(mc / "server-resource-packs");
+                }
 #else
                 if (const std::string home = get_env_str("HOME"); !home.empty()) {
                     const auto mc = mmep::io::path_from_utf8(home) / ".minecraft";
@@ -882,7 +888,11 @@ void AppState::set_mod_enabled(std::size_t idx, bool enabled) {
     cancel_and_join_map_worker();
     asset_profile.mods[idx].enabled = enabled;
     persist_asset_stack_if_enabled();
+    if (session != nullptr && session_isolate_global_assets) {
+        return; // Global mods are not mounted on isolated world tabs
+    }
     if (vfs != nullptr && vfs->set_source_enabled(asset_profile.mods[idx].id, enabled)) {
+        reload_mod_adapters_from_vfs();
         vfs_indexed_files = vfs->indexed_file_count();
         reset_editor_asset_caches();
         rebuild_vfs_block_index();
@@ -904,7 +914,11 @@ void AppState::set_resource_pack_enabled(std::size_t idx, bool enabled) {
     cancel_and_join_map_worker();
     asset_profile.resource_packs[idx].enabled = enabled;
     persist_asset_stack_if_enabled();
+    if (session != nullptr && session_isolate_global_assets) {
+        return; // Global resource packs are not mounted on isolated world tabs
+    }
     if (vfs != nullptr && vfs->set_source_enabled(asset_profile.resource_packs[idx].id, enabled)) {
+        reload_mod_adapters_from_vfs();
         vfs_indexed_files = vfs->indexed_file_count();
         reset_editor_asset_caches();
         rebuild_vfs_block_index();
@@ -1081,6 +1095,23 @@ void AppState::rebuild_vfs() {
     rebuild_vfs_block_index();
 
     refresh_views_after_vfs_change();
+}
+
+void AppState::reload_mod_adapters_from_vfs() {
+    auto fresh_adapters = std::make_shared<mmep::assets::ModAdapterRegistry>();
+    fresh_adapters->load_builtin_defaults();
+    if (vfs != nullptr) {
+        (void)fresh_adapters->load_from_vfs(*vfs);
+    }
+    if (const char* base = SDL_GetBasePath(); base != nullptr && base[0] != '\0') {
+        (void)fresh_adapters->load_from_directory(mmep::io::path_from_utf8(base) / "adapters");
+    }
+    const auto cfg_dir = resolve_settings_file_path().parent_path();
+    if (!cfg_dir.empty()) {
+        (void)fresh_adapters->load_from_directory(cfg_dir / "adapters");
+    }
+    mod_adapters = std::move(fresh_adapters);
+    mesh_options.adapters = mod_adapters.get();
 }
 
 void AppState::reset_editor_asset_caches() {

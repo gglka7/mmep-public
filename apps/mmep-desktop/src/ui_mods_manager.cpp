@@ -577,13 +577,11 @@ void draw_resource_packs_tab_prism(SDL_Window* window, AppState& state, const Ui
         ImGui::BeginDisabled(!has_sel || state.selected_rp_idx == 0);
         if (draw_icon_button(UiIcon::ArrowUp, "Приоритет выше", colors, false, ImVec2(-1.0f, 26.0f))) {
             state.move_resource_pack(static_cast<std::size_t>(state.selected_rp_idx), -1);
-            --state.selected_rp_idx;
         }
         ImGui::EndDisabled();
         ImGui::BeginDisabled(!has_sel || state.selected_rp_idx + 1 >= static_cast<int>(state.asset_profile.resource_packs.size()));
         if (draw_icon_button(UiIcon::ArrowDown, "Приоритет ниже", colors, false, ImVec2(-1.0f, 26.0f))) {
             state.move_resource_pack(static_cast<std::size_t>(state.selected_rp_idx), +1);
-            ++state.selected_rp_idx;
         }
         ImGui::EndDisabled();
         ImGui::BeginDisabled(!has_sel);

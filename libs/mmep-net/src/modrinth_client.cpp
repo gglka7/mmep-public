@@ -150,8 +150,21 @@ void collect_asset_path_if_applicable(
     const std::string ext = to_lower_ascii(io::path_to_utf8(abs_path.extension()));
     if (top == "mods" && ext == ".jar") {
         mods_set.insert(abs_path);
-    } else if (top == "resourcepacks" && (ext == ".zip" || std::filesystem::is_directory(abs_path, ec))) {
-        rps_set.insert(abs_path);
+    } else if (top == "resourcepacks") {
+        if (ext == ".zip" || std::filesystem::is_directory(abs_path, ec)) {
+            rps_set.insert(abs_path);
+        } else {
+            // Detect unpacked resource pack directories inside overrides/resourcepacks/<pack>/...
+            auto it = rel.begin();
+            ++it;
+            if (it != rel.end()) {
+                const auto pack_dir = install_root / "resourcepacks" / *it;
+                if (std::filesystem::is_directory(pack_dir, ec) && !ec &&
+                    std::filesystem::is_regular_file(pack_dir / "pack.mcmeta", ec) && !ec) {
+                    rps_set.insert(pack_dir);
+                }
+            }
+        }
     }
 }
 
@@ -634,7 +647,9 @@ io::Result<std::vector<std::filesystem::path>> extract_mrpack_overrides(
         if (!clean_rel) {
             return clean_rel.error();
         }
-        auto bytes = zip.read_entry(zip_entry);
+        const std::size_t remaining_budget = static_cast<std::size_t>(
+            kMaxOverrideTotalBytes - total_extracted_bytes);
+        auto bytes = zip.read_entry(zip_entry, remaining_budget);
         if (!bytes) {
             return bytes.error();
         }
@@ -794,7 +809,11 @@ io::Result<MrpackInstallResult> install_mrpack_archive(
     std::set<std::filesystem::path> mods_set;
     std::set<std::filesystem::path> rps_set;
 
+    constexpr std::size_t kMaxMrpackFiles = 4096;
     const std::size_t total_files = result.index.files.size();
+    if (total_files > kMaxMrpackFiles) {
+        return io::make_error("mrpack index exceeds safety file limit (4096 entries)");
+    }
     for (std::size_t i = 0; i < total_files; ++i) {
         const auto& f = result.index.files[i];
         if (to_lower_ascii(f.env_client) == "unsupported") {
@@ -830,6 +849,9 @@ io::Result<MrpackInstallResult> install_mrpack_archive(
         HttpOptions verified_opts = http_options;
         if (verified_opts.allowed_hosts.empty()) {
             verified_opts.allowed_hosts = allowed_modrinth_hosts_vec();
+        }
+        if (f.file_size > 0) {
+            verified_opts.max_download_bytes = std::min(verified_opts.max_download_bytes, f.file_size);
         }
         verified_opts.verify_before_commit = [&f](const std::filesystem::path& tmp_path) {
             return verify_file_hashes(tmp_path, f.sha512, f.sha1);

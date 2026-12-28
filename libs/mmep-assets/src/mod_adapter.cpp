@@ -15,6 +15,22 @@
 namespace mmep::assets {
 namespace {
 
+bool is_already_normalized_id(std::string_view raw) noexcept {
+    if (raw.empty()) {
+        return false;
+    }
+    bool has_colon = false;
+    for (unsigned char c : raw) {
+        if (c >= 'A' && c <= 'Z') {
+            return false;
+        }
+        if (c == ':') {
+            has_colon = true;
+        }
+    }
+    return has_colon;
+}
+
 std::string normalize_id(std::string_view raw) {
     std::string out;
     out.reserve(raw.size() + 10);
@@ -38,6 +54,10 @@ std::optional<AdapterTintSpec> parse_tint_spec(const nlohmann::json& j) {
         low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     }
     AdapterTintSpec spec{};
+    if (low == "none") {
+        spec.kind = AdapterTintKind::None;
+        return spec;
+    }
     if (low == "grass") {
         spec.kind = AdapterTintKind::Grass;
         return spec;
@@ -202,6 +222,8 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
             }
             if (!rule.target_block_id.empty()) {
                 block_aliases_[key] = std::move(rule);
+                // Explicitly aliasing a block allows unhiding default-hidden technical blocks
+                hidden_technical_blocks_.erase(key);
                 ++added;
             }
         }
@@ -260,34 +282,11 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
 
 std::size_t ModAdapterRegistry::load_from_vfs(const AssetVfs& vfs) {
     std::size_t total = 0;
-
-    // 1. Load per-namespace adapters (`assets/<namespace>/mmep_adapter.json`) across ALL layers
-    //    ordered from lowest to highest priority so resource packs override mods cleanly.
-    auto files = vfs.list_paths("assets/", "/mmep_adapter.json");
-    std::vector<std::string> ns_paths;
-    for (const auto& f : files) {
-        // Only direct assets/<namespace>/mmep_adapter.json (exactly two slashes)
-        const std::size_t slash_count = static_cast<std::size_t>(std::count(f.begin(), f.end(), '/'));
-        if (slash_count == 2) {
-            ns_paths.push_back(f);
-        }
-    }
-    std::sort(ns_paths.begin(), ns_paths.end());
-    ns_paths.erase(std::unique(ns_paths.begin(), ns_paths.end()), ns_paths.end());
-
-    for (const auto& p : ns_paths) {
-        const auto layered = vfs.read_all_strings(p);
-        for (const auto& [src_id, txt] : layered) {
-            if (auto cnt = load_from_json(txt, "vfs:" + src_id + ":" + p)) {
-                total += cnt.value();
-            }
-        }
-    }
-
-    // 2. Load ALL root `mmep_adapter.json` files from every enabled layer (lowest -> highest priority)
-    //    so multiple mods/packs shipping a root adapter are ALL merged in proper override order.
-    for (const auto& [src_id, txt] : vfs.read_all_strings("mmep_adapter.json")) {
-        if (auto cnt = load_from_json(txt, "vfs:" + src_id + ":mmep_adapter.json")) {
+    // Merge adapters per source in strict lowest->highest layer priority order:
+    // within each source, `assets/<ns>/mmep_adapter.json` runs before root `mmep_adapter.json`,
+    // and higher-priority resource packs always override lower-priority mods.
+    for (const auto& doc : vfs.read_all_adapter_documents()) {
+        if (auto cnt = load_from_json(doc.content, "vfs:" + doc.source_id + ":" + doc.vfs_path)) {
             total += cnt.value();
         }
     }
@@ -330,35 +329,83 @@ std::size_t ModAdapterRegistry::load_from_directory(const std::filesystem::path&
 }
 
 const BlockAliasRule* ModAdapterRegistry::find_block_alias(std::string_view block_id) const noexcept {
-    if (auto it = block_aliases_.find(normalize_id(block_id)); it != block_aliases_.end()) {
-        return &it->second;
+    if (block_aliases_.empty() || block_id.empty()) return nullptr;
+    if (is_already_normalized_id(block_id)) {
+        if (auto it = block_aliases_.find(block_id); it != block_aliases_.end()) {
+            return &it->second;
+        }
+        return nullptr;
     }
+    try {
+        const std::string key = normalize_id(block_id);
+        if (auto it = block_aliases_.find(key); it != block_aliases_.end()) {
+            return &it->second;
+        }
+    } catch (...) {}
     return nullptr;
 }
 
 std::optional<std::string_view> ModAdapterRegistry::find_texture_alias(std::string_view texture_id) const noexcept {
-    if (auto it = texture_aliases_.find(normalize_id(texture_id)); it != texture_aliases_.end()) {
-        return it->second;
+    if (texture_aliases_.empty() || texture_id.empty()) return std::nullopt;
+    if (is_already_normalized_id(texture_id)) {
+        if (auto it = texture_aliases_.find(texture_id); it != texture_aliases_.end()) {
+            return it->second;
+        }
+        return std::nullopt;
     }
+    try {
+        const std::string key = normalize_id(texture_id);
+        if (auto it = texture_aliases_.find(key); it != texture_aliases_.end()) {
+            return it->second;
+        }
+    } catch (...) {}
     return std::nullopt;
 }
 
 const AdapterTintSpec* ModAdapterRegistry::find_block_tint(std::string_view block_id) const noexcept {
-    if (auto it = block_tints_.find(normalize_id(block_id)); it != block_tints_.end()) {
-        return &it->second;
+    if (block_tints_.empty() || block_id.empty()) return nullptr;
+    if (is_already_normalized_id(block_id)) {
+        if (auto it = block_tints_.find(block_id); it != block_tints_.end()) {
+            return &it->second;
+        }
+        return nullptr;
     }
+    try {
+        const std::string key = normalize_id(block_id);
+        if (auto it = block_tints_.find(key); it != block_tints_.end()) {
+            return &it->second;
+        }
+    } catch (...) {}
     return nullptr;
 }
 
 std::optional<AlphaClass> ModAdapterRegistry::find_alpha_override(std::string_view block_id) const noexcept {
-    if (auto it = alpha_overrides_.find(normalize_id(block_id)); it != alpha_overrides_.end()) {
-        return it->second;
+    if (alpha_overrides_.empty() || block_id.empty()) return std::nullopt;
+    if (is_already_normalized_id(block_id)) {
+        if (auto it = alpha_overrides_.find(block_id); it != alpha_overrides_.end()) {
+            return it->second;
+        }
+        return std::nullopt;
     }
+    try {
+        const std::string key = normalize_id(block_id);
+        if (auto it = alpha_overrides_.find(key); it != alpha_overrides_.end()) {
+            return it->second;
+        }
+    } catch (...) {}
     return std::nullopt;
 }
 
 bool ModAdapterRegistry::is_hidden_technical_block(std::string_view block_id) const noexcept {
-    return hidden_technical_blocks_.contains(normalize_id(block_id));
+    if (hidden_technical_blocks_.empty() || block_id.empty()) return false;
+    if (is_already_normalized_id(block_id)) {
+        return hidden_technical_blocks_.contains(block_id);
+    }
+    try {
+        return hidden_technical_blocks_.contains(normalize_id(block_id));
+    } catch (...) {
+        return false;
+    }
 }
 
 std::size_t ModAdapterRegistry::total_rule_count() const noexcept {
