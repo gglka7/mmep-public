@@ -173,12 +173,16 @@ def tune_mmep_objects(
                 continue
             _ensure_use_nodes(mat)
             # Check explicit MMEP untinted slots BEFORE cloning!
-            # Mixed GLB meshes (e.g. MMEP_DisplayEntities, MMEP_Missing_Blocks) can hold BOTH
-            # tinted primitives (COLOR_0) and untinted primitives (MMEP_Opaque, no COLOR_0 -> default black [0,0,0,1]).
+            # Mixed GLB meshes (e.g. MMEP_Block_*, MMEP_DisplayEntities, MMEP_Missing_Blocks) can hold BOTH
+            # tinted primitives (COLOR_0) and untinted primitives (no COLOR_0 -> default black [0,0,0,1] in Cycles).
             mat_name_l = mat.name.lower()
+            mat_base_l = re.sub(r"\.\d+$", "", mat_name_l)
             is_mmep_untinted_slot = (
-                mat_name_l in ("mmep_opaque", "mmep_cutout", "mmep_translucent")
-                or mat_name_l.startswith(("mmep_opaque.", "mmep_cutout.", "mmep_translucent."))
+                mat_base_l in ("mmep_opaque", "mmep_cutout", "mmep_translucent")
+                or (
+                    "_tinted" not in mat_base_l
+                    and mat_base_l.endswith(("_opaque", "_cutout", "_blend"))
+                )
             )
             # If this tinted mesh shares a non-untinted material also used by untinted meshes, duplicate
             # the material on this slot so untinted meshes never receive a black COLOR_0 multiply!

@@ -122,6 +122,7 @@ struct MeshOptions {
     bool highlight_missing_blocks = false; // Яркая контрастная подсветка неизвестных/недокачанных блоков (во вьюпорте и экспорте)
     bool colorize_missing_blocks = true; // Use procedural block colors instead of magenta checkerboards when models are missing
     bool deduplicate_double_sided_faces = false; // For Blender/OBJ/GLB raytracers: emit single sheet for cross plants & internal leaf seams (zero Z-fighting/shadow acne)
+    bool split_by_block_type = false;    // Partition MeshBatch by block/entity ID (populates MeshResult::block_type_ids for SplitByBlockType export)
 
     // Опциональный фильтр видимости блоков (для 3D-вьюпорта и экспорта)
     bool hide_plants = false;            // Скрыть траву, цветы, листву, саженцы

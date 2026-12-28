@@ -1564,10 +1564,19 @@ io::Result<std::string> serialize_mmep_metadata(const MmepProjectMetadata& meta)
                 {"glb_gutter_px", ex.glb_gutter_px},
                 {"glb_embed_textures", ex.glb_embed_textures},
                 {"glb_double_sided", ex.glb_double_sided},
+                {"glb_split_mode", ex.glb_split_mode},
+                {"glb_texture_mode", ex.glb_texture_mode},
+                {"glb_rotate_y_turns", ex.glb_rotate_y_turns},
+                {"glb_up_axis_z", ex.glb_up_axis_z},
                 {"obj_scale", ex.obj_scale},
                 {"obj_export_textures", ex.obj_export_textures},
                 {"obj_flip_v", ex.obj_flip_v},
                 {"obj_split_groups", ex.obj_split_groups},
+                {"obj_split_mode", ex.obj_split_mode},
+                {"obj_texture_mode", ex.obj_texture_mode},
+                {"obj_atlas_gutter_px", ex.obj_atlas_gutter_px},
+                {"obj_rotate_y_turns", ex.obj_rotate_y_turns},
+                {"obj_up_axis_z", ex.obj_up_axis_z},
                 {"schem_vanilla_only", ex.schem_vanilla_only},
                 {"schem_include_be", ex.schem_include_be},
                 {"schem_name", ex.schem_name},
@@ -1770,10 +1779,19 @@ io::Result<MmepProjectMetadata> parse_mmep_metadata(std::string_view json_text) 
             dst.glb_gutter_px = e.value("glb_gutter_px", 4);
             dst.glb_embed_textures = e.value("glb_embed_textures", true);
             dst.glb_double_sided = e.value("glb_double_sided", true);
+            dst.glb_split_mode = e.value("glb_split_mode", 0);
+            dst.glb_texture_mode = e.value("glb_texture_mode", 0);
+            dst.glb_rotate_y_turns = e.value("glb_rotate_y_turns", 0);
+            dst.glb_up_axis_z = e.value("glb_up_axis_z", false);
             dst.obj_scale = e.value("obj_scale", 1.0f);
             dst.obj_export_textures = e.value("obj_export_textures", true);
             dst.obj_flip_v = e.value("obj_flip_v", true);
             dst.obj_split_groups = e.value("obj_split_groups", true);
+            dst.obj_split_mode = e.value("obj_split_mode", 0);
+            dst.obj_texture_mode = e.value("obj_texture_mode", dst.obj_export_textures ? 1 : 2);
+            dst.obj_atlas_gutter_px = e.value("obj_atlas_gutter_px", 4);
+            dst.obj_rotate_y_turns = e.value("obj_rotate_y_turns", 0);
+            dst.obj_up_axis_z = e.value("obj_up_axis_z", false);
             dst.schem_vanilla_only = e.value("schem_vanilla_only", false);
             dst.schem_include_be = e.value("schem_include_be", true);
             dst.schem_name = e.value("schem_name", std::string("mmep_export"));

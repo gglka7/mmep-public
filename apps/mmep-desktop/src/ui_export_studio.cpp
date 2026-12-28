@@ -545,16 +545,69 @@ void draw_export_studio_workspace(
                 if (ImGui::BeginChild("##ExpCardTextures", ImVec2(col_w, 0.0f),
                                       ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
                     if (state.export_format == ExportFormat::Glb) {
-                        ImGui::SeparatorText("Материалы и Атлас glTF 2.0 (.glb)");
-                        ImGui::Checkbox("Встроить текстурный атлас в .glb", &state.glb_options.embed_textures);
-                        ImGui::Checkbox("Двусторонние прозрачные (листва/вода)", &state.glb_options.double_sided_transparent);
+                        ImGui::SeparatorText("Материалы и Текстуры glTF 2.0 (.glb)");
+                        static constexpr const char* kTexModes[] = {
+                            "Атлас (Atlas — 1 общий файл)",
+                            "Отдельные PNG (Individual PNGs)",
+                            "Сплошные цвета (Solid Colors)",
+                        };
+                        int tm = static_cast<int>(state.glb_options.texture_mode);
                         ImGui::SetNextItemWidth(-1.0f);
-                        ImGui::SliderInt("##StudioGlbGutter", &state.glb_options.atlas_gutter_px, 0, 8, "Отступ тайлов атласа: %d px");
+                        if (ImGui::Combo("##StudioGlbTexMode", &tm, kTexModes, 3)) {
+                            state.glb_options.texture_mode = static_cast<mmep::exporter::TextureExportMode>(tm);
+                            state.mark_session_modified();
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip(
+                                "Режим текстур в стиле Mineways:\n"
+                                "• Атлас — упаковать все текстуры в 1 PNG-атлас (быстро в Blender/EEVEE)\n"
+                                "• Отдельные PNG — отдельный PNG на каждую текстуру (удобно для тонкой настройки)\n"
+                                "• Сплошные цвета — без текстур, только средний цвет каждого материала");
+                        }
+                        if (state.glb_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors) {
+                            const char* embed_lbl = (state.glb_options.texture_mode == mmep::exporter::TextureExportMode::Atlas)
+                                ? "Встроить текстурный атлас в .glb"
+                                : "Встроить отдельные PNG в .glb (иначе textures/)";
+                            ImGui::Checkbox(embed_lbl, &state.glb_options.embed_textures);
+                        } else {
+                            ImGui::TextDisabled("Без PNG-текстур: используется средний цвет (baseColorFactor).");
+                        }
+                        ImGui::Checkbox("Двусторонние прозрачные (листва/вода)", &state.glb_options.double_sided_transparent);
+                        if (state.glb_options.texture_mode == mmep::exporter::TextureExportMode::Atlas) {
+                            ImGui::SetNextItemWidth(-1.0f);
+                            ImGui::SliderInt("##StudioGlbGutter", &state.glb_options.atlas_gutter_px, 0, 8, "Отступ тайлов атласа: %d px");
+                        }
                     } else {
                         ImGui::SeparatorText("Материалы и Текстуры Wavefront OBJ");
-                        ImGui::Checkbox("Экспортировать PNG текстуры (textures/)", &state.obj_options.export_textures);
-                        ImGui::Checkbox("Перевернуть V (UV Blender)", &state.obj_options.flip_v);
-                        ImGui::Checkbox("Разделять группы по материалам (g <mat>)", &state.obj_options.split_groups_by_material);
+                        static constexpr const char* kTexModes[] = {
+                            "Атлас (Atlas — <имя>_atlas.png)",
+                            "Отдельные PNG (textures/*.png)",
+                            "Сплошные цвета (Solid Colors)",
+                        };
+                        int tm = static_cast<int>(state.obj_options.texture_mode);
+                        ImGui::SetNextItemWidth(-1.0f);
+                        if (ImGui::Combo("##StudioObjTexMode", &tm, kTexModes, 3)) {
+                            state.obj_options.texture_mode = static_cast<mmep::exporter::TextureExportMode>(tm);
+                            state.obj_options.export_textures =
+                                (state.obj_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors);
+                            state.mark_session_modified();
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip(
+                                "Режим текстур в стиле Mineways:\n"
+                                "• Атлас — единый PNG-атлас с запечёнными оттенками биомов\n"
+                                "• Отдельные PNG — по файлу в textures/ для каждого материала\n"
+                                "• Сплошные цвета — только цвета Kd в .mtl без PNG");
+                        }
+                        if (state.obj_options.texture_mode == mmep::exporter::TextureExportMode::Atlas) {
+                            ImGui::SetNextItemWidth(-1.0f);
+                            ImGui::SliderInt("##StudioObjGutter", &state.obj_options.atlas_gutter_px, 0, 8, "Отступ тайлов атласа: %d px");
+                        }
+                        if (state.obj_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors) {
+                            ImGui::Checkbox("Перевернуть V (UV Blender)", &state.obj_options.flip_v);
+                        } else {
+                            ImGui::TextDisabled("Без PNG-текстур: используются сплошные цвета Kd в .mtl.");
+                        }
                     }
 
                     ImGui::Spacing();
@@ -653,10 +706,36 @@ void draw_export_studio_workspace(
             if (ImGui::BeginChild("##ExpCardGeom", ImVec2(col_w, 0.0f),
                                   ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
                 if (state.export_format != ExportFormat::SchemV2) {
-                    ImGui::SeparatorText("Масштаб и Ориентация");
+                    ImGui::SeparatorText("Масштаб, Оси и Разбиение геометрии");
                     float& sc = (state.export_format == ExportFormat::Glb) ? state.glb_options.scale : state.obj_options.scale;
                     int& rot_y = (state.export_format == ExportFormat::Glb) ? state.glb_options.rotate_y_turns : state.obj_options.rotate_y_turns;
                     bool& z_up = (state.export_format == ExportFormat::Glb) ? state.glb_options.up_axis_z : state.obj_options.up_axis_z;
+                    auto& split_mode = (state.export_format == ExportFormat::Glb)
+                        ? state.glb_options.split_mode
+                        : state.obj_options.split_mode;
+
+                    static constexpr const char* kSplitModes[] = {
+                        "Разбиение: Монолитный (Monolithic)",
+                        "Разбиение: По материалам (Split by Material)",
+                        "Разбиение: По типам блоков (Split by Block Type)",
+                    };
+                    int sm = static_cast<int>(split_mode);
+                    ImGui::SetNextItemWidth(-1.0f);
+                    if (ImGui::Combo("##StudioSplitMode", &sm, kSplitModes, 3)) {
+                        split_mode = static_cast<mmep::exporter::GeometrySplitMode>(sm);
+                        if (state.export_format == ExportFormat::Obj) {
+                            state.obj_options.split_groups_by_material =
+                                (split_mode == mmep::exporter::GeometrySplitMode::SplitByMaterial);
+                        }
+                        state.mark_session_modified();
+                    }
+                    if (ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip(
+                            "Режим разбиения объектов в стиле Mineways:\n"
+                            "• Монолитный — единая сетка мира (минимум объектов в Outliner)\n"
+                            "• По материалам — отдельный объект/узел на каждую текстуру/материал\n"
+                            "• По типам блоков — отдельный объект на каждый ID блока (minecraft:stone, oak_planks...)");
+                    }
 
                     ImGui::SetNextItemWidth(-1.0f);
                     ImGui::DragFloat("##ExpScale", &sc, 0.02f, 0.001f, 100.0f, "1 блок = %.3f м");
@@ -669,11 +748,11 @@ void draw_export_studio_workspace(
                     ImGui::Spacing();
                     ImGui::TextDisabled("Ось вверх:");
                     ImGui::SameLine(0.0f, 6.0f);
-                    if (ImGui::RadioButton("Y-Up (glTF/Blender)", !z_up)) z_up = false;
+                    if (ImGui::RadioButton("Y-Up (по умолч.)", !z_up)) z_up = false;
                     ImGui::SameLine(0.0f, 8.0f);
                     if (ImGui::RadioButton("Z-Up (CAD)", z_up)) z_up = true;
 
-                    ImGui::TextDisabled("Поворот:");
+                    ImGui::TextDisabled("Поворот Y:");
                     static constexpr const char* kRotLbls[4] = {"0°", "90°", "180°", "270°"};
                     for (int t = 0; t < 4; ++t) {
                         ImGui::SameLine(0.0f, 4.0f);

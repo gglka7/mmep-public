@@ -981,6 +981,7 @@ bool compute_quad_boundary_mask(
 struct BatchKey {
     std::uint32_t texture_index = 0;
     assets::AlphaClass bucket = assets::AlphaClass::Opaque;
+    std::uint32_t block_type_index = 0;
 
     [[nodiscard]] friend bool operator==(const BatchKey&, const BatchKey&) noexcept = default;
     [[nodiscard]] friend auto operator<=>(const BatchKey&, const BatchKey&) noexcept = default;
@@ -988,8 +989,24 @@ struct BatchKey {
 
 class BatchCollector {
 public:
-    BatchCollector(assets::TextureRegistry& textures, MeshResult& out)
-        : textures_(textures), out_(out) {}
+    BatchCollector(assets::TextureRegistry& textures, MeshResult& out, bool track_block_types = false)
+        : textures_(textures), out_(out), track_block_types_(track_block_types) {}
+
+    void set_active_block_type(std::string_view block_id) {
+        if (!track_block_types_) {
+            active_block_type_idx_ = 0;
+            return;
+        }
+        const std::string key = block_id.empty() ? std::string("mmep:unknown") : std::string(block_id);
+        if (auto it = block_type_to_index_.find(key); it != block_type_to_index_.end()) {
+            active_block_type_idx_ = it->second;
+            return;
+        }
+        const auto idx = static_cast<std::uint32_t>(out_.block_type_ids.size());
+        out_.block_type_ids.push_back(key);
+        block_type_to_index_.emplace(key, idx);
+        active_block_type_idx_ = idx;
+    }
 
     std::uint32_t intern_texture(const std::string& tex_id, assets::AlphaClass& out_bucket) {
         if (auto it = tex_to_index_.find(tex_id); it != tex_to_index_.end()) {
@@ -1011,20 +1028,22 @@ public:
     }
 
     MeshBatch& get_batch(std::uint32_t tex_idx, assets::AlphaClass bucket) {
+        const std::uint32_t bt_idx = track_block_types_ ? active_block_type_idx_ : 0U;
         if (in_separated_) {
             auto& sep_batches = out_.separated_objects[active_sep_idx_].batches;
             for (auto& b : sep_batches) {
-                if (b.texture_index == tex_idx && b.bucket == bucket) {
+                if (b.texture_index == tex_idx && b.bucket == bucket && b.block_type_index == bt_idx) {
                     return b;
                 }
             }
             MeshBatch batch;
             batch.texture_index = tex_idx;
             batch.bucket = bucket;
+            batch.block_type_index = bt_idx;
             sep_batches.push_back(std::move(batch));
             return sep_batches.back();
         }
-        const BatchKey key{tex_idx, bucket};
+        const BatchKey key{tex_idx, bucket, bt_idx};
         if (auto it = batch_map_.find(key); it != batch_map_.end()) {
             return out_.batches[it->second];
         }
@@ -1032,6 +1051,7 @@ public:
         MeshBatch batch;
         batch.texture_index = tex_idx;
         batch.bucket = bucket;
+        batch.block_type_index = bt_idx;
         out_.batches.push_back(std::move(batch));
         batch_map_.emplace(key, idx);
         return out_.batches[idx];
@@ -1176,7 +1196,10 @@ public:
 private:
     assets::TextureRegistry& textures_;
     MeshResult& out_;
+    bool track_block_types_ = false;
+    std::uint32_t active_block_type_idx_ = 0;
     std::unordered_map<std::string, std::uint32_t> tex_to_index_;
+    std::unordered_map<std::string, std::uint32_t> block_type_to_index_;
     std::vector<assets::AlphaClass> tex_buckets_;
     std::map<BatchKey, std::size_t> batch_map_;
     std::map<world::BlockPos, std::size_t> sep_index_by_key_;
@@ -2064,7 +2087,7 @@ io::Result<MeshResult> mesh_snapshot_box(
         }
     }
 
-    BatchCollector collector(textures, result);
+    BatchCollector collector(textures, result, options.split_by_block_type);
     class CollectorQuadEmitter final : public mod_codecs::ModQuadEmitter {
     public:
         explicit CollectorQuadEmitter(BatchCollector& c) noexcept : collector_(c) {}
@@ -2173,6 +2196,7 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                 const FluidKind fluid = detect_fluid_kind(st);
                 const bool pure_fluid = (st.id == "minecraft:water" || st.id == "minecraft:lava");
+                collector.set_active_block_type(st.id);
 
                 // 1. Fluid volume (authentic Minecraft 4-corner sloped water/lava + inset waterlogged)
                 if (options.include_fluids && fluid != FluidKind::None) {
@@ -2219,6 +2243,8 @@ io::Result<MeshResult> mesh_snapshot_box(
                     const std::array<Vec2, 4> full_uv = {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
 
                     if (!pure_fluid) {
+                        collector.set_active_block_type(
+                            fluid == FluidKind::Water ? "minecraft:water" : "minecraft:lava");
                         // Micro-inset water inside waterlogged blocks so translucent water faces never
                         // Z-fight ("shimmer") against coplanar copper_grate/trapdoor/slab/wall faces.
                         constexpr float kInset = 0.003f;
@@ -2251,6 +2277,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             const Vec3 n{static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)};
                             collector.emit_quad(ftex_still, fbucket, corners, n, full_uv, fcolor, fluid_emissive);
                         }
+                        collector.set_active_block_type(st.id);
                     } else {
                         // Authentic Minecraft 4-corner fluid height interpolation (smooth waterfalls & flowing streams)
                         auto cell_fluid_height = [&](std::int32_t fx, std::int32_t fy, std::int32_t fz, bool& out_is_source_or_falling, bool& out_is_solid) -> float {
@@ -4514,6 +4541,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                         static_cast<float>(ent.y - static_cast<double>(result.origin.y)),
                         static_cast<float>(ent.z - static_cast<double>(result.origin.z)),
                     };
+                    collector.set_active_block_type(ent.id.empty() ? std::string("entity:unknown") : ("entity:" + ent.id));
 
                     if (options.include_entities && eid == "minecraft:painting") {
                         std::string motif = ent.variant.empty() ? "kebab" : ent.variant;

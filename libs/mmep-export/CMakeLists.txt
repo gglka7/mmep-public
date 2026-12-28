@@ -5,6 +5,7 @@ find_path(MMEP_STB_INCLUDE_DIR "stb_image_write.h" REQUIRED)
 
 add_library(mmep-export STATIC
     src/png_encode.cpp
+    src/texture_atlas_packer.cpp
     src/obj_exporter.cpp
     src/glb_exporter.cpp
     src/schem_exporter.cpp

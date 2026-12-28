@@ -1404,26 +1404,69 @@ void draw_inspector_export(
     ImGui::Spacing();
     if (state.export_format == ExportFormat::Glb) {
         ImGui::SeparatorText("Параметры glTF Binary (.glb)");
+        static constexpr const char* kSplitLbls[] = {"Монолитный", "По материалам", "По типам блоков"};
+        static constexpr const char* kTexLbls[] = {"Атлас", "Отдельные PNG", "Сплошные цвета"};
+        int sm = static_cast<int>(state.glb_options.split_mode);
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("Разбиение##GlbSplit", &sm, kSplitLbls, 3)) {
+            state.glb_options.split_mode = static_cast<mmep::exporter::GeometrySplitMode>(sm);
+        }
+        int tm = static_cast<int>(state.glb_options.texture_mode);
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("Текстуры##GlbTex", &tm, kTexLbls, 3)) {
+            state.glb_options.texture_mode = static_cast<mmep::exporter::TextureExportMode>(tm);
+        }
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::DragFloat("##GlbScale", &state.glb_options.scale, 0.05f, 0.01f, 100.0f, "Масштаб: %.2f м/бл");
-        ImGui::SetNextItemWidth(-1.0f);
-        ImGui::SliderInt("##GlbGutter", &state.glb_options.atlas_gutter_px, 0, 8, "Отступ атласа: %d px");
-        ImGui::Checkbox("Встроить текстуры в .glb", &state.glb_options.embed_textures);
+        ImGui::Checkbox("Ось Z-Up##GlbZup", &state.glb_options.up_axis_z);
+        ImGui::SameLine(0.0f, 8.0f);
+        static constexpr const char* kRots[] = {"0°", "90°", "180°", "270°"};
+        ImGui::SetNextItemWidth(76.0f);
+        ImGui::Combo("Пов. Y##GlbRot", &state.glb_options.rotate_y_turns, kRots, 4);
+        if (state.glb_options.texture_mode == mmep::exporter::TextureExportMode::Atlas) {
+            ImGui::SetNextItemWidth(-1.0f);
+            ImGui::SliderInt("##GlbGutter", &state.glb_options.atlas_gutter_px, 0, 8, "Отступ атласа: %d px");
+        }
+        if (state.glb_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors) {
+            ImGui::Checkbox("Встроить текстуры в .glb", &state.glb_options.embed_textures);
+        }
         ImGui::Checkbox("Двусторонние прозрачные", &state.glb_options.double_sided_transparent);
-        if (state.glb_options.embed_textures) {
+        if (state.glb_options.embed_textures &&
+            state.glb_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors) {
             ImGui::PushStyleColor(ImGuiCol_Text, colors.text_muted);
             ImGui::TextWrapped(
-                "Примечание: встроенный атлас содержит текстуры из client.jar/модов. "
+                "Примечание: встроенные текстуры из client.jar/модов. "
                 "Не распространяйте и не продавайте .glb с чужими текстурами без разрешения правообладателей.");
             ImGui::PopStyleColor();
         }
     } else if (state.export_format == ExportFormat::Obj) {
         ImGui::SeparatorText("Параметры Wavefront OBJ (.obj)");
+        static constexpr const char* kSplitLbls[] = {"Монолитный", "По материалам", "По типам блоков"};
+        static constexpr const char* kTexLbls[] = {"Атлас", "Отдельные PNG", "Сплошные цвета"};
+        int sm = static_cast<int>(state.obj_options.split_mode);
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("Разбиение##ObjSplit", &sm, kSplitLbls, 3)) {
+            state.obj_options.split_mode = static_cast<mmep::exporter::GeometrySplitMode>(sm);
+            state.obj_options.split_groups_by_material =
+                (state.obj_options.split_mode == mmep::exporter::GeometrySplitMode::SplitByMaterial);
+        }
+        int tm = static_cast<int>(state.obj_options.texture_mode);
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("Текстуры##ObjTex", &tm, kTexLbls, 3)) {
+            state.obj_options.texture_mode = static_cast<mmep::exporter::TextureExportMode>(tm);
+            state.obj_options.export_textures =
+                (state.obj_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors);
+        }
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::DragFloat("##ObjScale", &state.obj_options.scale, 0.05f, 0.01f, 100.0f, "Масштаб: %.2f м/бл");
-        ImGui::Checkbox("Экспортировать PNG текстуры", &state.obj_options.export_textures);
-        ImGui::Checkbox("Перевернуть V (UV)", &state.obj_options.flip_v);
-        ImGui::Checkbox("Группы по материалам", &state.obj_options.split_groups_by_material);
+        ImGui::Checkbox("Ось Z-Up##ObjZup", &state.obj_options.up_axis_z);
+        ImGui::SameLine(0.0f, 8.0f);
+        static constexpr const char* kRots[] = {"0°", "90°", "180°", "270°"};
+        ImGui::SetNextItemWidth(76.0f);
+        ImGui::Combo("Пов. Y##ObjRot", &state.obj_options.rotate_y_turns, kRots, 4);
+        if (state.obj_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors) {
+            ImGui::Checkbox("Перевернуть V (UV)", &state.obj_options.flip_v);
+        }
     } else {
         ImGui::SeparatorText("Sponge Schematic v2 (.schem)");
         ImGui::Checkbox("Только ванильные блоки", &state.schem_options.vanilla_only);
