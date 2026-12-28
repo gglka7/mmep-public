@@ -356,7 +356,9 @@ void AppState::run_manual_autosave_now(bool quiet) {
     if (dirty > 0 && autosave_write_directly_to_world && !session->is_safe_copy_mode() && !session->is_read_only()) {
         save_world_changes(false);
         last_autosave_time = std::chrono::steady_clock::now();
-        last_autosave_label = format_unix_time_hms(now_unix) + " (в мир)";
+        if (session->dirty_chunk_count() == 0 && !world_border_modified) {
+            last_autosave_label = format_unix_time_hms(now_unix) + " (в мир)";
+        }
         return;
     }
 
@@ -575,7 +577,6 @@ void AppState::restore_autosave_from_dir(const std::filesystem::path& snap_dir) 
     show_recovery_browser_modal = false;
     std::size_t restored_chunks = 0;
     bool restored_session = false;
-    bool skipped_chunks_readonly = false;
 
     auto inspect = mmep::world::inspect_autosave_snapshot(snap_dir);
     const bool snapshot_has_chunks =
@@ -583,18 +584,23 @@ void AppState::restore_autosave_from_dir(const std::filesystem::path& snap_dir) 
 
     if (snapshot_has_chunks) {
         if (session->is_read_only()) {
-            skipped_chunks_readonly = true;
-        } else {
-            auto res = session->restore_autosave_snapshot(snap_dir);
-            if (!res) {
-                log_status(
-                    StatusSeverity::Error,
-                    "Не удалось восстановить автосохранение чанков: " + res.error().message);
-                return;
-            }
-            restored_chunks = res.value();
-            clear_ram_mesh_cache();
+            log_status(
+                StatusSeverity::Warning,
+                "Мир открыт в режиме Read-Only: чанки из автосохранения (" +
+                    std::to_string(inspect.value()->chunks.size()) +
+                    " ч.) НЕ восстановлены. Переоткройте мир без Read-Only, чтобы восстановить блоки.");
+            return;
         }
+        auto res = session->restore_autosave_snapshot(snap_dir);
+        if (!res) {
+            log_status(
+                StatusSeverity::Error,
+                "Не удалось восстановить автосохранение чанков: " + res.error().message);
+            return;
+        }
+        restored_chunks = res.value();
+        edit_layers.clear();
+        clear_ram_mesh_cache();
     }
 
     const auto session_file = find_autosave_session_file(snap_dir);
@@ -603,15 +609,6 @@ void AppState::restore_autosave_from_dir(const std::filesystem::path& snap_dir) 
             apply_mmep_session_state(mres.value(), true, false);
             restored_session = true;
         }
-    }
-
-    if (skipped_chunks_readonly) {
-        log_status(
-            StatusSeverity::Warning,
-            "Мир открыт в режиме Read-Only: чанки из автосохранения (" +
-                std::to_string(inspect.value()->chunks.size()) +
-                " ч.) НЕ восстановлены. Переоткройте мир без Read-Only, чтобы восстановить блоки.");
-        return;
     }
 
     if (restored_chunks == 0 && !restored_session) {
@@ -732,6 +729,8 @@ void AppState::refresh_global_autosaves() {
             const std::string sname = mmep::io::path_to_utf8(sub.path().filename());
             if (sname == "quit") {
                 try_inspect(sub.path(), "Последний сеанс");
+            } else if (sname == "session_latest") {
+                try_inspect(sub.path(), "Сессия");
             } else if (sname.starts_with("autosave_")) {
                 try_inspect(sub.path(), "Автосохранение");
             }

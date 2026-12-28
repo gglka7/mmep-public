@@ -149,6 +149,7 @@ void AppState::place_single_block_at(mmep::world::BlockPos pos) {
     if (res.value()) {
         edit_layers.record_active_edit(pos, prev_sid, sid);
         cursor_block = pos;
+        map_2d_dirty_needs_refresh = true;
         remesh_dirty_bounds(pos, pos, true);
     }
 }
@@ -180,6 +181,7 @@ void AppState::break_single_block_at(mmep::world::BlockPos pos) {
     if (res.value()) {
         edit_layers.record_active_edit(pos, prev_sid, mmep::world::kAirStateId);
         cursor_block = pos;
+        map_2d_dirty_needs_refresh = true;
         remesh_dirty_bounds(pos, pos, true);
     }
 }
@@ -267,6 +269,10 @@ void AppState::apply_active_brush_at(mmep::world::BlockPos center, bool erase_mo
         res = mmep::world::apply_smooth_brush(*session, center, brush_radius, smooth_iterations, mask);
     } else if (editor_tool == EditorTool::BrushBiome) {
         const std::string biome_str = normalize_block_id(active_biome_id);
+        if (auto vb = mmep::world::normalize_and_validate_resource_id(biome_str); !vb) {
+            log_status(StatusSeverity::Error, "Некорректный ID биома: " + vb.error().message);
+            return;
+        }
         const mmep::world::BiomeId bid = session->biome_interner().intern(biome_str);
         const std::int32_t y_lo = has_loaded_3d_scene ? loaded_3d_min.y : normalized_selection().first.y;
         const std::int32_t y_hi = has_loaded_3d_scene ? loaded_3d_max.y : normalized_selection().second.y;
@@ -282,6 +288,7 @@ void AppState::apply_active_brush_at(mmep::world::BlockPos center, bool erase_mo
     }
     if (res.value().has_dirty_bounds && res.value().stats.blocks_changed > 0) {
         cursor_block = center;
+        map_2d_dirty_needs_refresh = true;
         remesh_dirty_bounds(res.value().dirty_min, res.value().dirty_max, true);
     }
 }
@@ -685,6 +692,10 @@ void AppState::execute_set_biome_selection() {
 
     const auto [lo, hi] = normalized_selection();
     const std::string biome_str = normalize_block_id(active_biome_id);
+    if (auto vb = mmep::world::normalize_and_validate_resource_id(biome_str); !vb) {
+        log_status(StatusSeverity::Error, "Некорректный ID биома: " + vb.error().message);
+        return;
+    }
     const mmep::world::BiomeId biome_id = session->biome_interner().intern(biome_str);
     const unsigned int threads = resolved_worker_thread_count();
     mmep::world::WorldSession* session_ptr = session.get();
@@ -907,12 +918,15 @@ void AppState::perform_undo() {
     }
     map_2d_dirty_needs_refresh = true;
     log_status(StatusSeverity::Info, "Отмена (Undo) выполнена.");
-    if (has_loaded_3d_scene) {
-        const auto& touched = session->last_undo_redo_chunks();
-        if (!touched.empty()) {
+    const auto& touched = session->last_undo_redo_chunks();
+    if (!touched.empty()) {
+        invalidate_ram_mesh_cache_chunks(touched);
+        if (has_loaded_3d_scene) {
             remesh_chunks_incremental(touched);
-        } else if (has_loaded_3d_bounds) {
-            clear_ram_mesh_cache();
+        }
+    } else {
+        clear_ram_mesh_cache();
+        if (has_loaded_3d_scene && has_loaded_3d_bounds) {
             remesh_dirty_bounds(loaded_3d_min, loaded_3d_max);
         }
     }
@@ -929,12 +943,15 @@ void AppState::perform_redo() {
     }
     map_2d_dirty_needs_refresh = true;
     log_status(StatusSeverity::Info, "Повтор (Redo) выполнен.");
-    if (has_loaded_3d_scene) {
-        const auto& touched = session->last_undo_redo_chunks();
-        if (!touched.empty()) {
+    const auto& touched = session->last_undo_redo_chunks();
+    if (!touched.empty()) {
+        invalidate_ram_mesh_cache_chunks(touched);
+        if (has_loaded_3d_scene) {
             remesh_chunks_incremental(touched);
-        } else if (has_loaded_3d_bounds) {
-            clear_ram_mesh_cache();
+        }
+    } else {
+        clear_ram_mesh_cache();
+        if (has_loaded_3d_scene && has_loaded_3d_bounds) {
             remesh_dirty_bounds(loaded_3d_min, loaded_3d_max);
         }
     }

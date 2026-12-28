@@ -763,6 +763,7 @@ public:
     std::map<mmep::world::ChunkPos, std::vector<mmep::world::ChunkPos>> lod_super_members_;
     int stream_radius_chunks = 16;
     bool stream_auto_follow_camera = false;
+    std::atomic<std::size_t> in_flight_stream_gpu_bytes{0};
     bool stream_cull_caves_auto = true;
     SurfaceRenderMode surface_render_mode = SurfaceRenderMode::Auto;
     std::size_t stream_max_gpu_mb = 1024;

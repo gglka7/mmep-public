@@ -544,13 +544,14 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
         static_cast<std::int64_t>(evict_radius) * static_cast<std::int64_t>(evict_radius);
 
     const bool can_incremental = incremental_follow && streaming_scene_initialized && streaming_atlas_ != nullptr;
-    const bool lod_ring_active =
-        can_incremental && settings.enable_distant_lod &&
-        !mesh_options.hide_stone_and_deepslate && mesh_options.only_block_substring.empty();
     const int lod_r = std::clamp(settings.lod_distance_chunks, 8, 64);
+    // Outer LOD ring only exists when stream radius actually extends beyond lod_r (avoids det_evict_radius > radius empty ring!)
+    const bool lod_ring_active =
+        can_incremental && settings.enable_distant_lod && (radius > lod_r) &&
+        !mesh_options.hide_stone_and_deepslate && mesh_options.only_block_substring.empty();
     const int detailed_radius = lod_ring_active ? std::min(radius, lod_r) : radius;
     const std::int64_t det_r2 = static_cast<std::int64_t>(detailed_radius) * static_cast<std::int64_t>(detailed_radius);
-    const int det_evict_radius = lod_ring_active ? std::min(evict_radius, lod_r + 5) : evict_radius;
+    const int det_evict_radius = lod_ring_active ? std::min(radius, lod_r + 5) : evict_radius;
     const std::int64_t det_evict_r2 =
         static_cast<std::int64_t>(det_evict_radius) * static_cast<std::int64_t>(det_evict_radius);
 
@@ -1052,6 +1053,7 @@ void AppState::maybe_upgrade_nearby_lod_chunks() {
 void AppState::maybe_trigger_auto_camera_stream() {
     if (!stream_auto_follow_camera ||
         !streaming_scene_initialized ||
+        active_scene_whole_world ||
         session == nullptr ||
         viewport_mode == ViewportMode::Map2D ||
         is_job_running() ||
@@ -1410,7 +1412,9 @@ void AppState::start_streaming_3d_chunks(
         // so streaming_atlas_ re-uploads them and newly interned textures never stay permanently black.
         if (!reset_scene && streaming_atlas_ != nullptr) {
             for (const auto& pending_batch : job.stream_batches) {
-                if (pending_batch.dirty_y_height > 0) {
+                if (pending_batch.reset_scene) {
+                    streaming_atlas_->mark_dirty_rows(0, streaming_atlas_->height());
+                } else if (pending_batch.dirty_y_height > 0) {
                     streaming_atlas_->mark_dirty_rows(
                         pending_batch.dirty_y_start,
                         pending_batch.dirty_y_start + pending_batch.dirty_y_height);
@@ -1424,6 +1428,7 @@ void AppState::start_streaming_3d_chunks(
         job.is_map_2d_on_worker = false;
         job.cancel_requested.store(false, std::memory_order_relaxed);
         job.stream_batches.clear();
+        in_flight_stream_gpu_bytes.store(0, std::memory_order_relaxed);
         job.progress_done = 0;
         job.progress_total = total_targets;
         job.stage = quiet_log
@@ -1478,6 +1483,8 @@ void AppState::start_streaming_3d_chunks(
             out = it->second.mesh;
             return true;
         };
+        std::uint64_t cached_wave_rss = get_process_rss_bytes();
+        std::size_t ram_put_counter = 0;
         auto ram_cache_put = [&](mmep::world::ChunkPos cpos, const mmep::render::PackedChunkMesh& packed) {
             if (!use_ram_cache) {
                 return;
@@ -1486,8 +1493,11 @@ void AppState::start_streaming_3d_chunks(
             if (entry_bytes > ram_cache_limit_bytes) {
                 return;
             }
-            const std::uint64_t cur_rss = get_process_rss_bytes();
-            if (cur_rss > 0 && soft_rss_budget > 0 && cur_rss + entry_bytes > (soft_rss_budget * 85ULL) / 100ULL) {
+            if ((ram_put_counter++ & 15ULL) == 0ULL) {
+                cached_wave_rss = get_process_rss_bytes();
+            }
+            if (cached_wave_rss > 0 && soft_rss_budget > 0 &&
+                cached_wave_rss + entry_bytes > (soft_rss_budget * 85ULL) / 100ULL) {
                 return;
             }
             std::lock_guard lock(ram_mesh_cache_mutex_);
@@ -1567,30 +1577,27 @@ void AppState::start_streaming_3d_chunks(
             !reset_scene && evict.empty() && evict_detailed.empty() && evict_lod.empty() &&
             rebuild_lod.empty() && !use_distant_lod && near_targets.size() <= 128ULL;
         const bool has_pending_evictions = !evict.empty() || !evict_detailed.empty() || !evict_lod.empty();
-        // Estimate freed bytes conservatively when evictions are queued (and also resync with live GPU bytes)
+        // Track pending batch bytes accurately (no double-counting already-uploaded batches!)
         std::size_t accumulated_gpu_bytes = initial_gpu_bytes;
-        if (has_pending_evictions && accumulated_gpu_bytes > 0) {
-            // Do not immediately deadlock before the first batch dispatches evictions to GPU
-            accumulated_gpu_bytes = std::min<std::size_t>(
-                accumulated_gpu_bytes,
-                static_cast<std::size_t>((static_cast<std::uint64_t>(max_gpu_bytes) * 7ULL) / 8ULL));
-        }
+        std::size_t current_batch_gpu_bytes = 0;
+        bool sent_first_batch = false;
+        bool sent_lod_evicts = false;
         auto exceeds_vram_guard = [&]() noexcept -> bool {
             if (is_inplace_edit_remesh) {
                 return false;
             }
-            const std::size_t added_bytes = (accumulated_gpu_bytes > initial_gpu_bytes)
-                ? (accumulated_gpu_bytes - initial_gpu_bytes)
-                : 0;
-            const std::size_t live_gpu = reset_scene
-                ? accumulated_gpu_bytes
-                : std::min<std::size_t>(
-                      accumulated_gpu_bytes,
-                      current_gpu_geometry_bytes.load(std::memory_order_relaxed) + added_bytes);
+            if (reset_scene) {
+                return accumulated_gpu_bytes >= max_gpu_bytes;
+            }
+            const std::size_t live_gpu =
+                current_gpu_geometry_bytes.load(std::memory_order_relaxed) +
+                in_flight_stream_gpu_bytes.load(std::memory_order_relaxed) +
+                current_batch_gpu_bytes;
+            if (has_pending_evictions && !sent_first_batch) {
+                return current_batch_gpu_bytes >= max_gpu_bytes;
+            }
             return live_gpu >= max_gpu_bytes;
         };
-        bool sent_first_batch = false;
-        bool sent_lod_evicts = false;
         bool stopped_by_cancel = false;
         bool stopped_by_vram_guard = false;
         bool stopped_by_ram_guard = false;
@@ -1682,8 +1689,11 @@ void AppState::start_streaming_3d_chunks(
                 std::this_thread::sleep_for(std::chrono::milliseconds(4));
             }
 
+            const std::size_t batch_push_bytes = current_batch_gpu_bytes;
+            current_batch_gpu_bytes = 0;
             {
                 std::lock_guard lock(job.mutex);
+                in_flight_stream_gpu_bytes.fetch_add(batch_push_bytes, std::memory_order_relaxed);
                 job.stream_batches.push_back(std::move(sb));
                 job.progress_done = done_chunks;
                 job.stage = std::string(use_distant_lod ? "3D+LOD (" : (m_opts.surface_only ? "3D (Поверхность, " : "3D-прогрузка (")) +
@@ -1793,7 +1803,9 @@ void AppState::start_streaming_3d_chunks(
                             batch_has_y = true;
                         }
                         agg_stats.total_triangles += cached.total_triangles;
-                        accumulated_gpu_bytes += cached.estimated_gpu_bytes();
+                        const std::size_t cbytes = cached.estimated_gpu_bytes();
+                        accumulated_gpu_bytes += cbytes;
+                        current_batch_gpu_bytes += cbytes;
                         batch_chunks.push_back(std::move(cached));
                         ++done_chunks;
                         continue;
@@ -1879,7 +1891,9 @@ void AppState::start_streaming_3d_chunks(
                     auto packed_chunk = atlas_ptr->pack_chunk_mesh(task.cpos, task.mesh, textures);
                     task.mesh = mmep::mesher::MeshResult{};
                     ram_cache_put(task.cpos, packed_chunk);
-                    accumulated_gpu_bytes += packed_chunk.estimated_gpu_bytes();
+                    const std::size_t pbytes = packed_chunk.estimated_gpu_bytes();
+                    accumulated_gpu_bytes += pbytes;
+                    current_batch_gpu_bytes += pbytes;
                     batch_chunks.push_back(std::move(packed_chunk));
                     ++done_chunks;
 
@@ -2059,14 +2073,22 @@ void AppState::start_streaming_3d_chunks(
                 if (!error_msg.empty()) {
                     break;
                 }
+                std::set<mmep::world::ChunkPos> emitted_det_supers;
                 for (auto& [sk, sm] : merged_det) {
-                    (void)sk;
-                    accumulated_gpu_bytes += sm.estimated_gpu_bytes();
+                    const std::size_t sbytes = sm.estimated_gpu_bytes();
+                    accumulated_gpu_bytes += sbytes;
+                    current_batch_gpu_bytes += sbytes;
+                    emitted_det_supers.insert(sk);
                     batch_chunks.push_back(std::move(sm));
                     if (exceeds_vram_guard()) {
                         stopped_by_vram_guard = true;
                         break;
                     }
+                }
+                if (stopped_by_vram_guard) {
+                    std::erase_if(batch_detailed_covered, [&](const mmep::world::ChunkPos& cp) {
+                        return !emitted_det_supers.contains(chunk_super_key_4x4(cp));
+                    });
                 }
                 flush_batch(true);
                 if (stopped_by_cancel) {
@@ -2179,6 +2201,8 @@ void AppState::start_streaming_3d_chunks(
                     continue;
                 }
 
+                const std::int32_t lod_min_y = session_ptr->min_valid_y();
+                const std::int32_t lod_max_y = session_ptr->max_valid_y();
                 const std::size_t active_threads =
                     (lod_wave.size() >= 2 && n_threads > 1) ? std::min(n_threads, lod_wave.size()) : 1ULL;
                 if (active_threads <= 1) {
@@ -2186,7 +2210,7 @@ void AppState::start_streaming_3d_chunks(
                         if (job.cancel_requested.load(std::memory_order_relaxed)) break;
                         auto m_res = mmep::mesher::mesh_snapshot_chunk_lod(
                             snap, *worker_models[0], textures, *worker_biomes[0],
-                            item.cpos, item.cell_size, clip_lo.y, clip_hi.y, m_opts);
+                            item.cpos, item.cell_size, lod_min_y, lod_max_y, m_opts);
                         if (m_res) {
                             item.mesh = std::move(m_res.value());
                             item.ok = true;
@@ -2206,7 +2230,7 @@ void AppState::start_streaming_3d_chunks(
                                 auto& item = lod_wave[idx];
                                 auto m_res = mmep::mesher::mesh_snapshot_chunk_lod(
                                     snap, loc_models, textures, loc_biomes,
-                                    item.cpos, item.cell_size, clip_lo.y, clip_hi.y, m_opts);
+                                    item.cpos, item.cell_size, lod_min_y, lod_max_y, m_opts);
                                 if (m_res) {
                                     item.mesh = std::move(m_res.value());
                                     item.ok = true;
@@ -2265,14 +2289,22 @@ void AppState::start_streaming_3d_chunks(
                     }
                 }
 
+                std::set<mmep::world::ChunkPos> emitted_lod_supers;
                 for (auto& [sk, sm] : merged_supers) {
-                    (void)sk;
-                    accumulated_gpu_bytes += sm.estimated_gpu_bytes();
+                    const std::size_t sbytes = sm.estimated_gpu_bytes();
+                    accumulated_gpu_bytes += sbytes;
+                    current_batch_gpu_bytes += sbytes;
+                    emitted_lod_supers.insert(sk);
                     batch_lod_chunks.push_back(std::move(sm));
                     if (!is_downgrade_lod_rebuild && exceeds_vram_guard()) {
                         stopped_by_vram_guard = true;
                         break;
                     }
+                }
+                if (stopped_by_vram_guard) {
+                    std::erase_if(batch_lod_covered, [&](const mmep::world::ChunkPos& cp) {
+                        return !emitted_lod_supers.contains(chunk_super_key_4x4(cp));
+                    });
                 }
                 flush_batch(true);
                 if (stopped_by_cancel) {
@@ -2368,6 +2400,11 @@ std::optional<Stream3DBatch> AppState::take_next_stream_batch() {
     }
     auto batch = std::move(job.stream_batches.front());
     job.stream_batches.pop_front();
+    std::size_t batch_bytes = 0;
+    for (const auto& c : batch.chunks) batch_bytes += c.estimated_gpu_bytes();
+    for (const auto& l : batch.lod_chunks) batch_bytes += l.estimated_gpu_bytes();
+    std::size_t cur = in_flight_stream_gpu_bytes.load(std::memory_order_relaxed);
+    in_flight_stream_gpu_bytes.store((cur >= batch_bytes) ? (cur - batch_bytes) : 0ULL, std::memory_order_relaxed);
     return batch;
 }
 
@@ -2460,14 +2497,14 @@ void AppState::apply_stream_batch_metadata(const Stream3DBatch& batch) {
         }
     };
 
+    // Do NOT erase lod_super_members_ here when detailed chunks arrive: the old LOD super-chunk
+    // stays resident on GPU until evict_lod_chunks or a rebuilt lod_chunk actually arrives!
+    // Prematurely dropping lod_super_members_ orphans the GPU LOD mesh (causing permanent Z-fighting).
     if (batch.batched_4x4) {
         for (const auto& c : batch.detailed_covered_chunks) {
             loaded_3d_detailed_chunks.insert(c);
             loaded_3d_chunks.insert(c);
-            loaded_3d_lod_chunks.erase(c);
-            const auto sk = chunk_super_key_4x4(c);
-            add_to_member_vec(detailed_super_members_, sk, c);
-            erase_from_member_vec(lod_super_members_, sk, c);
+            add_to_member_vec(detailed_super_members_, chunk_super_key_4x4(c), c);
         }
         for (const auto& cm : batch.chunks) {
             accumulate_bounds(cm);
@@ -2476,8 +2513,6 @@ void AppState::apply_stream_batch_metadata(const Stream3DBatch& batch) {
         for (const auto& c : batch.chunks) {
             loaded_3d_detailed_chunks.insert(c.chunk_pos);
             loaded_3d_chunks.insert(c.chunk_pos);
-            loaded_3d_lod_chunks.erase(c.chunk_pos);
-            erase_from_member_vec(lod_super_members_, chunk_super_key_4x4(c.chunk_pos), c.chunk_pos);
             accumulate_bounds(c);
         }
     }
@@ -2522,10 +2557,15 @@ void AppState::start_map_2d_job() {
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(map_2d_view.center_x))),
         mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(map_2d_view.center_z))),
     };
-    index_all_regions_up_to(16384);
-    if (world_existing_chunks.empty() && !world_region_files.empty()) {
-        world_is_partial_region_index = true;
-        ensure_regions_indexed_around(map_focus_chunk, 12);
+    if (map_2d_radius_mode) {
+        const int region_r = std::max(2, (std::clamp(map_2d_radius_chunks, 4, 128) + 31) / 32 + 1);
+        ensure_regions_indexed_around(map_focus_chunk, region_r);
+    } else {
+        index_all_regions_up_to(16384);
+        if (world_existing_chunks.empty() && !world_region_files.empty()) {
+            world_is_partial_region_index = true;
+            ensure_regions_indexed_around(map_focus_chunk, 12);
+        }
     }
     if (world_existing_chunks.empty()) {
         return;

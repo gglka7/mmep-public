@@ -145,6 +145,16 @@ std::pair<mmep::world::BlockPos, mmep::world::BlockPos> clamp_box_to_session_y(
     bool* was_clamped) noexcept {
     const std::int32_t min_y = session.min_valid_y();
     const std::int32_t max_y = session.max_valid_y();
+    if (hi.y < min_y || lo.y > max_y) {
+        if (was_clamped != nullptr) {
+            *was_clamped = true;
+        }
+        // Return an inverted (empty) Y interval so callers abort instead of collapsing
+        // an out-of-range selection onto a 1-block ceiling/bedrock slab!
+        lo.y = max_y + 1;
+        hi.y = min_y - 1;
+        return {lo, hi};
+    }
     const std::int32_t clamped_lo_y = std::clamp(lo.y, min_y, max_y);
     const std::int32_t clamped_hi_y = std::clamp(hi.y, min_y, max_y);
     if (was_clamped != nullptr) {
@@ -967,9 +977,16 @@ void AppState::apply_settings_to_runtime() {
     for (int i = 0; i < static_cast<int>(open_docs.size()); ++i) {
         if (i == active_doc_idx || !open_docs[static_cast<std::size_t>(i)]) continue;
         auto& d = *open_docs[static_cast<std::size_t>(i)];
-        if (d.session != nullptr && !d.session->is_read_only() && d.open_mode_override == 0) {
-            if (settings.safe_world_copy_mode || !d.session->is_safe_copy_mode()) {
-                d.session->set_safe_copy_mode(settings.safe_world_copy_mode);
+        if (d.session != nullptr) {
+            d.session->set_max_cache_bytes(cache_bytes);
+            d.session->set_max_undo_bytes(undo_bytes);
+            d.session->set_world_copy_mode(copy_mode);
+            d.session->set_incremental_autosave(settings.incremental_autosave);
+            d.session->set_reuse_existing_region_backup(settings.reuse_existing_region_backup);
+            if (!d.session->is_read_only() && d.open_mode_override == 0) {
+                if (settings.safe_world_copy_mode || !d.session->is_safe_copy_mode()) {
+                    d.session->set_safe_copy_mode(settings.safe_world_copy_mode);
+                }
             }
         }
     }
@@ -1338,6 +1355,28 @@ void AppState::clear_active_world_fields() {
     viewport_brush_dragging = false;
     last_brush_stamp_pos.reset();
     editor_tool = EditorTool::SelectBox;
+    brush_radius = 4;
+    brush_eraser_mode = false;
+    camera_speed = settings.default_camera_speed;
+    camera_walk_physics = false;
+    surface_render_mode = SurfaceRenderMode::Auto;
+    stream_radius_chunks = std::clamp(settings.default_stream_radius, 4, 128);
+    stream_auto_follow_camera = false;
+    mesh_options.custom_y_cut_enabled = false;
+    mesh_options.custom_y_cut_max = 320;
+    mesh_options.hide_plants = false;
+    mesh_options.hide_stone_and_deepslate = false;
+    mesh_options.excluded_block_ids.clear();
+    mesh_options.only_block_substring.clear();
+    mesh_options.surface_only = false;
+    mesh_options.solid_leaves = false;
+    mesh_options.highlight_missing_blocks = false;
+    mesh_options.missing_block_mode = mmep::mesher::MissingBlockMode::Include;
+    mesh_options.emit_missing_cubes = true;
+    mesh_options.colorize_missing_blocks = settings.colorize_without_client_jar;
+    mesh_options.show_barrier_blocks = settings.show_barrier_blocks;
+    mesh_options.adapters = mod_adapters.get();
+    export_animatable_counts_valid = false;
     world_summary = mmep::world::WorldSummary{};
     mmep_metadata = mmep::world::MmepProjectMetadata{};
     edit_layers.clear();
@@ -1522,6 +1561,8 @@ void AppState::restore_doc_to_active(int doc_index) {
     map_2d_radius_mode = doc.map_2d_radius_mode;
     map_2d_radius_chunks = doc.map_2d_radius_chunks;
     huge_world_banner_dismissed = doc.huge_world_banner_dismissed;
+    active_scene_whole_world = doc.active_scene_whole_world;
+    const bool saved_had_3d_scene = doc.has_loaded_3d_scene;
     ui_goto_xz[0] = doc.ui_goto_xz[0];
     ui_goto_xz[1] = doc.ui_goto_xz[1];
     ui_bookmark_name_draft = doc.ui_bookmark_name_draft;
@@ -1546,12 +1587,23 @@ void AppState::restore_doc_to_active(int doc_index) {
         if (session_vfs_changed) {
             rebuild_vfs();
         } else if (vfs != nullptr) {
+            const bool fmt_changed = (vfs->target_pack_format() != fmt);
             vfs->set_target_pack_format(fmt);
             vfs_indexed_files = vfs->indexed_file_count();
+            if (fmt_changed) {
+                reset_editor_asset_caches();
+            }
         }
         if (saved_vp_mode != ViewportMode::Map2D) {
-            // Preserve the tab's 3D viewport mode instead of forcing it back to Map2D
+            // Preserve the tab's 3D viewport mode & reload its 3D scene if it had one loaded!
             set_viewport_mode(saved_vp_mode);
+            if (saved_had_3d_scene && !world_existing_chunks.empty() && !is_job_running()) {
+                if (active_scene_whole_world) {
+                    start_viewport_mesh_whole_world_surface();
+                } else {
+                    start_viewport_mesh_around_camera(false);
+                }
+            }
         } else if (settings.auto_load_view_on_open && !world_existing_chunks.empty()) {
             start_map_2d_job();
         }
@@ -1752,6 +1804,7 @@ bool AppState::save_all_unsaved_docs(bool allow_overwrite_in_safe_mode) {
         log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед сохранением.");
         return false;
     }
+    cancel_and_join_map_worker();
     bool all_ok = true;
     for (int i = 0; i < static_cast<int>(open_docs.size()); ++i) {
         const bool has_border =
@@ -2439,6 +2492,9 @@ bool AppState::open_world(
     if (!reuse_active_tab) {
         apply_world_asset_binding_on_open(world_dir);
     }
+    if (compute_active_session_vfs_sig() != mounted_vfs_session_sig_) {
+        rebuild_vfs();
+    }
     world_border = mmep::world::read_world_border(world_dir);
     world_border_modified = false;
     refresh_world_players();
@@ -2798,6 +2854,7 @@ void AppState::save_world_changes(bool confirm_direct_overwrite) {
     if (session == nullptr || is_job_running()) {
         return;
     }
+    cancel_and_join_map_worker();
     if (is_active_doc_temp_structure()) {
         log_status(
             StatusSeverity::Warning,
@@ -2875,6 +2932,7 @@ void AppState::save_world_as_copy(const std::filesystem::path& dest_world_dir) {
         exit_after_copy_save = false;
         return;
     }
+    cancel_and_join_map_worker();
     if (dest_world_dir.empty()) {
         close_tab_after_copy_save = false;
         exit_after_copy_save = false;
@@ -3100,6 +3158,25 @@ void AppState::poll_background_job() {
     if (need_post_remesh && session != nullptr) {
         if (has_loaded_3d_scene) {
             remesh_dirty_bounds(post_lo, post_hi);
+        } else {
+            // Always invalidate RAM mesh cache even when editing from 2D map!
+            const std::int32_t cx0 = mmep::world::block_to_chunk(std::min(post_lo.x, post_hi.x));
+            const std::int32_t cx1 = mmep::world::block_to_chunk(std::max(post_lo.x, post_hi.x));
+            const std::int32_t cz0 = mmep::world::block_to_chunk(std::min(post_lo.z, post_hi.z));
+            const std::int32_t cz1 = mmep::world::block_to_chunk(std::max(post_lo.z, post_hi.z));
+            const std::int64_t span = static_cast<std::int64_t>(cx1 - cx0 + 1) * static_cast<std::int64_t>(cz1 - cz0 + 1);
+            if (span > 0 && span <= 4096) {
+                std::vector<mmep::world::ChunkPos> inv_chunks;
+                inv_chunks.reserve(static_cast<std::size_t>(span));
+                for (std::int32_t cz = cz0; cz <= cz1; ++cz) {
+                    for (std::int32_t cx = cx0; cx <= cx1; ++cx) {
+                        inv_chunks.push_back(mmep::world::ChunkPos{cx, cz});
+                    }
+                }
+                invalidate_ram_mesh_cache_chunks(inv_chunks);
+            } else {
+                clear_ram_mesh_cache();
+            }
         }
         if (need_post_map) {
             if (viewport_mode == ViewportMode::Map2D && !is_job_running()) {
@@ -3940,6 +4017,9 @@ void AppState::apply_mmep_session_state(
             }
         }
 
+        if (!local_mods.empty() || !local_resource_packs.empty()) {
+            need_vfs_rebuild = true;
+        }
         local_mods.clear();
         local_resource_packs.clear();
         auto add_local_mod = [&](const std::string& pstr, bool enabled) {
@@ -4035,8 +4115,6 @@ void AppState::apply_mmep_session_state(
         viewport_show_grid = sv.show_grid;
         viewport_show_selection_box = sv.show_selection_box;
         viewport_enable_fog = sv.enable_fog;
-        settings.enable_distant_lod = sv.enable_distant_lod;
-        settings.lod_distance_chunks = std::clamp(sv.lod_distance_chunks, 8, 64);
         mesh_options.include_fluids = sv.include_fluids;
         mesh_options.show_barrier_blocks = sv.show_barrier_blocks;
         mesh_options.hide_plants = sv.hide_plants;
@@ -4118,15 +4196,16 @@ void AppState::apply_mmep_session_state(
 
         if (session != nullptr && !world_existing_chunks.empty()) {
             clear_ram_mesh_cache();
-            if (sv.was_map_2d_loaded || viewport_mode == ViewportMode::Map2D) {
-                start_map_2d_job();
-            }
-            if (sv.has_loaded_3d_scene && viewport_mode != ViewportMode::Map2D) {
+            const bool want_3d_now = (sv.has_loaded_3d_scene && viewport_mode != ViewportMode::Map2D);
+            if (want_3d_now) {
+                map_2d_dirty_needs_refresh = true;
                 if (sv.active_scene_whole_world) {
                     start_viewport_mesh_whole_world_surface();
                 } else {
                     start_viewport_mesh_around_camera(false);
                 }
+            } else if (sv.was_map_2d_loaded || viewport_mode == ViewportMode::Map2D) {
+                start_map_2d_job();
             }
         }
     }

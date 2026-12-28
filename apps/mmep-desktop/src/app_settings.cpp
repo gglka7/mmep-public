@@ -588,7 +588,7 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
                 if (!b.world_path.empty()) {
                     s.world_asset_bindings.push_back(std::move(b));
                 }
-                if (s.world_asset_bindings.size() >= 64) break;
+                if (s.world_asset_bindings.size() >= 256) break;
             }
         }
         if (j.contains("keybindings") && j["keybindings"].is_object()) {
@@ -664,7 +664,12 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
             *loaded_ok = true;
         }
     } catch (...) {
-        spdlog::warn("Failed reading settings file {}, using defaults", mmep::io::path_to_utf8(path));
+        spdlog::warn("Failed reading settings file {}, backing up and using defaults", mmep::io::path_to_utf8(path));
+        std::filesystem::path bak = path;
+        bak += ".corrupt.bak";
+        std::error_code bec;
+        std::filesystem::copy_file(path, bak, std::filesystem::copy_options::overwrite_existing, bec);
+        s = UserSettings{};
     }
 
     return s;
@@ -916,6 +921,24 @@ std::vector<std::filesystem::path> discover_local_client_jars(
         roots.push_back(u / "curseforge" / "minecraft" / "Install" / "versions");
         roots.push_back(u / ".ftba" / "bin" / "versions");
     }
+#elif defined(__APPLE__)
+    if (const std::string home = read_env_str("HOME"); !home.empty()) {
+        const auto h = mmep::io::path_from_utf8(home);
+        const auto app_sup = h / "Library" / "Application Support";
+        roots.push_back(app_sup / "mmep" / "mc-data" / "versions");
+        roots.push_back(app_sup / "minecraft" / "versions");
+        roots.push_back(app_sup / "PrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(app_sup / "PolyMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(app_sup / "PollyMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(app_sup / "ElyPrismLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(app_sup / "FjordLauncher" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(app_sup / "MultiMC" / "libraries" / "com" / "mojang" / "minecraft");
+        roots.push_back(app_sup / "ModrinthApp" / "meta" / "versions");
+        roots.push_back(app_sup / "com.modrinth.theseus" / "meta" / "versions");
+        roots.push_back(app_sup / "ATLauncher" / "configs" / "versions");
+        roots.push_back(app_sup / "xmcl" / "versions");
+        roots.push_back(h / "Documents" / "curseforge" / "minecraft" / "Install" / "versions");
+    }
 #else
     if (const std::string xdg_data = read_env_str("XDG_DATA_HOME"); !xdg_data.empty()) {
         const auto xd = mmep::io::path_from_utf8(xdg_data);
@@ -1024,6 +1047,18 @@ std::vector<std::filesystem::path> discover_local_programmer_art_packs() {
         assets_roots.push_back(ad / "PrismLauncher" / "assets");
         assets_roots.push_back(ad / "PolyMC" / "assets");
         assets_roots.push_back(ad / "ModrinthApp" / "meta" / "assets");
+    }
+#elif defined(__APPLE__)
+    if (const std::string home = read_env_str("HOME"); !home.empty()) {
+        const auto h = mmep::io::path_from_utf8(home);
+        const auto app_sup = h / "Library" / "Application Support";
+        mmep_versions_roots.push_back(app_sup / "mmep" / "mc-data" / "versions");
+        assets_roots.push_back(app_sup / "minecraft" / "assets");
+        assets_roots.push_back(app_sup / "PrismLauncher" / "assets");
+        assets_roots.push_back(app_sup / "PolyMC" / "assets");
+        assets_roots.push_back(app_sup / "MultiMC" / "assets");
+        assets_roots.push_back(app_sup / "ModrinthApp" / "meta" / "assets");
+        assets_roots.push_back(app_sup / "com.modrinth.theseus" / "meta" / "assets");
     }
 #else
     if (const std::string xdg_data = read_env_str("XDG_DATA_HOME"); !xdg_data.empty()) {
