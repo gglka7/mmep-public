@@ -34,6 +34,25 @@ struct AnimationMeta {
     int frame_count = 1;
 };
 
+enum class SpriteSheetKind : std::uint8_t {
+    None             = 0,
+    FusionConnecting = 1, // Fusion mod: pieced (5x1), horizontal (4x1), vertical (1x4), simple (4x4), full/compact (8x8)
+    FusionRandom     = 2, // Fusion mod: random MxN grid
+    CtmHorizontal    = 3, // CTM / Chisel: CTMH / sctm / ar (2x2 or 4x1)
+    CtmVertical      = 4, // CTM / Chisel: pillar (1x4 or 2x2)
+    CtmPattern       = 5, // CTM / Chisel: pattern MxN world-aligned grid
+    CtmRandom        = 6, // CTM / Chisel: random / R MxN variant grid
+    CtmSimple        = 7, // CTM / Chisel: ctm companion sheet
+};
+
+struct SpriteSheetMeta {
+    SpriteSheetKind kind = SpriteSheetKind::None;
+    int cols = 1;
+    int rows = 1;
+    std::string layout;            // e.g. "pieced", "horizontal", "vertical", "simple", "full", "compact"
+    std::string ctm_proxy_texture; // optional companion/proxy texture ID referenced by .png.mcmeta
+};
+
 // GPU-API-independent decoded texture (ready for SDL_GPU texture arrays and Blender GLB atlas).
 struct DecodedTexture {
     std::string id;
@@ -42,7 +61,9 @@ struct DecodedTexture {
     int frame_width = 0;
     int frame_height = 0;
     AlphaClass alpha_class = AlphaClass::Opaque;
+    bool is_grayscale = true; // True when visible pixels have low RGB chroma (safe for biome tinting)
     AnimationMeta animation;
+    SpriteSheetMeta sprite_sheet;
     std::array<std::uint8_t, 4> average_rgba = {255, 255, 255, 255};
     std::vector<std::uint8_t> rgba_first_frame; // frame_width * frame_height * 4
 };
@@ -65,6 +86,15 @@ public:
 
     [[nodiscard]] io::Result<std::shared_ptr<const DecodedTexture>> load_texture(
         std::string_view texture_id);
+
+    // Extracts and caches a single (tile_x, tile_y) sub-tile from a Fusion/CTM spritesheet texture
+    // as an isolated procedural texture (`mmep:tile/<tex_id>#<tx>_<ty>`) for zero mipmap bleed.
+    [[nodiscard]] io::Result<std::shared_ptr<const DecodedTexture>> load_texture_tile(
+        std::string_view texture_id,
+        int tile_x,
+        int tile_y);
+
+    [[nodiscard]] const AssetVfs& vfs() const noexcept { return vfs_; }
 
     // Returns an already cached texture (disk-decoded or procedural) without touching VFS.
     [[nodiscard]] std::shared_ptr<const DecodedTexture> find_cached_texture(

@@ -30,6 +30,7 @@ add_executable(mmep-tests
     test_egm_audit_p0.cpp
     test_egm_audit_p1.cpp
     test_egm_audit_p2.cpp
+    test_mod_codecs.cpp
 )
 
 target_include_directories(mmep-tests

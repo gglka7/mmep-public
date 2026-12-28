@@ -1507,6 +1507,8 @@ io::Result<MeshResult> mesh_snapshot_box(
     std::unordered_map<world::RuntimeStateId, bool> full_opaque_cache;
     std::unordered_map<world::RuntimeStateId, bool> full_cube_cache;
     std::unordered_map<world::RuntimeStateId, BlockFaceMasks> face_mask_cache;
+    const mod_codecs::ModCodecRegistry& active_mod_codecs =
+        options.mod_codecs ? *options.mod_codecs : mod_codecs::default_mod_codec_registry();
 
     // Helper to resolve ModAdapter block alias, property_overrides, texture aliases & alpha overrides
     // consistently across is_full_geometry_cube, is_full_opaque_occluder, and get_opaque_face_masks.
@@ -1577,6 +1579,10 @@ io::Result<MeshResult> mesh_snapshot_box(
             return it->second;
         }
         const auto& st = block_interner.get(sid);
+        if (auto codec_occ = active_mod_codecs.occluder_override(st.id); codec_occ.has_value()) {
+            full_opaque_cache.emplace(sid, *codec_occ);
+            return *codec_occ;
+        }
         if (st.is_air() ||
             detect_fluid_kind(st) != FluidKind::None ||
             is_block_hidden_by_filter(st, options) ||
@@ -1654,6 +1660,10 @@ io::Result<MeshResult> mesh_snapshot_box(
             return face_mask_cache.emplace(sid, masks).first->second;
         }
         const auto& st = block_interner.get(sid);
+        if (auto codec_occ = active_mod_codecs.occluder_override(st.id);
+            codec_occ.has_value() && !(*codec_occ)) {
+            return face_mask_cache.emplace(sid, masks).first->second;
+        }
         if (st.is_air() ||
             detect_fluid_kind(st) != FluidKind::None ||
             is_block_hidden_by_filter(st, options) ||
@@ -1769,17 +1779,21 @@ io::Result<MeshResult> mesh_snapshot_box(
         };
     };
 
-    // Build lightweight BlockPos -> RawBlockEntity* lookups for banners, pots, signs, & player heads
+    // Build lightweight BlockPos -> RawBlockEntity* lookups for banners, pots, signs, player heads & modded BEs
     std::map<world::BlockPos, const world::RawBlockEntity*> banner_be_map;
     std::map<world::BlockPos, const world::RawBlockEntity*> decorated_pot_be_map;
     std::map<world::BlockPos, const world::RawBlockEntity*> sign_be_map;
     std::map<world::BlockPos, const world::RawBlockEntity*> skull_be_map;
+    std::map<world::BlockPos, const world::RawBlockEntity*> mod_be_map;
     for (const auto& [cpos, ch_ptr] : chunk_cache) {
         (void)cpos;
         if (ch_ptr == nullptr || ch_ptr->block_entities.empty()) {
             continue;
         }
         for (const auto& be : ch_ptr->block_entities) {
+            if (!be.id.empty() && !be.id.starts_with("minecraft:")) {
+                mod_be_map.emplace(be.pos, &be);
+            }
             if (be.id.find("banner") != std::string::npos || be.id.find("Banner") != std::string::npos) {
                 banner_be_map.emplace(be.pos, &be);
             } else if (be.id.find("decorated_pot") != std::string::npos) {
@@ -1791,6 +1805,14 @@ io::Result<MeshResult> mesh_snapshot_box(
             }
         }
     }
+
+    // Zero-allocation bridge between world_mesher internals and modular IModBlockCodec plugins
+    struct ModCodecHost {
+        decltype(get_block_fast)* get_block_ptr = nullptr;
+        decltype(is_full_opaque_occluder)* is_opaque_ptr = nullptr;
+        decltype(sample_blended_tint)* sample_tint_ptr = nullptr;
+    };
+    ModCodecHost mod_codec_host{&get_block_fast, &is_full_opaque_occluder, &sample_blended_tint};
 
     // Fast Surface-Only mode for giant multi-hundred/multi-thousand chunk areas
     const std::int64_t span_x64 = static_cast<std::int64_t>(x1) - static_cast<std::int64_t>(x0) + 1;
@@ -2043,6 +2065,17 @@ io::Result<MeshResult> mesh_snapshot_box(
     }
 
     BatchCollector collector(textures, result);
+    class CollectorQuadEmitter final : public mod_codecs::ModQuadEmitter {
+    public:
+        explicit CollectorQuadEmitter(BatchCollector& c) noexcept : collector_(c) {}
+        void emit_quad(const mod_codecs::ModQuad& q) override {
+            collector_.emit_quad(
+                q.texture_id, q.alpha_override, q.corners, q.normal, q.uvs, q.color, q.emissive);
+        }
+    private:
+        BatchCollector& collector_;
+    };
+    CollectorQuadEmitter mod_quad_emitter(collector);
     const bool has_water_tex = textures.load_texture("minecraft:block/water_still").ok();
     const bool has_water_flow_tex = textures.load_texture("minecraft:block/water_flow").ok();
     const bool has_lava_tex = textures.load_texture("minecraft:block/lava_still").ok();
@@ -2644,6 +2677,51 @@ io::Result<MeshResult> mesh_snapshot_box(
                     adapter_alpha_override = options.adapters->find_alpha_override(st.id);
                 }
                 const auto app = models.resolve(resolve_block_id, *effective_props, pos_hash);
+                // Dispatch modular C++ mod codecs (LittleTiles, FramedBlocks, Yuushya Modelling, Fusion/CTM/BuildersDelight)
+                if (active_mod_codecs.codec_count() > 0 && !is_skipped_technical_block(st.id, options)) {
+                    const world::RawBlockEntity* mod_be = nullptr;
+                    if (!mod_be_map.empty()) {
+                        if (auto mbit = mod_be_map.find(world::BlockPos{wx, wy, wz}); mbit != mod_be_map.end()) {
+                            mod_be = mbit->second;
+                        }
+                    }
+                    if (const auto* codec = active_mod_codecs.find_codec(st.id, mod_be, &app)) {
+                        mod_codecs::ModCodecContext cctx{};
+                        cctx.pos = {wx, wy, wz};
+                        cctx.local_base = {bx, by, bz};
+                        cctx.state = &st;
+                        cctx.block_entity = mod_be;
+                        cctx.appearance = &app;
+                        cctx.block_interner = &block_interner;
+                        cctx.models = &models;
+                        cctx.textures = &textures;
+                        cctx.biomes = &biomes;
+                        cctx.adapters = options.adapters;
+                        cctx.face_culling = options.face_culling;
+                        cctx.solid_leaves = options.solid_leaves;
+                        cctx.cull_void_bottom = options.cull_void_bottom;
+                        cctx.world_min_y = options.world_min_y;
+                        cctx.host_ctx = &mod_codec_host;
+                        cctx.get_block_fn = [](void* h, std::int32_t x, std::int32_t y, std::int32_t z) {
+                            return (*static_cast<ModCodecHost*>(h)->get_block_ptr)(x, y, z);
+                        };
+                        cctx.is_full_opaque_neighbor_fn = [](void* h, world::RuntimeStateId nsid) {
+                            return (*static_cast<ModCodecHost*>(h)->is_opaque_ptr)(nsid);
+                        };
+                        cctx.sample_biome_tint_fn = [](void* h,
+                                                       std::int32_t tx,
+                                                       std::int32_t ty,
+                                                       std::int32_t tz,
+                                                       assets::BlockTintKind tk,
+                                                       const world::BlockState* tst,
+                                                       int ti) {
+                            return (*static_cast<ModCodecHost*>(h)->sample_tint_ptr)(tx, ty, tz, tk, tst, ti);
+                        };
+                        if (codec->emit_block(cctx, mod_quad_emitter)) {
+                            continue;
+                        }
+                    }
+                }
                 const bool is_direct_entity =
                     (st.id != "minecraft:piston_head") &&
                     (st.id.ends_with("chest") ||
@@ -3042,7 +3120,24 @@ io::Result<MeshResult> mesh_snapshot_box(
                             if (part.uvlock && (part.rot_x != 0 || part.rot_y != 0 || part.rot_z != 0)) {
                                 apply_uvlock_to_face_uvs(uvs, base_dir, part.rot_x, part.rot_y, part.rot_z);
                             }
-                            auto color = (face.tintindex >= 0 && tint_kind != TintKind::None)
+                            std::string_view final_face_tex = face.texture;
+                            if (options.adapters != nullptr) {
+                                if (auto alias_tex = options.adapters->find_texture_alias(face.texture)) {
+                                    final_face_tex = *alias_tex;
+                                }
+                            }
+                            bool apply_default_tint = (face.tintindex >= 0 && tint_kind != TintKind::None);
+                            if (apply_default_tint && adapter_tint_override == nullptr &&
+                                !st.id.starts_with("minecraft:") && !final_face_tex.empty()) {
+                                // Modded biome trees (e.g. autumn/blossom leaves) often inherit `minecraft:block/leaves`
+                                // (`tintindex: 0`) while shipping pre-colored textures; skip green biome tint when chromatic.
+                                if (auto loaded_t = textures.load_texture(final_face_tex)) {
+                                    if (!loaded_t.value()->is_grayscale) {
+                                        apply_default_tint = false;
+                                    }
+                                }
+                            }
+                            auto color = apply_default_tint
                                 ? sample_blended_tint(wx, wy, wz, tint_kind, &st, face.tintindex)
                                 : std::array<std::uint8_t, 4>{255, 255, 255, 255};
                             if (adapter_tint_override != nullptr) {
@@ -3060,6 +3155,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                                         color = adapter_tint_override->fixed_rgba;
                                         break;
                                     case assets::AdapterTintKind::None:
+                                        color = {255, 255, 255, 255};
                                         break;
                                 }
                             }
@@ -3072,12 +3168,6 @@ io::Result<MeshResult> mesh_snapshot_box(
                                     alpha_override = assets::AlphaClass::Opaque;
                                 } else if (face.force_translucent && is_genuinely_translucent_block(st.id)) {
                                     alpha_override = assets::AlphaClass::Translucent;
-                                }
-                            }
-                            std::string_view final_face_tex = face.texture;
-                            if (options.adapters != nullptr) {
-                                if (auto alias_tex = options.adapters->find_texture_alias(face.texture)) {
-                                    final_face_tex = *alias_tex;
                                 }
                             }
                             const std::uint8_t elem_emissive = std::max<std::uint8_t>(

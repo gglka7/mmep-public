@@ -640,6 +640,7 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     constexpr std::size_t kMaxModelObjTriangles = 200'000;
     if (j.contains("loader") && j["loader"].is_string()) {
         const std::string loader = j["loader"].get<std::string>();
+        model->custom_loader = loader;
         if ((loader == "neoforge:obj" || loader == "forge:obj") &&
             j.contains("model") && j["model"].is_string()) {
             const std::string obj_loc = j["model"].get<std::string>();
@@ -802,6 +803,52 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                         model->elements.push_back(std::move(*parsed_elem));
                     }
                 }
+            }
+        } else if (loader == "buildersdelight:connectedblockloader" ||
+                   loader == "buildersdelight:connectedpaneloader") {
+            // BuildersDelight omits `textures` in connected model JSONs and derives texture IDs from the
+            // model path (e.g. `buildersdelight:block/glass_2` + optional `_top` for top/bottom or pane edges).
+            const bool is_pane = (loader == "buildersdelight:connectedpaneloader");
+            std::string base_tex = model_id;
+            if (is_pane) {
+                // Pane models are named `*_glass_pane_N` while their base texture is `*_glass_N`
+                const auto pane_pos = base_tex.find("_pane");
+                if (pane_pos != std::string::npos) {
+                    const std::string candidate = base_tex.substr(0, pane_pos) + base_tex.substr(pane_pos + 5);
+                    if (vfs_.exists(resource_location_to_vfs_path(candidate, "assets", "textures", ".png"))) {
+                        base_tex = candidate;
+                    }
+                }
+            }
+            if (!vfs_.exists(resource_location_to_vfs_path(base_tex, "assets", "textures", ".png"))) {
+                // Some BuildersDelight textures sit under textures/block/connected/<name>.png
+                const auto colon = base_tex.find(':');
+                const auto slash = base_tex.rfind('/');
+                if (colon != std::string::npos && slash != std::string::npos && slash > colon) {
+                    const std::string conn_tex =
+                        base_tex.substr(0, slash + 1) + "connected/" + base_tex.substr(slash + 1);
+                    if (vfs_.exists(resource_location_to_vfs_path(conn_tex, "assets", "textures", ".png"))) {
+                        base_tex = conn_tex;
+                    }
+                }
+            }
+            std::string top_tex = base_tex + "_top";
+            if (!vfs_.exists(resource_location_to_vfs_path(top_tex, "assets", "textures", ".png"))) {
+                top_tex = base_tex;
+            }
+            model->textures.try_emplace("all", base_tex);
+            model->textures.try_emplace("north", base_tex);
+            model->textures.try_emplace("south", base_tex);
+            model->textures.try_emplace("east", base_tex);
+            model->textures.try_emplace("west", base_tex);
+            model->textures.try_emplace("up", top_tex);
+            model->textures.try_emplace("down", top_tex);
+            model->textures.try_emplace("particle", base_tex);
+            if (is_pane) {
+                model->textures.try_emplace("pane", base_tex);
+                model->textures.try_emplace("edge", top_tex);
+                // Clear inherited cube elements so ConnectedTexturesCodec renders authentic pane geometry
+                model->elements.clear();
             }
         }
     }

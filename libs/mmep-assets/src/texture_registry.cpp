@@ -28,6 +28,7 @@
 #endif
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -55,6 +56,7 @@ void analyze_pixels(DecodedTexture& tex) noexcept {
     std::uint64_t sum_g = 0;
     std::uint64_t sum_b = 0;
     std::uint64_t sum_a = 0;
+    std::uint64_t sum_chroma = 0;
     std::uint64_t visible_pixels = 0;
 
     for (std::size_t i = 0; i < pixel_count; ++i) {
@@ -73,6 +75,9 @@ void analyze_pixels(DecodedTexture& tex) noexcept {
             sum_r += r;
             sum_g += g;
             sum_b += b;
+            const std::uint8_t cmax = std::max({r, g, b});
+            const std::uint8_t cmin = std::min({r, g, b});
+            sum_chroma += static_cast<std::uint64_t>(cmax - cmin);
             ++visible_pixels;
         }
     }
@@ -92,8 +97,173 @@ void analyze_pixels(DecodedTexture& tex) noexcept {
             static_cast<std::uint8_t>(sum_b / visible_pixels),
             static_cast<std::uint8_t>(sum_a / pixel_count)
         };
+        // Average per-pixel RGB spread <= 14 distinguishes grayscale biome-tinted textures
+        // from pre-colored autumn/blossom modded leaves (orange, gold, red, pink, blue, green).
+        tex.is_grayscale = (sum_chroma <= visible_pixels * 14ULL);
     } else {
         tex.average_rgba = {0, 0, 0, 0};
+        tex.is_grayscale = true;
+    }
+}
+
+std::string to_lower_ascii_str(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (char ch : sv) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
+
+void parse_sprite_sheet_mcmeta(
+    const nlohmann::json& j,
+    int w,
+    int h,
+    DecodedTexture& tex) {
+    if (!j.is_object() || w <= 0 || h <= 0) {
+        return;
+    }
+    // 1. Fusion mod spritesheet metadata (used by Rechiseled, Connected Glass, Iden Decor, etc.)
+    if (j.contains("fusion") && j["fusion"].is_object()) {
+        const auto& fj = j["fusion"];
+        const std::string ftype = (fj.contains("type") && fj["type"].is_string())
+            ? to_lower_ascii_str(fj["type"].get<std::string>())
+            : std::string{};
+        const std::string layout = (fj.contains("layout") && fj["layout"].is_string())
+            ? to_lower_ascii_str(fj["layout"].get<std::string>())
+            : std::string{};
+        int cols = 1;
+        int rows = 1;
+        SpriteSheetKind kind = SpriteSheetKind::None;
+
+        if (ftype == "connecting" || ftype == "fusion:connecting") {
+            kind = SpriteSheetKind::FusionConnecting;
+            if (layout == "pieced") {
+                if (w >= h * 5 && (w % 5) == 0) {
+                    cols = 5; rows = 1;
+                } else if (w == h && (w % 4) == 0 && w >= 64) {
+                    cols = 4; rows = 4;
+                }
+            } else if (layout == "horizontal") {
+                if (w >= h * 4 && (w % 4) == 0) {
+                    cols = 4; rows = 1;
+                }
+            } else if (layout == "vertical") {
+                if (h >= w * 4 && (h % 4) == 0) {
+                    cols = 1; rows = 4;
+                }
+            } else if (layout == "simple") {
+                if (w == h && (w % 4) == 0 && w >= 32) {
+                    cols = 4; rows = 4;
+                }
+            } else if (layout == "compact") {
+                if (w >= h * 5 && (w % 5) == 0) {
+                    cols = 5; rows = 1;
+                } else if (w == h && (w % 8) == 0 && w >= 64) {
+                    cols = 8; rows = 8;
+                }
+            } else {
+                // "full" or default Fusion connecting sheet
+                if (w == h && (w % 8) == 0 && w >= 64) {
+                    cols = 8; rows = 8;
+                } else if (w == h && (w % 4) == 0 && w >= 32) {
+                    cols = 4; rows = 4;
+                } else if (w >= h * 5 && (w % 5) == 0) {
+                    cols = 5; rows = 1;
+                } else if (w >= h * 4 && (w % 4) == 0) {
+                    cols = 4; rows = 1;
+                } else if (h >= w * 4 && (h % 4) == 0) {
+                    cols = 1; rows = 4;
+                }
+            }
+        } else if (ftype == "random" || ftype == "fusion:random") {
+            kind = SpriteSheetKind::FusionRandom;
+            if (fj.contains("rows") && fj["rows"].is_number_integer()) {
+                rows = static_cast<int>(std::clamp<std::int64_t>(fj["rows"].get<std::int64_t>(), 1, 16));
+            }
+            if (fj.contains("columns") && fj["columns"].is_number_integer()) {
+                cols = static_cast<int>(std::clamp<std::int64_t>(fj["columns"].get<std::int64_t>(), 1, 16));
+            }
+            if (cols == 1 && rows == 1 && w == h && w >= 32 && (w % 16) == 0) {
+                cols = std::min(8, w / 16);
+                rows = cols;
+            }
+        }
+
+        if (kind != SpriteSheetKind::None && (cols > 1 || rows > 1) &&
+            (w % cols) == 0 && (h % rows) == 0) {
+            tex.sprite_sheet.kind = kind;
+            tex.sprite_sheet.cols = cols;
+            tex.sprite_sheet.rows = rows;
+            tex.sprite_sheet.layout = layout;
+            tex.frame_width = w / cols;
+            tex.frame_height = h / rows;
+        }
+        return;
+    }
+
+    // 2. CTM mod spritesheet metadata (used by Chisel, etc.)
+    if (j.contains("ctm") && j["ctm"].is_object()) {
+        const auto& cj = j["ctm"];
+        const std::string ctype = (cj.contains("type") && cj["type"].is_string())
+            ? to_lower_ascii_str(cj["type"].get<std::string>())
+            : std::string{};
+        if (cj.contains("proxy") && cj["proxy"].is_string()) {
+            tex.sprite_sheet.ctm_proxy_texture = cj["proxy"].get<std::string>();
+        } else if (cj.contains("textures") && cj["textures"].is_array() && !cj["textures"].empty() &&
+                   cj["textures"][0].is_string()) {
+            tex.sprite_sheet.ctm_proxy_texture = cj["textures"][0].get<std::string>();
+        }
+
+        int extra_size = 0;
+        if (cj.contains("extra") && cj["extra"].is_object()) {
+            const auto& ex = cj["extra"];
+            if (ex.contains("size") && ex["size"].is_number_integer()) {
+                extra_size = static_cast<int>(std::clamp<std::int64_t>(ex["size"].get<std::int64_t>(), 1, 16));
+            }
+        }
+
+        int cols = 1;
+        int rows = 1;
+        SpriteSheetKind kind = SpriteSheetKind::None;
+        if (ctype == "ctmh" || ctype == "sctm" || ctype == "ar") {
+            kind = SpriteSheetKind::CtmHorizontal;
+            if (w == h && (w % 2) == 0 && w >= 32) {
+                cols = 2; rows = 2;
+            } else if (w >= h * 4 && (w % 4) == 0) {
+                cols = 4; rows = 1;
+            }
+        } else if (ctype == "pillar" || ctype == "ctmv") {
+            kind = SpriteSheetKind::CtmVertical;
+            if (h >= w * 4 && (h % 4) == 0) {
+                cols = 1; rows = 4;
+            } else if (w == h && (w % 2) == 0 && w >= 32) {
+                cols = 2; rows = 2;
+            }
+        } else if (ctype == "pattern") {
+            kind = SpriteSheetKind::CtmPattern;
+            const int sz = (extra_size > 1) ? extra_size : ((w == h && w >= 32 && (w % 16) == 0) ? std::min(8, w / 16) : 1);
+            cols = sz; rows = sz;
+        } else if (ctype == "r" || ctype == "random") {
+            kind = SpriteSheetKind::CtmRandom;
+            const int sz = (extra_size > 1) ? extra_size : ((w == h && w >= 32 && (w % 16) == 0) ? std::min(8, w / 16) : 1);
+            cols = sz; rows = sz;
+        } else if (ctype == "ctm") {
+            kind = SpriteSheetKind::CtmSimple;
+            if (w == h && (w % 2) == 0 && w >= 32) {
+                cols = 2; rows = 2;
+            }
+        }
+
+        if (kind != SpriteSheetKind::None && (cols > 1 || rows > 1) &&
+            (w % cols) == 0 && (h % rows) == 0) {
+            tex.sprite_sheet.kind = kind;
+            tex.sprite_sheet.cols = cols;
+            tex.sprite_sheet.rows = rows;
+            tex.sprite_sheet.layout = ctype;
+            tex.frame_width = w / cols;
+            tex.frame_height = h / rows;
+        }
     }
 }
 
@@ -239,6 +409,8 @@ io::Result<DecodedTexture> decode_png_texture(
                     tex.frame_height = w;
                 }
                 tex.animation.frame_count = std::max(1, h / std::max(1, tex.frame_height));
+            } else if (j.is_object()) {
+                parse_sprite_sheet_mcmeta(j, w, h, tex);
             }
         } catch (...) {
             // Fall back to vertical strip if animated strip had malformed .mcmeta
@@ -326,6 +498,70 @@ io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_texture(
     }
     cache_.emplace(tex_id, ptr);
     return ptr;
+}
+
+io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_texture_tile(
+    std::string_view raw_texture_id,
+    int tile_x,
+    int tile_y) {
+    const std::string tex_id = normalize_texture_id(raw_texture_id);
+    auto base_res = load_texture(tex_id);
+    if (!base_res) {
+        return base_res.error();
+    }
+    const auto& base = *base_res.value();
+    const int cols = std::max(1, base.sprite_sheet.cols);
+    const int rows = std::max(1, base.sprite_sheet.rows);
+    const int tx = std::clamp(tile_x, 0, cols - 1);
+    const int ty = std::clamp(tile_y, 0, rows - 1);
+    if (tx == 0 && ty == 0) {
+        return base_res;
+    }
+
+    const std::string tile_key = "mmep:tile/" + tex_id + "#" + std::to_string(tx) + "_" + std::to_string(ty);
+    if (auto existing = find_cached_texture(tile_key)) {
+        return existing;
+    }
+
+    const std::string png_path = resource_location_to_vfs_path(tex_id, "assets", "textures", ".png");
+    auto png_bytes = vfs_.read_bytes(png_path);
+    if (!png_bytes) {
+        return base_res;
+    }
+
+    int w = 0;
+    int h = 0;
+    int channels = 0;
+    unsigned char* stbi_rgba = stbi_load_from_memory(
+        png_bytes.value().data(),
+        static_cast<int>(png_bytes.value().size()),
+        &w,
+        &h,
+        &channels,
+        4);
+    if (!stbi_rgba || w <= 0 || h <= 0) {
+        if (stbi_rgba) stbi_image_free(stbi_rgba);
+        return base_res;
+    }
+    std::unique_ptr<unsigned char, void(*)(void*)> raw_guard(stbi_rgba, &stbi_image_free);
+
+    const int tw = w / cols;
+    const int th = h / rows;
+    if (tw <= 0 || th <= 0 || (tx + 1) * tw > w || (ty + 1) * th > h) {
+        return base_res;
+    }
+
+    std::vector<std::uint8_t> tile_rgba(static_cast<std::size_t>(tw) * static_cast<std::size_t>(th) * 4ULL);
+    const std::size_t row_bytes = static_cast<std::size_t>(tw) * 4ULL;
+    for (int y = 0; y < th; ++y) {
+        const std::size_t src_off =
+            (static_cast<std::size_t>(ty * th + y) * static_cast<std::size_t>(w) +
+             static_cast<std::size_t>(tx * tw)) * 4ULL;
+        const std::size_t dst_off = static_cast<std::size_t>(y) * row_bytes;
+        std::memcpy(tile_rgba.data() + dst_off, stbi_rgba + src_off, row_bytes);
+    }
+
+    return register_procedural_texture(tile_key, tw, th, std::move(tile_rgba));
 }
 
 std::shared_ptr<const DecodedTexture> TextureRegistry::find_cached_texture(

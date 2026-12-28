@@ -17,6 +17,7 @@ target_link_libraries(mmep-mesher
     PUBLIC
         mmep::world
         mmep::assets
+        mmep::mod-codecs
     PRIVATE
         mmep-warnings
         nlohmann_json::nlohmann_json
