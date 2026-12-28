@@ -22,6 +22,7 @@
 #include "mmep/world/world_session.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -36,7 +37,9 @@ struct ScopedTempDir {
     std::filesystem::path path;
     ScopedTempDir() {
         const auto id = g_p2_tmp_seq.fetch_add(1, std::memory_order_relaxed);
-        path = std::filesystem::temp_directory_path() / ("mmep_egm_p2_" + std::to_string(id));
+        const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = std::filesystem::temp_directory_path() /
+               ("mmep_egm_p2_" + std::to_string(ts) + "_" + std::to_string(id));
         std::error_code ec;
         std::filesystem::remove_all(path, ec);
         std::filesystem::create_directories(path, ec);

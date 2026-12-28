@@ -54,4 +54,4 @@ target_link_libraries(mmep-tests
 
 include(CTest)
 include(Catch)
-catch_discover_tests(mmep-tests)
+catch_discover_tests(mmep-tests DISCOVERY_MODE PRE_TEST)
