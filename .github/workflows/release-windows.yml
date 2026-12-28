@@ -286,7 +286,19 @@ jobs:
             }
             $machine = [BitConverter]::ToUInt16($eb, $peOff + 4)
             if ($machine -ne $expectedMachine) {
-              throw "PE architecture mismatch in $($binFile.Name): expected 0x$($expectedMachine.ToString('X4')), got 0x$($machine.ToString('X4'))"
+              $isValidArm64X = $false
+              if ($expectedMachine -eq 0xAA64 -and $machine -eq 0x8664 -and $binFile.Extension -ieq ".dll") {
+                # VS 2022/2026 ships some official arm64\Microsoft.VC*.CRT DLLs (e.g. vcruntime140_1.dll)
+                # as ARM64X hybrid PE images (base COFF Machine=0x8664 + CHPE/ARM64X hybrid metadata).
+                $hdrOut = (& dumpbin /nologo /headers $binFile.FullName 2>&1) -join "`n"
+                if ($hdrOut -match "ARM64X|Hybrid|CHPE") {
+                  $isValidArm64X = $true
+                  Write-Host "Verified official ARM64X hybrid DLL: $($binFile.Name)"
+                }
+              }
+              if (-not $isValidArm64X) {
+                throw "PE architecture mismatch in $($binFile.Name): expected 0x$($expectedMachine.ToString('X4')), got 0x$($machine.ToString('X4'))"
+              }
             }
           }
           Write-Host "Verified PE machine type 0x$($expectedMachine.ToString('X4')) across all $($stagedBins.Count) staged .exe/.dll binaries."
