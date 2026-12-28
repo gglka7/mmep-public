@@ -260,6 +260,10 @@ struct MmepProjectMetadata {
 // Сканирует игроков одиночного и серверного мира (level.dat/Data/Player, playerdata/*.dat, usercache.json). Read-only!
 [[nodiscard]] std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& world_dir);
 
+// Схлопывает дубли одного игрока между оффлайн (UUID v3) и лицензионным (UUID v4) / одиночным профилями
+// при точном совпадении распознанного ника (предпочитая одиночный -> более свежий .dat -> лицензию).
+void deduplicate_world_players(std::vector<WorldPlayerInfo>& players);
+
 // Сериализует и читает файл метаданных .mmep (атомарная запись).
 [[nodiscard]] io::Result<std::string> serialize_mmep_metadata(const MmepProjectMetadata& meta);
 [[nodiscard]] io::Result<MmepProjectMetadata> parse_mmep_metadata(std::string_view json_text);

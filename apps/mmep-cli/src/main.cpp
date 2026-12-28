@@ -4,6 +4,7 @@
 #include "cmd_bench.hpp"
 #include "cmd_export.hpp"
 #include "cmd_gen_world.hpp"
+#include "cmd_map.hpp"
 #include "cmd_modrinth.hpp"
 #include "cmd_schem.hpp"
 #include "cmd_versions.hpp"
@@ -40,6 +41,7 @@ void print_usage() {
         << "  mmep-cli inspect-world <path-to-world-dir>\n"
         << "  mmep-cli scan-instances [path-to-instance-dir]\n"
         << "  mmep-cli export <world_dir> --out <file.obj|glb|schem> --min X Y Z --max X Y Z [options]\n"
+        << "  mmep-cli render-map <world_dir> --out <map.png> [--dim <id>] [--jar <client.jar>] [--max-dim N] [options]\n"
         << "  mmep-cli schem-info <file.schem|litematic|nbt>\n"
         << "  mmep-cli paste-schem <world_dir> <file.schem|litematic|nbt> --x X --y Y --z Z [--rotate 0|90|180|270] [--flip-x] [--flip-z] [--include-air]\n"
         << "  mmep-cli versions [--search <q>] [--snapshots] [--all] [--limit N]\n"
@@ -333,6 +335,9 @@ int main(int argc, char** argv) {
     }
     if (cmd == "export") {
         return mmep::cli::cmd_export(argc, argv);
+    }
+    if (cmd == "render-map") {
+        return mmep::cli::cmd_render_map(argc, argv);
     }
     if (cmd == "schem-info") {
         return mmep::cli::cmd_schem_info(argc, argv);

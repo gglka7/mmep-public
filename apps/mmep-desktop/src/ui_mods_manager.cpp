@@ -1316,6 +1316,39 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
         : std::max(130.0f, avail_h * 0.52f - load_more_h);
 
     // 2-панельная раскладка в стиле Prism Launcher: слева каталог с иконками, справа полная сводка проекта!
+    auto fit_utf8_ellipsis = [](const std::string& text, float max_px) -> std::string {
+        if (text.empty() || max_px <= 16.0f || ImGui::CalcTextSize(text.c_str()).x <= max_px) {
+            return text;
+        }
+        const float dots_w = ImGui::CalcTextSize("...").x;
+        const float budget = std::max(8.0f, max_px - dots_w);
+        std::size_t lo = 0;
+        std::size_t hi = text.size();
+        while (lo < hi) {
+            std::size_t mid = lo + (hi - lo + 1) / 2;
+            while (mid > lo && (static_cast<unsigned char>(text[mid]) & 0xC0) == 0x80) {
+                --mid;
+            }
+            if (mid == lo) {
+                break;
+            }
+            const ImVec2 sz = ImGui::CalcTextSize(text.data(), text.data() + mid);
+            if (sz.x <= budget) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        while (lo > 0 && (static_cast<unsigned char>(text[lo]) & 0xC0) == 0x80) {
+            --lo;
+        }
+        while (lo > 0 && text[lo - 1] == ' ') {
+            --lo;
+        }
+        return text.substr(0, lo) + "...";
+    };
+
+    const float row_h = std::max(40.0f, ImGui::GetTextLineHeightWithSpacing() * 2.0f + 8.0f);
     ImGui::BeginGroup();
     if (ImGui::BeginTable(
             "##MrModalTable",
@@ -1325,13 +1358,13 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
             ImVec2(left_w, left_tbl_h))) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Проект", ImGuiTableColumnFlags_WidthStretch, 2.4f);
-        ImGui::TableSetupColumn("Автор / Тип", ImGuiTableColumnFlags_WidthFixed, 126.0f);
+        ImGui::TableSetupColumn("Автор / Тип", ImGuiTableColumnFlags_WidthFixed, 128.0f);
         ImGui::TableSetupColumn("Загрузки", ImGuiTableColumnFlags_WidthFixed, 68.0f);
         ImGui::TableHeadersRow();
 
         for (int i = 0; i < static_cast<int>(state.modrinth.hits.size()); ++i) {
             const auto& h = state.modrinth.hits[static_cast<std::size_t>(i)];
-            ImGui::TableNextRow(ImGuiTableRowFlags_None, 36.0f);
+            ImGui::TableNextRow(ImGuiTableRowFlags_None, row_h);
             ImGui::PushID(i);
             ImGui::TableSetColumnIndex(0);
             const bool sel = (state.modrinth.selected_hit_idx == i);
@@ -1339,14 +1372,15 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
             const ImVec2 row_start = ImGui::GetCursorPos();
             if (ImGui::Selectable(("##mrmhit_" + std::to_string(i)).c_str(),
                                   sel, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap,
-                                  ImVec2(0.0f, 34.0f))) {
+                                  ImVec2(0.0f, row_h - 2.0f))) {
                 state.modrinth.selected_hit_idx = i;
                 const std::string pid = h.project_id.empty() ? h.slug : h.project_id;
                 if (!busy && state.modrinth.versions_project_id != pid) {
                     state.start_modrinth_fetch_versions(i);
                 }
             }
-            ImGui::SetCursorPos(ImVec2(row_start.x + 2.0f, row_start.y + 3.0f));
+            const float icon_y_off = std::max(2.0f, (row_h - 30.0f) * 0.5f);
+            ImGui::SetCursorPos(ImVec2(row_start.x + 2.0f, row_start.y + icon_y_off));
             const ImTextureID icon_tex = state.thumbnails.get_remote_icon(h.icon_url);
             if (icon_tex != 0) {
                 ImGui::Image(icon_tex, ImVec2(28.0f, 28.0f));
@@ -1366,22 +1400,20 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
                 ImGui::Dummy(ImVec2(28.0f, 28.0f));
             }
             ImGui::SameLine(0.0f, 8.0f);
+            const float col0_text_w = std::max(48.0f, ImGui::GetContentRegionAvail().x - 4.0f);
             ImGui::BeginGroup();
-            ImGui::TextUnformatted(clean_title.c_str());
+            const std::string fitted_title = fit_utf8_ellipsis(clean_title, col0_text_w);
+            ImGui::TextUnformatted(fitted_title.c_str());
             if (!h.description.empty()) {
-                std::string short_desc = sanitize_mr_text(h.description);
-                if (short_desc.size() > 64) {
-                    std::size_t cut = 61;
-                    while (cut > 0 && (static_cast<unsigned char>(short_desc[cut]) & 0xC0) == 0x80) --cut;
-                    short_desc.resize(cut);
-                    short_desc += "...";
-                }
-                ImGui::TextDisabled("%s", short_desc.c_str());
+                const std::string fitted_desc = fit_utf8_ellipsis(sanitize_mr_text(h.description), col0_text_w);
+                ImGui::TextDisabled("%s", fitted_desc.c_str());
             }
             ImGui::EndGroup();
 
             ImGui::TableSetColumnIndex(1);
-            ImGui::TextDisabled("%s", sanitize_mr_text(h.author).c_str());
+            const float col1_w = std::max(40.0f, ImGui::GetContentRegionAvail().x - 2.0f);
+            const std::string fitted_author = fit_utf8_ellipsis(sanitize_mr_text(h.author), col1_w);
+            ImGui::TextDisabled("%s", fitted_author.c_str());
             if (h.project_type == "resourcepack") {
                 ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(loader_badge_color("ResourcePack")), "Ресурспак");
             } else if (h.project_type == "modpack") {
@@ -1579,8 +1611,23 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
                 open_native_dialog(window, state, DialogAction::ImportMrpackFile);
             }
         } else {
-            ImGui::TextDisabled("Выберите мод, ресурспак или модпак в списке слева,");
-            ImGui::TextDisabled("чтобы увидеть подробную сводку, описание и версии для установки.");
+            if (state.modrinth.hits.empty()) {
+                ImGui::TextWrapped(
+                    "Введите название мода, ресурспака или модпака выше, либо нажмите кнопку ниже, "
+                    "чтобы открыть самые популярные проекты на Modrinth.");
+                ImGui::Spacing();
+                ImGui::BeginDisabled(busy);
+                if (draw_icon_button(UiIcon::Search, "Показать популярные проекты", colors, true, ImVec2(-1.0f, 30.0f))) {
+                    state.modrinth.offset = 0;
+                    state.modrinth.append_next_results = false;
+                    state.start_modrinth_search();
+                }
+                ImGui::EndDisabled();
+            } else {
+                ImGui::TextWrapped(
+                    "Выберите мод, ресурспак или модпак в списке слева, "
+                    "чтобы увидеть подробную сводку, описание и версии для установки.");
+            }
             ImGui::Spacing();
             if (draw_icon_small_button(UiIcon::InstanceBox, "Установить локальный .mrpack...", colors)) {
                 open_native_dialog(window, state, DialogAction::ImportMrpackFile);

@@ -3337,6 +3337,7 @@ void AppState::poll_background_job() {
                         p.name_resolved = true;
                     }
                 }
+                mmep::world::deduplicate_world_players(world_players);
             }
             if (has_pl_notice) {
                 log_status(pl_sev, std::move(pl_msg));
@@ -3366,7 +3367,7 @@ void AppState::poll_background_job() {
             modrinth.versions.clear();
             modrinth.versions_project_id.clear();
             modrinth.selected_version_idx = 0;
-            if (modrinth.hits.size() == 1 && !is_modrinth_job_running()) {
+            if (!modrinth.hits.empty() && !is_modrinth_job_running()) {
                 start_modrinth_fetch_versions(0);
             }
         }

@@ -1355,6 +1355,85 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& raw
         }
     }
 
+    deduplicate_world_players(players);
+    return players;
+}
+
+void deduplicate_world_players(std::vector<WorldPlayerInfo>& players) {
+    if (players.size() <= 1) {
+        return;
+    }
+
+    auto player_rank = [](const WorldPlayerInfo& a, const WorldPlayerInfo& b) -> bool {
+        // Returns true if `a` should be preferred over `b` when merging same resolved nickname across v3/v4/SP.
+        if (a.is_singleplayer != b.is_singleplayer) {
+            return a.is_singleplayer;
+        }
+        if (a.last_modified_unix > 0 && b.last_modified_unix > 0 &&
+            a.last_modified_unix != b.last_modified_unix) {
+            return a.last_modified_unix > b.last_modified_unix;
+        }
+        if (a.is_online_license() != b.is_online_license()) {
+            return a.is_online_license();
+        }
+        if (a.last_modified_unix != b.last_modified_unix) {
+            return a.last_modified_unix > b.last_modified_unix;
+        }
+        return false;
+    };
+
+    std::unordered_map<std::string, std::size_t> best_by_name;
+    best_by_name.reserve(players.size());
+    std::vector<bool> keep(players.size(), true);
+
+    for (std::size_t i = 0; i < players.size(); ++i) {
+        const auto& p = players[i];
+        if (!p.name_resolved || p.name.empty()) {
+            continue;
+        }
+        // Never treat a raw UUID string as a resolved human nickname
+        if (is_strict_hex_uuid32(normalize_uuid_key(p.name))) {
+            continue;
+        }
+        const std::string key = to_lower_ascii_str(p.name);
+        auto it = best_by_name.find(key);
+        if (it == best_by_name.end()) {
+            best_by_name.emplace(key, i);
+            continue;
+        }
+        const std::size_t prev_idx = it->second;
+        const auto& prev = players[prev_idx];
+        // Merge only cross-account duplicates (Offline v3 vs Online v4 / Singleplayer) — never drop distinct Bedrock players
+        const bool compatible_dup =
+            (prev.is_singleplayer || p.is_singleplayer) ||
+            (prev.is_online_license() != p.is_online_license() &&
+             !prev.is_bedrock_floodgate() && !p.is_bedrock_floodgate());
+        if (!compatible_dup) {
+            continue;
+        }
+        if (player_rank(p, prev)) {
+            if (players[i].custom_alias.empty() && !prev.custom_alias.empty()) {
+                players[i].custom_alias = prev.custom_alias;
+            }
+            keep[prev_idx] = false;
+            it->second = i;
+        } else {
+            if (players[prev_idx].custom_alias.empty() && !p.custom_alias.empty()) {
+                players[prev_idx].custom_alias = p.custom_alias;
+            }
+            keep[i] = false;
+        }
+    }
+
+    std::vector<WorldPlayerInfo> filtered;
+    filtered.reserve(players.size());
+    for (std::size_t i = 0; i < players.size(); ++i) {
+        if (keep[i]) {
+            filtered.push_back(std::move(players[i]));
+        }
+    }
+    players = std::move(filtered);
+
     // Сортируем: сначала одиночный игрок, затем с известным ником, затем по алфавиту
     std::sort(players.begin(), players.end(), [](const WorldPlayerInfo& a, const WorldPlayerInfo& b) {
         if (a.is_singleplayer != b.is_singleplayer) {
@@ -1365,7 +1444,6 @@ std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& raw
         }
         return to_lower_ascii_str(a.name) < to_lower_ascii_str(b.name);
     });
-    return players;
 }
 
 io::Result<std::string> serialize_mmep_metadata(const MmepProjectMetadata& meta) {
