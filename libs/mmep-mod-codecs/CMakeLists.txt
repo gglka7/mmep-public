@@ -9,6 +9,7 @@ add_library(mmep-mod-codecs STATIC
     src/yuushya_modelling_codec.cpp
     src/create_codec.cpp
     src/framed_blocks_codec.cpp
+    src/domum_ornamentum_codec.cpp
     src/parametric_adapter_codec.cpp
     src/connected_textures_codec.cpp
 )

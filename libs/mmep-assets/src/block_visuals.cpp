@@ -62,12 +62,41 @@ BlockTintKind classify_block_tint(std::string_view block_id) noexcept {
     if (block_id.starts_with("minecraft:")) {
         return BlockTintKind::None;
     }
-    // Heuristic for modded blocks that define tintindex in their JSON models
-    if (block_id.find("leaves") != std::string_view::npos || block_id.find("vine") != std::string_view::npos) {
+    // Heuristic for modded blocks that define tintindex in their JSON models.
+    // Note: mesher & mod codecs automatically skip biome tinting on non-vanilla chromatic textures
+    // (where DecodedTexture::is_grayscale == false), so pre-colored autumn/cherry foliage stays true-colored.
+    if (block_id.find("spruce_hedge") != std::string_view::npos) {
+        return BlockTintKind::SpruceFixed;
+    }
+    if (block_id.find("birch_hedge") != std::string_view::npos) {
+        return BlockTintKind::BirchFixed;
+    }
+    if (block_id.find("lily_pad") != std::string_view::npos) {
+        return BlockTintKind::LilyPadFixed;
+    }
+    if (block_id.find("leaves") != std::string_view::npos ||
+        block_id.find("vine") != std::string_view::npos ||
+        block_id.find("hedge") != std::string_view::npos ||
+        block_id.find("shrub") != std::string_view::npos ||
+        block_id.find("bush") != std::string_view::npos ||
+        block_id.find("ivy") != std::string_view::npos ||
+        block_id.find("foliage") != std::string_view::npos ||
+        block_id.find("leaf_litter") != std::string_view::npos) {
         return BlockTintKind::Foliage;
     }
-    if (block_id.find("grass") != std::string_view::npos || block_id.find("fern") != std::string_view::npos) {
+    if (block_id.find("grass") != std::string_view::npos ||
+        block_id.find("fern") != std::string_view::npos ||
+        block_id.find("clover") != std::string_view::npos ||
+        block_id.find("lawn") != std::string_view::npos ||
+        block_id.find("moss") != std::string_view::npos ||
+        block_id.find("duckweed") != std::string_view::npos ||
+        block_id.find("reed") != std::string_view::npos ||
+        block_id.find("cattail") != std::string_view::npos ||
+        block_id.find("turf") != std::string_view::npos) {
         return BlockTintKind::Grass;
+    }
+    if (block_id.find("water") != std::string_view::npos) {
+        return BlockTintKind::Water;
     }
     return BlockTintKind::None;
 }

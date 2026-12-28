@@ -340,4 +340,64 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
     return triangles;
 }
 
+std::vector<std::string> extract_obj_mtllibs(std::string_view obj_text) {
+    std::vector<std::string> libs;
+    std::size_t line_start = 0;
+    const std::size_t text_len = obj_text.size();
+    while (line_start < text_len) {
+        std::size_t line_end = obj_text.find('\n', line_start);
+        if (line_end == std::string_view::npos) line_end = text_len;
+        std::string_view line = obj_text.substr(line_start, line_end - line_start);
+        line_start = (line_end < text_len) ? (line_end + 1) : text_len;
+        if (const auto hash = line.find('#'); hash != std::string_view::npos) {
+            line = line.substr(0, hash);
+        }
+        std::size_t pos = 0;
+        std::string_view cmd;
+        if (next_ws_token(line, pos, cmd) && cmd == "mtllib") {
+            std::string_view lib_tok;
+            while (next_ws_token(line, pos, lib_tok)) {
+                libs.emplace_back(lib_tok);
+            }
+        }
+    }
+    return libs;
+}
+
+std::unordered_map<std::string, std::string> parse_wavefront_mtl(std::string_view mtl_text) {
+    std::unordered_map<std::string, std::string> map_kd;
+    std::string current_mtl;
+    std::size_t line_start = 0;
+    const std::size_t text_len = mtl_text.size();
+    while (line_start < text_len) {
+        std::size_t line_end = mtl_text.find('\n', line_start);
+        if (line_end == std::string_view::npos) line_end = text_len;
+        std::string_view line = mtl_text.substr(line_start, line_end - line_start);
+        line_start = (line_end < text_len) ? (line_end + 1) : text_len;
+        // NOTE: Do NOT strip '#' mid-line because Forge/NeoForge MTLs use `map_Kd #texture_key`!
+        std::size_t pos = 0;
+        std::string_view cmd;
+        if (!next_ws_token(line, pos, cmd) || cmd.starts_with('#')) {
+            continue;
+        }
+        if (cmd == "newmtl") {
+            std::string_view name;
+            if (next_ws_token(line, pos, name)) {
+                current_mtl.assign(name.data(), name.size());
+            }
+        } else if (cmd == "map_Kd" && !current_mtl.empty()) {
+            // Take the last whitespace token on the line (skips optional -o / -s flags)
+            std::string_view tok;
+            std::string_view last;
+            while (next_ws_token(line, pos, tok)) {
+                last = tok;
+            }
+            if (!last.empty()) {
+                map_kd[current_mtl] = std::string(last);
+            }
+        }
+    }
+    return map_kd;
+}
+
 } // namespace mmep::assets

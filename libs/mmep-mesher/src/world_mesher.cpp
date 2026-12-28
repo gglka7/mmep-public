@@ -2842,10 +2842,17 @@ io::Result<MeshResult> mesh_snapshot_box(
                             tn[k] = {n[0] - 0.5f, n[1] - 0.5f, n[2] - 0.5f};
                         }
                         std::string tex_id;
-                        if (auto it = model.textures.find(tri.material); it != model.textures.end()) {
+                        if (tri.material.find(':') != std::string::npos && tri.material.find('/') != std::string::npos) {
+                            tex_id = tri.material;
+                        } else if (auto it = model.textures.find(tri.material); it != model.textures.end()) {
                             tex_id = it->second;
                         } else if (auto pit = model.textures.find("particle"); pit != model.textures.end()) {
                             tex_id = pit->second;
+                        }
+                        if (!tex_id.empty() && options.adapters != nullptr) {
+                            if (auto alias = options.adapters->find_texture_alias(tex_id)) {
+                                tex_id = std::string(*alias);
+                            }
                         }
                         collector.emit_triangle(tex_id, tp, tn, tri.uv, {255, 255, 255, 255});
                     }
@@ -2914,6 +2921,22 @@ io::Result<MeshResult> mesh_snapshot_box(
                             }
                             const auto& face = *face_opt;
                             const auto base_dir = static_cast<assets::Direction>(di);
+
+                            // Skip degenerate zero-area edge slivers exported by Blockbench on flat 0-thickness planes
+                            // (e.g. modded clover petals or fallen leaves where one axis span is 0.0).
+                            if (is_zero_thick_plane) {
+                                const float sx = std::fabs(hi[0] - lo[0]);
+                                const float sy = std::fabs(hi[1] - lo[1]);
+                                const float sz = std::fabs(hi[2] - lo[2]);
+                                const bool degenerate_face =
+                                    ((base_dir == assets::Direction::Down || base_dir == assets::Direction::Up) && (sx < 1e-4f || sz < 1e-4f)) ||
+                                    ((base_dir == assets::Direction::North || base_dir == assets::Direction::South) && (sx < 1e-4f || sy < 1e-4f)) ||
+                                    ((base_dir == assets::Direction::West || base_dir == assets::Direction::East) && (sy < 1e-4f || sz < 1e-4f));
+                                if (degenerate_face) {
+                                    continue;
+                                }
+                            }
+
                             const auto world_face_dir = rotate_direction(base_dir, part.rot_x, part.rot_y, part.rot_z);
 
                             // For double-sided raytracers (Blender Cycles OBJ/GLB), avoid emitting back-to-back twin faces
@@ -3935,16 +3958,61 @@ io::Result<MeshResult> mesh_snapshot_box(
                     } else if (bid.find("hanging_sign") != std::string_view::npos ||
                                bid.find("wall_sign") != std::string_view::npos ||
                                bid.find("sign") != std::string_view::npos) {
-                        const bool is_hanging = (bid.find("hanging_sign") != std::string_view::npos);
-                        const bool is_wall_hs = (bid.find("wall_hanging_sign") != std::string_view::npos);
-                        const bool is_wall_sign = (!is_hanging && bid.find("wall_sign") != std::string_view::npos);
+                        std::string_view ns = "minecraft";
+                        std::string_view path = bid;
+                        if (const auto colon = bid.find(':'); colon != std::string_view::npos) {
+                            ns = bid.substr(0, colon);
+                            path = bid.substr(colon + 1);
+                        }
+                        // Handles standard `<wood>_sign` / `<wood>_wall_sign` / `<wood>_hanging_sign` / `<wood>_wall_hanging_sign`
+                        // AND Farmer's Delight `<color>_canvas_sign` / `<color>_hanging_canvas_sign` / `<color>_wall_hanging_canvas_sign`!
+                        const bool is_hanging = (path.find("hanging") != std::string_view::npos);
+                        const bool is_wall_hs = (is_hanging && path.find("wall") != std::string_view::npos);
+                        const bool is_wall_sign = (!is_hanging && path.find("wall") != std::string_view::npos);
 
-                        std::string_view wood = bid;
-                        if (wood.starts_with("minecraft:")) wood.remove_prefix(10);
-                        if (const auto pos = wood.find("_wall_hanging_sign"); pos != std::string_view::npos) wood = wood.substr(0, pos);
-                        else if (const auto pos2 = wood.find("_hanging_sign"); pos2 != std::string_view::npos) wood = wood.substr(0, pos2);
-                        else if (const auto pos3 = wood.find("_wall_sign"); pos3 != std::string_view::npos) wood = wood.substr(0, pos3);
-                        else if (const auto pos4 = wood.find("_sign"); pos4 != std::string_view::npos) wood = wood.substr(0, pos4);
+                        std::string_view wood = path;
+                        if (path == "canvas_sign" || path == "canvas_wall_sign" ||
+                            path == "hanging_canvas_sign" || path == "wall_hanging_canvas_sign") {
+                            wood = "canvas";
+                        } else if (const auto p = wood.find("_wall_hanging_canvas_sign"); p != std::string_view::npos) wood = wood.substr(0, p);
+                        else if (const auto p2 = wood.find("_hanging_canvas_sign"); p2 != std::string_view::npos) wood = wood.substr(0, p2);
+                        else if (const auto p3 = wood.find("_canvas_wall_sign"); p3 != std::string_view::npos) wood = wood.substr(0, p3);
+                        else if (const auto p4 = wood.find("_canvas_sign"); p4 != std::string_view::npos) wood = wood.substr(0, p4);
+                        else if (const auto p5 = wood.find("_wall_hanging_sign"); p5 != std::string_view::npos) wood = wood.substr(0, p5);
+                        else if (const auto p6 = wood.find("_hanging_sign"); p6 != std::string_view::npos) wood = wood.substr(0, p6);
+                        else if (const auto p7 = wood.find("_wall_sign"); p7 != std::string_view::npos) wood = wood.substr(0, p7);
+                        else if (const auto p8 = wood.find("_sign"); p8 != std::string_view::npos) wood = wood.substr(0, p8);
+
+                        auto probe_entity_sign_tex = [&](bool hanging_sheet) -> std::string {
+                            const std::string sub = hanging_sheet ? "entity/signs/hanging/" : "entity/signs/";
+                            std::vector<std::string> candidates;
+                            const bool is_canvas = (path.find("canvas") != std::string_view::npos);
+                            if (is_canvas) {
+                                const bool undyed = (wood == "canvas" || wood == "wall_hanging_canvas" ||
+                                                     wood == "hanging_canvas" || wood == "canvas_wall" || wood.empty());
+                                if (undyed) {
+                                    candidates.push_back(std::string(ns) + ":" + sub + "canvas");
+                                } else {
+                                    candidates.push_back(std::string(ns) + ":" + sub + "canvas_" + std::string(wood));
+                                    candidates.push_back(std::string(ns) + ":" + sub + std::string(wood) + "_canvas");
+                                }
+                            }
+                            if (!wood.empty()) {
+                                candidates.push_back(std::string(ns) + ":" + sub + std::string(wood));
+                                if (ns != "minecraft") {
+                                    candidates.push_back("minecraft:" + sub + std::string(wood));
+                                }
+                            }
+                            for (const auto& cand : candidates) {
+                                if (auto loaded = textures.load_texture(cand); loaded.ok()) {
+                                    // Authentic Minecraft sign entity atlases are 2:1 (e.g. 64x32); avoid UV-distorting 1:1 block icons
+                                    if (loaded.value()->frame_width >= loaded.value()->frame_height * 2) {
+                                        return cand;
+                                    }
+                                }
+                            }
+                            return {};
+                        };
 
                         // Minecraft block `rotation=0` faces South (+Z), while our local model front faces North (-Z),
                         // so standing signs & ceiling hanging signs require +180 deg offset!
@@ -3953,8 +4021,8 @@ io::Result<MeshResult> mesh_snapshot_box(
                             : (180.0f + static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f);
 
                         if (is_hanging) {
-                            const std::string htex = "minecraft:entity/signs/hanging/" + std::string(wood);
-                            if (textures.load_texture(htex).ok()) {
+                            const std::string htex = probe_entity_sign_tex(true);
+                            if (!htex.empty()) {
                                 emit_entity_uv_box({1.0f, 0.0f, 7.0f}, {15.0f, 10.0f, 9.0f}, htex,
                                                    0.0f, 12.0f, 14.0f, 10.0f, 2.0f, 64.0f, 32.0f, syaw);
                                 if (is_wall_hs) {
@@ -3963,18 +4031,21 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 }
                             } else {
                                 emit_builtin_box({1.0f, 0.0f, 7.0f}, {15.0f, 10.0f, 9.0f}, builtin_particle_tex, {255, 255, 255, 255}, syaw);
+                                if (is_wall_hs) {
+                                    emit_builtin_box({0.0f, 14.0f, 6.0f}, {16.0f, 16.0f, 10.0f}, builtin_particle_tex, {255, 255, 255, 255}, syaw);
+                                }
                             }
                         } else if (is_wall_sign) {
-                            const std::string stex = "minecraft:entity/signs/" + std::string(wood);
-                            if (textures.load_texture(stex).ok()) {
+                            const std::string stex = probe_entity_sign_tex(false);
+                            if (!stex.empty()) {
                                 emit_entity_uv_box({0.0f, 4.5f, 14.67f}, {16.0f, 12.5f, 16.0f}, stex,
                                                    0.0f, 0.0f, 24.0f, 12.0f, 2.0f, 64.0f, 32.0f, syaw);
                             } else {
                                 emit_builtin_box({0.0f, 4.5f, 14.67f}, {16.0f, 12.5f, 16.0f}, builtin_particle_tex, {255, 255, 255, 255}, syaw);
                             }
                         } else {
-                            const std::string stex = "minecraft:entity/signs/" + std::string(wood);
-                            if (textures.load_texture(stex).ok()) {
+                            const std::string stex = probe_entity_sign_tex(false);
+                            if (!stex.empty()) {
                                 emit_entity_uv_box({7.33f, 0.0f, 7.33f}, {8.67f, 9.33f, 8.67f}, stex,
                                                    0.0f, 14.0f, 2.0f, 14.0f, 2.0f, 64.0f, 32.0f, syaw);
                                 emit_entity_uv_box({0.0f, 9.0f, 7.33f}, {16.0f, 17.0f, 8.67f}, stex,

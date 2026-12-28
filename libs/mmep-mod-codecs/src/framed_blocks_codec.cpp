@@ -42,9 +42,19 @@ std::optional<world::BlockState> parse_nbt_blockstate_compound(const nbt::NbtCom
     return bs;
 }
 
+bool is_supplementaries_mimic_frame(std::string_view block_id) noexcept {
+    return block_id == "supplementaries:timber_frame" ||
+           block_id == "supplementaries:timber_brace" ||
+           block_id == "supplementaries:timber_cross_brace" ||
+           block_id == "supplementaries:daub_frame" ||
+           block_id == "supplementaries:daub_brace" ||
+           block_id == "supplementaries:daub_cross_brace";
+}
+
 std::optional<world::BlockState> extract_framed_camo(const nbt::NbtCompound& root) {
     // FramedBlocks 1.20/1.21+: `camo` -> { `state`: { Name, Properties } } or `camo` -> { Name, Properties }
-    for (const char* key : {"camo", "camo_state", "camo_one"}) {
+    // Supplementaries timber frames: `Mimic` -> { Name, Properties }
+    for (const char* key : {"camo", "camo_state", "camo_one", "Mimic", "mimic"}) {
         if (const auto* camo = root.get_compound(key)) {
             if (const auto* st = camo->get_compound("state")) {
                 if (auto bs = parse_nbt_blockstate_compound(*st)) {
@@ -80,7 +90,7 @@ public:
         const world::RawBlockEntity* block_entity,
         const assets::ResolvedBlockAppearance* appearance,
         const assets::ModAdapterRegistry* /*adapters*/) const noexcept override {
-        if (!block_id.starts_with("framedblocks:")) {
+        if (!block_id.starts_with("framedblocks:") && !is_supplementaries_mimic_frame(block_id)) {
             return false;
         }
         return block_entity != nullptr && !block_entity->raw_nbt.empty() &&
@@ -106,6 +116,7 @@ public:
 
         const auto& camo_state = *camo_opt;
         const auto camo_faces = detail::resolve_material_faces(ctx, camo_state);
+        const bool is_supp_frame = (ctx.state != nullptr) && is_supplementaries_mimic_frame(ctx.state->id);
         const float bx = ctx.local_base[0];
         const float by = ctx.local_base[1];
         const float bz = ctx.local_base[2];
@@ -113,7 +124,8 @@ public:
 
         for (const auto& part : ctx.appearance->parts) {
             if (!part.model) continue;
-            for (const auto& elem : part.model->elements) {
+            for (std::size_t elem_idx = 0; elem_idx < part.model->elements.size(); ++elem_idx) {
+                const auto& elem = part.model->elements[elem_idx];
                 const detail::Vec3 lo{elem.from[0] / 16.0f, elem.from[1] / 16.0f, elem.from[2] / 16.0f};
                 const detail::Vec3 hi{elem.to[0] / 16.0f, elem.to[1] / 16.0f, elem.to[2] / 16.0f};
                 for (int di = 0; di < 6; ++di) {
@@ -160,8 +172,13 @@ public:
                                                        : static_cast<int>(assets::Direction::West);
                     }
 
-                    const bool is_frame_tex =
-                        face.texture.empty() || face.texture.starts_with("framedblocks:");
+                    const bool is_frame_tex = is_supp_frame
+                        ? (face.texture.empty() ||
+                           face.texture.find("daub") != std::string::npos ||
+                           face.texture.find("mimic") != std::string::npos ||
+                           (part.model->elements.size() > 1 && elem_idx == 0) ||
+                           (part.model->elements.size() == 1 && face.texture.starts_with("supplementaries:")))
+                        : (face.texture.empty() || face.texture.starts_with("framedblocks:"));
                     const std::string& tex_id = is_frame_tex
                         ? camo_faces.face_textures[static_cast<std::size_t>(world_di)]
                         : face.texture;

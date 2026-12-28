@@ -578,8 +578,22 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
         ~ActiveModelPop() { stack.erase(id); }
     } pop_guard{active_model_stack_, model_id};
 
-    const std::string vfs_path = resource_location_to_vfs_path(model_id, "assets", "models", ".json");
+    std::string vfs_path = resource_location_to_vfs_path(model_id, "assets", "models", ".json");
     auto text_res = vfs_.read_string(vfs_path);
+    if (!text_res) {
+        // Legacy/ported mods (e.g. NiftyBlocks) sometimes omit `block/` in blockstate model refs (`mod:name`).
+        const auto colon = model_id.find(':');
+        if (colon != std::string::npos && model_id.find('/', colon + 1) == std::string::npos) {
+            const std::string block_model_id =
+                model_id.substr(0, colon + 1) + "block/" + model_id.substr(colon + 1);
+            const std::string fallback_path =
+                resource_location_to_vfs_path(block_model_id, "assets", "models", ".json");
+            if (auto fb_res = vfs_.read_string(fallback_path)) {
+                vfs_path = fallback_path;
+                text_res = std::move(fb_res);
+            }
+        }
+    }
     if (!text_res) {
         return text_res.error();
     }
@@ -638,6 +652,45 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     // Guard against exponential DAG expansion bombs (e.g. 30-level binary composite DAG -> 2^30 elements).
     constexpr std::size_t kMaxModelElements = 8192;
     constexpr std::size_t kMaxModelObjTriangles = 200'000;
+    // Helper to load Wavefront OBJ + sibling .mtl `map_Kd` definitions into a BlockModel.
+    auto load_obj_with_mtl = [&](const std::string& obj_loc, bool flip_v, BlockModel& dst_model) {
+        std::string obj_path = resource_location_to_vfs_path(obj_loc, "assets", "", "");
+        if (!vfs_.exists(obj_path)) {
+            obj_path = resource_location_to_vfs_path(obj_loc, "assets", "models", "");
+        }
+        auto obj_text = vfs_.read_string(obj_path);
+        if (!obj_text) {
+            return;
+        }
+        // Parse any sibling `mtllib` files so `usemtl` names resolve to `#texture` keys or resource IDs!
+        std::string obj_dir;
+        if (const auto last_slash = obj_path.rfind('/'); last_slash != std::string::npos) {
+            obj_dir = obj_path.substr(0, last_slash + 1);
+        }
+        for (const auto& mtl_file : extract_obj_mtllibs(obj_text.value())) {
+            std::string mtl_path;
+            if (mtl_file.find(':') != std::string::npos) {
+                mtl_path = resource_location_to_vfs_path(mtl_file, "assets", "", "");
+                if (!vfs_.exists(mtl_path)) {
+                    mtl_path = resource_location_to_vfs_path(mtl_file, "assets", "models", "");
+                }
+            } else {
+                mtl_path = obj_dir + mtl_file;
+            }
+            if (auto mtl_text = vfs_.read_string(mtl_path)) {
+                for (const auto& [mname, map_kd] : parse_wavefront_mtl(mtl_text.value())) {
+                    dst_model.textures.try_emplace(mname, map_kd);
+                }
+            }
+        }
+        if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
+            for (auto& tri : tris.value()) {
+                if (dst_model.obj_triangles.size() >= kMaxModelObjTriangles) break;
+                dst_model.obj_triangles.push_back(std::move(tri));
+            }
+        }
+    };
+
     if (j.contains("loader") && j["loader"].is_string()) {
         const std::string loader = j["loader"].get<std::string>();
         model->custom_loader = loader;
@@ -645,20 +698,8 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
             j.contains("model") && j["model"].is_string()) {
             const std::string obj_loc = j["model"].get<std::string>();
             const bool flip_v = json_bool_field(j, "flip_v", true);
-
-            // Try direct assets/<ns>/<path> first, then assets/<ns>/models/<path>
-            std::string obj_path = resource_location_to_vfs_path(obj_loc, "assets", "", "");
-            if (!vfs_.exists(obj_path)) {
-                obj_path = resource_location_to_vfs_path(obj_loc, "assets", "models", "");
-            }
-            if (auto obj_text = vfs_.read_string(obj_path)) {
-                if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
-                    if (tris.value().size() > kMaxModelObjTriangles) {
-                        tris.value().resize(kMaxModelObjTriangles);
-                    }
-                    model->obj_triangles = std::move(tris.value());
-                }
-            }
+            model->obj_triangles.clear();
+            load_obj_with_mtl(obj_loc, flip_v, *model);
         } else if ((loader == "neoforge:composite" || loader == "forge:composite") &&
                    j.contains("children") && j["children"].is_object()) {
             // Merge each child inline JSON (resolving its own #textures before merge to avoid collisions)
@@ -723,18 +764,15 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                         cj.contains("model") && cj["model"].is_string()) {
                         const std::string obj_loc = cj["model"].get<std::string>();
                         const bool flip_v = json_bool_field(cj, "flip_v", true);
-                        std::string obj_path = resource_location_to_vfs_path(obj_loc, "assets", "", "");
-                        if (!vfs_.exists(obj_path)) {
-                            obj_path = resource_location_to_vfs_path(obj_loc, "assets", "models", "");
-                        }
-                        if (auto obj_text = vfs_.read_string(obj_path)) {
-                            if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
-                                for (const auto& tri : tris.value()) {
-                                    if (model->obj_triangles.size() >= kMaxModelObjTriangles) break;
-                                    model->obj_triangles.push_back(tri);
-                                }
-                            }
-                        }
+                        load_obj_with_mtl(obj_loc, flip_v, *child_model);
+                    }
+                }
+                for (const auto& [mname, mval] : child_model->textures) {
+                    auto [rt, ft] = resolve_texture_ref(
+                        mval, child_model->textures, child_model->force_translucent_textures);
+                    (void)ft;
+                    if (!rt.empty() && rt.front() != '#') {
+                        model->textures.try_emplace(mname, std::move(rt));
                     }
                 }
                 if (cj.contains("elements") && cj["elements"].is_array()) {
@@ -946,8 +984,8 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
         }
     }
 
-    // 5. Resolve all #texture references from preserved raw_texture across inherited and own faces
-    //    so child models overriding parent #variables always resolve their own textures cleanly!
+    // 5. Resolve all #texture references from preserved raw_texture across inherited and own faces,
+    //    and resolve OBJ material names via .mtl map_Kd -> #textures -> normalized resource IDs.
     for (auto& elem : model->elements) {
         for (auto& face_opt : elem.faces) {
             if (face_opt.has_value()) {
@@ -963,6 +1001,16 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                     src_ref, model->textures, model->force_translucent_textures);
                 face_opt->texture = std::move(resolved_tex);
                 face_opt->force_translucent = is_forced_translucent;
+            }
+        }
+    }
+    // Resolve #indirections and normalize resource IDs inside model->textures (for .mtl map_Kd & particle refs)
+    for (auto& [tk, tv] : model->textures) {
+        if (!tv.empty()) {
+            auto [rt, ft] = resolve_texture_ref(tv, model->textures, model->force_translucent_textures);
+            (void)ft;
+            if (!rt.empty() && rt.front() != '#') {
+                tv = std::move(rt);
             }
         }
     }

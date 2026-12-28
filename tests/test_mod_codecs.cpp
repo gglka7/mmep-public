@@ -547,7 +547,7 @@ void check_all_triangles_outward_ccw(const mesher::MeshResult& mesh) {
 
 TEST_CASE("ModCodecs Wave 2: 8-neighbor 4-quadrant Fusion pieced, 47-tile Fusion full, Chisel CTM & ctm.proxy",
           "[mod_codecs][fusion][ctm]") {
-    CHECK(mod_codecs::default_mod_codec_registry().codec_count() == 7);
+    CHECK(mod_codecs::default_mod_codec_registry().codec_count() == 8);
 
     const auto pieced_png = make_grid_png(5, 1, 16, 16);
     const auto full_png = make_grid_png(8, 8, 16, 16);
@@ -1004,4 +1004,394 @@ TEST_CASE("Batch 12: deduplicate_world_players merges [Pirate] + [License] dupli
     CHECK(found_online_alex);
     CHECK_FALSE(found_offline_alex);
     CHECK(found_bedrock_alex);
+}
+
+TEST_CASE("ModCodecs Wave 3A: CreateCodec clean-room kinetic, fluid & track blocks have strict outward CCW geometry",
+          "[mod_codecs][create][wave3a]") {
+    const auto axis_png     = make_solid_png(16, 16, {120, 120, 128, 255});
+    const auto axis_top_png = make_solid_png(16, 16, {140, 140, 148, 255});
+    const auto cog_png      = make_solid_png(16, 16, {150, 110, 70, 255});
+    const auto lcog_png     = make_solid_png(16, 16, {135, 95, 60, 255});
+    const auto wmetal_png   = make_solid_png(16, 16, {95, 100, 110, 255});
+    const auto crush_p_png  = make_solid_png(16, 16, {130, 130, 134, 255});
+    const auto crush_i_png  = make_solid_png(16, 16, {110, 82, 54, 255});
+    const auto pipe_png     = make_solid_png(16, 16, {198, 112, 78, 255});
+    const auto gpipe_png    = make_solid_png(16, 16, {195, 225, 240, 180});
+    const auto pump_png     = make_solid_png(16, 16, {180, 96, 62, 255});
+    const auto track_png    = make_solid_png(16, 16, {88, 92, 98, 255});
+    const auto tcross_png   = make_solid_png(16, 16, {96, 100, 108, 255});
+    const auto tportal_png  = make_solid_png(16, 16, {122, 74, 168, 255});
+    const auto tie_png      = make_solid_png(16, 16, {118, 96, 74, 255});
+    const auto oak_png      = make_solid_png(16, 16, {180, 140, 90, 255});
+    const auto log_png      = make_solid_png(16, 16, {112, 86, 56, 255});
+    const auto casing_png   = make_solid_png(16, 16, {188, 108, 72, 255});
+
+    auto z = io::create_zip_in_memory({
+        {"assets/create/textures/block/axis.png", axis_png},
+        {"assets/create/textures/block/axis_top.png", axis_top_png},
+        {"assets/create/textures/block/cogwheel_axis.png", axis_png},
+        {"assets/create/textures/block/cogwheel.png", cog_png},
+        {"assets/create/textures/block/large_cogwheel.png", lcog_png},
+        {"assets/create/textures/block/waterwheel_metal.png", wmetal_png},
+        {"assets/create/textures/block/crushing_wheel_plates.png", crush_p_png},
+        {"assets/create/textures/block/crushing_wheel_insert.png", crush_i_png},
+        {"assets/create/textures/block/pipes.png", pipe_png},
+        {"assets/create/textures/block/copper_casing.png", casing_png},
+        {"assets/create/textures/block/glass_fluid_pipe.png", gpipe_png},
+        {"assets/create/textures/block/pump.png", pump_png},
+        {"assets/create/textures/block/standard_track.png", track_png},
+        {"assets/create/textures/block/standard_track_crossing.png", tcross_png},
+        {"assets/create/textures/block/portal_track.png", tportal_png},
+        {"assets/create/textures/block/palettes/stone_types/polished/andesite_cut_polished.png", tie_png},
+        {"assets/minecraft/textures/block/oak_planks.png", oak_png},
+        {"assets/minecraft/textures/block/oak_log.png", log_png},
+    });
+    REQUIRE(z.ok());
+
+    assets::AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"m", "CreateW3A", assets::SourceLayer::Mod, {}, true, 0}, z.value()).ok());
+    assets::TextureRegistry textures(vfs);
+    assets::BiomeColorRegistry biomes(vfs);
+    assets::ModelResolver models(vfs);
+
+    auto compute_signed_volume = [](const mesher::MeshResult& mesh) -> double {
+        double vol6 = 0.0;
+        for (const auto& batch : mesh.batches) {
+            for (std::size_t i = 0; i < batch.indices.size(); i += 3) {
+                const auto& a = batch.vertices[batch.indices[i + 0]].pos;
+                const auto& b = batch.vertices[batch.indices[i + 1]].pos;
+                const auto& c = batch.vertices[batch.indices[i + 2]].pos;
+                const double cx = static_cast<double>(b[1]) * c[2] - static_cast<double>(b[2]) * c[1];
+                const double cy = static_cast<double>(b[2]) * c[0] - static_cast<double>(b[0]) * c[2];
+                const double cz = static_cast<double>(b[0]) * c[1] - static_cast<double>(b[1]) * c[0];
+                vol6 += static_cast<double>(a[0]) * cx + static_cast<double>(a[1]) * cy + static_cast<double>(a[2]) * cz;
+            }
+        }
+        return vol6 / 6.0;
+    };
+
+    // Verify every single one of the 10 new Create blocks individually (zero missing, strict area2 > 1e-5, outward CCW, positive signed volume!)
+    const std::vector<world::BlockState> cases = {
+        {"create:shaft", {{"axis", "x"}}, {}},
+        {"create:shaft", {{"axis", "y"}}, {}},
+        {"create:shaft", {{"axis", "z"}}, {}},
+        {"create:cogwheel", {{"axis", "x"}}, {}},
+        {"create:cogwheel", {{"axis", "y"}}, {}},
+        {"create:cogwheel", {{"axis", "z"}}, {}},
+        {"create:large_cogwheel", {{"axis", "x"}}, {}},
+        {"create:large_cogwheel", {{"axis", "z"}}, {}},
+        {"create:water_wheel", {{"facing", "north"}}, {}},
+        {"create:water_wheel", {{"facing", "east"}}, {}},
+        {"create:water_wheel", {{"facing", "up"}}, {}},
+        {"create:water_wheel", {{"facing", "down"}}, {}},
+        {"create:large_water_wheel", {{"axis", "x"}, {"extension", "false"}}, {}},
+        {"create:large_water_wheel", {{"axis", "z"}, {"extension", "true"}}, {}},
+        {"create:crushing_wheel", {{"axis", "x"}}, {}},
+        {"create:crushing_wheel", {{"axis", "y"}}, {}},
+        {"create:fluid_pipe", {{"east", "true"}, {"west", "true"}}, {}},
+        {"create:fluid_pipe", {{"north", "true"}, {"up", "true"}, {"east", "true"}}, {}},
+        {"create:glass_fluid_pipe", {{"axis", "x"}}, {}},
+        {"create:glass_fluid_pipe", {{"axis", "z"}}, {}},
+        {"create:mechanical_pump", {{"facing", "south"}}, {}},
+        {"create:mechanical_pump", {{"facing", "west"}}, {}},
+        {"create:mechanical_pump", {{"facing", "up"}}, {}},
+        {"create:track", {{"shape", "zo"}}, {}},
+        {"create:track", {{"shape", "xo"}}, {}},
+        {"create:track", {{"shape", "cr_o"}}, {}},
+        {"create:track", {{"shape", "pd"}}, {}},
+        {"create:track", {{"shape", "nd"}}, {}},
+        {"create:track", {{"shape", "cr_d"}}, {}},
+        {"create:track", {{"shape", "an"}}, {}},
+        {"create:track", {{"shape", "as"}}, {}},
+        {"create:track", {{"shape", "ae"}}, {}},
+        {"create:track", {{"shape", "aw"}}, {}},
+        {"create:track", {{"shape", "tn"}}, {}},
+        {"create:track", {{"shape", "none"}}, {}},
+    };
+
+    for (const auto& st : cases) {
+        INFO("Testing Create block: " << st.id);
+        world::BlockStateInterner binterner;
+        world::BiomeInterner bio_interner;
+        auto chunk = std::make_shared<world::ChunkData>();
+        chunk->pos = {0, 0};
+        chunk->set_block(4, 64, 4, binterner.intern(st));
+
+        mesher::ChunkGridSnapshot snap;
+        snap.block_interner = &binterner;
+        snap.biome_interner = &bio_interner;
+        snap.chunks[{0, 0}] = chunk;
+
+        auto mesh = mesher::mesh_snapshot_box(snap, models, textures, biomes, {4, 64, 4}, {4, 64, 4});
+        REQUIRE(mesh.ok());
+        CHECK(mesh.value().stats.missing_model_blocks == 0);
+        CHECK(mesh.value().stats.total_triangles >= 12);
+        check_all_triangles_outward_ccw(mesh.value());
+        CHECK(compute_signed_volume(mesh.value()) > 1e-4);
+    }
+
+    // Verify all 10 blocks together resolve expected VFS textures and auto-connect neighbor fluid pipes
+    world::BlockStateInterner binterner;
+    world::BiomeInterner bio_interner;
+    auto chunk = std::make_shared<world::ChunkData>();
+    chunk->pos = {0, 0};
+    chunk->set_block(1, 64, 2, binterner.intern(world::BlockState{"create:shaft", {{"axis", "x"}}, {}}));
+    chunk->set_block(2, 64, 2, binterner.intern(world::BlockState{"create:cogwheel", {{"axis", "y"}}, {}}));
+    chunk->set_block(3, 64, 2, binterner.intern(world::BlockState{"create:large_cogwheel", {{"axis", "z"}}, {}}));
+    chunk->set_block(4, 64, 2, binterner.intern(world::BlockState{"create:water_wheel", {{"facing", "north"}}, {}}));
+    chunk->set_block(5, 64, 2, binterner.intern(world::BlockState{"create:large_water_wheel", {{"axis", "x"}}, {}}));
+    chunk->set_block(6, 64, 2, binterner.intern(world::BlockState{"create:crushing_wheel", {{"axis", "z"}}, {}}));
+    chunk->set_block(7, 64, 2, binterner.intern(world::BlockState{"create:fluid_pipe", {}, {}})); // neighbor auto-connect!
+    chunk->set_block(8, 64, 2, binterner.intern(world::BlockState{"create:glass_fluid_pipe", {{"axis", "x"}}, {}}));
+    chunk->set_block(9, 64, 2, binterner.intern(world::BlockState{"create:mechanical_pump", {{"facing", "east"}}, {}}));
+    chunk->set_block(10, 64, 2, binterner.intern(world::BlockState{"create:track", {{"shape", "an"}}, {}}));
+
+    mesher::ChunkGridSnapshot snap;
+    snap.block_interner = &binterner;
+    snap.biome_interner = &bio_interner;
+    snap.chunks[{0, 0}] = chunk;
+
+    auto mesh = mesher::mesh_snapshot_box(snap, models, textures, biomes, {1, 64, 2}, {10, 64, 2});
+    REQUIRE(mesh.ok());
+    CHECK(mesh.value().stats.missing_model_blocks == 0);
+    check_all_triangles_outward_ccw(mesh.value());
+
+    auto has_tex = [&](std::string_view tid) {
+        return std::find(mesh.value().texture_ids.begin(), mesh.value().texture_ids.end(), tid) !=
+               mesh.value().texture_ids.end();
+    };
+    CHECK(has_tex("create:block/axis"));
+    CHECK(has_tex("create:block/axis_top"));
+    CHECK(has_tex("create:block/cogwheel"));
+    CHECK(has_tex("create:block/large_cogwheel"));
+    CHECK(has_tex("create:block/waterwheel_metal"));
+    CHECK(has_tex("create:block/crushing_wheel_plates"));
+    CHECK(has_tex("create:block/crushing_wheel_insert"));
+    CHECK(has_tex("create:block/pipes"));
+    CHECK(has_tex("create:block/glass_fluid_pipe"));
+    CHECK(has_tex("create:block/pump"));
+    CHECK(has_tex("create:block/standard_track"));
+}
+
+TEST_CASE("ModCodecs Wave 3A: Domum Ornamentum, Supplementaries Mimic, OBJ .mtl, bare models, modded signs, Chisel pillar & hedges",
+          "[mod_codecs][wave3a][assets]") {
+    const auto oak_png     = make_solid_png(16, 16, {180, 140, 90, 255});
+    const auto spruce_png  = make_solid_png(16, 16, {115, 82, 52, 255});
+    const auto brick_png   = make_solid_png(16, 16, {160, 88, 76, 255});
+    const auto frame_png   = make_solid_png(16, 16, {130, 95, 58, 255});
+    const auto sign64_png  = make_solid_png(64, 32, {165, 130, 92, 255});
+    const auto canvas64_png = make_solid_png(64, 32, {40, 42, 46, 255});
+    const auto gray_leaf   = make_solid_png(16, 16, {140, 140, 140, 255});
+    const auto pillar_base = make_solid_png(16, 16, {90, 90, 95, 255});
+    const auto pillar_ctmv = make_grid_png(2, 2, 16, 16);
+    const auto rand48_png  = make_grid_png(3, 3, 16, 16);
+
+    auto cube_model = [](const std::string& t, int tint = -1) {
+        std::string ti = (tint >= 0) ? (",\"tintindex\":" + std::to_string(tint)) : "";
+        return "{\"elements\":[{\"from\":[0,0,0],\"to\":[16,16,16],\"faces\":{"
+               "\"down\":{\"texture\":\"" + t + "\"" + ti + "},\"up\":{\"texture\":\"" + t + "\"" + ti + "},"
+               "\"north\":{\"texture\":\"" + t + "\"" + ti + "},\"south\":{\"texture\":\"" + t + "\"" + ti + "},"
+               "\"west\":{\"texture\":\"" + t + "\"" + ti + "},\"east\":{\"texture\":\"" + t + "\"" + ti + "}}}]}";
+    };
+
+    const std::string obj_src =
+        "mtllib test_widget.mtl\n"
+        "v 0 0 0\n"
+        "v 1 0 0\n"
+        "v 1 1 0\n"
+        "vt 0 0\n"
+        "vt 1 0\n"
+        "vt 1 1\n"
+        "vn 0 0 1\n"
+        "usemtl mat_brick\n"
+        "f 1/1/1 2/2/1 3/3/1\n";
+    const std::string mtl_src =
+        "newmtl mat_brick\n"
+        "map_Kd #surf\n";
+
+    auto z = io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/oak_planks.png", oak_png},
+        {"assets/minecraft/textures/block/spruce_planks.png", spruce_png},
+        {"assets/minecraft/textures/block/bricks.png", brick_png},
+        {"assets/minecraft/blockstates/spruce_planks.json", str_bytes(R"({"variants":{"":{"model":"minecraft:block/spruce_planks"}}})")},
+        {"assets/minecraft/models/block/spruce_planks.json", str_bytes(cube_model("minecraft:block/spruce_planks"))},
+        {"assets/minecraft/blockstates/bricks.json", str_bytes(R"({"variants":{"":{"model":"minecraft:block/bricks"}}})")},
+        {"assets/minecraft/models/block/bricks.json", str_bytes(cube_model("minecraft:block/bricks"))},
+
+        // 1. Domum Ornamentum 2-slot shingle block
+        {"assets/domum_ornamentum/blockstates/shingle.json", str_bytes(R"({"variants":{"":{"model":"domum_ornamentum:block/shingle"}}})")},
+        {"assets/domum_ornamentum/models/block/shingle.json", str_bytes(R"({
+            "elements":[
+                {"from":[0,0,0],"to":[16,8,16],"faces":{"up":{"texture":"minecraft:block/oak_planks"},"down":{"texture":"minecraft:block/oak_planks"},"north":{"texture":"minecraft:block/oak_planks"},"south":{"texture":"minecraft:block/oak_planks"},"west":{"texture":"minecraft:block/oak_planks"},"east":{"texture":"minecraft:block/oak_planks"}}},
+                {"from":[0,8,0],"to":[16,16,8],"faces":{"up":{"texture":"domum_ornamentum:block/shingle_cap"},"down":{"texture":"domum_ornamentum:block/shingle_cap"},"north":{"texture":"domum_ornamentum:block/shingle_cap"},"south":{"texture":"domum_ornamentum:block/shingle_cap"},"west":{"texture":"domum_ornamentum:block/shingle_cap"},"east":{"texture":"domum_ornamentum:block/shingle_cap"}}}
+            ]
+        })")},
+
+        // 2. Supplementaries timber frame with Mimic BlockEntity
+        {"assets/supplementaries/textures/block/timber_border.png", frame_png},
+        {"assets/supplementaries/blockstates/timber_frame.json", str_bytes(R"({"variants":{"":{"model":"supplementaries:block/timber_frame"}}})")},
+        {"assets/supplementaries/models/block/timber_frame.json", str_bytes(R"({
+            "elements":[
+                {"from":[0.5,0.5,0.5],"to":[15.5,15.5,15.5],"faces":{"up":{"texture":"supplementaries:block/daub"},"down":{"texture":"supplementaries:block/daub"},"north":{"texture":"supplementaries:block/daub"},"south":{"texture":"supplementaries:block/daub"},"west":{"texture":"supplementaries:block/daub"},"east":{"texture":"supplementaries:block/daub"}}},
+                {"from":[0,0,0],"to":[16,2,16],"faces":{"up":{"texture":"supplementaries:block/timber_border"},"down":{"texture":"supplementaries:block/timber_border"},"north":{"texture":"supplementaries:block/timber_border"},"south":{"texture":"supplementaries:block/timber_border"},"west":{"texture":"supplementaries:block/timber_border"},"east":{"texture":"supplementaries:block/timber_border"}}}
+            ]
+        })")},
+
+        // 3. Wavefront OBJ with sibling .mtl `map_Kd #surf`
+        {"assets/demo/blockstates/obj_widget.json", str_bytes(R"({"variants":{"":{"model":"demo:block/obj_widget"}}})")},
+        {"assets/demo/models/block/obj_widget.json", str_bytes(R"({
+            "loader":"neoforge:obj",
+            "model":"demo:models/block/test_widget.obj",
+            "textures":{"surf":"minecraft:block/bricks","particle":"#surf"}
+        })")},
+        {"assets/demo/models/block/test_widget.obj", str_bytes(obj_src)},
+        {"assets/demo/models/block/test_widget.mtl", str_bytes(mtl_src)},
+
+        // 4. Bare model ref (no `block/` prefix) + legacy `blocks/` texture fallback
+        {"assets/legacy/blockstates/furnace_x.json", str_bytes(R"({"variants":{"":{"model":"legacy:furnace_x"}}})")},
+        {"assets/legacy/models/block/furnace_x.json", str_bytes(cube_model("legacy:blocks/furnace_skin"))},
+        {"assets/legacy/textures/block/furnace_skin.png", frame_png},
+
+        // 5. Modded signs (Regions Unexplored standing sign + Farmer's Delight hanging canvas sign)
+        {"assets/regions_unexplored/blockstates/baobab_sign.json", str_bytes(R"({"variants":{"":{"model":"regions_unexplored:block/baobab_sign"}}})")},
+        {"assets/regions_unexplored/models/block/baobab_sign.json", str_bytes(R"({"textures":{"particle":"minecraft:block/oak_planks"}})")},
+        {"assets/regions_unexplored/textures/entity/signs/baobab.png", sign64_png},
+        {"assets/farmersdelight/blockstates/black_hanging_canvas_sign.json", str_bytes(R"({"variants":{"":{"model":"farmersdelight:block/canvas_sign"}}})")},
+        {"assets/farmersdelight/models/block/canvas_sign.json", str_bytes(R"({"textures":{"particle":"minecraft:block/oak_planks"}})")},
+        {"assets/farmersdelight/textures/entity/signs/hanging/canvas_black.png", canvas64_png},
+
+        // 6. Chisel pillar (-ctmv 2x2 companion) & Chisel 48x48 random with mismatched extra.size=2
+        {"assets/chisel/textures/block/rough.png", pillar_base},
+        {"assets/chisel/textures/block/rough.png.mcmeta", str_bytes(R"({"ctm":{"ctm_version":1,"type":"pillar","textures":["chisel:block/rough-ctmv"]}})")},
+        {"assets/chisel/textures/block/rough-ctmv.png", pillar_ctmv},
+        {"assets/chisel/blockstates/rough_pillar.json", str_bytes(R"({"variants":{"":{"model":"chisel:block/rough_pillar"}}})")},
+        {"assets/chisel/models/block/rough_pillar.json", str_bytes(cube_model("chisel:block/rough"))},
+        {"assets/chisel/textures/block/chaotic-3x3.png", rand48_png},
+        {"assets/chisel/textures/block/chaotic-3x3.png.mcmeta", str_bytes(R"({"ctm":{"ctm_version":1,"type":"random","extra":{"size":2}}})")},
+
+        // 7. Macaw's Fences oak_hedge & Regions Unexplored clover grayscale tinting
+        {"assets/mcwfences/textures/block/oak_leaves.png", gray_leaf},
+        {"assets/mcwfences/blockstates/oak_hedge.json", str_bytes(R"({"variants":{"":{"model":"mcwfences:block/oak_hedge"}}})")},
+        {"assets/mcwfences/models/block/oak_hedge.json", str_bytes(cube_model("mcwfences:block/oak_leaves", 0))},
+        {"assets/regions_unexplored/textures/block/clover.png", gray_leaf},
+        {"assets/regions_unexplored/blockstates/clover.json", str_bytes(R"({"variants":{"":{"model":"regions_unexplored:block/clover"}}})")},
+        {"assets/regions_unexplored/models/block/clover.json", str_bytes(cube_model("regions_unexplored:block/clover", 0))},
+    });
+    REQUIRE(z.ok());
+
+    assets::AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"m", "Wave3A", assets::SourceLayer::Mod, {}, true, 0}, z.value()).ok());
+    assets::TextureRegistry textures(vfs);
+    assets::BiomeColorRegistry biomes(vfs);
+    assets::ModelResolver models(vfs);
+
+    // Verify 48x48 Chisel random with size=2 correctly slices to 3x3 of 16x16 instead of 24x24!
+    auto rand48 = textures.load_texture("chisel:block/chaotic-3x3");
+    REQUIRE(rand48.ok());
+    CHECK(rand48.value()->frame_width == 16);
+    CHECK(rand48.value()->frame_height == 16);
+    CHECK(rand48.value()->sprite_sheet.cols == 3);
+    CHECK(rand48.value()->sprite_sheet.rows == 3);
+
+    // Verify OBJ .mtl mapped `mat_brick` -> `#surf` -> `minecraft:block/bricks` while preserving raw material name
+    auto obj_m = models.load_model("demo:block/obj_widget");
+    REQUIRE(obj_m.ok());
+    REQUIRE(obj_m.value()->obj_triangles.size() == 1);
+    CHECK(obj_m.value()->obj_triangles[0].material == "mat_brick");
+    REQUIRE(obj_m.value()->textures.contains("mat_brick"));
+    CHECK(obj_m.value()->textures.at("mat_brick") == "minecraft:block/bricks");
+
+    // Verify built-in defaults hide Create multiblock air helpers
+    assets::ModAdapterRegistry adapters;
+    adapters.load_builtin_defaults();
+    CHECK(adapters.is_hidden_technical_block("create:water_wheel_structure"));
+    CHECK(adapters.is_hidden_technical_block("create:crushing_wheel_controller"));
+    CHECK(adapters.is_hidden_technical_block("supplementaries:structure_temp"));
+
+    // Build chunk with all test blocks
+    world::BlockStateInterner binterner;
+    world::BiomeInterner bio_interner;
+    auto chunk = std::make_shared<world::ChunkData>();
+    chunk->pos = {0, 0};
+
+    // Domum Ornamentum shingle with 2-slot textureData
+    chunk->set_block(1, 64, 2, binterner.intern(world::BlockState{"domum_ornamentum:shingle", {}, {}}));
+    {
+        nbt::NbtCompound td;
+        td.set("minecraft:block/oak_planks", nbt::NbtTag(std::string("minecraft:spruce_planks")));
+        td.set("domum_ornamentum:block/shingle_cap", nbt::NbtTag(std::string("minecraft:bricks")));
+        nbt::NbtCompound r;
+        r.set("id", nbt::NbtTag(std::string("domum_ornamentum:materially_textured")));
+        r.set("textureData", nbt::NbtTag(std::move(td)));
+        chunk->block_entities.push_back({{1, 64, 2}, "domum_ornamentum:materially_textured", serialize_nbt_compound(std::move(r))});
+    }
+
+    // Supplementaries timber frame with Mimic=bricks
+    chunk->set_block(3, 64, 2, binterner.intern(world::BlockState{"supplementaries:timber_frame", {}, {}}));
+    {
+        nbt::NbtCompound mim;
+        mim.set("Name", nbt::NbtTag(std::string("minecraft:bricks")));
+        nbt::NbtCompound r;
+        r.set("id", nbt::NbtTag(std::string("supplementaries:timber_frame")));
+        r.set("Mimic", nbt::NbtTag(std::move(mim)));
+        chunk->block_entities.push_back({{3, 64, 2}, "supplementaries:timber_frame", serialize_nbt_compound(std::move(r))});
+    }
+
+    // Bare model + legacy blocks/ texture
+    chunk->set_block(5, 64, 2, binterner.intern(world::BlockState{"legacy:furnace_x", {}, {}}));
+
+    // Modded signs
+    chunk->set_block(7, 64, 2, binterner.intern(world::BlockState{"regions_unexplored:baobab_sign", {{"rotation", "4"}}, {}}));
+    chunk->set_block(9, 64, 2, binterner.intern(world::BlockState{"farmersdelight:black_hanging_canvas_sign", {{"rotation", "0"}}, {}}));
+
+    // Chisel pillar stacked 2 high (so companion -ctmv activates!)
+    const auto pillar_sid = binterner.intern(world::BlockState{"chisel:rough_pillar", {}, {}});
+    chunk->set_block(11, 64, 2, pillar_sid);
+    chunk->set_block(11, 65, 2, pillar_sid);
+
+    // Macaw's oak_hedge & RU clover
+    chunk->set_block(13, 64, 2, binterner.intern(world::BlockState{"mcwfences:oak_hedge", {}, {}}));
+    chunk->set_block(15, 64, 2, binterner.intern(world::BlockState{"regions_unexplored:clover", {}, {}}));
+
+    mesher::ChunkGridSnapshot snap;
+    snap.block_interner = &binterner;
+    snap.biome_interner = &bio_interner;
+    snap.chunks[{0, 0}] = chunk;
+
+    mesher::MeshOptions opts{};
+    opts.adapters = &adapters;
+    auto mesh = mesher::mesh_snapshot_box(snap, models, textures, biomes, {1, 64, 2}, {15, 65, 2}, opts);
+    REQUIRE(mesh.ok());
+    CHECK(mesh.value().stats.missing_model_blocks == 0);
+    check_all_triangles_outward_ccw(mesh.value());
+
+    auto has_tex_sub = [&](std::string_view needle) {
+        for (const auto& tid : mesh.value().texture_ids) {
+            if (tid.find(needle) != std::string::npos) return true;
+        }
+        return false;
+    };
+    CHECK(has_tex_sub("minecraft:block/spruce_planks"));
+    CHECK(has_tex_sub("minecraft:block/bricks"));
+    CHECK(has_tex_sub("supplementaries:block/timber_border"));
+    CHECK(has_tex_sub("legacy:blocks/furnace_skin"));
+    CHECK(has_tex_sub("regions_unexplored:entity/signs/baobab"));
+    CHECK(has_tex_sub("farmersdelight:entity/signs/hanging/canvas_black"));
+    CHECK(has_tex_sub("mmep:qtile/chisel:block/rough#lin_"));
+
+    // Verify grayscale oak_hedge and clover both received biome tint (not white 255,255,255)
+    bool tinted_hedge = false;
+    bool tinted_clover = false;
+    for (const auto& b : mesh.value().batches) {
+        if (b.vertices.empty()) continue;
+        const auto& tid = mesh.value().texture_ids[b.texture_index];
+        const auto col = b.vertices[0].color;
+        if (tid == "mcwfences:block/oak_leaves") {
+            tinted_hedge = (col != std::array<std::uint8_t, 4>{255, 255, 255, 255});
+        } else if (tid == "regions_unexplored:block/clover") {
+            tinted_clover = (col != std::array<std::uint8_t, 4>{255, 255, 255, 255});
+        }
+    }
+    CHECK(tinted_hedge);
+    CHECK(tinted_clover);
 }

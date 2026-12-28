@@ -281,6 +281,16 @@ void emit_pane_box(
     }
 }
 
+bool is_near_unit_cube(const assets::ModelElement& elem) noexcept {
+    return !elem.rotation.has_value() &&
+           elem.from[0] >= -0.05f && elem.from[0] <= 0.05f &&
+           elem.from[1] >= -0.05f && elem.from[1] <= 0.05f &&
+           elem.from[2] >= -0.05f && elem.from[2] <= 0.05f &&
+           elem.to[0] >= 15.95f && elem.to[0] <= 16.05f &&
+           elem.to[1] >= 15.95f && elem.to[1] <= 16.05f &&
+           elem.to[2] >= 15.95f && elem.to[2] <= 16.05f;
+}
+
 class ConnectedTexturesCodec final : public IModBlockCodec {
 public:
     std::string_view name() const noexcept override { return "connected_textures"; }
@@ -302,11 +312,16 @@ public:
             if (part.model->custom_loader == "fusion:model") {
                 return true;
             }
-            if (part.model->elements.size() == 1 && !part.model->id.starts_with("minecraft:")) {
-                const auto& elem = part.model->elements[0];
-                if (!elem.rotation.has_value() &&
-                    elem.from[0] == 0.0f && elem.from[1] == 0.0f && elem.from[2] == 0.0f &&
-                    elem.to[0] == 16.0f && elem.to[1] == 16.0f && elem.to[2] == 16.0f) {
+            if ((part.model->elements.size() == 1 || part.model->elements.size() == 2) &&
+                !part.model->id.starts_with("minecraft:")) {
+                bool all_near_unit = true;
+                for (const auto& elem : part.model->elements) {
+                    if (!is_near_unit_cube(elem)) {
+                        all_near_unit = false;
+                        break;
+                    }
+                }
+                if (all_near_unit) {
                     return true;
                 }
             }
@@ -377,62 +392,97 @@ public:
             }
         }
 
-        // 2. Fusion & CTM connected / pattern / random / proxy cubes
+        // 2. Fusion & CTM connected / pattern / random / pillar / proxy cubes (1-layer or 2-layer Chisel cubes)
         if (ctx.appearance->parts.size() != 1) {
             return false;
         }
         const auto& part = ctx.appearance->parts[0];
-        if (!part.model || part.model->elements.size() != 1) {
-            return false;
-        }
-        const auto& elem = part.model->elements[0];
-        if (elem.rotation.has_value() ||
-            elem.from[0] != 0.0f || elem.from[1] != 0.0f || elem.from[2] != 0.0f ||
-            elem.to[0] != 16.0f || elem.to[1] != 16.0f || elem.to[2] != 16.0f ||
+        if (!part.model || (part.model->elements.size() != 1 && part.model->elements.size() != 2) ||
             part.rot_x != 0 || part.rot_y != 0 || part.rot_z != 0) {
             return false;
+        }
+        for (const auto& el : part.model->elements) {
+            if (!is_near_unit_cube(el)) {
+                return false;
+            }
         }
 
         // Resolve CTM proxy chains (e.g. Chisel `array` -> `array-2x2` pattern) and detect any active sheet
         struct ResolvedFaceTex {
             std::string active_tex_id;
             std::shared_ptr<const assets::DecodedTexture> decoded;
-            bool is_ctm_companion = false;
+            bool is_ctm_companion = false;        // 4-quadrant 2x2 *-ctm.png companion
+            bool is_linear_companion = false;     // Chisel pillar (-ctmv) / horizontal (-ctmh) 2x2 companion
             std::string companion_sheet_id;
+            int companion_cols = 2;
+            int companion_rows = 2;
         };
-        std::array<ResolvedFaceTex, 6> face_info{};
+        std::array<std::array<ResolvedFaceTex, 6>, 2> elem_face_info{};
         bool has_any_sheet = false;
 
-        for (int di = 0; di < 6; ++di) {
-            const auto& fopt = elem.faces[static_cast<std::size_t>(di)];
-            if (!fopt.has_value() || fopt->texture.empty()) continue;
-            std::string cur_id = fopt->texture;
-            std::shared_ptr<const assets::DecodedTexture> cur_dec;
-            // Follow up to 4 CTM proxy hops cleanly
-            for (int hop = 0; hop < 4; ++hop) {
-                auto loaded = ctx.textures->load_texture(cur_id);
-                if (!loaded) break;
-                cur_dec = loaded.value();
-                if (cur_dec->sprite_sheet.kind == assets::SpriteSheetKind::CtmProxy &&
-                    !cur_dec->sprite_sheet.ctm_proxy_texture.empty() &&
-                    cur_dec->sprite_sheet.ctm_proxy_texture != cur_id) {
-                    cur_id = cur_dec->sprite_sheet.ctm_proxy_texture;
-                    continue;
+        for (std::size_t ei = 0; ei < part.model->elements.size(); ++ei) {
+            const auto& elem = part.model->elements[ei];
+            for (int di = 0; di < 6; ++di) {
+                const auto& fopt = elem.faces[static_cast<std::size_t>(di)];
+                if (!fopt.has_value() || fopt->texture.empty()) continue;
+                std::string cur_id = fopt->texture;
+                std::shared_ptr<const assets::DecodedTexture> cur_dec;
+                // Follow up to 4 CTM proxy hops cleanly
+                for (int hop = 0; hop < 4; ++hop) {
+                    auto loaded = ctx.textures->load_texture(cur_id);
+                    if (!loaded) break;
+                    cur_dec = loaded.value();
+                    if (cur_dec->sprite_sheet.kind == assets::SpriteSheetKind::CtmProxy &&
+                        !cur_dec->sprite_sheet.ctm_proxy_texture.empty() &&
+                        cur_dec->sprite_sheet.ctm_proxy_texture != cur_id) {
+                        cur_id = cur_dec->sprite_sheet.ctm_proxy_texture;
+                        continue;
+                    }
+                    break;
                 }
-                break;
-            }
-            if (!cur_dec) continue;
-            auto& info = face_info[static_cast<std::size_t>(di)];
-            info.active_tex_id = cur_id;
-            info.decoded = cur_dec;
-            if (cur_dec->sprite_sheet.kind == assets::SpriteSheetKind::CtmSimple &&
-                !cur_dec->sprite_sheet.ctm_proxy_texture.empty()) {
-                info.is_ctm_companion = true;
-                info.companion_sheet_id = cur_dec->sprite_sheet.ctm_proxy_texture;
-                has_any_sheet = true;
-            } else if (cur_dec->sprite_sheet.kind != assets::SpriteSheetKind::None &&
-                       (cur_dec->sprite_sheet.cols > 1 || cur_dec->sprite_sheet.rows > 1)) {
-                has_any_sheet = true;
+                if (!cur_dec) continue;
+                auto& info = elem_face_info[ei][static_cast<std::size_t>(di)];
+                info.active_tex_id = cur_id;
+                info.decoded = cur_dec;
+                if (cur_dec->sprite_sheet.kind == assets::SpriteSheetKind::CtmSimple &&
+                    !cur_dec->sprite_sheet.ctm_proxy_texture.empty()) {
+                    info.is_ctm_companion = true;
+                    info.companion_sheet_id = cur_dec->sprite_sheet.ctm_proxy_texture;
+                    has_any_sheet = true;
+                } else if ((cur_dec->sprite_sheet.kind == assets::SpriteSheetKind::CtmVertical ||
+                            cur_dec->sprite_sheet.kind == assets::SpriteSheetKind::CtmHorizontal) &&
+                           cur_dec->sprite_sheet.cols == 1 && cur_dec->sprite_sheet.rows == 1 &&
+                           !cur_dec->sprite_sheet.ctm_proxy_texture.empty()) {
+                    // Chisel `pillar` / `ctmv` / `ctmh` companion sheet (e.g. 16x16 base + 32x32 *-ctmv.png)
+                    if (auto comp = ctx.textures->load_texture(cur_dec->sprite_sheet.ctm_proxy_texture)) {
+                        const int cw = comp.value()->full_width;
+                        const int ch = comp.value()->full_height;
+                        if (cw == ch && cw >= 32 && (cw % 2) == 0) {
+                            info.is_linear_companion = true;
+                            info.companion_sheet_id = cur_dec->sprite_sheet.ctm_proxy_texture;
+                            info.companion_cols = 2;
+                            info.companion_rows = 2;
+                            has_any_sheet = true;
+                        } else if (cur_dec->sprite_sheet.kind == assets::SpriteSheetKind::CtmVertical &&
+                                   ch >= cw * 4 && (ch % 4) == 0) {
+                            info.is_linear_companion = true;
+                            info.companion_sheet_id = cur_dec->sprite_sheet.ctm_proxy_texture;
+                            info.companion_cols = 1;
+                            info.companion_rows = 4;
+                            has_any_sheet = true;
+                        } else if (cur_dec->sprite_sheet.kind == assets::SpriteSheetKind::CtmHorizontal &&
+                                   cw >= ch * 4 && (cw % 4) == 0) {
+                            info.is_linear_companion = true;
+                            info.companion_sheet_id = cur_dec->sprite_sheet.ctm_proxy_texture;
+                            info.companion_cols = 4;
+                            info.companion_rows = 1;
+                            has_any_sheet = true;
+                        }
+                    }
+                } else if (cur_dec->sprite_sheet.kind != assets::SpriteSheetKind::None &&
+                           (cur_dec->sprite_sheet.cols > 1 || cur_dec->sprite_sheet.rows > 1)) {
+                    has_any_sheet = true;
+                }
             }
         }
         if (!has_any_sheet) {
@@ -451,99 +501,123 @@ public:
         };
 
         const auto tint_kind = assets::classify_block_tint(ctx.state->id);
-        const detail::Vec3 lo{0.0f, 0.0f, 0.0f};
-        const detail::Vec3 hi{1.0f, 1.0f, 1.0f};
 
-        for (int di = 0; di < 6; ++di) {
-            const auto& fopt = elem.faces[static_cast<std::size_t>(di)];
-            if (!fopt.has_value()) continue;
-            const auto& face = *fopt;
-            const auto dir = static_cast<assets::Direction>(di);
-            const auto off = detail::dir_offset(dir);
-            const auto& finfo = face_info[static_cast<std::size_t>(di)];
+        for (std::size_t ei = 0; ei < part.model->elements.size(); ++ei) {
+            const auto& elem = part.model->elements[ei];
+            const detail::Vec3 lo{elem.from[0] / 16.0f, elem.from[1] / 16.0f, elem.from[2] / 16.0f};
+            const detail::Vec3 hi{elem.to[0] / 16.0f, elem.to[1] / 16.0f, elem.to[2] / 16.0f};
 
-            if (ctx.face_culling) {
-                if (ctx.cull_void_bottom && dir == assets::Direction::Down && ctx.pos.y <= ctx.world_min_y) {
-                    continue;
-                }
-                const auto nsid = ctx.get_block(ctx.pos.x + off.dx, ctx.pos.y + off.dy, ctx.pos.z + off.dz);
-                if (nsid != world::kAirStateId) {
-                    const bool n_opaque = ctx.is_full_opaque_neighbor(nsid);
-                    const bool same_trans =
-                        (nsid == self_sid) && finfo.decoded &&
-                        finfo.decoded->alpha_class != assets::AlphaClass::Opaque;
-                    if (n_opaque || same_trans) {
+            for (int di = 0; di < 6; ++di) {
+                const auto& fopt = elem.faces[static_cast<std::size_t>(di)];
+                if (!fopt.has_value()) continue;
+                const auto& face = *fopt;
+                const auto dir = static_cast<assets::Direction>(di);
+                const auto off = detail::dir_offset(dir);
+                const auto& finfo = elem_face_info[ei][static_cast<std::size_t>(di)];
+
+                if (ctx.face_culling) {
+                    if (ctx.cull_void_bottom && dir == assets::Direction::Down && ctx.pos.y <= ctx.world_min_y) {
                         continue;
                     }
-                }
-            }
-
-            std::string chosen_tex = !finfo.active_tex_id.empty() ? finfo.active_tex_id : face.texture;
-            if (finfo.decoded) {
-                const auto& sheet = finfo.decoded->sprite_sheet;
-                const bool needs_neighbors =
-                    finfo.is_ctm_companion ||
-                    sheet.kind == assets::SpriteSheetKind::FusionConnecting ||
-                    sheet.kind == assets::SpriteSheetKind::CtmHorizontal ||
-                    sheet.kind == assets::SpriteSheetKind::CtmVertical;
-
-                Neighbor8 nb{};
-                if (needs_neighbors) {
-                    const auto axes = face_tangent_axes(dir);
-                    const auto rx = axes.right.dx, ry = axes.right.dy, rz = axes.right.dz;
-                    const auto dx = axes.down.dx,  dy = axes.down.dy,  dz = axes.down.dz;
-                    nb.right = same_block_at(ctx.pos.x + rx, ctx.pos.y + ry, ctx.pos.z + rz);
-                    nb.left  = same_block_at(ctx.pos.x - rx, ctx.pos.y - ry, ctx.pos.z - rz);
-                    nb.down  = same_block_at(ctx.pos.x + dx, ctx.pos.y + dy, ctx.pos.z + dz);
-                    nb.up    = same_block_at(ctx.pos.x - dx, ctx.pos.y - dy, ctx.pos.z - dz);
-                    // Only query diagonal neighbors when both flanking cardinals connect!
-                    if (nb.up && nb.left)    nb.up_left    = same_block_at(ctx.pos.x - rx - dx, ctx.pos.y - ry - dy, ctx.pos.z - rz - dz);
-                    if (nb.up && nb.right)   nb.up_right   = same_block_at(ctx.pos.x + rx - dx, ctx.pos.y + ry - dy, ctx.pos.z + rz - dz);
-                    if (nb.down && nb.left)  nb.down_left  = same_block_at(ctx.pos.x - rx + dx, ctx.pos.y - ry + dy, ctx.pos.z - rz + dz);
-                    if (nb.down && nb.right) nb.down_right = same_block_at(ctx.pos.x + rx + dx, ctx.pos.y + ry + dy, ctx.pos.z + rz + dz);
-                }
-
-                const bool is_fusion_pieced =
-                    (sheet.kind == assets::SpriteSheetKind::FusionConnecting && sheet.cols == 5 && sheet.rows == 1);
-                if (is_fusion_pieced || finfo.is_ctm_companion) {
-                    const std::uint8_t mask8 = canonical_ctm_mask8(nb);
-                    if (mask8 != 0) {
-                        char tagbuf[16];
-                        std::snprintf(tagbuf, sizeof(tagbuf), "m%02x", static_cast<unsigned>(mask8));
-                        const auto qtiles = select_quadrant_tiles(nb, is_fusion_pieced);
-                        const std::string& sheet_id = is_fusion_pieced ? finfo.active_tex_id : finfo.companion_sheet_id;
-                        const int scols = is_fusion_pieced ? 5 : 2;
-                        const int srows = is_fusion_pieced ? 1 : 2;
-                        if (auto qres = ctx.textures->load_quadrant_tile(
-                                finfo.active_tex_id, sheet_id, scols, srows, qtiles, tagbuf)) {
-                            chosen_tex = qres.value()->id;
-                        }
-                    }
-                } else if (sheet.kind != assets::SpriteSheetKind::None && (sheet.cols > 1 || sheet.rows > 1)) {
-                    const auto [tx, ty] = select_grid_tile(sheet, ctx.pos.x, ctx.pos.y, ctx.pos.z, dir, nb);
-                    if (tx != 0 || ty != 0) {
-                        if (auto tile_res = ctx.textures->load_texture_tile(finfo.active_tex_id, tx, ty)) {
-                            chosen_tex = tile_res.value()->id;
+                    const auto nsid = ctx.get_block(ctx.pos.x + off.dx, ctx.pos.y + off.dy, ctx.pos.z + off.dz);
+                    if (nsid != world::kAirStateId) {
+                        const bool n_opaque = ctx.is_full_opaque_neighbor(nsid);
+                        const bool same_trans =
+                            (nsid == self_sid) && finfo.decoded &&
+                            finfo.decoded->alpha_class != assets::AlphaClass::Opaque;
+                        if (n_opaque || same_trans) {
+                            continue;
                         }
                     }
                 }
-            }
 
-            auto corners = detail::build_box_face_corners(lo, hi, dir);
-            for (auto& p : corners) {
-                p[0] += ctx.local_base[0];
-                p[1] += ctx.local_base[1];
-                p[2] += ctx.local_base[2];
-            }
+                std::string chosen_tex = !finfo.active_tex_id.empty() ? finfo.active_tex_id : face.texture;
+                if (finfo.decoded) {
+                    const auto& sheet = finfo.decoded->sprite_sheet;
+                    const bool needs_neighbors =
+                        finfo.is_ctm_companion ||
+                        finfo.is_linear_companion ||
+                        sheet.kind == assets::SpriteSheetKind::FusionConnecting ||
+                        sheet.kind == assets::SpriteSheetKind::CtmHorizontal ||
+                        sheet.kind == assets::SpriteSheetKind::CtmVertical;
 
-            ModQuad q{};
-            q.texture_id = std::move(chosen_tex);
-            q.corners = corners;
-            q.normal = {static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)};
-            q.uvs = detail::build_model_face_uvs(face.uv, face.rotation);
-            q.color = detail::resolve_face_color(ctx, *ctx.state, finfo.active_tex_id, tint_kind, face.tintindex);
-            q.emissive = static_cast<std::uint8_t>(std::clamp(elem.light_emission, 0, 15));
-            out.emit_quad(q);
+                    Neighbor8 nb{};
+                    if (needs_neighbors) {
+                        const auto axes = face_tangent_axes(dir);
+                        const auto rx = axes.right.dx, ry = axes.right.dy, rz = axes.right.dz;
+                        const auto dx = axes.down.dx,  dy = axes.down.dy,  dz = axes.down.dz;
+                        nb.right = same_block_at(ctx.pos.x + rx, ctx.pos.y + ry, ctx.pos.z + rz);
+                        nb.left  = same_block_at(ctx.pos.x - rx, ctx.pos.y - ry, ctx.pos.z - rz);
+                        nb.down  = same_block_at(ctx.pos.x + dx, ctx.pos.y + dy, ctx.pos.z + dz);
+                        nb.up    = same_block_at(ctx.pos.x - dx, ctx.pos.y - dy, ctx.pos.z - dz);
+                        if (nb.up && nb.left)    nb.up_left    = same_block_at(ctx.pos.x - rx - dx, ctx.pos.y - ry - dy, ctx.pos.z - rz - dz);
+                        if (nb.up && nb.right)   nb.up_right   = same_block_at(ctx.pos.x + rx - dx, ctx.pos.y + ry - dy, ctx.pos.z + rz - dz);
+                        if (nb.down && nb.left)  nb.down_left  = same_block_at(ctx.pos.x - rx + dx, ctx.pos.y - ry + dy, ctx.pos.z - rz + dz);
+                        if (nb.down && nb.right) nb.down_right = same_block_at(ctx.pos.x + rx + dx, ctx.pos.y + ry + dy, ctx.pos.z + rz + dz);
+                    }
+
+                    const bool is_fusion_pieced =
+                        (sheet.kind == assets::SpriteSheetKind::FusionConnecting && sheet.cols == 5 && sheet.rows == 1);
+                    if (is_fusion_pieced || finfo.is_ctm_companion) {
+                        const std::uint8_t mask8 = canonical_ctm_mask8(nb);
+                        if (mask8 != 0) {
+                            char tagbuf[16];
+                            std::snprintf(tagbuf, sizeof(tagbuf), "m%02x", static_cast<unsigned>(mask8));
+                            const auto qtiles = select_quadrant_tiles(nb, is_fusion_pieced);
+                            const std::string& sheet_id = is_fusion_pieced ? finfo.active_tex_id : finfo.companion_sheet_id;
+                            const int scols = is_fusion_pieced ? 5 : 2;
+                            const int srows = is_fusion_pieced ? 1 : 2;
+                            if (auto qres = ctx.textures->load_quadrant_tile(
+                                    finfo.active_tex_id, sheet_id, scols, srows, qtiles, tagbuf)) {
+                                chosen_tex = qres.value()->id;
+                            }
+                        }
+                    } else if (finfo.is_linear_companion) {
+                        assets::SpriteSheetMeta comp_meta{};
+                        comp_meta.kind = sheet.kind;
+                        comp_meta.cols = finfo.companion_cols;
+                        comp_meta.rows = finfo.companion_rows;
+                        const auto [tx, ty] = select_grid_tile(comp_meta, ctx.pos.x, ctx.pos.y, ctx.pos.z, dir, nb);
+                        // Only switch from 16x16 base when actually connected to at least one neighbor
+                        const bool connected = (sheet.kind == assets::SpriteSheetKind::CtmVertical)
+                            ? (nb.up || nb.down)
+                            : (nb.left || nb.right);
+                        if (connected) {
+                            const std::array<std::pair<int, int>, 4> same_q{{{tx, ty}, {tx, ty}, {tx, ty}, {tx, ty}}};
+                            char tagbuf[24];
+                            std::snprintf(tagbuf, sizeof(tagbuf), "lin_%d_%d", tx, ty);
+                            if (auto qres = ctx.textures->load_quadrant_tile(
+                                    finfo.active_tex_id, finfo.companion_sheet_id,
+                                    finfo.companion_cols, finfo.companion_rows, same_q, tagbuf)) {
+                                chosen_tex = qres.value()->id;
+                            }
+                        }
+                    } else if (sheet.kind != assets::SpriteSheetKind::None && (sheet.cols > 1 || sheet.rows > 1)) {
+                        const auto [tx, ty] = select_grid_tile(sheet, ctx.pos.x, ctx.pos.y, ctx.pos.z, dir, nb);
+                        if (tx != 0 || ty != 0) {
+                            if (auto tile_res = ctx.textures->load_texture_tile(finfo.active_tex_id, tx, ty)) {
+                                chosen_tex = tile_res.value()->id;
+                            }
+                        }
+                    }
+                }
+
+                auto corners = detail::build_box_face_corners(lo, hi, dir);
+                for (auto& p : corners) {
+                    p[0] += ctx.local_base[0];
+                    p[1] += ctx.local_base[1];
+                    p[2] += ctx.local_base[2];
+                }
+
+                ModQuad q{};
+                q.texture_id = std::move(chosen_tex);
+                q.corners = corners;
+                q.normal = {static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)};
+                q.uvs = detail::build_model_face_uvs(face.uv, face.rotation);
+                q.color = detail::resolve_face_color(ctx, *ctx.state, finfo.active_tex_id, tint_kind, face.tintindex);
+                q.emissive = static_cast<std::uint8_t>(std::clamp(elem.light_emission, 0, 15));
+                out.emit_quad(q);
+            }
         }
         return true;
     }

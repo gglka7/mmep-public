@@ -240,13 +240,19 @@ void parse_sprite_sheet_mcmeta(
             } else if (w == h && (w % 2) == 0 && w >= 32) {
                 cols = 2; rows = 2;
             }
-        } else if (ctype == "pattern") {
-            kind = SpriteSheetKind::CtmPattern;
-            const int sz = (extra_size > 1) ? extra_size : ((w == h && w >= 32 && (w % 16) == 0) ? std::min(8, w / 16) : 1);
-            cols = sz; rows = sz;
-        } else if (ctype == "r" || ctype == "random") {
-            kind = SpriteSheetKind::CtmRandom;
-            const int sz = (extra_size > 1) ? extra_size : ((w == h && w >= 32 && (w % 16) == 0) ? std::min(8, w / 16) : 1);
+        } else if (ctype == "pattern" || ctype == "r" || ctype == "random") {
+            kind = (ctype == "pattern") ? SpriteSheetKind::CtmPattern : SpriteSheetKind::CtmRandom;
+            auto is_pow2 = [](int v) noexcept { return v > 0 && (v & (v - 1)) == 0; };
+            int sz = 1;
+            if (extra_size > 1 && (w % extra_size) == 0 && (h % extra_size) == 0 &&
+                (is_pow2(w / extra_size) || (w % 16) != 0)) {
+                sz = extra_size;
+            } else if (w == h && w >= 32 && (w % 16) == 0) {
+                // Guard against mismatched extra.size on non-power-of-2 tile divisions (e.g. 48x48 with size=2 -> 3x3 of 16x16)
+                sz = std::min(8, w / 16);
+            } else if (extra_size > 1 && (w % extra_size) == 0 && (h % extra_size) == 0) {
+                sz = extra_size;
+            }
             cols = sz; rows = sz;
         } else if (ctype == "ctm") {
             kind = SpriteSheetKind::CtmSimple;
@@ -458,8 +464,19 @@ io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_texture(
         }
     }
 
-    const std::string png_path = resource_location_to_vfs_path(tex_id, "assets", "textures", ".png");
+    std::string png_path = resource_location_to_vfs_path(tex_id, "assets", "textures", ".png");
     auto png_bytes = vfs_.read_bytes(png_path);
+    if (!png_bytes) {
+        // Legacy 1.12-ported mods occasionally reference `<ns>:blocks/<name>` while the PNG lives under `block/`
+        if (const auto pos = tex_id.find(":blocks/"); pos != std::string::npos) {
+            const std::string modern_id = tex_id.substr(0, pos) + ":block/" + tex_id.substr(pos + 8);
+            const std::string modern_path = resource_location_to_vfs_path(modern_id, "assets", "textures", ".png");
+            if (auto fb_bytes = vfs_.read_bytes(modern_path)) {
+                png_path = modern_path;
+                png_bytes = std::move(fb_bytes);
+            }
+        }
+    }
     if (!png_bytes) {
         return png_bytes.error();
     }

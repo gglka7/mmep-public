@@ -31,6 +31,7 @@ void ModCodecRegistry::register_builtin_codecs() {
     register_codec(create_yuushya_modelling_codec());
     register_codec(create_create_codec());
     register_codec(create_framed_blocks_codec());
+    register_codec(create_domum_ornamentum_codec());
     register_codec(create_parametric_adapter_codec());
     register_codec(create_connected_textures_codec());
 }
