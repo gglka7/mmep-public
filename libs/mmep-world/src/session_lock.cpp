@@ -148,7 +148,9 @@ struct SessionLock::Impl {
 #else
             (void)::fcntl(fd, F_SETLK, &fl);
 #endif
+#ifndef __APPLE__
             (void)::flock(fd, LOCK_UN);
+#endif
             (void)::close(fd);
             fd = -1;
             used_ofd = false;
@@ -276,29 +278,40 @@ io::Result<SessionLock> SessionLock::acquire(const std::filesystem::path& world_
     if (fd < 0) {
         return io::make_error("Cannot open session.lock: " + std::string(std::strerror(errno)));
     }
-    // Acquire Linux OFD lock (F_OFD_SETLK) first — interoperates with OpenJDK FileChannel.tryLock()
-    // (F_SETLK64) AND stays attached to this fd even if another part of the process opens/closes the path.
+    // Acquire POSIX/OFD record lock first — interoperates with OpenJDK FileChannel.tryLock()
+    // (F_SETLK64 on Linux, F_SETLK on macOS).
     bool used_ofd = false;
     if (try_acquire_record_lock(fd, used_ofd) != 0) {
         ::close(fd);
         return io::make_error("World locked (session.lock held by another process)");
     }
+#ifndef __APPLE__
+    // On Linux, fcntl() and flock() use separate lock tables, so taking flock() as well blocks
+    // non-Java tools that use flock(). On macOS (Darwin/XNU), fcntl(F_SETLK) and flock() share
+    // the same vnode lock table with distinct lock owners, so calling flock() after fcntl(F_SETLK)
+    // on the same fd conflicts with ourselves (EAGAIN) — and F_SETLK already interoperates with
+    // both fcntl() and flock() on macOS!
     if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
         ::close(fd);
         return io::make_error("World locked (flock)");
     }
+#endif
     // Write UTF-8 "☃" ONLY after acquiring the exclusive lock so we never disturb a running MC <=1.15.
     if (::ftruncate(fd, 0) != 0 ||
         ::pwrite(fd, kSnowmanToken.data(), kSnowmanToken.size(), 0) !=
             static_cast<ssize_t>(kSnowmanToken.size()) ||
         ::fsync(fd) != 0) {
+#ifndef __APPLE__
         ::flock(fd, LOCK_UN);
+#endif
         ::close(fd);
         return io::make_error("Failed writing session.lock token");
     }
     struct stat st{};
     if (::fstat(fd, &st) != 0) {
+#ifndef __APPLE__
         ::flock(fd, LOCK_UN);
+#endif
         ::close(fd);
         return io::make_error("Failed stating session.lock");
     }
@@ -351,6 +364,7 @@ bool SessionLock::is_locked(const std::filesystem::path& world_dir) {
         return errno != ENOENT;
     }
     bool locked = is_record_locked_by_any(fd);
+#ifndef __APPLE__
     if (!locked) {
         if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
             locked = true;
@@ -358,6 +372,7 @@ bool SessionLock::is_locked(const std::filesystem::path& world_dir) {
             (void)::flock(fd, LOCK_UN);
         }
     }
+#endif
     ::close(fd);
     return locked;
 #endif
