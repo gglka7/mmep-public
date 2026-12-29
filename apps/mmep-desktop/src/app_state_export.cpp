@@ -143,6 +143,7 @@ void AppState::apply_export_preset(ExportPreset preset) {
     switch (preset) {
         case ExportPreset::BlenderGlb:
             export_format = ExportFormat::Glb;
+            export_deduplicate_double_sided = true;
             mesh_options.face_culling = true;
             mesh_options.cull_caves = true;
             mesh_options.center_xz_origin = true;
@@ -162,6 +163,7 @@ void AppState::apply_export_preset(ExportPreset preset) {
 
         case ExportPreset::BlenderObj:
             export_format = ExportFormat::Obj;
+            export_deduplicate_double_sided = true;
             mesh_options.face_culling = true;
             mesh_options.cull_caves = true;
             mesh_options.center_xz_origin = true;
@@ -189,6 +191,7 @@ void AppState::apply_export_preset(ExportPreset preset) {
 
         case ExportPreset::ModpackFullGlb:
             export_format = ExportFormat::Glb;
+            export_deduplicate_double_sided = true;
             mesh_options.face_culling = true;
             mesh_options.cull_caves = false;
             mesh_options.center_xz_origin = true;
@@ -282,7 +285,96 @@ ExportEstimate AppState::estimate_current_export() const noexcept {
     return est;
 }
 
-void AppState::start_export_job(const std::filesystem::path& output_path) {
+namespace {
+
+std::filesystem::path normalize_export_output_extension(
+    std::filesystem::path p,
+    ExportFormat fmt) {
+    if (p.empty()) {
+        return p;
+    }
+    std::string ext = mmep::io::path_to_utf8(p.extension());
+    for (char& ch : ext) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    if (fmt == ExportFormat::Obj && ext != ".obj") {
+        p += ".obj";
+    } else if (fmt == ExportFormat::Glb && ext != ".glb" && ext != ".gltf") {
+        p += ".glb";
+    } else if (fmt == ExportFormat::SchemV2 && ext != ".schem") {
+        p += ".schem";
+    }
+    return p;
+}
+
+} // namespace
+
+void AppState::request_export_to_path(const std::filesystem::path& raw_output_path) {
+    if (raw_output_path.empty()) {
+        return;
+    }
+    const std::filesystem::path output_path = normalize_export_output_extension(raw_output_path, export_format);
+    // Защита папки textures/ при экспорте .obj с отдельными PNG-текстурами:
+    // если рядом уже есть непустая папка textures/, предупреждаем и предлагаем варианты!
+    if (export_format == ExportFormat::Obj &&
+        obj_options.texture_mode == mmep::exporter::TextureExportMode::IndividualPngs) {
+        const std::filesystem::path out_dir = output_path.has_parent_path()
+            ? output_path.parent_path()
+            : std::filesystem::path(".");
+        const std::filesystem::path tex_dir = out_dir / "textures";
+        std::error_code ec;
+        if (std::filesystem::is_directory(tex_dir, ec) && !ec) {
+            std::size_t existing_cnt = 0;
+            for (auto it = std::filesystem::directory_iterator(
+                     tex_dir, std::filesystem::directory_options::skip_permission_denied, ec);
+                 !ec && it != std::filesystem::directory_iterator();
+                 it.increment(ec)) {
+                ++existing_cnt;
+                if (existing_cnt >= 9999) break;
+            }
+            if (existing_cnt > 0) {
+                pending_obj_export_path = output_path;
+                pending_obj_tex_dir = tex_dir;
+                pending_obj_tex_existing_files = existing_cnt;
+
+                // Подбираем чистое уникальное имя папки рядом (<stem>_textures или textures_2, textures_3, ...)
+                std::string raw_stem = mmep::io::path_to_utf8(output_path.stem());
+                std::string clean_stem;
+                for (unsigned char ch : raw_stem) {
+                    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || ch == '_' || ch == '-') {
+                        clean_stem.push_back(static_cast<char>(ch));
+                    } else if (ch == ' ') {
+                        clean_stem.push_back('_');
+                    }
+                }
+                std::string cand = (!clean_stem.empty() && clean_stem.size() <= 40)
+                    ? (clean_stem + "_textures")
+                    : std::string("textures_2");
+                if (std::filesystem::exists(out_dir / mmep::io::path_from_utf8(cand), ec)) {
+                    for (int n = 2; n <= 999; ++n) {
+                        const std::string try_name = "textures_" + std::to_string(n);
+                        ec.clear();
+                        if (!std::filesystem::exists(out_dir / mmep::io::path_from_utf8(try_name), ec)) {
+                            cand = try_name;
+                            break;
+                        }
+                    }
+                }
+                pending_obj_unique_subdir = std::move(cand);
+                show_obj_tex_conflict_modal = true;
+                return;
+            }
+        }
+        obj_options.textures_subdir = "textures";
+    }
+    start_export_job(output_path);
+}
+
+void AppState::start_export_job(const std::filesystem::path& raw_output_path) {
+    const std::filesystem::path output_path = normalize_export_output_extension(raw_output_path, export_format);
     if (is_streaming_3d_running()) {
         cancel_and_join_worker();
     } else {
@@ -316,11 +408,13 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
     // чтобы в Blender не было полых стен или открытого дна!
     m_opts.cull_void_bottom = false;
     m_opts.treat_outside_bounds_as_air = true;
-    // Для .schem дедупликация не применяется; для OBJ/GLB уважаем явный выбор пользователя в Export Studio.
+    // Для .schem дедупликация не применяется; для OBJ/GLB применяем настройку export_deduplicate_double_sided
+    // (отдельно от 3D-вьюпорта, где cutout использует backface culling!).
     if (fmt == ExportFormat::SchemV2) {
         m_opts.deduplicate_double_sided_faces = false;
         m_opts.split_by_block_type = false;
     } else {
+        m_opts.deduplicate_double_sided_faces = export_deduplicate_double_sided;
         const auto active_split = (fmt == ExportFormat::Glb) ? glb_options.split_mode : obj_options.split_mode;
         m_opts.split_by_block_type = (active_split == mmep::exporter::GeometrySplitMode::SplitByBlockType);
     }
@@ -586,7 +680,7 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                             oss << ", " << (st.glb_bytes / 1024) << " КиБ (" << ms << " мс)";
                             summary = oss.str();
                             notice = "Экспорт GLB завершен: " +
-                                     mmep::io::path_to_utf8(output_path.filename()) + " | " + summary;
+                                     mmep::io::path_to_utf8(output_path) + " | " + summary;
                         }
                     } else {
                         auto res = mmep::exporter::export_mesh_to_obj(
@@ -606,7 +700,7 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                                 << st.textures_exported << " текст. (" << ms << " мс)";
                             summary = oss.str();
                             notice = "Экспорт OBJ завершен: " +
-                                     mmep::io::path_to_utf8(output_path.filename()) + " | " + summary;
+                                     mmep::io::path_to_utf8(output_path) + " | " + summary;
                         }
                     }
                 }

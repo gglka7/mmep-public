@@ -249,19 +249,21 @@ Result<std::string> ZipArchive::read_entry_string(
 }
 
 Result<std::vector<std::uint8_t>> create_zip_in_memory(
-    const std::vector<std::pair<std::string, std::vector<std::uint8_t>>>& entries) {
+    const std::vector<std::pair<std::string, std::vector<std::uint8_t>>>& entries,
+    bool compress) {
     mz_zip_archive zip{};
     if (!mz_zip_writer_init_heap(&zip, 0, 0)) {
         return make_error("mz_zip_writer_init_heap failed");
     }
 
+    const mz_uint level = compress ? MZ_DEFAULT_COMPRESSION : MZ_NO_COMPRESSION;
     for (const auto& [name, data] : entries) {
         if (!mz_zip_writer_add_mem(
                 &zip,
                 name.c_str(),
                 data.empty() ? "" : reinterpret_cast<const void*>(data.data()),
                 data.size(),
-                MZ_DEFAULT_COMPRESSION)) {
+                level)) {
             mz_zip_writer_end(&zip);
             return make_error("mz_zip_writer_add_mem failed for: " + name);
         }

@@ -3,6 +3,7 @@
 
 #include "app_logging.hpp"
 #include "app_state_internal.hpp"
+#include "mmep_embedded_docs_gen.hpp"
 
 #include "mmep/assets/biome_colors.hpp"
 #include "mmep/assets/block_model.hpp"
@@ -1567,6 +1568,68 @@ std::filesystem::path AppState::find_lua_skill_doc() const {
         }
     }
     return {};
+}
+
+std::string_view AppState::embedded_lua_skill_markdown() const noexcept {
+    return embedded_docs::lua_skill_md();
+}
+
+std::string_view AppState::embedded_modding_api_markdown() const noexcept {
+    return embedded_docs::modding_api_md();
+}
+
+std::filesystem::path AppState::materialize_embedded_doc(bool is_lua_skill) const {
+    const std::string fname = is_lua_skill ? "MMEP_LUA_SKILL.md" : "MODDING_API.md";
+    std::error_code ec;
+    // 1. Prefer on-disk docs/ next to executable or CWD if available
+    std::vector<std::filesystem::path> candidates;
+    if (const char* base = SDL_GetBasePath(); base != nullptr && base[0] != '\0') {
+        const auto bp = mmep::io::path_from_utf8(base);
+        candidates.push_back(bp / "docs" / fname);
+        candidates.push_back(bp / fname);
+    }
+    const auto cwd = std::filesystem::current_path(ec);
+    if (!ec && !cwd.empty()) {
+        candidates.push_back(cwd / "docs" / fname);
+    }
+    for (const auto& c : candidates) {
+        if (std::filesystem::is_regular_file(c, ec) && !ec) {
+            return c;
+        }
+    }
+    // 2. Fallback: write the built-in embedded markdown into user data dir so standalone binaries always work
+    const auto pdir = user_plugins_dir();
+    const std::filesystem::path docs_dir = pdir.empty()
+        ? (std::filesystem::temp_directory_path(ec) / "mmep-docs")
+        : (pdir.parent_path() / "docs");
+    std::filesystem::create_directories(docs_dir, ec);
+    const auto out_path = docs_dir / fname;
+    const std::string_view content = is_lua_skill ? embedded_lua_skill_markdown() : embedded_modding_api_markdown();
+    const auto bytes = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(content.data()), content.size());
+    if (auto wr = mmep::io::write_file_atomic_durable(out_path, bytes); wr) {
+        return out_path;
+    }
+    return {};
+}
+
+void AppState::save_embedded_doc(bool is_lua_skill, const std::filesystem::path& target_path) {
+    if (target_path.empty()) return;
+    std::filesystem::path out_path = target_path;
+    if (!out_path.has_extension()) {
+        out_path += ".md";
+    }
+    const std::string_view content = is_lua_skill ? embedded_lua_skill_markdown() : embedded_modding_api_markdown();
+    const auto bytes = std::span<const std::uint8_t>(
+        reinterpret_cast<const std::uint8_t*>(content.data()), content.size());
+    auto wr = mmep::io::write_file_atomic_durable(out_path, bytes);
+    if (!wr) {
+        log_status(StatusSeverity::Error, "Не удалось сохранить документ: " + wr.error().message);
+        return;
+    }
+    const std::string msg = "Документация сохранена: " + mmep::io::path_to_utf8(out_path.filename());
+    log_status(StatusSeverity::Success, msg);
+    show_toast(msg, out_path.parent_path());
 }
 
 void AppState::load_asset_profile(const std::filesystem::path& json_path) {

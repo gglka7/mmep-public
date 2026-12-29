@@ -1279,8 +1279,8 @@ void AppState::generate_bug_report_zip() {
         return;
     }
     log_status(StatusSeverity::Success,
-               "Баг-репорт сохранён (без паролей и личных путей): " + mmep::io::path_to_utf8(res.value()));
-    show_toast("Баг-репорт ZIP сохранён: " + mmep::io::path_to_utf8(res.value().filename()),
+               "Единый баг-репорт ZIP (без сжатия, со всеми логами) сохранён: " + mmep::io::path_to_utf8(res.value()));
+    show_toast("Баг-репорт ZIP (без сжатия, со всеми логами): " + mmep::io::path_to_utf8(res.value().filename()),
                res.value().parent_path());
     (void)open_path_in_os(res.value().parent_path(), this);
 }

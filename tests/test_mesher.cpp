@@ -236,11 +236,11 @@ TEST_CASE("WorldMesher face-culls 2x2x2 cube, handles glass, waterlogged, and gr
             if (tid == "minecraft:block/grass_side_overlay") {
                 found_tinted_overlay = true;
                 REQUIRE(batch.vertices.size() == 4);
-                // Must have biome green tint applied and anti-Z-fighting offset (+0.001 along +Z)
+                // Must have biome green tint applied and anti-Z-fighting offset (+0.002 along +Z)
                 REQUIRE(batch.vertices[0].color[0] == 90);
                 REQUIRE(batch.vertices[0].color[1] == 180);
                 REQUIRE(batch.vertices[0].color[2] == 60);
-                REQUIRE(std::fabs(batch.vertices[0].pos[2] - 1.001f) < 1e-4f);
+                REQUIRE(std::fabs(batch.vertices[0].pos[2] - 1.002f) < 1e-4f);
             }
         }
         REQUIRE(found_water_batch);

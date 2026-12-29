@@ -506,6 +506,15 @@ bool is_block_default_property_value(
     if (key == "vertical_direction") return val == "up";
     if (key == "thickness") return val == "tip";
     if (key == "enabled") return val == "true";
+    if (key == "lit") {
+        if (block_id == "minecraft:redstone_torch" ||
+            block_id == "minecraft:redstone_wall_torch" ||
+            block_id == "minecraft:campfire" ||
+            block_id == "minecraft:soul_campfire") {
+            return val == "true";
+        }
+        return val == "false";
+    }
     if (key == "half") return val == "bottom" || val == "lower";
     if (key == "type") return val == "bottom" || val == "single";
     if (key == "shape") return val == "straight" || val == "north_south";

@@ -166,6 +166,8 @@ enum class DialogAction {
     SaveAdapterTemplateJson,
     AddLuaPluginFile,
     SaveLuaPluginTemplate,
+    SaveEmbeddedLuaSkillDoc,
+    SaveEmbeddedModdingApiDoc,
 };
 
 enum class HdScreenshotCameraMode {
@@ -568,6 +570,11 @@ public:
     UiThumbnailCache thumbnails;
     bool show_about_modal = false;
     bool show_save_confirm_modal = false;
+    bool show_obj_tex_conflict_modal = false;
+    std::filesystem::path pending_obj_export_path;
+    std::filesystem::path pending_obj_tex_dir;
+    std::size_t pending_obj_tex_existing_files = 0;
+    std::string pending_obj_unique_subdir;
     bool show_recovery_browser_modal = false;
     bool show_unsaved_close_tab_modal = false;
     bool show_unsaved_exit_modal = false;
@@ -852,6 +859,7 @@ public:
     bool export_split_tiles = false;
     int export_tile_chunks = 16; // 4, 8, 16 или 32 чанка на тайл
     int export_preview_mode = 0; // 0 = 2D Карта, 1 = 3D Вид, 2 = 2.5D Изометрия
+    bool export_deduplicate_double_sided = true; // Убирает Z-fighting 2-сторонних граней в Blender (не затрагивает 3D-вьюпорт!)
     mmep::mesher::MeshOptions mesh_options{};
     std::map<mmep::mesher::AnimatableCategory, std::size_t> export_animatable_counts;
     bool export_animatable_counts_valid = false;
@@ -1016,6 +1024,10 @@ public:
     void save_starter_lua_plugin_template(const std::filesystem::path& lua_path);
     void delete_lua_plugin_file(std::string_view plugin_id);
     [[nodiscard]] std::filesystem::path find_lua_skill_doc() const;
+    [[nodiscard]] std::string_view embedded_lua_skill_markdown() const noexcept;
+    [[nodiscard]] std::string_view embedded_modding_api_markdown() const noexcept;
+    [[nodiscard]] std::filesystem::path materialize_embedded_doc(bool is_lua_skill) const;
+    void save_embedded_doc(bool is_lua_skill, const std::filesystem::path& target_path);
 
     // Редактирование, вьюпорт и выделение
     [[nodiscard]] std::pair<mmep::world::BlockPos, mmep::world::BlockPos> normalized_selection() const noexcept;
@@ -1110,6 +1122,7 @@ public:
     void apply_stream_batch_metadata(const Stream3DBatch& batch);
     [[nodiscard]] std::optional<mmep::render::Map2DImage> take_ready_map_2d();
     void set_active_map_2d_metadata(const mmep::render::Map2DImage& img);
+    void request_export_to_path(const std::filesystem::path& output_path);
     void start_export_job(const std::filesystem::path& output_path);
     [[nodiscard]] bool is_modrinth_job_running() const;
     [[nodiscard]] bool is_player_lookup_running() const;

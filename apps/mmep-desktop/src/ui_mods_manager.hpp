@@ -22,4 +22,17 @@ void draw_mods_manager_workspace(
     const ImVec2& pos,
     const ImVec2& size);
 
+// Переиспользуемые вкладки «Адаптеры API v2» и «Плагины MMEP» (отображаются и в Ресурсах, и в Настройках)
+void draw_mod_adapters_tab_content(
+    SDL_Window* window,
+    AppState& state,
+    const UiColors& colors,
+    float body_h);
+
+void draw_lua_plugins_tab_content(
+    SDL_Window* window,
+    AppState& state,
+    const UiColors& colors,
+    float body_h);
+
 } // namespace mmep::desktop

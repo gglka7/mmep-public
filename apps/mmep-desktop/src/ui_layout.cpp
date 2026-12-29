@@ -690,6 +690,7 @@ void handle_global_shortcuts(SDL_Window* window, AppState& state) {
         state.show_preferences_modal ||
         state.show_mods_manager_modal ||
         state.show_save_confirm_modal ||
+        state.show_obj_tex_conflict_modal ||
         state.show_unsaved_close_tab_modal ||
         state.show_unsaved_exit_modal ||
         state.show_command_bar ||
@@ -813,6 +814,10 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
         {"Плагин MMEP (Lua 5.4)", "lua"},
         {"Все файлы", "*"},
     };
+    static const SDL_DialogFileFilter kMarkdownFilters[] = {
+        {"Markdown документация (.md)", "md"},
+        {"Все файлы", "*"},
+    };
     static const SDL_DialogFileFilter kGlbFilters[] = {
         {"glTF 2.0 Binary", "glb"},
     };
@@ -849,8 +854,18 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
             if (const char* pics = SDL_GetUserFolder(SDL_FOLDER_PICTURES); pics != nullptr && pics[0] != '\0') {
                 base_dir = mmep::io::path_from_utf8(pics);
             }
+        } else if (action == DialogAction::ExportOutputFile ||
+                   action == DialogAction::SaveEmbeddedLuaSkillDoc ||
+                   action == DialogAction::SaveEmbeddedModdingApiDoc) {
+            // Never silently default 3D exports into the user's Minecraft saves/world folder:
+            // prefer Desktop -> Documents -> Home so exported .obj/.glb files are always easy to find!
+            if (const char* desk = SDL_GetUserFolder(SDL_FOLDER_DESKTOP); desk != nullptr && desk[0] != '\0') {
+                base_dir = mmep::io::path_from_utf8(desk);
+            }
         }
-        if (base_dir.empty() && !state.current_world_dir.empty() && state.current_world_dir.has_parent_path() &&
+        if (base_dir.empty() &&
+            action != DialogAction::ExportOutputFile &&
+            !state.current_world_dir.empty() && state.current_world_dir.has_parent_path() &&
             std::filesystem::is_directory(state.current_world_dir.parent_path(), ec) && !ec) {
             base_dir = state.current_world_dir.parent_path();
         }
@@ -951,6 +966,18 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
                 p = resolve_default_save_path("custom_mod_plugin.lua");
             }
             SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kLuaFilters, 2, p.c_str());
+            break;
+        }
+
+        case DialogAction::SaveEmbeddedLuaSkillDoc: {
+            const std::string p = resolve_default_save_path("MMEP_LUA_SKILL.md");
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kMarkdownFilters, 2, p.c_str());
+            break;
+        }
+
+        case DialogAction::SaveEmbeddedModdingApiDoc: {
+            const std::string p = resolve_default_save_path("MODDING_API.md");
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kMarkdownFilters, 2, p.c_str());
             break;
         }
 
@@ -1066,11 +1093,17 @@ void process_pending_dialogs(AppState& state) {
             case DialogAction::SaveLuaPluginTemplate:
                 state.save_starter_lua_plugin_template(ev.path);
                 break;
+            case DialogAction::SaveEmbeddedLuaSkillDoc:
+                state.save_embedded_doc(true, ev.path);
+                break;
+            case DialogAction::SaveEmbeddedModdingApiDoc:
+                state.save_embedded_doc(false, ev.path);
+                break;
             case DialogAction::LoadProfileJson:
                 state.load_asset_profile(ev.path);
                 break;
             case DialogAction::ExportOutputFile:
-                state.start_export_job(ev.path);
+                state.request_export_to_path(ev.path);
                 break;
             case DialogAction::ExportIndevPng:
                 state.hd_screenshot.pending_output_path = ev.path;
@@ -1442,6 +1475,62 @@ bool draw_desktop_ui(
     draw_mods_manager_modal(window, state, colors);
     draw_preferences_modal(window, state, colors);
     draw_recovery_browser_modal(state, colors);
+
+    if (state.show_obj_tex_conflict_modal) {
+        ImGui::OpenPopup("Папка textures/ уже существует##ObjTexConflictModal");
+        state.show_obj_tex_conflict_modal = false;
+    }
+    ImGui::SetNextWindowSizeConstraints(ImVec2(540.0f, 0.0f), ImVec2(720.0f, 520.0f));
+    bool obj_tex_modal_open = true;
+    if (ImGui::BeginPopupModal(
+            "Папка textures/ уже существует##ObjTexConflictModal",
+            &obj_tex_modal_open,
+            ImGuiWindowFlags_AlwaysAutoResize)) {
+        ImGui::TextColored(
+            colors.status_warn,
+            "Рядом с выбранным .obj уже есть непустая папка textures/ (%zu файл.).",
+            state.pending_obj_tex_existing_files);
+        ImGui::TextWrapped(
+            "Путь: %s\nЧтобы не перемешать или случайно не перезаписать текстуры от прошлого экспорта, выберите действие:",
+            mmep::io::path_to_utf8(state.pending_obj_tex_dir).c_str());
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        const std::string sep_btn = "Создать отдельную папку (" + state.pending_obj_unique_subdir + "/)";
+        if (draw_icon_button(UiIcon::Folder, sep_btn.c_str(), colors, true, ImVec2(-1.0f, 30.0f))) {
+            state.obj_options.textures_subdir = state.pending_obj_unique_subdir;
+            const auto p = state.pending_obj_export_path;
+            state.pending_obj_export_path.clear();
+            ImGui::CloseCurrentPopup();
+            state.start_export_job(p);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Рекомендуется: сохранит текстуры в новую папку и пропишет её в .mtl, не трогая старую textures/.");
+        }
+        if (draw_icon_button(UiIcon::ExportOut, "Экспортировать с общим атласом (без папки textures/)", colors, false, ImVec2(-1.0f, 28.0f))) {
+            state.obj_options.texture_mode = mmep::exporter::TextureExportMode::Atlas;
+            state.obj_options.textures_subdir = "textures";
+            const auto p = state.pending_obj_export_path;
+            state.pending_obj_export_path.clear();
+            ImGui::CloseCurrentPopup();
+            state.start_export_job(p);
+        }
+        if (draw_icon_button(UiIcon::Save, "Перезаписать / дописать в существующую textures/", colors, false, ImVec2(-1.0f, 28.0f),
+                             ImGui::ColorConvertFloat4ToU32(colors.status_warn))) {
+            state.obj_options.textures_subdir = "textures";
+            const auto p = state.pending_obj_export_path;
+            state.pending_obj_export_path.clear();
+            ImGui::CloseCurrentPopup();
+            state.start_export_job(p);
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("Отмена", ImVec2(-1.0f, 0.0f)) || !obj_tex_modal_open) {
+            state.pending_obj_export_path.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 
     if (state.show_save_confirm_modal) {
         ImGui::OpenPopup("Сохранение изменений мира");

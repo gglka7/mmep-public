@@ -775,9 +775,9 @@ void draw_export_studio_workspace(
                         ImGui::SliderInt("##StudioSurfDepth", &state.mesh_options.surface_margin_below, 2, 256, "Глубина обрывов: %d бл.");
                         state.mesh_options.surface_margin_below = std::clamp(state.mesh_options.surface_margin_below, 2, 384);
                     }
-                    ImGui::Checkbox("Дедупликация 2-сторонних граней (для Cycles)", &state.mesh_options.deduplicate_double_sided_faces);
+                    ImGui::Checkbox("Дедупликация 2-сторонних граней (без Z-fighting в Blender)", &state.export_deduplicate_double_sided);
                     if (ImGui::IsItemHovered()) {
-                        ImGui::SetTooltip("Убирает двойные плоскости на цветах/сталактитах и Z-fighting листвы в Blender Cycles");
+                        ImGui::SetTooltip("Убирает двойные грани на траве/паутине/цепях/листве/сталактитах и устраняет мерцание в Blender (не влияет на 3D-вьюпорт MMEP).");
                     }
                     ImGui::Checkbox("Упростить листву (Solid Leaves, меньше полигонов)", &state.mesh_options.solid_leaves);
                     ImGui::Checkbox("Включать сущности (картины, рамки, лодки, стойки, вагонетки)", &state.mesh_options.include_entities);

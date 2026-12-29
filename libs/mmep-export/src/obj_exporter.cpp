@@ -326,7 +326,16 @@ io::Result<ObjExportStats> export_mesh_to_obj(
     std::unordered_map<std::string, std::string> tex_owner_raw;
     std::unordered_map<std::string, std::array<std::uint8_t, 4>> solid_avg_cache;
     std::optional<io::Error> png_write_error;
-    const auto textures_dir = out_dir / "textures";
+    std::string tex_subdir = options.textures_subdir;
+    if (tex_subdir.empty() ||
+        tex_subdir == "." ||
+        tex_subdir == ".." ||
+        tex_subdir.find('/') != std::string::npos ||
+        tex_subdir.find('\\') != std::string::npos ||
+        tex_subdir.find("..") != std::string::npos) {
+        tex_subdir = "textures";
+    }
+    const auto textures_dir = out_dir / io::path_from_utf8(tex_subdir);
 
     auto make_unique_mat_name = [&](const std::string& raw_tex_id,
                                     assets::AlphaClass bucket,
@@ -548,7 +557,7 @@ io::Result<ObjExportStats> export_mesh_to_obj(
                         }
                     }
                 }
-                mtl_out << "map_Kd textures/" << tex_file << "\n";
+                mtl_out << "map_Kd " << tex_subdir << "/" << tex_file << "\n";
                 if (bucket != assets::AlphaClass::Opaque) {
                     const std::string alpha_file = make_unique_png_filename(
                         mat_name + "_alpha", "alpha|" + mat_name + "|" + tex_id);
@@ -607,7 +616,7 @@ io::Result<ObjExportStats> export_mesh_to_obj(
                         }
                     }
                     if (alpha_ready) {
-                        mtl_out << "map_d textures/" << alpha_file << "\n";
+                        mtl_out << "map_d " << tex_subdir << "/" << alpha_file << "\n";
                     }
                 }
             }

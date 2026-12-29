@@ -2181,7 +2181,8 @@ void draw_center_viewport(
                 // Интерактивная миникарта в правом нижнем углу 3D-вьюпорта (переключается клавишей M без модификаторов)
                 const bool any_popup_open = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) ||
                     state.show_preferences_modal || state.show_mods_manager_modal ||
-                    state.show_save_confirm_modal || state.show_unsaved_close_tab_modal ||
+                    state.show_save_confirm_modal || state.show_obj_tex_conflict_modal ||
+                    state.show_unsaved_close_tab_modal ||
                     state.show_unsaved_exit_modal || state.show_command_bar;
                 if (!io.WantTextInput && !any_popup_open && !io.KeyCtrl && !io.KeyAlt && !io.KeyShift &&
                     state.rebinding_key_action < 0 && ImGui::IsKeyPressed(ImGuiKey_M, false)) {
@@ -2294,16 +2295,127 @@ void draw_center_viewport(
                         state.camera);
                 }
 
-                // 3. Компактный клик-сквозной HUD телеметрии со стабильной шириной (без «плавающего» прыжка рамки при наведении!)
+                // 3. Компактный клик-сквозной HUD телеметрии с автоподбором ширины (не обрезает VRAM и не дёргается!)
                 if (state.viewport_show_hud) {
                 const auto scene_stats = renderer.scene_stats();
                 const bool is_ortho = state.camera.is_ortho();
                 const glm::dvec3 ref_pt = is_ortho ? state.camera.iso_target() : state.camera.position();
 
+                // Компактный компас направления камеры (С / СВ / В / ЮВ / Ю / ЮЗ / З / СЗ)
+                const glm::dvec3 hfwd = state.camera.horizontal_forward();
+                const double heading_deg = std::fmod(std::atan2(hfwd.x, -hfwd.z) * (180.0 / 3.14159265358979323846) + 360.0, 360.0);
+                static constexpr const char* kDirs[8] = {"С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"};
+                const char* cardinal = kDirs[static_cast<int>(std::floor((heading_deg + 22.5) / 45.0)) & 7];
+
+                char hud_line1[256]{};
+                if (!is_ortho && state.camera_walk_physics) {
+                    const char* walk_tag = state.walk_physics_frozen_loading
+                        ? "[ХОДЬБА • ЗАГРУЗКА]"
+                        : (state.walk_physics_over_void
+                               ? "[ХОДЬБА • ПУСТОТА]"
+                               : (state.settings.walk_through_doors ? "[ХОДЬБА • ДВЕРИ]" : "[ХОДЬБА]"));
+                    std::snprintf(
+                        hud_line1, sizeof(hud_line1),
+                        "X:%.0f  Y:%.0f  Z:%.0f  |  %s %.0f°  |  Чанк (%d, %d)  |  %s",
+                        ref_pt.x, ref_pt.y, ref_pt.z, cardinal, heading_deg,
+                        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.x))),
+                        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))),
+                        walk_tag);
+                } else {
+                    std::snprintf(
+                        hud_line1, sizeof(hud_line1),
+                        "X:%.0f  Y:%.0f  Z:%.0f  |  %s %.0f°  |  Чанк (%d, %d)  |  %.0f бл/с",
+                        ref_pt.x, ref_pt.y, ref_pt.z, cardinal, heading_deg,
+                        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.x))),
+                        mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))),
+                        state.camera_speed);
+                }
+
+                char hud_line2[256]{};
+                if (scene_stats.has_scene) {
+                    const std::size_t total_tris =
+                        scene_stats.opaque_triangles +
+                        scene_stats.cutout_triangles +
+                        scene_stats.translucent_triangles;
+                    const double vram_mb =
+                        static_cast<double>(scene_stats.gpu_geometry_bytes) / (1024.0 * 1024.0);
+                    const std::size_t det_chunks = state.loaded_3d_detailed_chunks.empty()
+                        ? scene_stats.chunk_count
+                        : state.loaded_3d_detailed_chunks.size();
+                    if (scene_stats.lod_bucket_count > 0) {
+                        std::snprintf(
+                            hud_line2, sizeof(hud_line2),
+                            "Сцена: %zu дет. + %zu LOD(4×4) [%zu ч.] | %.1fk треуг. | VRAM %.1f МиБ",
+                            det_chunks, scene_stats.lod_bucket_count, state.loaded_3d_chunks.size(),
+                            static_cast<double>(total_tris) / 1000.0, vram_mb);
+                    } else if (state.active_scene_batched_4x4) {
+                        std::snprintf(
+                            hud_line2, sizeof(hud_line2),
+                            "Сцена: %zu ч. (%zu/%zu батчей 4×4) | %.1fk треуг. | VRAM %.1f МиБ",
+                            det_chunks, scene_stats.visible_chunks_last_frame, scene_stats.chunk_count,
+                            static_cast<double>(total_tris) / 1000.0, vram_mb);
+                    } else {
+                        std::snprintf(
+                            hud_line2, sizeof(hud_line2),
+                            "Сцена: %zu/%zu ч. | %.1fk треуг. | VRAM %.1f МиБ",
+                            scene_stats.visible_chunks_last_frame, scene_stats.chunk_count,
+                            static_cast<double>(total_tris) / 1000.0, vram_mb);
+                    }
+                } else {
+                    std::snprintf(hud_line2, sizeof(hud_line2), "Нажмите «Вокруг камеры» для прогрузки 3D");
+                }
+
+                std::string hud_hover_line;
+                if (state.hover_hit_3d.has_value() && !state.hover_block_label.empty()) {
+                    const auto& hb = state.hover_hit_3d->block;
+                    std::string biome_fmt;
+                    if (!state.hover_biome_label.empty()) {
+                        std::string_view bv(state.hover_biome_label);
+                        if (bv.starts_with("minecraft:")) {
+                            bv.remove_prefix(10);
+                        }
+                        if (bv == "the_void") {
+                            biome_fmt = " | Биом: пустота (the_void)";
+                        } else {
+                            biome_fmt = " | Биом: " + std::string(bv);
+                        }
+                    }
+                    std::string short_blk = state.hover_block_label;
+                    if (short_blk.size() > 54) {
+                        short_blk.resize(51);
+                        short_blk += "...";
+                    }
+                    char hbuf[320]{};
+                    std::snprintf(hbuf, sizeof(hbuf), "%s (%d, %d, %d)%s",
+                                  short_blk.c_str(), hb.x, hb.y, hb.z, biome_fmt.c_str());
+                    hud_hover_line = hbuf;
+                }
+
+                if (state.fonts.mono != nullptr) {
+                    ImGui::PushFont(state.fonts.mono);
+                }
+                float req_text_w = std::max(
+                    ImGui::CalcTextSize(hud_line1).x,
+                    ImGui::CalcTextSize(hud_line2).x);
+                if (!hud_hover_line.empty()) {
+                    req_text_w = std::max(req_text_w, ImGui::CalcTextSize(hud_hover_line.c_str()).x);
+                }
+                if (state.fonts.mono != nullptr) {
+                    ImGui::PopFont();
+                }
+
                 const float hud_x = canvas_pos.x + (show_tpanel ? 62.0f : 10.0f);
                 const float hud_y = canvas_pos.y + 10.0f;
                 const float max_hud_w = std::max(260.0f, canvas_end.x - hud_x - 16.0f);
-                const float stable_hud_w = std::min(535.0f, max_hud_w);
+                // Вычисляем реальную ширину текста + запас 24px, без обрезки «VRAM ...»
+                static float s_hud_sticky_w = 560.0f;
+                const float desired_w = std::max(560.0f, req_text_w + 24.0f);
+                if (desired_w > s_hud_sticky_w) {
+                    s_hud_sticky_w = desired_w;
+                } else if (desired_w + 120.0f < s_hud_sticky_w) {
+                    s_hud_sticky_w = std::max(560.0f, desired_w + 32.0f);
+                }
+                const float stable_hud_w = std::min(std::max(desired_w, s_hud_sticky_w), max_hud_w);
                 ImGui::SetCursorScreenPos(ImVec2(hud_x, hud_y));
                 ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.09f, 0.10f, 0.12f, 0.80f));
                 ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
@@ -2317,77 +2429,8 @@ void draw_center_viewport(
                     if (state.fonts.mono != nullptr) {
                         ImGui::PushFont(state.fonts.mono);
                     }
-                    // Компактный компас направления камеры (С / СВ / В / ЮВ / Ю / ЮЗ / З / СЗ)
-                    const glm::dvec3 hfwd = state.camera.horizontal_forward();
-                    const double heading_deg = std::fmod(std::atan2(hfwd.x, -hfwd.z) * (180.0 / 3.14159265358979323846) + 360.0, 360.0);
-                    static constexpr const char* kDirs[8] = {"С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ"};
-                    const char* cardinal = kDirs[static_cast<int>(std::floor((heading_deg + 22.5) / 45.0)) & 7];
-                    if (!is_ortho && state.camera_walk_physics) {
-                        const char* walk_tag = state.walk_physics_frozen_loading
-                            ? "[ХОДЬБА • ЗАГРУЗКА]"
-                            : (state.walk_physics_over_void
-                                   ? "[ХОДЬБА • ПУСТОТА]"
-                                   : (state.settings.walk_through_doors ? "[ХОДЬБА • ДВЕРИ]" : "[ХОДЬБА]"));
-                        ImGui::Text(
-                            "X:%.0f  Y:%.0f  Z:%.0f  |  %s %.0f°  |  Чанк (%d, %d)  |  %s",
-                            ref_pt.x,
-                            ref_pt.y,
-                            ref_pt.z,
-                            cardinal,
-                            heading_deg,
-                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.x))),
-                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))),
-                            walk_tag);
-                    } else {
-                        ImGui::Text(
-                            "X:%.0f  Y:%.0f  Z:%.0f  |  %s %.0f°  |  Чанк (%d, %d)  |  %.0f бл/с",
-                            ref_pt.x,
-                            ref_pt.y,
-                            ref_pt.z,
-                            cardinal,
-                            heading_deg,
-                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.x))),
-                            mmep::world::block_to_chunk(static_cast<std::int32_t>(std::floor(ref_pt.z))),
-                            state.camera_speed);
-                    }
-
-                    if (scene_stats.has_scene) {
-                        const std::size_t total_tris =
-                            scene_stats.opaque_triangles +
-                            scene_stats.cutout_triangles +
-                            scene_stats.translucent_triangles;
-                        const double vram_mb =
-                            static_cast<double>(scene_stats.gpu_geometry_bytes) / (1024.0 * 1024.0);
-                        const std::size_t det_chunks = state.loaded_3d_detailed_chunks.empty()
-                            ? scene_stats.chunk_count
-                            : state.loaded_3d_detailed_chunks.size();
-                        if (scene_stats.lod_bucket_count > 0) {
-                            ImGui::TextDisabled(
-                                "Сцена: %zu дет. + %zu LOD(4×4) [%zu ч.] | %.1fk треуг. | VRAM %.1f МиБ",
-                                det_chunks,
-                                scene_stats.lod_bucket_count,
-                                state.loaded_3d_chunks.size(),
-                                static_cast<double>(total_tris) / 1000.0,
-                                vram_mb);
-                        } else if (state.active_scene_batched_4x4) {
-                            ImGui::TextDisabled(
-                                "Сцена: %zu ч. (%zu/%zu батчей 4×4) | %.1fk треуг. | VRAM %.1f МиБ",
-                                det_chunks,
-                                scene_stats.visible_chunks_last_frame,
-                                scene_stats.chunk_count,
-                                static_cast<double>(total_tris) / 1000.0,
-                                vram_mb);
-                        } else {
-                            ImGui::TextDisabled(
-                                "Сцена: %zu/%zu ч. | %.1fk треуг. | VRAM %.1f МиБ",
-                                scene_stats.visible_chunks_last_frame,
-                                scene_stats.chunk_count,
-                                static_cast<double>(total_tris) / 1000.0,
-                                vram_mb);
-                        }
-                    } else {
-                        ImGui::TextDisabled("Нажмите «Вокруг камеры» для прогрузки 3D");
-                    }
+                    ImGui::TextUnformatted(hud_line1);
+                    ImGui::TextDisabled("%s", hud_line2);
 
                     if (const auto* act_layer = state.edit_layers.active_layer()) {
                         ImGui::TextColored(
@@ -2398,33 +2441,8 @@ void draw_center_viewport(
                             act_layer->locked ? ", ЗАБЛОК." : (act_layer->visible ? "" : ", СКРЫТ"));
                     }
 
-                    if (state.hover_hit_3d.has_value() && !state.hover_block_label.empty()) {
-                        const auto& hb = state.hover_hit_3d->block;
-                        std::string biome_fmt;
-                        if (!state.hover_biome_label.empty()) {
-                            std::string_view bv(state.hover_biome_label);
-                            if (bv.starts_with("minecraft:")) {
-                                bv.remove_prefix(10);
-                            }
-                            if (bv == "the_void") {
-                                biome_fmt = " | Биом: пустота (the_void)";
-                            } else {
-                                biome_fmt = " | Биом: " + std::string(bv);
-                            }
-                        }
-                        std::string short_blk = state.hover_block_label;
-                        if (short_blk.size() > 54) {
-                            short_blk.resize(51);
-                            short_blk += "...";
-                        }
-                        ImGui::TextColored(
-                            colors.accent,
-                            "%s (%d, %d, %d)%s",
-                            short_blk.c_str(),
-                            hb.x,
-                            hb.y,
-                            hb.z,
-                            biome_fmt.c_str());
+                    if (!hud_hover_line.empty()) {
+                        ImGui::TextColored(colors.accent, "%s", hud_hover_line.c_str());
                     }
                     if (state.dragging_selection_face >= 0 || state.hovered_selection_face >= 0) {
                         const int f = (state.dragging_selection_face >= 0)

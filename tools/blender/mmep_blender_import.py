@@ -9,13 +9,13 @@
 bl_info = {
     "name": "MMEP World Importer (Minecraft GLB / OBJ)",
     "author": "MMEP Contributors",
-    "version": (0, 8, 0),
+    "version": (0, 9, 0),
     "blender": (3, 6, 0),
     "location": "File > Import > MMEP World (.glb / .obj) & 3D View > N-Panel > MMEP",
     "description": (
         "Imports MMEP .glb/.obj Minecraft world exports with crisp Closest pixel filtering, "
-        "linear biome vertex tinting, opaque backface culling, EEVEE shadow pool tuning, "
-        "alpha-clipped foliage, matte/water PBR shading, and auto-organized animatable/missing/display collections."
+        "linear biome vertex tinting, opaque backface culling, anti-Z-fighting viewport clip tuning, "
+        "EEVEE shadow pool tuning, alpha-clipped foliage, matte/water PBR shading, and auto-organized collections."
     ),
     "category": "Import-Export",
 }
@@ -282,6 +282,8 @@ def tune_mmep_objects(
                 if is_blender_42_plus:
                     if hasattr(mat, "surface_render_method"):
                         mat.surface_render_method = "BLENDED"
+                    if hasattr(mat, "use_transparency_overlap"):
+                        mat.use_transparency_overlap = False
                 else:
                     if hasattr(mat, "blend_method"):
                         mat.blend_method = "BLEND"
@@ -411,6 +413,30 @@ def configure_eevee_shadow_pool(context, target_mb_str):
     return None
 
 
+def configure_viewport_clip_anti_zfight(context):
+    """Raise 3D Viewport clip_start to 0.1m (10x better depth precision) and clip_end for large worlds."""
+    tuned_views = 0
+    screen = getattr(context, "screen", None)
+    if screen is None:
+        return 0
+    for area in screen.areas:
+        if area.type != "VIEW_3D":
+            continue
+        for space in area.spaces:
+            if space.type != "VIEW_3D":
+                continue
+            changed = False
+            if getattr(space, "clip_start", 0.1) < 0.1:
+                space.clip_start = 0.1
+                changed = True
+            if getattr(space, "clip_end", 1000.0) < 2500.0:
+                space.clip_end = 2500.0
+                changed = True
+            if changed:
+                tuned_views += 1
+    return tuned_views
+
+
 def setup_mmep_daylight_sky(context):
     scene = context.scene
     if scene.world is None:
@@ -505,6 +531,11 @@ class MMEP_OT_import_world(bpy.types.Operator, ImportHelper):
         description="Configure a clean procedural daylight sky world shader",
         default=False,
     )
+    tune_viewport_clip: BoolProperty(
+        name="Anti-Z-Fighting Clip Range",
+        description="Set 3D View Clip Start >= 0.1m and Clip End >= 2500m to maximize depth-buffer precision",
+        default=True,
+    )
     eevee_shadow_pool: EnumProperty(
         name="EEVEE Shadow Pool",
         description="Raise Blender 4.2/5.x EEVEE virtual shadow pool to avoid shadow flicker on large worlds",
@@ -577,6 +608,24 @@ class MMEP_OT_import_world(bpy.types.Operator, ImportHelper):
 
         if self.setup_sky:
             setup_mmep_daylight_sky(context)
+
+        if self.tune_viewport_clip:
+            configure_viewport_clip_anti_zfight(context)
+
+        # Clean up noisy multi-hundred object orange outline selection after SplitByMaterial import
+        if len(imported) > 8:
+            for obj in imported:
+                try:
+                    obj.select_set(False)
+                except RuntimeError:
+                    pass
+            root_empty = next((o for o in imported if o.type == "EMPTY" and o.parent is None), None)
+            if root_empty is not None:
+                try:
+                    root_empty.select_set(True)
+                    context.view_layer.objects.active = root_empty
+                except RuntimeError:
+                    pass
 
         pool_applied = configure_eevee_shadow_pool(context, self.eevee_shadow_pool)
         pool_note = f", EEVEE shadow pool={pool_applied}" if pool_applied else ""
