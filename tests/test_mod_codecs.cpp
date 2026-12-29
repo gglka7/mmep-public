@@ -547,7 +547,7 @@ void check_all_triangles_outward_ccw(const mesher::MeshResult& mesh) {
 
 TEST_CASE("ModCodecs Wave 2: 8-neighbor 4-quadrant Fusion pieced, 47-tile Fusion full, Chisel CTM & ctm.proxy",
           "[mod_codecs][fusion][ctm]") {
-    CHECK(mod_codecs::default_mod_codec_registry().codec_count() == 8);
+    CHECK(mod_codecs::default_mod_codec_registry().codec_count() == 9);
 
     const auto pieced_png = make_grid_png(5, 1, 16, 16);
     const auto full_png = make_grid_png(8, 8, 16, 16);

@@ -370,7 +370,10 @@ struct AssetVfs::SourceEntry {
     }
 };
 
-AssetVfs::AssetVfs() = default;
+AssetVfs::AssetVfs() {
+    static std::atomic<std::uint64_t> s_next_vfs_id{1};
+    instance_id_ = s_next_vfs_id.fetch_add(1, std::memory_order_relaxed);
+}
 AssetVfs::~AssetVfs() = default;
 
 void AssetVfs::set_target_pack_format(int pack_format) {
@@ -682,6 +685,7 @@ std::size_t AssetVfs::indexed_file_count() const {
 
 void AssetVfs::rebuild_index_locked() {
     active_index_.clear();
+    revision_.fetch_add(1, std::memory_order_release);
 
     std::vector<std::shared_ptr<SourceEntry>> ordered;
     ordered.reserve(sources_.size());

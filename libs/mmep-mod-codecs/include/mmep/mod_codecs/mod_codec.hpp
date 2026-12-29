@@ -169,6 +169,7 @@ private:
 [[nodiscard]] std::unique_ptr<IModBlockCodec> create_framed_blocks_codec();
 [[nodiscard]] std::unique_ptr<IModBlockCodec> create_domum_ornamentum_codec();
 [[nodiscard]] std::unique_ptr<IModBlockCodec> create_parametric_adapter_codec();
+[[nodiscard]] std::unique_ptr<IModBlockCodec> create_athena_ctm_codec();
 [[nodiscard]] std::unique_ptr<IModBlockCodec> create_connected_textures_codec();
 
 } // namespace mmep::mod_codecs

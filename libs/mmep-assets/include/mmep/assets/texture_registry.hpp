@@ -95,6 +95,15 @@ public:
         int tile_x,
         int tile_y);
 
+    // Extracts and caches a single (tile_x, tile_y) sub-tile from an explicit (cols x rows) spritesheet
+    // without requiring .mcmeta metadata (used by Create *_connected.png sheets and Lua plugins).
+    [[nodiscard]] io::Result<std::shared_ptr<const DecodedTexture>> load_grid_tile(
+        std::string_view sheet_texture_id,
+        int cols,
+        int rows,
+        int tile_x,
+        int tile_y);
+
     // Composites a 4-quadrant CTM / Fusion pieced tile (TL, TR, BL, BR) into an isolated single tile
     // (`mmep:qtile/<base>#<cache_tag>`) for 8-neighbor connected textures with zero mipmap bleed.
     // A quadrant tile of (-1, -1) reads that quadrant from base_texture_id; otherwise from sheet_texture_id
@@ -105,6 +114,12 @@ public:
         int sheet_cols,
         int sheet_rows,
         std::array<std::pair<int, int>, 4> quad_tiles,
+        std::string_view cache_tag);
+
+    // Composites 4 quadrants (TL, TR, BL, BR) from up to 4 independent texture IDs (e.g. Athena CTM
+    // 5-texture sets: empty, center, horizontal, vertical, particle) with zero mipmap bleed.
+    [[nodiscard]] io::Result<std::shared_ptr<const DecodedTexture>> load_multi_quadrant_tile(
+        std::array<std::string_view, 4> quad_texture_ids,
         std::string_view cache_tag);
 
     [[nodiscard]] const AssetVfs& vfs() const noexcept { return vfs_; }

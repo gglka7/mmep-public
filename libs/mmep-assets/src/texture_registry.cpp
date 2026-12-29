@@ -641,6 +641,152 @@ io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_texture_
     return reg ? io::Result<std::shared_ptr<const DecodedTexture>>(std::move(reg)) : base_res;
 }
 
+io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_grid_tile(
+    std::string_view raw_sheet_id,
+    int cols,
+    int rows,
+    int tile_x,
+    int tile_y) {
+    const std::string sheet_id = normalize_texture_id(raw_sheet_id);
+    const int c = std::clamp(cols, 1, 64);
+    const int r = std::clamp(rows, 1, 64);
+    const int tx = std::clamp(tile_x, 0, c - 1);
+    const int ty = std::clamp(tile_y, 0, r - 1);
+
+    const std::string tile_key = "mmep:tile/" + sheet_id + "#g" +
+                                 std::to_string(c) + "x" + std::to_string(r) + "_" +
+                                 std::to_string(tx) + "_" + std::to_string(ty);
+    if (auto existing = find_cached_texture(tile_key)) {
+        return existing;
+    }
+
+    auto png_bytes = read_texture_bytes_with_fallback(vfs_, sheet_id);
+    if (!png_bytes) {
+        return png_bytes.error();
+    }
+
+    int w = 0;
+    int h = 0;
+    auto raw_res = decode_rgba_image_bounded(sheet_id, png_bytes.value(), w, h);
+    if (!raw_res) {
+        return raw_res.error();
+    }
+    const RawImagePtr raw_guard = std::move(raw_res.value());
+    const unsigned char* rgba = raw_guard.get();
+
+    if (w <= 0 || h <= 0 || (w % c) != 0 || (h % r) != 0) {
+        return io::make_error("Grid dimensions do not divide sheet texture cleanly: " + sheet_id);
+    }
+    const int tw = w / c;
+    const int th = h / r;
+    if (tw <= 0 || th <= 0 || (tx + 1) * tw > w || (ty + 1) * th > h) {
+        return io::make_error("Invalid grid tile coordinates for sheet texture: " + sheet_id);
+    }
+
+    std::vector<std::uint8_t> tile_rgba(
+        static_cast<std::size_t>(tw) * static_cast<std::size_t>(th) * 4ULL);
+    const std::size_t row_bytes = static_cast<std::size_t>(tw) * 4ULL;
+    for (int y = 0; y < th; ++y) {
+        const std::size_t src_off =
+            (static_cast<std::size_t>(ty * th + y) * static_cast<std::size_t>(w) +
+             static_cast<std::size_t>(tx * tw)) * 4ULL;
+        const std::size_t dst_off = static_cast<std::size_t>(y) * row_bytes;
+        std::memcpy(tile_rgba.data() + dst_off, rgba + src_off, row_bytes);
+    }
+
+    auto reg = register_procedural_texture(tile_key, tw, th, std::move(tile_rgba));
+    if (!reg) {
+        return io::make_error("Failed to register grid tile texture: " + tile_key);
+    }
+    return reg;
+}
+
+io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_multi_quadrant_tile(
+    std::array<std::string_view, 4> quad_texture_ids,
+    std::string_view cache_tag) {
+    std::array<std::string, 4> norm_ids;
+    for (std::size_t i = 0; i < 4; ++i) {
+        norm_ids[i] = normalize_texture_id(quad_texture_ids[i]);
+    }
+    if (norm_ids[0] == norm_ids[1] && norm_ids[0] == norm_ids[2] && norm_ids[0] == norm_ids[3]) {
+        return load_texture(norm_ids[0]);
+    }
+
+    std::string sig = norm_ids[0] + "|" + norm_ids[1] + "|" + norm_ids[2] + "|" + norm_ids[3];
+    std::uint64_t h = 14695981039346656037ULL;
+    for (unsigned char ch : sig) {
+        h ^= static_cast<std::uint64_t>(ch);
+        h *= 1099511628211ULL;
+    }
+    char hexbuf[17];
+    std::snprintf(hexbuf, sizeof(hexbuf), "%016llx", static_cast<unsigned long long>(h));
+    std::string qkey = "mmep:qtile/multi#";
+    qkey.append(cache_tag);
+    qkey.push_back('@');
+    qkey.append(hexbuf);
+    if (auto existing = find_cached_texture(qkey)) {
+        return existing;
+    }
+
+    std::array<std::shared_ptr<const DecodedTexture>, 4> decs{};
+    int tw = 0;
+    int th = 0;
+    for (std::size_t i = 0; i < 4; ++i) {
+        auto r = load_texture(norm_ids[i]);
+        if (!r) {
+            return r.error();
+        }
+        decs[i] = r.value();
+        if (tw == 0 && decs[i]->frame_width >= 2 && decs[i]->frame_height >= 2) {
+            tw = decs[i]->frame_width;
+            th = decs[i]->frame_height;
+        }
+    }
+    if (tw < 2 || th < 2 || (tw % 2) != 0 || (th % 2) != 0) {
+        return decs[0];
+    }
+    const int hw = tw / 2;
+    const int hh = th / 2;
+    std::vector<std::uint8_t> out_rgba(
+        static_cast<std::size_t>(tw) * static_cast<std::size_t>(th) * 4ULL, 255);
+    const std::array<std::pair<int, int>, 4> q_offsets = {{{0, 0}, {hw, 0}, {0, hh}, {hw, hh}}};
+    for (std::size_t qi = 0; qi < 4; ++qi) {
+        const auto& src = *decs[qi];
+        const int sw = src.frame_width;
+        const int sh = src.frame_height;
+        if (sw <= 0 || sh <= 0 ||
+            src.rgba_first_frame.size() < static_cast<std::size_t>(sw) * static_cast<std::size_t>(sh) * 4ULL) {
+            return decs[0];
+        }
+        const int ox = q_offsets[qi].first;
+        const int oy = q_offsets[qi].second;
+        for (int y = 0; y < hh; ++y) {
+            const int dy = oy + y;
+            const std::size_t dst_row =
+                (static_cast<std::size_t>(dy) * static_cast<std::size_t>(tw) + static_cast<std::size_t>(ox)) * 4ULL;
+            if (sw == tw && sh == th) {
+                std::memcpy(out_rgba.data() + dst_row, src.rgba_first_frame.data() + dst_row,
+                            static_cast<std::size_t>(hw) * 4ULL);
+            } else {
+                const int sy = std::clamp((dy * sh) / th, 0, sh - 1);
+                for (int x = 0; x < hw; ++x) {
+                    const int dx = ox + x;
+                    const int sx = std::clamp((dx * sw) / tw, 0, sw - 1);
+                    const std::size_t s_off =
+                        (static_cast<std::size_t>(sy) * static_cast<std::size_t>(sw) +
+                         static_cast<std::size_t>(sx)) * 4ULL;
+                    std::memcpy(out_rgba.data() + dst_row + static_cast<std::size_t>(x) * 4ULL,
+                                src.rgba_first_frame.data() + s_off, 4ULL);
+                }
+            }
+        }
+    }
+
+    auto reg = register_procedural_texture(qkey, tw, th, std::move(out_rgba));
+    return reg ? io::Result<std::shared_ptr<const DecodedTexture>>(std::move(reg))
+               : io::Result<std::shared_ptr<const DecodedTexture>>(decs[0]);
+}
+
 io::Result<std::shared_ptr<const DecodedTexture>> TextureRegistry::load_quadrant_tile(
     std::string_view raw_base_id,
     std::string_view raw_sheet_id,

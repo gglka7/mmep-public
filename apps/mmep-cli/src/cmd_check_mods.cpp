@@ -481,6 +481,13 @@ int cmd_check_mods(int argc, char** argv) {
         if (codecs.find_codec(block_id, nullptr, nullptr, &adapters) != nullptr) {
             return true;
         }
+        if (const auto colon = block_id.find(':'); colon != std::string::npos && colon > 0 && colon + 1 < block_id.size()) {
+            const std::string ath_path = "assets/" + block_id.substr(0, colon) +
+                                         "/athena/blockstates/" + block_id.substr(colon + 1) + ".json";
+            if (vfs.exists(ath_path)) {
+                return true;
+            }
+        }
 
         std::string check_id = block_id;
         std::map<std::string, std::string> check_props = props;

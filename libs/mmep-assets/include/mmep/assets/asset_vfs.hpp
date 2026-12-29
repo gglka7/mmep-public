@@ -75,6 +75,10 @@ public:
 
     [[nodiscard]] std::vector<SourceDescriptor> list_sources() const;
     [[nodiscard]] std::size_t indexed_file_count() const;
+    [[nodiscard]] std::uint64_t instance_id() const noexcept { return instance_id_; }
+    [[nodiscard]] std::uint64_t revision() const noexcept {
+        return revision_.load(std::memory_order_acquire);
+    }
 
     // Thread-safe lazy reads from the highest-priority enabled layer.
     [[nodiscard]] bool exists(std::string_view vfs_path) const;
@@ -115,6 +119,8 @@ private:
     void rebuild_index_locked();
 
     mutable std::shared_mutex mutex_;
+    std::uint64_t instance_id_ = 0;
+    std::atomic<std::uint64_t> revision_{1};
     std::atomic<int> target_pack_format_{46}; // Default modern format; overridden per opened world version
     std::uint64_t next_insertion_seq_ = 1;
     std::vector<std::shared_ptr<SourceEntry>> sources_;
