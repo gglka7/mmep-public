@@ -329,19 +329,25 @@ bool SessionLock::is_locked(const std::filesystem::path& world_dir) {
     std::error_code ec;
     if (!std::filesystem::exists(lock_path, ec) || ec) return false;
 #ifdef _WIN32
+    // Strictly read-only inspection: never open GENERIC_WRITE or acquire an exclusive lock!
     HANDLE h = CreateFileW(
         lock_path.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
+        GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
         nullptr);
     if (h == INVALID_HANDLE_VALUE) {
-        return GetLastError() != ERROR_FILE_NOT_FOUND;
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return false;
+        }
+        return err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION;
     }
     OVERLAPPED ov{};
-    const BOOL ok = LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov);
+    // Non-blocking shared lock fails immediately if another process holds an exclusive lock.
+    const BOOL ok = LockFileEx(h, LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov);
     if (ok) {
         UnlockFileEx(h, 0, MAXDWORD, MAXDWORD, &ov);
     }
@@ -359,15 +365,21 @@ bool SessionLock::is_locked(const std::filesystem::path& world_dir) {
     } else if (errno == ENOENT) {
         return false;
     }
-    const int fd = ::open(lock_path.c_str(), O_RDWR | O_CLOEXEC);
+    // Strictly read-only inspection: O_RDONLY works on chmod 0444 / RO filesystems and supports F_GETLK / LOCK_SH.
+    const int fd = ::open(lock_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        return errno != ENOENT;
+        if (errno == ENOENT || errno == EROFS) {
+            return false;
+        }
+        return false;
     }
     bool locked = is_record_locked_by_any(fd);
 #ifndef __APPLE__
     if (!locked) {
-        if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
-            locked = true;
+        if (::flock(fd, LOCK_SH | LOCK_NB) != 0) {
+            if (errno == EWOULDBLOCK || errno == EAGAIN) {
+                locked = true;
+            }
         } else {
             (void)::flock(fd, LOCK_UN);
         }
