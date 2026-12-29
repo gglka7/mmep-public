@@ -633,6 +633,7 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
             }
         }
         // Выгружаем LOD супер-чанки, ушедшие за пределы evict_radius (если сцена не «Весь мир»)
+        std::set<mmep::world::ChunkPos> evicted_lod_supers;
         if (!active_scene_whole_world && !lod_super_members_.empty()) {
             for (const auto& [sk, members] : lod_super_members_) {
                 bool all_outside = !members.empty();
@@ -645,6 +646,7 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
                     }
                 }
                 if (all_outside) {
+                    evicted_lod_supers.insert(sk);
                     evict_lod_keys.push_back(sk);
                     for (const auto& m : members) {
                         lod_removed_covered.push_back(m);
@@ -673,6 +675,9 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
                 }
             }
             for (const auto& sk : affected_lod_supers) {
+                if (evicted_lod_supers.contains(sk)) {
+                    continue;
+                }
                 if (auto it = lod_super_members_.find(sk); it != lod_super_members_.end()) {
                     for (const auto& m : it->second) {
                         if (!upgrade_set.contains(m) &&
@@ -692,6 +697,9 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
                     evict_lod_keys.push_back(sk);
                 }
             }
+            std::erase_if(evict_lod_keys, [&](const mmep::world::ChunkPos& sk) {
+                return rebuilt_supers.contains(sk);
+            });
             std::sort(evict_lod_keys.begin(), evict_lod_keys.end());
             evict_lod_keys.erase(std::unique(evict_lod_keys.begin(), evict_lod_keys.end()), evict_lod_keys.end());
         }
@@ -857,7 +865,9 @@ void AppState::start_viewport_mesh_whole_world_surface() {
 void AppState::maybe_upgrade_nearby_lod_chunks() {
     if (!streaming_scene_initialized ||
         streaming_atlas_ == nullptr ||
-        loaded_3d_lod_chunks.empty() ||
+        !settings.enable_distant_lod ||
+        !stream_auto_follow_camera ||
+        (loaded_3d_lod_chunks.empty() && (!active_scene_whole_world || loaded_3d_detailed_chunks.size() <= 64)) ||
         session == nullptr ||
         viewport_mode == ViewportMode::Map2D ||
         is_job_running() ||
@@ -881,13 +891,16 @@ void AppState::maybe_upgrade_nearby_lod_chunks() {
 
     const int lod_r = std::clamp(settings.lod_distance_chunks, 8, 64);
     const std::int64_t lod_r2 = static_cast<std::int64_t>(lod_r) * static_cast<std::int64_t>(lod_r);
+    const int stream_r = std::clamp(stream_radius_chunks, 4, 128);
+    const std::int64_t stream_r2 = static_cast<std::int64_t>(stream_r) * static_cast<std::int64_t>(stream_r);
     const std::size_t max_gpu_bytes =
         std::clamp<std::size_t>(stream_max_gpu_mb, 128, 131072) * 1024ULL * 1024ULL;
     const std::size_t resident_gpu_bytes = current_gpu_geometry_bytes.load(std::memory_order_relaxed);
     const bool vram_high = (resident_gpu_bytes >= (max_gpu_bytes * 70ULL) / 100ULL);
     // Двунаправленное кольцо LOD: дальние детальные чанки за порогом (lod_r + 6, либо lod_r + 2 при >70% VRAM)
     // автоматически понижаются обратно в компактный 4x4 LOD, чтобы VRAM не росла бесконечно при полёте (фикс 9.4 ГБ)!
-    const int downgrade_r = vram_high ? (lod_r + 2) : (lod_r + 6);
+    const int raw_downgrade_r = vram_high ? (lod_r + 2) : (lod_r + 6);
+    const int downgrade_r = active_scene_whole_world ? raw_downgrade_r : std::min(raw_downgrade_r, stream_r);
     const std::int64_t downgrade_r2 =
         static_cast<std::int64_t>(downgrade_r) * static_cast<std::int64_t>(downgrade_r);
 
@@ -909,7 +922,11 @@ void AppState::maybe_upgrade_nearby_lod_chunks() {
                 evict_chunks.push_back(sk);
                 for (const auto& m : members) {
                     evict_detailed.push_back(m);
-                    downgrade_to_lod_set.insert(m);
+                    const std::int64_t dx = static_cast<std::int64_t>(m.x) - cur_c.x;
+                    const std::int64_t dz = static_cast<std::int64_t>(m.z) - cur_c.z;
+                    if (active_scene_whole_world || dx * dx + dz * dz <= stream_r2) {
+                        downgrade_to_lod_set.insert(m);
+                    }
                 }
             }
         }
@@ -917,10 +934,13 @@ void AppState::maybe_upgrade_nearby_lod_chunks() {
         for (const auto& c : loaded_3d_detailed_chunks) {
             const std::int64_t dx = static_cast<std::int64_t>(c.x) - cur_c.x;
             const std::int64_t dz = static_cast<std::int64_t>(c.z) - cur_c.z;
-            if (dx * dx + dz * dz > downgrade_r2) {
+            const std::int64_t d2 = dx * dx + dz * dz;
+            if (d2 > downgrade_r2) {
                 evict_chunks.push_back(c);
                 evict_detailed.push_back(c);
-                downgrade_to_lod_set.insert(c);
+                if (active_scene_whole_world || d2 <= stream_r2) {
+                    downgrade_to_lod_set.insert(c);
+                }
             }
         }
     }

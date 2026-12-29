@@ -593,3 +593,237 @@ TEST_CASE("Batch 11: Honest 2000-player mega-world stress test (1.20 + 26.1+, co
     CHECK(cnt_online > 800);
     CHECK(ms < 15000); // Realistic upper bound even under Debug + ASan on 2000 gzipped files
 }
+
+TEST_CASE("Batch 12: wall_sign seats flush into opaque wall with zero micro-gap & tight sign text overlay",
+          "[batch12][mesher][wall_sign]") {
+    const auto solid_png = make_solid_png_b11(16, 16, 140, 140, 140, 255);
+    const auto sign_png  = make_solid_png_b11(64, 32, 165, 125, 75, 255);
+    const auto banner_png = make_solid_png_b11(64, 64, 200, 190, 170, 255);
+
+    auto z = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/stone.png", solid_png},
+        {"assets/minecraft/textures/block/oak_planks.png", solid_png},
+        {"assets/minecraft/textures/entity/signs/oak.png", sign_png},
+        {"assets/minecraft/textures/entity/banner_base.png", banner_png},
+        {"assets/minecraft/textures/entity/banner/base.png", banner_png},
+        {"assets/minecraft/blockstates/stone.json", str_bytes_b11(R"({"variants":{"":{"model":"minecraft:block/stone"}}})")},
+        {"assets/minecraft/models/block/stone.json", str_bytes_b11(R"({
+            "elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{
+                "down":{"texture":"minecraft:block/stone"},"up":{"texture":"minecraft:block/stone"},
+                "north":{"texture":"minecraft:block/stone"},"south":{"texture":"minecraft:block/stone"},
+                "west":{"texture":"minecraft:block/stone"},"east":{"texture":"minecraft:block/stone"}}}]
+        })")},
+        {"assets/minecraft/blockstates/oak_wall_sign.json", str_bytes_b11(R"({"variants":{"":{"model":"minecraft:block/oak_sign"}}})")},
+        {"assets/minecraft/models/block/oak_sign.json", str_bytes_b11(R"({"textures":{"particle":"minecraft:block/oak_planks"}})")},
+        {"assets/minecraft/blockstates/white_wall_banner.json", str_bytes_b11(R"({"variants":{"":{"model":"minecraft:block/oak_sign"}}})")},
+    });
+    REQUIRE(z.ok());
+
+    mmep::assets::AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"v", "V", mmep::assets::SourceLayer::VanillaBase, {}, true, 0}, z.value()).ok());
+    mmep::assets::ModelResolver models(vfs);
+    mmep::assets::TextureRegistry textures(vfs);
+    mmep::assets::BiomeColorRegistry biomes(vfs);
+
+    mmep::world::BlockStateInterner b_int;
+    mmep::world::BiomeInterner bm_int;
+    auto chunk = std::make_shared<mmep::world::ChunkData>();
+    chunk->pos = {0, 0};
+
+    const auto stone_sid = b_int.intern(mmep::world::BlockState{"minecraft:stone", {}, {}});
+    // Central opaque stone pillar at (4, 64, 4) with 4 wall signs on all 4 cardinal faces!
+    chunk->set_block(4, 64, 4, stone_sid);
+    chunk->set_block(4, 64, 3, b_int.intern(mmep::world::BlockState{"minecraft:oak_wall_sign", {{"facing", "north"}}, {}}));
+    chunk->set_block(5, 64, 4, b_int.intern(mmep::world::BlockState{"minecraft:oak_wall_sign", {{"facing", "east"}}, {}}));
+    chunk->set_block(4, 64, 5, b_int.intern(mmep::world::BlockState{"minecraft:oak_wall_sign", {{"facing", "south"}}, {}}));
+    chunk->set_block(3, 64, 4, b_int.intern(mmep::world::BlockState{"minecraft:oak_wall_sign", {{"facing", "west"}}, {}}));
+
+    // Floating wall_sign at (10, 64, 4) with air behind it (must keep all 6 faces = 12 tris, flush at z=1.0)
+    chunk->set_block(10, 64, 4, b_int.intern(mmep::world::BlockState{"minecraft:oak_wall_sign", {{"facing", "north"}}, {}}));
+
+    // Wall banner attached to stone at (12, 64, 5), facing north at (12, 64, 4)
+    chunk->set_block(12, 64, 5, stone_sid);
+    chunk->set_block(12, 64, 4, b_int.intern(mmep::world::BlockState{"minecraft:white_wall_banner", {{"facing", "north"}}, {}}));
+
+    // Sign text block entity on the north-facing wall_sign at (4, 64, 3)
+    mmep::nbt::NbtCompound sign_be;
+    sign_be.set("id", mmep::nbt::NbtTag(std::string("minecraft:sign")));
+    sign_be.set("x", mmep::nbt::NbtTag(std::int32_t{4}));
+    sign_be.set("y", mmep::nbt::NbtTag(std::int32_t{64}));
+    sign_be.set("z", mmep::nbt::NbtTag(std::int32_t{3}));
+    sign_be.set("Text1", mmep::nbt::NbtTag(std::string(R"({"text":"HELLO"})")));
+    mmep::nbt::NamedTag be_root{"", mmep::nbt::NbtTag(std::move(sign_be))};
+    auto be_bytes = mmep::nbt::serialize_nbt(be_root);
+    REQUIRE(be_bytes.ok());
+    chunk->block_entities.push_back({{4, 64, 3}, "minecraft:sign", be_bytes.value()});
+
+    mmep::mesher::ChunkGridSnapshot snap{};
+    snap.block_interner = &b_int;
+    snap.biome_interner = &bm_int;
+    snap.chunks[{0, 0}] = chunk;
+
+    // 1. Check all 4 opaque-backed wall_signs: each has hidden back face culled (10 tris for board) and
+    //    extends slightly past the wall plane (zero micro-gap!) with exact cardinal coordinates.
+    struct Case {
+        mmep::world::BlockPos pos;
+        int axis;      // 0=X, 2=Z
+        float expected_back;
+    };
+    const Case cases[4] = {
+        {{4, 64, 3}, 2, 16.02f / 16.0f},         // facing=north -> back at +Z (1.00125)
+        {{5, 64, 4}, 0, 1.0f - 16.02f / 16.0f},  // facing=east  -> back at -X (-0.00125)
+        {{4, 64, 5}, 2, 1.0f - 16.02f / 16.0f},  // facing=south -> back at -Z (-0.00125)
+        {{3, 64, 4}, 0, 16.02f / 16.0f},         // facing=west  -> back at +X (1.00125)
+    };
+    for (const auto& tc : cases) {
+        auto res = mmep::mesher::mesh_snapshot_box(snap, models, textures, biomes, tc.pos, tc.pos);
+        REQUIRE(res.ok());
+        std::size_t board_tris = 0;
+        float ext = (tc.expected_back > 0.5f) ? -1e9f : 1e9f;
+        float text_z = 1e9f;
+        for (const auto& b : res.value().batches) {
+            const auto& tid = res.value().texture_ids[b.texture_index];
+            if (tid == "minecraft:entity/signs/oak") {
+                board_tris += b.indices.size() / 3;
+                for (const auto& v : b.vertices) {
+                    ext = (tc.expected_back > 0.5f) ? std::max(ext, v.pos[static_cast<std::size_t>(tc.axis)])
+                                                    : std::min(ext, v.pos[static_cast<std::size_t>(tc.axis)]);
+                }
+            } else if (tid.find("mmep:signtext/") != std::string::npos) {
+                for (const auto& v : b.vertices) {
+                    text_z = std::min(text_z, v.pos[2]);
+                }
+            }
+        }
+        CHECK(board_tris == 10); // 5 faces (hidden coplanar wall back face culled)
+        CHECK(std::fabs(ext - tc.expected_back) < 1e-5f);
+        if (tc.pos == mmep::world::BlockPos{4, 64, 3}) {
+            // Text quad must sit tightly within 0.05 px of board front (14.67/16 = 0.916875)
+            const float gap_px = (14.67f / 16.0f - text_z) * 16.0f;
+            CHECK(gap_px > 0.01f);
+            CHECK(gap_px <= 0.05f);
+        }
+    }
+
+    // 2. Floating wall_sign (air behind): keeps all 6 faces (12 tris) & sits exact at z=1.0
+    auto float_res = mmep::mesher::mesh_snapshot_box(snap, models, textures, biomes, {10, 64, 4}, {10, 64, 4});
+    REQUIRE(float_res.ok());
+    CHECK(float_res.value().stats.total_triangles == 12);
+    float float_max_z = -1e9f;
+    for (const auto& b : float_res.value().batches) {
+        for (const auto& v : b.vertices) float_max_z = std::max(float_max_z, v.pos[2]);
+    }
+    CHECK(std::fabs(float_max_z - 1.0f) < 1e-5f);
+
+    // 3. Wall banner crossbar must sit flush at z=1.0 (zero 0.83px gap from wall!)
+    auto ban_res = mmep::mesher::mesh_snapshot_box(snap, models, textures, biomes, {12, 64, 4}, {12, 64, 4});
+    REQUIRE(ban_res.ok());
+    float ban_max_z = -1e9f;
+    for (const auto& b : ban_res.value().batches) {
+        for (const auto& v : b.vertices) ban_max_z = std::max(ban_max_z, v.pos[2]);
+    }
+    CHECK(std::fabs(ban_max_z - 1.0f) < 1e-3f);
+}
+
+TEST_CASE("Batch 12: Distant LOD seals chunk-border slope seams, world_min_y floor & empty neighbor chunks",
+          "[batch12][mesher][lod]") {
+    const auto stone_png = make_solid_png_b11(16, 16, 128, 128, 128, 255);
+    auto z = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/stone.png", stone_png},
+        {"assets/minecraft/blockstates/stone.json", str_bytes_b11(R"({"variants":{"":{"model":"minecraft:block/stone"}}})")},
+        {"assets/minecraft/models/block/stone.json", str_bytes_b11(R"({
+            "elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"up":{"texture":"minecraft:block/stone"}}}]
+        })")},
+    });
+    REQUIRE(z.ok());
+
+    mmep::assets::AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"v", "V", mmep::assets::SourceLayer::VanillaBase, {}, true, 0}, z.value()).ok());
+    mmep::assets::ModelResolver models(vfs);
+    mmep::assets::TextureRegistry textures(vfs);
+    mmep::assets::BiomeColorRegistry biomes(vfs);
+
+    mmep::world::BlockStateInterner b_int;
+    mmep::world::BiomeInterner bm_int;
+    const auto stone_sid = b_int.intern(mmep::world::BlockState{"minecraft:stone", {}, {}});
+
+    // Scenario A: Superflat at world_min_y = -64 (terrain y=-64..-56) bordering an EMPTY neighbor chunk at (1,0)
+    // and a sloped neighbor chunk at (-1,0) where corner (0,0) is high (y=-54) but rest of border cell dips to y=-61!
+    auto c0 = std::make_shared<mmep::world::ChunkData>();
+    c0->pos = {0, 0};
+    auto c_empty = std::make_shared<mmep::world::ChunkData>();
+    c_empty->pos = {1, 0}; // Exists in snapshot, completely empty (air)
+    auto c_slope = std::make_shared<mmep::world::ChunkData>();
+    c_slope->pos = {-1, 0};
+
+    for (int z_i = 0; z_i < 16; ++z_i) {
+        for (int x_i = 0; x_i < 16; ++x_i) {
+            for (int y = -64; y <= -56; ++y) {
+                c0->set_block(x_i, y, z_i, stone_sid);
+            }
+            // In c_slope, base is y=-61, except corner (12, z=0,4,8,12) spikes up to -54 (would fool single-corner sampling!)
+            for (int y = -64; y <= -61; ++y) {
+                c_slope->set_block(x_i, y, z_i, stone_sid);
+            }
+        }
+    }
+    for (int z_i = 0; z_i < 16; z_i += 4) {
+        for (int y = -60; y <= -54; ++y) {
+            c_slope->set_block(12, y, z_i, stone_sid);
+        }
+    }
+
+    mmep::mesher::ChunkGridSnapshot snap{};
+    snap.block_interner = &b_int;
+    snap.biome_interner = &bm_int;
+    snap.chunks[{0, 0}] = c0;
+    snap.chunks[{1, 0}] = c_empty;
+    snap.chunks[{-1, 0}] = c_slope;
+
+    mmep::mesher::MeshOptions opts{};
+    opts.world_min_y = -64;
+    auto lod_res = mmep::mesher::mesh_snapshot_chunk_lod(snap, models, textures, biomes, {0, 0}, 4, -64, 319, opts);
+    REQUIRE(lod_res.ok());
+
+    float east_skirt_min_y = 1e9f;
+    float west_skirt_min_y = 1e9f;
+    for (const auto& b : lod_res.value().batches) {
+        for (const auto& v : b.vertices) {
+            // East chunk boundary (x == 16) faces empty neighbor chunk -> must drop all the way to world_min_y (-64)!
+            if (v.normal[0] > 0.9f && std::fabs(v.pos[0] - 16.0f) < 1e-3f) {
+                east_skirt_min_y = std::min(east_skirt_min_y, v.pos[1]);
+            }
+            // West chunk boundary (x == 0) faces sloped chunk (min_y = -61, despite corner spike at -54) -> must seal to -61!
+            if (v.normal[0] < -0.9f && std::fabs(v.pos[0] - 0.0f) < 1e-3f) {
+                west_skirt_min_y = std::min(west_skirt_min_y, v.pos[1]);
+            }
+        }
+    }
+    CHECK(std::fabs(east_skirt_min_y - (-64.0f)) < 1e-3f);
+    CHECK(std::fabs(west_skirt_min_y - (-61.0f)) < 1e-3f);
+
+    // Scenario B: Pre-1.18 world (world_min_y = 0) with single layer right at y=0 bordering empty chunk
+    auto c_pre = std::make_shared<mmep::world::ChunkData>();
+    c_pre->pos = {5, 0};
+    for (int z_i = 0; z_i < 16; ++z_i) {
+        for (int x_i = 0; x_i < 16; ++x_i) {
+            c_pre->set_block(x_i, 0, z_i, stone_sid);
+        }
+    }
+    snap.chunks[{5, 0}] = c_pre;
+    mmep::mesher::MeshOptions pre_opts{};
+    pre_opts.world_min_y = 0;
+    auto pre_lod = mmep::mesher::mesh_snapshot_chunk_lod(snap, models, textures, biomes, {5, 0}, 4, -64, 255, pre_opts);
+    REQUIRE(pre_lod.ok());
+    float pre_min_y = 1e9f;
+    float pre_max_y = -1e9f;
+    for (const auto& b : pre_lod.value().batches) {
+        for (const auto& v : b.vertices) {
+            pre_min_y = std::min(pre_min_y, v.pos[1]);
+            pre_max_y = std::max(pre_max_y, v.pos[1]);
+        }
+    }
+    // Must stay strictly in [0.0 .. 1.0], never leaking skirts into negative Y below pre-1.18 world_min_y=0!
+    CHECK(std::fabs(pre_min_y - 0.0f) < 1e-3f);
+    CHECK(std::fabs(pre_max_y - 1.0f) < 1e-3f);
+}

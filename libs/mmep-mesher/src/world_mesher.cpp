@@ -3304,14 +3304,26 @@ io::Result<MeshResult> mesh_snapshot_box(
                     const float facing_deg = static_cast<float>(facing_rot_y_deg(st));
 
                     auto rotate_vec_y_center = [](Vec3 p, float deg) noexcept -> Vec3 {
-                        if (std::fabs(deg) < 1e-4f) {
+                        float norm = std::fmod(deg, 360.0f);
+                        if (norm < 0.0f) norm += 360.0f;
+                        if (norm < 1e-4f || std::fabs(norm - 360.0f) < 1e-4f) {
                             return p;
                         }
-                        const float rad = deg * (kPi / 180.0f);
-                        const float c = std::cos(rad);
-                        const float s = std::sin(rad);
                         const float x = p[0] - 0.5f;
                         const float z = p[2] - 0.5f;
+                        // Snap exact quarter turns (90/180/270 deg) so wall-mounted signs/banners never get float drift!
+                        if (std::fabs(norm - 90.0f) < 1e-4f) {
+                            return {-z + 0.5f, p[1], x + 0.5f};
+                        }
+                        if (std::fabs(norm - 180.0f) < 1e-4f) {
+                            return {-x + 0.5f, p[1], -z + 0.5f};
+                        }
+                        if (std::fabs(norm - 270.0f) < 1e-4f) {
+                            return {z + 0.5f, p[1], -x + 0.5f};
+                        }
+                        const float rad = norm * (kPi / 180.0f);
+                        const float c = std::cos(rad);
+                        const float s = std::sin(rad);
                         // CW around +Y (matches rotate_point_variant: 90 -> North(-Z) becomes East(+X))
                         return {x * c - z * s + 0.5f, p[1], x * s + z * c + 0.5f};
                     };
@@ -3354,11 +3366,15 @@ io::Result<MeshResult> mesh_snapshot_box(
                                                 std::array<float, 3> to16,
                                                 const std::string& tex,
                                                 std::array<std::uint8_t, 4> col = {255, 255, 255, 255},
-                                                float yaw_deg = -999.0f) {
+                                                float yaw_deg = -999.0f,
+                                                unsigned skip_face_mask = 0U) {
                         const float eff_yaw = (yaw_deg < -500.0f) ? facing_deg : yaw_deg;
                         const Vec3 blo{from16[0] * kInv16, from16[1] * kInv16, from16[2] * kInv16};
                         const Vec3 bhi{to16[0] * kInv16, to16[1] * kInv16, to16[2] * kInv16};
                         for (int di = 0; di < 6; ++di) {
+                            if ((skip_face_mask & (1U << static_cast<unsigned>(di))) != 0U) {
+                                continue;
+                            }
                             const auto dir = static_cast<assets::Direction>(di);
                             auto corners = build_face_corners(blo, bhi, dir);
                             for (auto& p : corners) {
@@ -4063,12 +4079,32 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 }
                             }
                         } else if (is_wall_sign) {
+                            // Seat wall signs cleanly into an opaque supporting wall (+0.02 px back overlap) and cull
+                            // the hidden coplanar South back face so zero micro-gap or Z-fighting appears on any GPU backend.
+                            std::int32_t back_dx = 0;
+                            std::int32_t back_dz = 1; // facing=north (0 deg) attaches to +Z wall
+                            const int facing_i = facing_rot_y_deg(st);
+                            if (facing_i == 90) {
+                                back_dx = -1; back_dz = 0; // east -> -X wall
+                            } else if (facing_i == 180) {
+                                back_dx = 0; back_dz = -1; // south -> -Z wall
+                            } else if (facing_i == 270) {
+                                back_dx = 1; back_dz = 0;  // west -> +X wall
+                            }
+                            const bool back_is_opaque =
+                                is_full_opaque_occluder(get_block_fast(wx + back_dx, wy, wz + back_dz));
+                            const float wall_z1 = back_is_opaque ? 16.02f : 16.0f;
+                            const unsigned wall_skip_mask = back_is_opaque
+                                ? (1U << static_cast<unsigned>(assets::Direction::South))
+                                : 0U;
                             const std::string stex = probe_entity_sign_tex(false);
                             if (!stex.empty()) {
-                                emit_entity_uv_box({0.0f, 4.5f, 14.67f}, {16.0f, 12.5f, 16.0f}, stex,
-                                                   0.0f, 0.0f, 24.0f, 12.0f, 2.0f, 64.0f, 32.0f, syaw);
+                                emit_entity_uv_box({0.0f, 4.5f, 14.67f}, {16.0f, 12.5f, wall_z1}, stex,
+                                                   0.0f, 0.0f, 24.0f, 12.0f, 2.0f, 64.0f, 32.0f, syaw,
+                                                   false, wall_skip_mask);
                             } else {
-                                emit_builtin_box({0.0f, 4.5f, 14.67f}, {16.0f, 12.5f, 16.0f}, builtin_particle_tex, {255, 255, 255, 255}, syaw);
+                                emit_builtin_box({0.0f, 4.5f, 14.67f}, {16.0f, 12.5f, wall_z1},
+                                                 builtin_particle_tex, {255, 255, 255, 255}, syaw, wall_skip_mask);
                             }
                         } else {
                             const std::string stex = probe_entity_sign_tex(false);
@@ -4114,13 +4150,13 @@ io::Result<MeshResult> mesh_snapshot_box(
                                     face_txt.glowing ? 15U : 0U);
                             };
                             if (is_hanging) {
-                                emit_sign_text_quad(decoded_sign.front, assets::Direction::North, 1.4f, 0.4f, 14.6f, 9.6f, 6.82f);
-                                emit_sign_text_quad(decoded_sign.back,  assets::Direction::South, 1.4f, 0.4f, 14.6f, 9.6f, 9.18f);
+                                emit_sign_text_quad(decoded_sign.front, assets::Direction::North, 1.4f, 0.4f, 14.6f, 9.6f, 6.96f);
+                                emit_sign_text_quad(decoded_sign.back,  assets::Direction::South, 1.4f, 0.4f, 14.6f, 9.6f, 9.04f);
                             } else if (is_wall_sign) {
-                                emit_sign_text_quad(decoded_sign.front, assets::Direction::North, 0.4f, 4.8f, 15.6f, 12.2f, 14.48f);
+                                emit_sign_text_quad(decoded_sign.front, assets::Direction::North, 0.4f, 4.8f, 15.6f, 12.2f, 14.63f);
                             } else {
-                                emit_sign_text_quad(decoded_sign.front, assets::Direction::North, 0.4f, 9.3f, 15.6f, 16.7f, 7.15f);
-                                emit_sign_text_quad(decoded_sign.back,  assets::Direction::South, 0.4f, 9.3f, 15.6f, 16.7f, 8.85f);
+                                emit_sign_text_quad(decoded_sign.front, assets::Direction::North, 0.4f, 9.3f, 15.6f, 16.7f, 7.29f);
+                                emit_sign_text_quad(decoded_sign.back,  assets::Direction::South, 0.4f, 9.3f, 15.6f, 16.7f, 8.71f);
                             }
                         }
                     } else if (bid.find("banner") != std::string_view::npos) {
@@ -4154,7 +4190,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                         const std::string wool_tex = "minecraft:block/" + std::string(color_sv) + "_wool";
                         const std::string fallback_cloth_tex = textures.load_texture(wool_tex).ok() ? wool_tex : builtin_particle_tex;
 
-                        const float z_off = is_wall_banner ? 6.5f : 0.0f;
+                        const float z_off = is_wall_banner ? 7.33f : 0.0f;
                         const float y_off = is_wall_banner ? -12.0f : 0.0f;
                         // Cloth hangs in front of the pole on the -Z front face (cloth_z0 = 6.45, z1 = 7.25)
                         // so the front pattern faces outward instead of into the wooden pole!
@@ -5566,6 +5602,7 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
     struct LodCell {
         bool valid = false;
         std::int32_t top_y = 0;
+        std::int32_t min_y = 0;
         std::array<std::uint8_t, 4> rgba{140, 140, 140, 255};
     };
 
@@ -5582,12 +5619,12 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
             const std::int32_t cell_wz0 = base_wz + gz * step;
             const bool is_border = (gx < 0 || gx >= grid_n || gz < 0 || gz >= grid_n);
 
-            // Внутри чанка берём медианную высоту по выборке (чтобы отдельные верхушки елей не раздували 4x4 столбы)
-            // и усредняем палитру; на границе берём 1 точку для плавных стыков склонов.
+            // Используем одинаковый шаг выборки внутри чанка И на 1-ячеечной рамке соседей,
+            // чтобы смежные чанки всегда получали согласованную медиану и минимум высоты на стыках!
             std::int32_t sample_ys[16];
             int sample_y_cnt = 0;
             std::uint32_t sr = 0, sg = 0, sb = 0, scnt = 0;
-            const int sample_step = is_border ? step : std::max(1, step / 2);
+            const int sample_step = std::max(1, step / 2);
             for (int dz = 0; dz < step; dz += sample_step) {
                 for (int dx = 0; dx < step; dx += sample_step) {
                     std::int32_t sy = 0;
@@ -5635,6 +5672,7 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
                 LodCell& cell = grid[static_cast<std::size_t>((gz + 1) * stride + (gx + 1))];
                 cell.valid = true;
                 cell.top_y = chosen_y;
+                cell.min_y = sample_ys[0];
                 if (scnt > 0) {
                     cell.rgba = {
                         static_cast<std::uint8_t>(sr / scnt),
@@ -5665,6 +5703,9 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
             const float z0 = static_cast<float>(gz * step);
             const float z1 = z0 + fstep;
             const float y_top = static_cast<float>(cell.top_y + 1);
+            // Respect world_min_y floor (e.g. pre-1.18 y=0 or 1.18+ y=-64) without clipping valid sub-floor blocks
+            const std::int32_t y_floor =
+                (y0 <= options.world_min_y && cell.top_y >= options.world_min_y) ? options.world_min_y : y0;
 
             // 1. Верхняя горизонтальная грань макро-колонны
             const std::array<Vec3, 4> top_q{{
@@ -5675,7 +5716,7 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
             }};
             collector.emit_quad(lod_tex, assets::AlphaClass::Opaque, top_q, {0.0f, 1.0f, 0.0f}, full_uv, cell.rgba);
 
-            // 2. Вертикальные обрывы (skirts) к более низким соседним макро-колоннам
+            // 2. Вертикальные обрывы (skirts) к более низким соседним макро-колоннам и краям пустых чанков
             const std::array<std::uint8_t, 4> side_rgba{
                 static_cast<std::uint8_t>((static_cast<unsigned>(cell.rgba[0]) * 215U) / 255U),
                 static_cast<std::uint8_t>((static_cast<unsigned>(cell.rgba[1]) * 215U) / 255U),
@@ -5684,15 +5725,26 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
             };
 
             auto emit_skirt = [&](int ngx, int ngz, assets::Direction dir) {
+                const bool is_chunk_edge = (ngx < 0 || ngx >= grid_n || ngz < 0 || ngz >= grid_n);
                 const LodCell& nb = grid[static_cast<std::size_t>((ngz + 1) * stride + (ngx + 1))];
-                std::int32_t bot_y = cell.top_y - 3;
+                std::int32_t bot_y = cell.top_y;
                 if (nb.valid) {
-                    if (nb.top_y >= cell.top_y) {
+                    // On chunk edges, check neighbor's minimum sampled height (seals detailed<->LOD and LOD2<->LOD4
+                    // slope seams without adding any extra quads on flat terrain where min_y == top_y!).
+                    const std::int32_t nb_floor_y = is_chunk_edge ? nb.min_y : nb.top_y;
+                    if (nb_floor_y >= cell.top_y) {
                         return;
                     }
-                    bot_y = nb.top_y;
+                    bot_y = nb_floor_y;
+                } else {
+                    // Neighbor chunk/column is empty (void edge / empty ring): seal cleanly down to world_min_y
+                    // on low/superflat terrain (<=16 blocks above y_floor), or drop 8 blocks (matching surface_margin_below).
+                    const std::int32_t dist_to_floor = std::max<std::int32_t>(0, cell.top_y - y_floor);
+                    const std::int32_t drop = (dist_to_floor <= 16) ? dist_to_floor : 8;
+                    bot_y = cell.top_y - drop;
                 }
-                const float y_bot = static_cast<float>(std::max(y0, bot_y));
+                const std::int32_t clamped_bot = std::min(cell.top_y, std::max(y_floor, bot_y));
+                const float y_bot = static_cast<float>(clamped_bot);
                 if (y_top - y_bot < 0.5f) {
                     return;
                 }
