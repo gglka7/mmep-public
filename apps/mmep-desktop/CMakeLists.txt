@@ -125,6 +125,37 @@ execute_process(
         -P "${CMAKE_SOURCE_DIR}/cmake/GenerateVersionHeader.cmake"
 )
 add_dependencies(mmep-desktop mmep-version-header)
+
+# Embed docs/MMEP_LUA_SKILL.md and docs/MODDING_API.md directly into mmep-desktop
+# so standalone portable builds always provide built-in AI skill & API v2 docs (copy/save/open).
+set(MMEP_EMBED_DOCS_HDR "${MMEP_VERSION_GEN_DIR}/mmep_embedded_docs_gen.hpp")
+set(MMEP_LUA_SKILL_MD "${CMAKE_SOURCE_DIR}/docs/MMEP_LUA_SKILL.md")
+set(MMEP_MODDING_API_MD "${CMAKE_SOURCE_DIR}/docs/MODDING_API.md")
+add_custom_command(
+    OUTPUT "${MMEP_EMBED_DOCS_HDR}"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DLUA_SKILL_DOC=${MMEP_LUA_SKILL_MD}"
+        "-DMODDING_API_DOC=${MMEP_MODDING_API_MD}"
+        "-DOUTPUT_HEADER=${MMEP_EMBED_DOCS_HDR}"
+        -P "${CMAKE_SOURCE_DIR}/cmake/GenerateEmbeddedDocsHeader.cmake"
+    DEPENDS
+        "${CMAKE_SOURCE_DIR}/cmake/GenerateEmbeddedDocsHeader.cmake"
+        "${MMEP_LUA_SKILL_MD}"
+        "${MMEP_MODDING_API_MD}"
+    COMMENT "Generating embedded MMEP_LUA_SKILL.md and MODDING_API.md header"
+    VERBATIM
+)
+add_custom_target(mmep-embedded-docs-header DEPENDS "${MMEP_EMBED_DOCS_HDR}")
+if(NOT EXISTS "${MMEP_EMBED_DOCS_HDR}")
+    execute_process(
+        COMMAND "${CMAKE_COMMAND}"
+            "-DLUA_SKILL_DOC=${MMEP_LUA_SKILL_MD}"
+            "-DMODDING_API_DOC=${MMEP_MODDING_API_MD}"
+            "-DOUTPUT_HEADER=${MMEP_EMBED_DOCS_HDR}"
+            -P "${CMAKE_SOURCE_DIR}/cmake/GenerateEmbeddedDocsHeader.cmake"
+    )
+endif()
+add_dependencies(mmep-desktop mmep-embedded-docs-header)
 target_include_directories(mmep-desktop PRIVATE "${MMEP_VERSION_GEN_DIR}")
 
 if(MSVC)

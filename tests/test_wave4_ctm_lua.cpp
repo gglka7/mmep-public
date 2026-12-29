@@ -6,22 +6,30 @@
 #include "mmep/assets/biome_colors.hpp"
 #include "mmep/assets/block_model.hpp"
 #include "mmep/assets/texture_registry.hpp"
+#include "mmep/export/obj_exporter.hpp"
 #include "mmep/io/atomic_file.hpp"
+#include "mmep/io/hash.hpp"
 #include "mmep/io/path_utf8.hpp"
+#include "mmep/io/zip_archive.hpp"
 #include "mmep/mesher/world_mesher.hpp"
 #include "mmep/mod_codecs/lua_plugin_codec.hpp"
 #include "mmep/mod_codecs/mod_codec.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/block_state.hpp"
+#include "mmep/world/region_file.hpp"
+#include "mmep/world/world_metadata.hpp"
+#include "mmep/world/world_session.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <stb_image_write.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <thread>
@@ -584,4 +592,423 @@ TEST_CASE("mmep-cli inspect-mod inspects blockstates, Athena CTM, and connected 
     std::string a3 = "--json";
     char* argv[] = {a0.data(), a1.data(), a2.data(), a3.data(), nullptr};
     REQUIRE(mmep::cli::cmd_inspect_mod(4, argv) == 0);
+}
+
+TEST_CASE("Batch 13: uncompressed STORE ZIP, player dedup Online priority, OBJ textures_subdir, and redstone default lit=true",
+          "[batch13][io][world][export][assets]") {
+    // 1. Uncompressed STORE ZIP (method 0)
+    {
+        const std::string payload = std::string(4096, 'A') + "MMEP_BUG_LOG_END";
+        std::vector<std::pair<std::string, std::vector<std::uint8_t>>> entries;
+        entries.emplace_back(
+            "mmep-desktop.log",
+            std::vector<std::uint8_t>(payload.begin(), payload.end()));
+        auto zip_res = mmep::io::create_zip_in_memory(entries, false);
+        REQUIRE(zip_res.ok());
+        const auto& bytes = zip_res.value();
+        REQUIRE(bytes.size() > payload.size());
+        // Local file header signature PK\x03\x04 and compression method == 0 (STORE) at offset 8..9
+        REQUIRE(bytes[0] == 0x50);
+        REQUIRE(bytes[1] == 0x4B);
+        REQUIRE(bytes[8] == 0x00);
+        REQUIRE(bytes[9] == 0x00);
+        auto z = mmep::io::ZipArchive::open_memory(bytes);
+        REQUIRE(z.ok());
+        auto back = z.value().read_entry_string("mmep-desktop.log");
+        REQUIRE(back.ok());
+        CHECK(back.value() == payload);
+    }
+
+    // 2. deduplicate_world_players: Licensed Online (v4) ALWAYS beats newer Offline (v3) and preserves is_singleplayer
+    {
+        mmep::world::WorldPlayerInfo lic{};
+        lic.uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        lic.name = "TesterOne";
+        lic.original_name = "TesterOne";
+        lic.name_resolved = true;
+        lic.uuid_version = 4;
+        lic.account_kind = mmep::world::PlayerAccountKind::Online;
+        lic.last_modified_unix = 1700000100;
+
+        mmep::world::WorldPlayerInfo pir{};
+        pir.uuid = "bbbbbbbb-bbbb-3bbb-8bbb-bbbbbbbbbbbb";
+        pir.name = "TesterOne";
+        pir.original_name = "TesterOne";
+        pir.name_resolved = true;
+        pir.uuid_version = 3;
+        pir.account_kind = mmep::world::PlayerAccountKind::Offline;
+        pir.is_singleplayer = true;
+        pir.last_modified_unix = 1700009999; // Much newer than Online!
+
+        std::vector<mmep::world::WorldPlayerInfo> list{pir, lic};
+        mmep::world::deduplicate_world_players(list);
+        REQUIRE(list.size() == 1);
+        CHECK(list[0].is_online_license());
+        CHECK(list[0].uuid == lic.uuid);
+        CHECK(list[0].is_singleplayer);
+    }
+
+    // 3. redstone_wall_torch & campfire default lit=true when omitted
+    {
+        ScopedTempDir tmp("batch13_lit_default");
+        write_text(tmp.path / "assets/minecraft/blockstates/redstone_wall_torch.json", R"({
+            "variants": {
+                "facing=north,lit=false": { "model": "minecraft:block/redstone_wall_torch_off" },
+                "facing=north,lit=true":  { "model": "minecraft:block/redstone_wall_torch" }
+            }
+        })");
+        write_text(tmp.path / "assets/minecraft/models/block/redstone_wall_torch.json", R"({
+            "elements": [{ "from": [6,0,6], "to": [10,10,10], "faces": { "up": { "texture": "#t" } } }],
+            "textures": { "t": "minecraft:block/redstone_torch" }
+        })");
+        write_text(tmp.path / "assets/minecraft/models/block/redstone_wall_torch_off.json", R"({
+            "elements": [{ "from": [6,0,6], "to": [10,10,10], "faces": { "up": { "texture": "#t" } } }],
+            "textures": { "t": "minecraft:block/redstone_torch_off" }
+        })");
+        mmep::assets::AssetVfs vfs;
+        REQUIRE(vfs.add_path_source({"mc", "MC", mmep::assets::SourceLayer::VanillaBase, tmp.path, true, 0}).ok());
+        mmep::assets::ModelResolver models(vfs);
+        mmep::world::BlockState st;
+        st.id = "minecraft:redstone_wall_torch";
+        st.properties["facing"] = "north"; // lit omitted -> must default to lit=true!
+        const auto app = models.resolve(st.id, st.properties, 0);
+        REQUIRE(!app.parts.empty());
+        REQUIRE(!app.parts[0].model->elements.empty());
+        const auto& up_face = app.parts[0].model->elements[0].faces[static_cast<std::size_t>(mmep::assets::Direction::Up)];
+        REQUIRE(up_face.has_value());
+        CHECK(up_face->texture == "minecraft:block/redstone_torch");
+    }
+
+    // 4. ObjExportOptions::textures_subdir writes PNGs into custom subfolder and updates MTL
+    {
+        ScopedTempDir tmp("batch13_obj_subdir");
+        write_bytes(tmp.path / "assets/minecraft/textures/block/stone.png", make_solid_png(16, 16, 128, 128, 128));
+        mmep::assets::AssetVfs vfs;
+        REQUIRE(vfs.add_path_source({"mc", "MC", mmep::assets::SourceLayer::VanillaBase, tmp.path, true, 0}).ok());
+        mmep::assets::TextureRegistry textures(vfs);
+
+        mmep::mesher::MeshResult mr;
+        mr.texture_ids.push_back("minecraft:block/stone");
+        mmep::mesher::MeshBatch b;
+        b.texture_index = 0;
+        b.bucket = mmep::assets::AlphaClass::Opaque;
+        b.vertices = {
+            {{0, 0, 0}, {0, 1, 0}, {0, 0}, {255, 255, 255, 255}},
+            {{0, 0, 1}, {0, 1, 0}, {0, 1}, {255, 255, 255, 255}},
+            {{1, 0, 1}, {0, 1, 0}, {1, 1}, {255, 255, 255, 255}},
+            {{1, 0, 0}, {0, 1, 0}, {1, 0}, {255, 255, 255, 255}},
+        };
+        b.indices = {0, 1, 2, 0, 2, 3};
+        mr.batches.push_back(std::move(b));
+
+        mmep::exporter::ObjExportOptions opts;
+        opts.texture_mode = mmep::exporter::TextureExportMode::IndividualPngs;
+        opts.textures_subdir = "custom_scene_textures";
+        const auto obj_p = tmp.path / "scene.obj";
+        auto exp = mmep::exporter::export_mesh_to_obj(mr, textures, obj_p, opts);
+        REQUIRE(exp.ok());
+        CHECK(std::filesystem::is_directory(tmp.path / "custom_scene_textures"));
+        CHECK_FALSE(std::filesystem::exists(tmp.path / "textures"));
+        auto mtl_bytes = mmep::io::read_file_bytes(tmp.path / "scene.mtl");
+        REQUIRE(mtl_bytes.ok());
+        const std::string mtl_text(reinterpret_cast<const char*>(mtl_bytes.value().data()), mtl_bytes.value().size());
+        CHECK(mtl_text.find("map_Kd custom_scene_textures/") != std::string::npos);
+    }
+}
+
+TEST_CASE("Batch 13: floor player_head yaw, decorated_pot UV, hanging sign chains, isolated bed/chest caps, and coplanar offset",
+          "[batch13][mesher]") {
+    ScopedTempDir tmp("batch13_mesher_geom");
+    // Minimal assets for player_head, decorated_pot, wall_hanging_sign, bed, chest, and coplanar block
+    write_bytes(tmp.path / "assets/minecraft/textures/entity/player/wide/steve.png", make_solid_png(64, 64, 200, 160, 120));
+    write_bytes(tmp.path / "assets/minecraft/textures/entity/decorated_pot/decorated_pot_base.png", make_solid_png(32, 32, 160, 90, 60));
+    write_bytes(tmp.path / "assets/minecraft/textures/entity/decorated_pot/decorated_pot_side.png", make_solid_png(16, 16, 150, 80, 50));
+    write_bytes(tmp.path / "assets/minecraft/textures/entity/signs/hanging/oak.png", make_solid_png(64, 32, 140, 110, 70));
+    write_bytes(tmp.path / "assets/minecraft/textures/entity/bed/red.png", make_solid_png(64, 64, 180, 30, 30));
+    write_bytes(tmp.path / "assets/minecraft/textures/entity/chest/normal_right.png", make_solid_png(64, 64, 170, 120, 40));
+    write_bytes(tmp.path / "assets/minecraft/textures/block/oak_planks.png", make_solid_png(16, 16, 170, 130, 80));
+    write_text(tmp.path / "assets/testmod/blockstates/coplanar_table.json",
+               R"({"variants":{"":{"model":"testmod:block/coplanar_table"}}})");
+    write_text(tmp.path / "assets/testmod/models/block/coplanar_table.json", R"({
+        "textures": { "w": "minecraft:block/oak_planks" },
+        "elements": [
+            { "from": [0, 0, 0], "to": [2, 14, 2], "faces": { "north": { "texture": "#w" } } },
+            { "from": [0, 10, 0], "to": [16, 14, 2], "faces": { "north": { "texture": "#w" } } }
+        ]
+    })");
+
+    mmep::assets::AssetVfs vfs;
+    REQUIRE(vfs.add_path_source({"pack", "Pack", mmep::assets::SourceLayer::VanillaBase, tmp.path, true, 0}).ok());
+    mmep::assets::ModelResolver models(vfs);
+    mmep::assets::TextureRegistry textures(vfs);
+    mmep::assets::BiomeColorRegistry biomes(vfs);
+
+    // Create minimal synthetic WorldSession with 1 real chunk (0, 0)
+    const auto wdir = tmp.path / "world";
+    std::filesystem::create_directories(wdir / "region");
+    {
+        mmep::nbt::NbtCompound data;
+        data.entries["LevelName"] = mmep::nbt::NbtTag(std::string("Batch13Test"));
+        data.entries["DataVersion"] = mmep::nbt::NbtTag(std::int32_t{3465});
+        mmep::nbt::NbtCompound root;
+        root.entries["Data"] = mmep::nbt::NbtTag(std::move(data));
+        mmep::nbt::WriteOptions nwo{};
+        nwo.compression = mmep::nbt::CompressionKind::Gzip;
+        auto nbt_res = mmep::nbt::serialize_nbt(mmep::nbt::NamedTag{"", mmep::nbt::NbtTag(std::move(root))}, nwo);
+        REQUIRE(nbt_res.ok());
+        REQUIRE(mmep::io::write_file_atomic_durable(wdir / "level.dat", nbt_res.value()).ok());
+
+        mmep::world::BlockStateInterner b_int;
+        mmep::world::BiomeInterner bm_int;
+        mmep::world::ChunkData ch;
+        ch.pos = {0, 0};
+        ch.data_version = 3465;
+        auto put_c = [&](int lx, int wy, int lz, const char* id, std::map<std::string, std::string> props = {}) {
+            mmep::world::BlockState st;
+            st.id = id;
+            st.properties = std::move(props);
+            ch.set_block(lx, wy, lz, b_int.intern(st));
+        };
+        put_c(1, 64, 1, "minecraft:player_head", {{"rotation", "0"}});
+        put_c(4, 64, 1, "minecraft:decorated_pot", {{"facing", "north"}});
+        put_c(7, 64, 1, "minecraft:oak_wall_hanging_sign", {{"facing", "north"}});
+        put_c(10, 64, 1, "minecraft:red_bed", {{"facing", "north"}, {"part", "head"}});
+        put_c(13, 64, 1, "minecraft:chest", {{"facing", "north"}, {"type", "left"}});
+        put_c(1, 64, 6, "testmod:coplanar_table");
+
+        auto enc_res = mmep::world::encode_chunk_nbt(ch, b_int, bm_int);
+        REQUIRE(enc_res.ok());
+        auto wire_res = mmep::nbt::serialize_nbt(enc_res.value());
+        REQUIRE(wire_res.ok());
+        std::map<mmep::world::RegionChunkKey, std::optional<mmep::world::RawChunkPayload>> updates;
+        updates[{0, 0}] = mmep::world::RawChunkPayload{
+            mmep::world::kChunkCompZlib, 1000, std::move(wire_res.value())};
+        REQUIRE(mmep::world::write_region_chunks_atomic(
+                    wdir / "region" / "r.0.0.mca", mmep::world::RegionPos{0, 0}, updates)
+                    .ok());
+    }
+
+    mmep::world::WorldSessionOptions wopts{};
+    wopts.safe_copy_mode = false;
+    auto sess_res = mmep::world::WorldSession::open(wdir, "minecraft:overworld", wopts);
+    REQUIRE(sess_res.ok());
+    auto& sess = *sess_res.value();
+
+    mmep::mesher::MeshOptions mopt;
+    mopt.center_xz_origin = false;
+    mopt.face_culling = true;
+    mopt.deduplicate_double_sided_faces = true;
+    auto mesh_res = mmep::mesher::mesh_world_box(sess, models, textures, biomes, {0, 64, 0}, {15, 65, 8}, mopt);
+    REQUIRE(mesh_res.ok());
+    const auto& mr = mesh_res.value();
+
+    // 1. Floor player_head[rotation=0] at (1,64,1): face with front UV u=[8/64..16/64] must face North (nz < -0.9)
+    bool found_north_head_face = false;
+    // 2. Decorated pot at (4,64,1): all side UVs strictly inside [1/16..15/16]
+    bool saw_pot_side = false;
+    bool pot_side_uv_in_bounds = true;
+    // 3. Wall hanging sign at (7,64,1): has Cutout chain quad with y spanning [64 + 10/16 .. 64 + 15/16]
+    bool saw_hanging_chain = false;
+    // 4. Isolated red_bed[part=head,facing=north] at (10,64,1): South seam face at z = 2.0 (nz > 0.9) MUST be closed!
+    bool saw_isolated_bed_south_cap = false;
+    // 5. Isolated chest[type=left,facing=north] at (13,64,1): East seam face at x = 14.0 (nx > 0.9) MUST be closed!
+    bool saw_isolated_chest_east_cap = false;
+    // 6. Coplanar table at (1,64,6): the two overlapping North faces must have distinct Z coordinates (anti-Z-fighting!)
+    std::vector<float> table_north_zs;
+
+    for (const auto& b : mr.batches) {
+        const std::string& tid = mr.texture_ids[b.texture_index];
+        for (std::size_t vi = 0; vi + 3 < b.vertices.size(); vi += 4) {
+            const auto& v0 = b.vertices[vi];
+            const float cx = 0.25f * (v0.pos[0] + b.vertices[vi + 1].pos[0] + b.vertices[vi + 2].pos[0] + b.vertices[vi + 3].pos[0]);
+            const float cy = 0.25f * (v0.pos[1] + b.vertices[vi + 1].pos[1] + b.vertices[vi + 2].pos[1] + b.vertices[vi + 3].pos[1]);
+            const float cz = 0.25f * (v0.pos[2] + b.vertices[vi + 1].pos[2] + b.vertices[vi + 2].pos[2] + b.vertices[vi + 3].pos[2]);
+
+            if (cx >= 0.9f && cx <= 2.1f && cz >= 0.9f && cz <= 2.1f && tid.find("steve") != std::string::npos) {
+                const float umin = std::min({v0.uv[0], b.vertices[vi + 1].uv[0], b.vertices[vi + 2].uv[0], b.vertices[vi + 3].uv[0]});
+                const float umax = std::max({v0.uv[0], b.vertices[vi + 1].uv[0], b.vertices[vi + 2].uv[0], b.vertices[vi + 3].uv[0]});
+                if (std::fabs(umin - 8.0f / 64.0f) < 1e-3f && std::fabs(umax - 16.0f / 64.0f) < 1e-3f &&
+                    v0.normal[2] < -0.9f) {
+                    found_north_head_face = true;
+                }
+            }
+            if (cx >= 3.9f && cx <= 5.1f && cz >= 0.9f && cz <= 2.1f && tid.find("decorated_pot_side") != std::string::npos) {
+                saw_pot_side = true;
+                for (int k = 0; k < 4; ++k) {
+                    const float u = b.vertices[vi + static_cast<std::size_t>(k)].uv[0];
+                    if (u < (1.0f / 16.0f) - 1e-4f || u > (15.0f / 16.0f) + 1e-4f) {
+                        pot_side_uv_in_bounds = false;
+                    }
+                }
+            }
+            if (cx >= 6.9f && cx <= 8.1f && cz >= 0.9f && cz <= 2.1f && tid.find("signs/hanging/oak") != std::string::npos &&
+                b.bucket == mmep::assets::AlphaClass::Cutout &&
+                cy >= 10.0f / 16.0f && cy <= 15.0f / 16.0f) {
+                saw_hanging_chain = true;
+            }
+            if (cx >= 9.9f && cx <= 11.1f && cz >= 1.9f && cz <= 2.1f && tid.find("bed/red") != std::string::npos &&
+                v0.normal[2] > 0.9f && cy > 3.0f / 16.0f) {
+                saw_isolated_bed_south_cap = true;
+            }
+            if (cx >= 13.95f && cx <= 14.1f && cz >= 0.9f && cz <= 2.1f && tid.find("chest/normal_right") != std::string::npos &&
+                v0.normal[0] > 0.9f) {
+                saw_isolated_chest_east_cap = true;
+            }
+            if (cx >= 0.9f && cx <= 2.1f && cz >= 5.9f && cz <= 7.1f && v0.normal[2] < -0.9f) {
+                table_north_zs.push_back(cz);
+            }
+        }
+    }
+
+    CHECK(found_north_head_face);
+    CHECK(saw_pot_side);
+    CHECK(pot_side_uv_in_bounds);
+    CHECK(saw_hanging_chain);
+    CHECK(saw_isolated_bed_south_cap);
+    CHECK(saw_isolated_chest_east_cap);
+    REQUIRE(table_north_zs.size() == 2);
+    CHECK(std::fabs(table_north_zs[0] - table_north_zs[1]) >= 0.0005f);
+}
+
+TEST_CASE("Batch 14: Blender export CPU-composites grass_block side + overlay into 1 single Opaque quad (0% Z-fighting)",
+          "[batch14][mesher][export]") {
+    ScopedTempDir tmp("batch14_grass_comp");
+    // Opaque brown dirt side (16x16)
+    write_bytes(tmp.path / "assets/minecraft/textures/block/grass_block_side.png",
+                make_solid_png(16, 16, 130, 90, 60));
+    // Cutout grayscale overlay: top half white (a=255), bottom half transparent (a=0)
+    {
+        std::vector<std::uint8_t> ov(16ULL * 16ULL * 4ULL, 0U);
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 16; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * 16ULL + static_cast<std::size_t>(x)) * 4ULL;
+                ov[idx + 0] = 255U;
+                ov[idx + 1] = 255U;
+                ov[idx + 2] = 255U;
+                ov[idx + 3] = 255U;
+            }
+        }
+        write_bytes(tmp.path / "assets/minecraft/textures/block/grass_block_side_overlay.png",
+                    encode_rgba_png(16, 16, ov));
+    }
+    write_bytes(tmp.path / "assets/minecraft/textures/block/grass_block_top.png",
+                make_solid_png(16, 16, 200, 200, 200));
+    write_bytes(tmp.path / "assets/minecraft/textures/block/dirt.png",
+                make_solid_png(16, 16, 130, 90, 60));
+    write_bytes(tmp.path / "assets/minecraft/textures/colormap/grass.png",
+                make_solid_png(256, 256, 80, 180, 60));
+    write_text(tmp.path / "assets/minecraft/blockstates/grass_block.json",
+               R"({"variants":{"":{"model":"minecraft:block/grass_block"}}})");
+    write_text(tmp.path / "assets/minecraft/models/block/grass_block.json", R"({
+        "textures": {
+            "bottom": "minecraft:block/dirt",
+            "top": "minecraft:block/grass_block_top",
+            "side": "minecraft:block/grass_block_side",
+            "overlay": "minecraft:block/grass_block_side_overlay"
+        },
+        "elements": [
+            { "from": [0, 0, 0], "to": [16, 16, 16], "faces": {
+                "down":  { "uv": [0, 0, 16, 16], "texture": "#bottom", "cullface": "down" },
+                "up":    { "uv": [0, 0, 16, 16], "texture": "#top",    "cullface": "up", "tintindex": 0 },
+                "north": { "uv": [0, 0, 16, 16], "texture": "#side",   "cullface": "north" },
+                "south": { "uv": [0, 0, 16, 16], "texture": "#side",   "cullface": "south" },
+                "west":  { "uv": [0, 0, 16, 16], "texture": "#side",   "cullface": "west" },
+                "east":  { "uv": [0, 0, 16, 16], "texture": "#side",   "cullface": "east" }
+            }},
+            { "from": [0, 0, 0], "to": [16, 16, 16], "faces": {
+                "north": { "uv": [0, 0, 16, 16], "texture": "#overlay", "tintindex": 0, "cullface": "north" },
+                "south": { "uv": [0, 0, 16, 16], "texture": "#overlay", "tintindex": 0, "cullface": "south" },
+                "west":  { "uv": [0, 0, 16, 16], "texture": "#overlay", "tintindex": 0, "cullface": "west" },
+                "east":  { "uv": [0, 0, 16, 16], "texture": "#overlay", "tintindex": 0, "cullface": "east" }
+            }}
+        ]
+    })");
+
+    mmep::assets::AssetVfs vfs;
+    REQUIRE(vfs.add_path_source({"pack", "Pack", mmep::assets::SourceLayer::VanillaBase, tmp.path, true, 0}).ok());
+    mmep::assets::ModelResolver models(vfs);
+    mmep::assets::TextureRegistry textures(vfs);
+    mmep::assets::BiomeColorRegistry biomes(vfs);
+
+    const auto wdir = tmp.path / "world";
+    std::filesystem::create_directories(wdir / "region");
+    {
+        mmep::nbt::NbtCompound data;
+        data.entries["LevelName"] = mmep::nbt::NbtTag(std::string("Batch14Grass"));
+        data.entries["DataVersion"] = mmep::nbt::NbtTag(std::int32_t{3465});
+        mmep::nbt::NbtCompound root;
+        root.entries["Data"] = mmep::nbt::NbtTag(std::move(data));
+        mmep::nbt::WriteOptions nwo{};
+        nwo.compression = mmep::nbt::CompressionKind::Gzip;
+        auto nbt_res = mmep::nbt::serialize_nbt(mmep::nbt::NamedTag{"", mmep::nbt::NbtTag(std::move(root))}, nwo);
+        REQUIRE(nbt_res.ok());
+        REQUIRE(mmep::io::write_file_atomic_durable(wdir / "level.dat", nbt_res.value()).ok());
+
+        mmep::world::BlockStateInterner b_int;
+        mmep::world::BiomeInterner bm_int;
+        mmep::world::ChunkData ch;
+        ch.pos = {0, 0};
+        ch.data_version = 3465;
+        ch.set_block(2, 64, 2, b_int.intern_simple("minecraft:grass_block"));
+        auto enc_res = mmep::world::encode_chunk_nbt(ch, b_int, bm_int);
+        REQUIRE(enc_res.ok());
+        auto wire_res = mmep::nbt::serialize_nbt(enc_res.value());
+        REQUIRE(wire_res.ok());
+        std::map<mmep::world::RegionChunkKey, std::optional<mmep::world::RawChunkPayload>> updates;
+        updates[{0, 0}] = mmep::world::RawChunkPayload{
+            mmep::world::kChunkCompZlib, 1000, std::move(wire_res.value())};
+        REQUIRE(mmep::world::write_region_chunks_atomic(
+                    wdir / "region" / "r.0.0.mca", mmep::world::RegionPos{0, 0}, updates)
+                    .ok());
+    }
+
+    mmep::world::WorldSessionOptions wopts{};
+    wopts.safe_copy_mode = false;
+    auto sess_res = mmep::world::WorldSession::open(wdir, "minecraft:overworld", wopts);
+    REQUIRE(sess_res.ok());
+
+    mmep::mesher::MeshOptions mopt;
+    mopt.deduplicate_double_sided_faces = true; // Blender export mode!
+    auto mesh_res = mmep::mesher::mesh_world_box(
+        *sess_res.value(), models, textures, biomes, {0, 64, 0}, {4, 65, 4}, mopt);
+    REQUIRE(mesh_res.ok());
+    const auto& mr = mesh_res.value();
+
+    // Must emit EXACTLY 6 quads total (1 bottom, 1 top, 4 composited Opaque sides — ZERO Cutout overlay quads!)
+    std::size_t total_quads = 0;
+    std::size_t cutout_quads = 0;
+    std::string comp_tid;
+    for (const auto& b : mr.batches) {
+        const std::size_t q = b.indices.size() / 6;
+        total_quads += q;
+        if (b.bucket == mmep::assets::AlphaClass::Cutout) {
+            cutout_quads += q;
+        }
+        const std::string& tid = mr.texture_ids[b.texture_index];
+        if (tid.starts_with("mmep:ovcomp_")) {
+            comp_tid = tid;
+            CHECK(b.bucket == mmep::assets::AlphaClass::Opaque);
+            CHECK(q == 4);
+        }
+    }
+    CHECK(total_quads == 6);
+    CHECK(cutout_quads == 0);
+    REQUIRE(!comp_tid.empty());
+
+    // Verify top pixel is biome-tinted green (80,180,60) and bottom pixel is brown dirt (130,90,60)
+    auto comp_tex = textures.load_texture(comp_tid);
+    REQUIRE(comp_tex.ok());
+    const auto& px = comp_tex.value()->rgba_first_frame;
+    REQUIRE(px.size() == 16ULL * 16ULL * 4ULL);
+    // Row 0 (top grass fringe)
+    CHECK(px[0] == 80);
+    CHECK(px[1] == 180);
+    CHECK(px[2] == 60);
+    CHECK(px[3] == 255);
+    // Row 12 (bottom dirt)
+    const std::size_t bot = (12ULL * 16ULL + 0ULL) * 4ULL;
+    CHECK(px[bot + 0] == 130);
+    CHECK(px[bot + 1] == 90);
+    CHECK(px[bot + 2] == 60);
+    CHECK(px[bot + 3] == 255);
 }

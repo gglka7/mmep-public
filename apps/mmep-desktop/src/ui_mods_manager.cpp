@@ -2117,11 +2117,13 @@ void draw_mod_adapters_tab_prism(
         const std::size_t hidden_cnt = adapters ? adapters->hidden_block_count() : 0;
         const std::size_t src_cnt = adapters ? adapters->loaded_sources().size() : 0;
 
-        ImGui::Text(
+        ImGui::TextWrapped(
             "Загружено правил: %zu (геометрия v2: %zu | алиасы: %zu | текстуры: %zu | оттенки: %zu | альфа: %zu | скрытые: %zu)",
             total_rules, geom_cnt, alias_cnt, tex_cnt, tint_cnt, alpha_cnt, hidden_cnt);
-        ImGui::TextDisabled(
+        ImGui::PushStyleColor(ImGuiCol_Text, colors.text_muted);
+        ImGui::TextWrapped(
             "Встроенные C++ кодеки (9): LittleTiles, Chisels & Bits, Yuushya, Create (+CTM/Vault/Tank), FramedBlocks, Domum Ornamentum, API v2, Athena CTM, CTM/Fusion.");
+        ImGui::PopStyleColor();
 
         ImGui::Spacing();
 
@@ -2133,22 +2135,24 @@ void draw_mod_adapters_tab_prism(
                 ImVec2(0.0f, 0.0f),
                 ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
             if (!missing_counts.empty()) {
-                ImGui::TextColored(
-                    colors.status_warn,
+                ImGui::PushStyleColor(ImGuiCol_Text, colors.status_warn);
+                ImGui::TextWrapped(
                     "В текущей 3D-сцене найдено неизвестных блоков: %zu видов (%zu шт.)",
                     missing_counts.size(),
                     missing_instances);
+                ImGui::PopStyleColor();
             } else {
-                ImGui::TextColored(
-                    colors.status_ok,
+                ImGui::PushStyleColor(ImGuiCol_Text, colors.status_ok);
+                ImGui::TextWrapped(
                     "В текущей 3D-сцене неизвестных блоков нет (0 видов). Можно сохранить пустой стартовый шаблон API v2.");
+                ImGui::PopStyleColor();
             }
 
             ImGui::Spacing();
             ImGui::BeginDisabled(non_stream_busy);
             if (draw_icon_button(
                     UiIcon::Save,
-                    "Сохранить шаблон mmep_adapter.json для неизвестных блоков карты",
+                    "Шаблон mmep_adapter.json...",
                     colors,
                     !missing_counts.empty(),
                     ImVec2(0.0f, 28.0f))) {
@@ -2171,14 +2175,14 @@ void draw_mod_adapters_tab_prism(
                     ImGui::SetTooltip("Сохранить пустой валидный шаблон mmep_adapter.json (schema_version: 2).");
                 }
             }
-            ImGui::SameLine(0.0f, 8.0f);
-            if (draw_icon_button(UiIcon::Refresh, "Обновить адаптеры", colors, false, ImVec2(0.0f, 28.0f))) {
+            ImGui::SameLine(0.0f, 6.0f);
+            if (draw_icon_button(UiIcon::Refresh, "Обновить", colors, false, ImVec2(0.0f, 28.0f))) {
                 state.reload_mod_adapters();
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Перечитать mmep_adapter.json из VFS и папок adapters/ и обновить 3D-сцену");
             }
-            ImGui::SameLine(0.0f, 8.0f);
+            ImGui::SameLine(0.0f, 6.0f);
             if (draw_icon_button(UiIcon::Folder, "Папка adapters/", colors, false, ImVec2(0.0f, 28.0f))) {
                 const auto adir = state.user_adapters_dir();
                 if (!adir.empty()) {
@@ -2191,6 +2195,33 @@ void draw_mod_adapters_tab_prism(
                 const auto adir = state.user_adapters_dir();
                 ImGui::SetTooltip("Открыть пользовательскую папку адаптеров:\n%s",
                                   mmep::io::path_to_utf8(adir).c_str());
+            }
+            // Вторая строка: встроенная документация API v2 (ЛКМ открыть, ПКМ скопировать/сохранить .md)
+            if (draw_icon_button(UiIcon::Layers, "Справка API v2 (ПКМ: копировать/сохранить)", colors, false, ImVec2(0.0f, 26.0f))) {
+                const auto doc = state.materialize_embedded_doc(false);
+                if (!doc.empty()) {
+                    (void)open_path_in_os(doc, &state);
+                } else {
+                    state.show_toast("Не удалось открыть встроенный MODDING_API.md");
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("ЛКМ — открыть встроенный MODDING_API.md\nПКМ — скопировать в буфер обмена или сохранить файл .md");
+            }
+            if (ImGui::BeginPopupContextItem("##ModdingApiDocCtx")) {
+                if (ImGui::MenuItem("Скопировать MODDING_API.md в буфер обмена")) {
+                    const std::string copy_str(state.embedded_modding_api_markdown());
+                    ImGui::SetClipboardText(copy_str.c_str());
+                    state.show_toast("MODDING_API.md скопирован в буфер обмена!");
+                }
+                if (ImGui::MenuItem("Сохранить MODDING_API.md как файл...")) {
+                    open_native_dialog(window, state, DialogAction::SaveEmbeddedModdingApiDoc);
+                }
+                if (ImGui::MenuItem("Открыть в редакторе")) {
+                    const auto doc = state.materialize_embedded_doc(false);
+                    if (!doc.empty()) (void)open_path_in_os(doc, &state);
+                }
+                ImGui::EndPopup();
             }
             ImGui::EndDisabled();
         }
@@ -2446,13 +2477,35 @@ void draw_mod_adapters_tab_prism(
                 "##PrismAdapterRulesTbl",
                 3,
                 ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
-                    ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp,
+                    ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp |
+                    ImGuiTableFlags_Sortable | ImGuiTableFlags_SortTristate,
                 ImVec2(0.0f, tbl_h))) {
             ImGui::TableSetupScrollFreeze(0, 1);
-            ImGui::TableSetupColumn("Тип", ImGuiTableColumnFlags_WidthFixed, 114.0f);
-            ImGui::TableSetupColumn("ID блока / текстуры", ImGuiTableColumnFlags_WidthStretch, 1.5f);
-            ImGui::TableSetupColumn("Правило / параметры", ImGuiTableColumnFlags_WidthStretch, 1.8f);
+            ImGui::TableSetupColumn("Тип", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_DefaultSort, 114.0f, 0);
+            ImGui::TableSetupColumn("ID блока / текстуры", ImGuiTableColumnFlags_WidthStretch, 1.5f, 1);
+            ImGui::TableSetupColumn("Правило / параметры", ImGuiTableColumnFlags_WidthStretch, 1.8f, 2);
             ImGui::TableHeadersRow();
+
+            if (ImGuiTableSortSpecs* sort_specs = ImGui::TableGetSortSpecs()) {
+                if (sort_specs->SpecsCount > 0) {
+                    const ImGuiTableColumnSortSpecs& sp = sort_specs->Specs[0];
+                    const bool asc = (sp.SortDirection != ImGuiSortDirection_Descending);
+                    std::sort(rows.begin(), rows.end(), [&](const AdapterRuleRow& a, const AdapterRuleRow& b) {
+                        int cmp = 0;
+                        if (sp.ColumnUserID == 0) {
+                            cmp = (a.category < b.category) ? -1 : ((a.category > b.category) ? 1 : a.key.compare(b.key));
+                        } else if (sp.ColumnUserID == 1) {
+                            cmp = a.key.compare(b.key);
+                            if (cmp == 0) cmp = (a.category < b.category) ? -1 : ((a.category > b.category) ? 1 : 0);
+                        } else {
+                            cmp = a.detail.compare(b.detail);
+                            if (cmp == 0) cmp = a.key.compare(b.key);
+                        }
+                        return asc ? (cmp < 0) : (cmp > 0);
+                    });
+                }
+                sort_specs->SpecsDirty = false;
+            }
 
             if (rows.empty()) {
                 ImGui::TableNextRow();
@@ -2532,9 +2585,10 @@ void draw_lua_plugins_tab_prism(
             ImGui::SameLine(0.0f, 10.0f);
             ImGui::TextColored(colors.status_err, "С ошибками: %zu", error_cnt);
         }
-        ImGui::TextColored(
-            colors.status_ok,
+        ImGui::PushStyleColor(ImGuiCol_Text, colors.status_ok);
+        ImGui::TextWrapped(
             "Песочница Lua 5.4: без os/io/сети/loadfile | лимиты: 50K оп./блок, 8 МиБ ОЗУ | 0%% накладных расходов на ванильные блоки.");
+        ImGui::PopStyleColor();
 
         ImGui::Spacing();
 
@@ -2726,7 +2780,7 @@ void draw_lua_plugins_tab_prism(
                 }
             } else {
                 ImGui::TextDisabled("Выберите Lua-плагин в таблице выше, чтобы увидеть обрабатываемые блоки, автора и диагностику.");
-                ImGui::TextDisabled("Как создать плагин через ИИ: выполните `mmep-cli inspect-mod <mod.jar>` и отправьте вывод + docs/MMEP_LUA_SKILL.md в чат с ИИ.");
+                ImGui::TextWrapped("Как создать плагин через ИИ: нажмите ПКМ по кнопке «Гайд AI (SKILL.md)» справа, скопируйте скилл и отправьте его ИИ вместе с выводом `mmep-cli inspect-mod <mod.jar>`.");
             }
         }
         ImGui::EndChild();
@@ -2798,15 +2852,38 @@ void draw_lua_plugins_tab_prism(
                               mmep::io::path_to_utf8(pdir).c_str());
         }
         if (draw_icon_button(UiIcon::Layers, "Гайд AI (SKILL.md)", colors, false, ImVec2(-1.0f, 26.0f))) {
-            const auto doc = state.find_lua_skill_doc();
+            const auto doc = state.materialize_embedded_doc(true);
             if (!doc.empty()) {
                 (void)open_path_in_os(doc, &state);
             } else {
-                state.show_toast("Гайд docs/MMEP_LUA_SKILL.md входит в архив MMEP (папка docs/).");
+                state.show_toast("Не удалось открыть встроенный MMEP_LUA_SKILL.md.");
             }
         }
         if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Открыть docs/MMEP_LUA_SKILL.md — полную документацию API и скилл для ИИ");
+            ImGui::SetTooltip("ЛКМ — открыть встроенный MMEP_LUA_SKILL.md (работает без папки docs/)\nПКМ — скопировать в буфер обмена для ИИ или сохранить .md на диск");
+        }
+        if (ImGui::BeginPopupContextItem("##LuaSkillDocCtx")) {
+            if (ImGui::MenuItem("Скопировать SKILL.md в буфер (для ИИ)")) {
+                const std::string copy_str(state.embedded_lua_skill_markdown());
+                ImGui::SetClipboardText(copy_str.c_str());
+                state.show_toast("MMEP_LUA_SKILL.md скопирован в буфер обмена!");
+            }
+            if (ImGui::MenuItem("Сохранить MMEP_LUA_SKILL.md на диск...")) {
+                open_native_dialog(window, state, DialogAction::SaveEmbeddedLuaSkillDoc);
+            }
+            if (ImGui::MenuItem("Открыть в редакторе")) {
+                const auto doc = state.materialize_embedded_doc(true);
+                if (!doc.empty()) (void)open_path_in_os(doc, &state);
+            }
+            ImGui::EndPopup();
+        }
+        if (draw_icon_button(UiIcon::Copy, "Копировать SKILL (ИИ)", colors, false, ImVec2(-1.0f, 26.0f))) {
+            const std::string copy_str(state.embedded_lua_skill_markdown());
+            ImGui::SetClipboardText(copy_str.c_str());
+            state.show_toast("MMEP_LUA_SKILL.md скопирован в буфер обмена!");
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Мгновенно скопировать встроенный скилл Lua-API в буфер обмена (Ctrl+V в чат с ИИ)");
         }
 
         ImGui::Spacing();
@@ -3022,6 +3099,22 @@ void draw_mods_manager_workspace(
     ImGui::End();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
+}
+
+void draw_mod_adapters_tab_content(
+    SDL_Window* window,
+    AppState& state,
+    const UiColors& colors,
+    float body_h) {
+    draw_mod_adapters_tab_prism(window, state, colors, body_h);
+}
+
+void draw_lua_plugins_tab_content(
+    SDL_Window* window,
+    AppState& state,
+    const UiColors& colors,
+    float body_h) {
+    draw_lua_plugins_tab_prism(window, state, colors, body_h);
 }
 
 } // namespace mmep::desktop

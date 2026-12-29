@@ -486,6 +486,49 @@ void remap_batches_into_buckets(
             }
         }
 
+        // Compute a tiny sub-texel UV inset for strict sub-tile faces (e.g. 3D resource-pack vines/rails
+        // where 1x1px cuboids sit right on a texel border next to alpha=0 pixels, preventing 1px hairline cracks).
+        std::vector<std::array<float, 2>> uv_inset;
+        const bool check_subtile_inset = (batch.bucket == assets::AlphaClass::Cutout || batch.vertices.size() >= 4);
+        if (check_subtile_inset && !batch.indices.empty()) {
+            uv_inset.assign(batch.vertices.size(), {0.0f, 0.0f});
+            std::vector<std::uint8_t> inset_set(batch.vertices.size(), 0U);
+            for (std::size_t ti = 0; ti + 2 < batch.indices.size(); ti += 3) {
+                const std::uint32_t i0 = batch.indices[ti + 0];
+                const std::uint32_t i1 = batch.indices[ti + 1];
+                const std::uint32_t i2 = batch.indices[ti + 2];
+                if (i0 >= batch.vertices.size() || i1 >= batch.vertices.size() || i2 >= batch.vertices.size()) {
+                    continue;
+                }
+                const float u0 = batch.vertices[i0].uv[0], u1 = batch.vertices[i1].uv[0], u2 = batch.vertices[i2].uv[0];
+                const float v0 = batch.vertices[i0].uv[1], v1 = batch.vertices[i1].uv[1], v2 = batch.vertices[i2].uv[1];
+                if (!std::isfinite(u0) || !std::isfinite(u1) || !std::isfinite(u2) ||
+                    !std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2)) {
+                    continue;
+                }
+                const float u_min = std::min({u0, u1, u2});
+                const float u_max = std::max({u0, u1, u2});
+                const float v_min = std::min({v0, v1, v2});
+                const float v_max = std::max({v0, v1, v2});
+                const float span_u = u_max - u_min;
+                const float span_v = v_max - v_min;
+                if ((span_u > 1e-4f && span_u < 0.995f) || (span_v > 1e-4f && span_v < 0.995f)) {
+                    const float cu = 0.5f * (u_min + u_max);
+                    const float cv = 0.5f * (v_min + v_max);
+                    const float eps_u = std::min(0.0005f, span_u * 0.02f);
+                    const float eps_v = std::min(0.0005f, span_v * 0.02f);
+                    for (const std::uint32_t vi : {i0, i1, i2}) {
+                        if (inset_set[vi] != 0U) continue;
+                        const float vu = batch.vertices[vi].uv[0];
+                        const float vv = batch.vertices[vi].uv[1];
+                        uv_inset[vi][0] = (vu < cu) ? eps_u : ((vu > cu) ? -eps_u : 0.0f);
+                        uv_inset[vi][1] = (vv < cv) ? eps_v : ((vv > cv) ? -eps_v : 0.0f);
+                        inset_set[vi] = 1U;
+                    }
+                }
+            }
+        }
+
         for (std::size_t vi = 0; vi < batch.vertices.size(); ++vi) {
             const auto& v = batch.vertices[vi];
             if (!any_vertex) {
@@ -511,8 +554,12 @@ void remap_batches_into_buckets(
             gv.normal[0] = v.normal[0] * em_scale;
             gv.normal[1] = v.normal[1] * em_scale;
             gv.normal[2] = v.normal[2] * em_scale;
-            const float ru = any_oob_uv ? wrap_uv_unit(v.uv[0] - uv_shift_u[vi]) : v.uv[0];
-            const float rv = any_oob_uv ? wrap_uv_unit(v.uv[1] - uv_shift_v[vi]) : v.uv[1];
+            float ru = any_oob_uv ? wrap_uv_unit(v.uv[0] - uv_shift_u[vi]) : v.uv[0];
+            float rv = any_oob_uv ? wrap_uv_unit(v.uv[1] - uv_shift_v[vi]) : v.uv[1];
+            if (!uv_inset.empty()) {
+                ru = std::clamp(ru + uv_inset[vi][0], 0.0f, 1.0f);
+                rv = std::clamp(rv + uv_inset[vi][1], 0.0f, 1.0f);
+            }
             gv.uv[0] = rect.u0 + ru * rect.du;
             gv.uv[1] = rect.v0 + rv * rect.dv;
             gv.color[0] = v.color[0];

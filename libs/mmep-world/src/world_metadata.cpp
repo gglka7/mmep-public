@@ -1584,18 +1584,19 @@ void deduplicate_world_players(std::vector<WorldPlayerInfo>& players) {
         groups[to_lower_ascii_str(trimmed)].push_back(i);
     }
 
-    // Strict weak ordering (acyclic): singleplayer > newest mtime > Online (v4) > canonical UUID
+    // Strict weak ordering (acyclic): Online (v4) > singleplayer > newest mtime > canonical UUID.
+    // A newer offline/pirate .dat must NEVER delete a player's licensed Mojang Online (v4) account!
     auto better = [&](std::size_t ia, std::size_t ib) -> bool {
         const auto& a = players[ia];
         const auto& b = players[ib];
+        if (a.is_online_license() != b.is_online_license()) {
+            return a.is_online_license();
+        }
         if (a.is_singleplayer != b.is_singleplayer) {
             return a.is_singleplayer;
         }
         if (a.last_modified_unix != b.last_modified_unix) {
             return a.last_modified_unix > b.last_modified_unix;
-        }
-        if (a.is_online_license() != b.is_online_license()) {
-            return a.is_online_license();
         }
         return normalize_uuid_key(a.uuid) < normalize_uuid_key(b.uuid);
     };
@@ -1609,10 +1610,10 @@ void deduplicate_world_players(std::vector<WorldPlayerInfo>& players) {
         std::vector<std::size_t> offline_ids;
         for (const std::size_t idx : idxs) {
             const auto& p = players[idx];
-            if (p.is_singleplayer) {
-                sp_ids.push_back(idx);
-            } else if (p.is_online_license()) {
+            if (p.is_online_license()) {
                 online_ids.push_back(idx);
+            } else if (p.is_singleplayer) {
+                sp_ids.push_back(idx);
             } else if (p.is_offline_pirate()) {
                 offline_ids.push_back(idx);
             }
@@ -1634,6 +1635,9 @@ void deduplicate_world_players(std::vector<WorldPlayerInfo>& players) {
         const std::size_t win = *std::min_element(mergeable.begin(), mergeable.end(), better);
         for (const std::size_t idx : mergeable) {
             if (idx == win) continue;
+            if (players[idx].is_singleplayer) {
+                players[win].is_singleplayer = true;
+            }
             if (players[win].custom_alias.empty() && !players[idx].custom_alias.empty()) {
                 players[win].custom_alias = players[idx].custom_alias;
             }

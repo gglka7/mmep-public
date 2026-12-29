@@ -4,6 +4,7 @@
 #include "ui_layout_internal.hpp"
 
 #include "ui_icons.hpp"
+#include "ui_mods_manager.hpp"
 #include "ui_panels.hpp"
 
 #include "mmep/io/atomic_file.hpp"
@@ -64,6 +65,22 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
                 state.preferences_tab = i;
                 state.rebinding_key_action = -1;
             }
+        }
+        ImGui::Separator();
+        char pref_ad_lbl[64];
+        char pref_lua_lbl[64];
+        const std::size_t ad_cnt = state.mod_adapters ? state.mod_adapters->total_rule_count() : 0;
+        const std::size_t lua_cnt = state.lua_plugins ? state.lua_plugins->total_plugin_count() : 0;
+        std::snprintf(pref_ad_lbl, sizeof(pref_ad_lbl), "Адаптеры API v2 (%zu)", ad_cnt);
+        std::snprintf(pref_lua_lbl, sizeof(pref_lua_lbl), "Плагины MMEP (%zu)", lua_cnt);
+        if (draw_icon_nav_item(UiIcon::Layers, pref_ad_lbl, state.preferences_tab == 5, 30.0f, colors)) {
+            state.preferences_tab = 5;
+            state.rebinding_key_action = -1;
+        }
+        if (draw_icon_nav_item(UiIcon::ModPuzzle, pref_lua_lbl, state.preferences_tab == 6, 30.0f, colors,
+                               ImGui::ColorConvertFloat4ToU32(colors.accent_hover))) {
+            state.preferences_tab = 6;
+            state.rebinding_key_action = -1;
         }
     }
     ImGui::EndChild();
@@ -740,6 +757,12 @@ void draw_preferences_modal(SDL_Window* window, AppState& state, const UiColors&
             ImGui::Spacing();
             ImGui::TextDisabled("Файл настроек: %s",
                                 mmep::io::path_to_utf8(resolve_settings_file_path()).c_str());
+        } else if (state.preferences_tab == 5) {
+            const float inner_h = std::max(180.0f, ImGui::GetContentRegionAvail().y);
+            draw_mod_adapters_tab_content(window, state, colors, inner_h);
+        } else if (state.preferences_tab == 6) {
+            const float inner_h = std::max(180.0f, ImGui::GetContentRegionAvail().y);
+            draw_lua_plugins_tab_content(window, state, colors, inner_h);
         } else {
             ImGui::SeparatorText("Назначаемые горячие клавиши");
             ImGui::TextDisabled("Нажмите на кнопку клавиши, чтобы назначить новую (Esc — отмена).");

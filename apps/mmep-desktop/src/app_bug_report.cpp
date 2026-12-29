@@ -524,15 +524,55 @@ mmep::io::Result<std::filesystem::path> create_bug_report_zip(
         "diagnostics.txt",
         string_to_bytes(sanitize_bug_report_text(oss.str(), input.extra_private_strings)));
 
+    std::vector<std::string> added_names;
+    auto already_added = [&](const std::string& zname) -> bool {
+        return std::find(added_names.begin(), added_names.end(), zname) != added_names.end();
+    };
+
     if (!input.active_log_path.empty()) {
+        const std::size_t before_sz = entries.size();
         try_append_sanitized_log(
             input.active_log_path, "mmep-desktop.log", input.extra_private_strings, entries);
+        if (entries.size() > before_sz) {
+            added_names.push_back("mmep-desktop.log");
+        }
     }
     if (!log_dir.empty()) {
-        try_append_sanitized_log(
-            log_dir / "mmep-desktop.prev.log", "mmep-desktop.prev.log", input.extra_private_strings, entries);
-        try_append_sanitized_log(
-            log_dir / "crash.log", "crash.log", input.extra_private_strings, entries);
+        auto add_named_log = [&](const std::filesystem::path& p, const std::string& zname) {
+            if (already_added(zname)) return;
+            const std::size_t before_sz = entries.size();
+            try_append_sanitized_log(p, zname, input.extra_private_strings, entries);
+            if (entries.size() > before_sz) {
+                added_names.push_back(zname);
+            }
+        };
+        add_named_log(log_dir / "mmep-desktop.prev.log", "mmep-desktop.prev.log");
+        add_named_log(log_dir / "crash.log", "crash.log");
+
+        // Pack ALL remaining *.log files from log_dir into the single unified bug-report ZIP
+        std::error_code dec;
+        if (std::filesystem::is_directory(log_dir, dec) && !dec) {
+            std::vector<std::filesystem::path> extra_logs;
+            for (auto it = std::filesystem::directory_iterator(
+                     log_dir, std::filesystem::directory_options::skip_permission_denied, dec);
+                 !dec && it != std::filesystem::directory_iterator();
+                 it.increment(dec)) {
+                std::error_code fec;
+                if (it->is_symlink(fec) || fec || !it->is_regular_file(fec) || fec) continue;
+                const std::string ext = to_lower_fold(mmep::io::path_to_utf8(it->path().extension()));
+                if (ext == ".log") {
+                    extra_logs.push_back(it->path());
+                }
+            }
+            std::sort(extra_logs.begin(), extra_logs.end());
+            for (const auto& lp : extra_logs) {
+                if (added_names.size() >= 32) break;
+                const std::string fname = mmep::io::path_to_utf8(lp.filename());
+                if (fname.empty() || fname == "." || fname == "..") continue;
+                add_named_log(lp, fname);
+            }
+        }
+
         if (input.include_raw_minidump) {
             std::error_code ec;
             const auto dmp_p = log_dir / "crash.dmp";
@@ -547,7 +587,8 @@ mmep::io::Result<std::filesystem::path> create_bug_report_zip(
         }
     }
 
-    auto zip_res = mmep::io::create_zip_in_memory(entries);
+    // Build uncompressed (STORE / method 0) unified ZIP archive with diagnostics + all logs
+    auto zip_res = mmep::io::create_zip_in_memory(entries, false);
     if (!zip_res) {
         return zip_res.error();
     }

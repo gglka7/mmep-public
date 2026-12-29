@@ -47,8 +47,10 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Utility to build ZIP archives in memory (used for tests and pack writers)
+// Utility to build ZIP archives in memory (used for tests, bug reports, and pack writers).
+// When compress == false, writes uncompressed STORE entries (level 0, instant & lossless).
 [[nodiscard]] Result<std::vector<std::uint8_t>> create_zip_in_memory(
-    const std::vector<std::pair<std::string, std::vector<std::uint8_t>>>& entries);
+    const std::vector<std::pair<std::string, std::vector<std::uint8_t>>>& entries,
+    bool compress = true);
 
 } // namespace mmep::io

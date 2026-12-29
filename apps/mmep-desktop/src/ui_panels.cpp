@@ -2265,9 +2265,20 @@ void draw_left_world_and_assets_panel(SDL_Window* window, AppState& state) {
                                                 ImGui::SetTooltip("Задать локальную UI-метку игрока (оригинал и сохран мира НЕ изменяются!)");
                                             }
                                             ImGui::SameLine(0.0f, 5.0f);
-                                            // Понятный цветной бейдж типа аккаунта вместо непонятных [v3]/[v4]
+                                            // Понятные цветные бейджи: для одиночного хоста с лицензионным/пиратским UUID
+                                            // показываем и [Один.], и тип аккаунта, чтобы бейджи всегда совпадали со счётчиком вкладок!
                                             if (p.is_singleplayer) {
                                                 ImGui::TextColored(colors.status_warn, "[Один.]");
+                                                if (p.is_online_license()) {
+                                                    ImGui::SameLine(0.0f, 3.0f);
+                                                    ImGui::TextColored(colors.status_ok, "[Лиц.]");
+                                                } else if (p.is_offline_pirate()) {
+                                                    ImGui::SameLine(0.0f, 3.0f);
+                                                    ImGui::TextColored(colors.status_warn, "[Пират.]");
+                                                } else if (p.is_bedrock_floodgate()) {
+                                                    ImGui::SameLine(0.0f, 3.0f);
+                                                    ImGui::TextColored(ImVec4(0.32f, 0.84f, 0.96f, 1.0f), "[Bedrock]");
+                                                }
                                             } else if (p.is_bedrock_floodgate()) {
                                                 ImGui::TextColored(ImVec4(0.32f, 0.84f, 0.96f, 1.0f), "[Bedrock]");
                                             } else if (p.is_online_license()) {

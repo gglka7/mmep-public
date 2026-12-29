@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <filesystem>
+#include <string>
 
 namespace mmep::exporter {
 
@@ -24,6 +25,7 @@ struct ObjExportOptions {
     GeometrySplitMode split_mode = GeometrySplitMode::Monolithic;         // Monolithic / SplitByMaterial / SplitByBlockType
     TextureExportMode texture_mode = TextureExportMode::IndividualPngs;   // Atlas / IndividualPngs / SolidColors
     int atlas_gutter_px = 4;          // Extruded gutter px when texture_mode == TextureExportMode::Atlas
+    std::string textures_subdir = "textures"; // Relative texture folder name for IndividualPngs (collision-safe override)
     std::array<float, 3> world_offset = {0.0f, 0.0f, 0.0f}; // Global tile offset in unscaled blocks
 };
 

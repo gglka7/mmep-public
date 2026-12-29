@@ -398,6 +398,152 @@ std::string bake_composited_banner_texture(
     return key;
 }
 
+// CPU-composites exact same-box Opaque base + Cutout/Translucent overlays (e.g. grass_block_side + grass_block_side_overlay,
+// and modded *_grass_block variants) into ONE single cached Opaque texture for Blender GLB/OBJ exports.
+// Eliminates 100% of distant coplanar Z-fighting at any Blender Clip Start/End and halves grass-side triangles!
+std::string bake_composited_overlay_texture(
+    std::string_view base_tex,
+    std::array<std::uint8_t, 4> base_col,
+    const std::vector<std::pair<std::string, std::array<std::uint8_t, 4>>>& overlays,
+    assets::TextureRegistry& textures) {
+    if (base_tex.empty() || overlays.empty()) {
+        return {};
+    }
+    auto q4 = [](std::uint8_t v) noexcept -> std::uint8_t {
+        if (v >= 254U) return 255U;
+        const int s = (static_cast<int>(v) + 2) / 4 * 4;
+        return static_cast<std::uint8_t>(std::clamp(s, 0, 255));
+    };
+    const std::array<std::uint8_t, 4> qb{q4(base_col[0]), q4(base_col[1]), q4(base_col[2]), 255U};
+
+    // Deterministic 64-bit FNV-1a key over base texture, quantized base tint, and all overlay layers
+    std::uint64_t h = 14695981039346656037ULL;
+    auto mix_str = [&](std::string_view sv) noexcept {
+        for (unsigned char c : sv) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        h ^= 0xFFU;
+        h *= 1099511628211ULL;
+    };
+    auto mix_rgb = [&](const std::array<std::uint8_t, 4>& c) noexcept {
+        for (int k = 0; k < 3; ++k) {
+            h ^= c[static_cast<std::size_t>(k)];
+            h *= 1099511628211ULL;
+        }
+    };
+    mix_str(base_tex);
+    mix_rgb(qb);
+    std::vector<std::array<std::uint8_t, 4>> qovs;
+    qovs.reserve(overlays.size());
+    for (const auto& [otex, ocol] : overlays) {
+        const std::array<std::uint8_t, 4> qo{q4(ocol[0]), q4(ocol[1]), q4(ocol[2]), 255U};
+        qovs.push_back(qo);
+        mix_str(otex);
+        mix_rgb(qo);
+    }
+    char key_buf[40];
+    std::snprintf(key_buf, sizeof(key_buf), "mmep:ovcomp_%016llx", static_cast<unsigned long long>(h));
+    const std::string key(key_buf);
+    if (textures.load_texture(key).ok()) {
+        return key;
+    }
+
+    auto base_res = textures.load_texture(base_tex);
+    if (!base_res || base_res.value() == nullptr) {
+        return {};
+    }
+    const auto& bt = *base_res.value();
+    if (bt.frame_width <= 0 || bt.frame_height <= 0 || bt.rgba_first_frame.empty() ||
+        bt.alpha_class != assets::AlphaClass::Opaque) {
+        return {};
+    }
+
+    int w = bt.frame_width;
+    int h_px = bt.frame_height;
+    std::vector<std::shared_ptr<const assets::DecodedTexture>> loaded_ovs;
+    loaded_ovs.reserve(overlays.size());
+    for (const auto& [otex, ocol] : overlays) {
+        (void)ocol;
+        auto ov_res = textures.load_texture(otex);
+        if (!ov_res || ov_res.value() == nullptr ||
+            ov_res.value()->frame_width <= 0 || ov_res.value()->frame_height <= 0 ||
+            ov_res.value()->rgba_first_frame.empty()) {
+            return {};
+        }
+        w = std::max(w, ov_res.value()->frame_width);
+        h_px = std::max(h_px, ov_res.value()->frame_height);
+        loaded_ovs.push_back(ov_res.value());
+    }
+    if (w > 512 || h_px > 512) {
+        return {};
+    }
+
+    std::vector<std::uint8_t> canvas(static_cast<std::size_t>(w) * static_cast<std::size_t>(h_px) * 4ULL, 255U);
+    const float br_mul = static_cast<float>(qb[0]) / 255.0f;
+    const float bg_mul = static_cast<float>(qb[1]) / 255.0f;
+    const float bb_mul = static_cast<float>(qb[2]) / 255.0f;
+    for (int y = 0; y < h_px; ++y) {
+        const int sy = (bt.frame_height == h_px) ? y : (y * bt.frame_height / h_px);
+        for (int x = 0; x < w; ++x) {
+            const int sx = (bt.frame_width == w) ? x : (x * bt.frame_width / w);
+            const std::size_t si = (static_cast<std::size_t>(sy) * static_cast<std::size_t>(bt.frame_width) +
+                                    static_cast<std::size_t>(sx)) * 4ULL;
+            const std::size_t di = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                                    static_cast<std::size_t>(x)) * 4ULL;
+            canvas[di + 0] = static_cast<std::uint8_t>(std::clamp(bt.rgba_first_frame[si + 0] * br_mul + 0.5f, 0.0f, 255.0f));
+            canvas[di + 1] = static_cast<std::uint8_t>(std::clamp(bt.rgba_first_frame[si + 1] * bg_mul + 0.5f, 0.0f, 255.0f));
+            canvas[di + 2] = static_cast<std::uint8_t>(std::clamp(bt.rgba_first_frame[si + 2] * bb_mul + 0.5f, 0.0f, 255.0f));
+            canvas[di + 3] = 255U;
+        }
+    }
+
+    for (std::size_t oi = 0; oi < loaded_ovs.size(); ++oi) {
+        const auto& ot = *loaded_ovs[oi];
+        const auto& qo = qovs[oi];
+        const float or_mul = static_cast<float>(qo[0]) / 255.0f;
+        const float og_mul = static_cast<float>(qo[1]) / 255.0f;
+        const float ob_mul = static_cast<float>(qo[2]) / 255.0f;
+        const bool cutout_test = (ot.alpha_class == assets::AlphaClass::Cutout);
+        for (int y = 0; y < h_px; ++y) {
+            const int sy = (ot.frame_height == h_px) ? y : (y * ot.frame_height / h_px);
+            for (int x = 0; x < w; ++x) {
+                const int sx = (ot.frame_width == w) ? x : (x * ot.frame_width / w);
+                const std::size_t si = (static_cast<std::size_t>(sy) * static_cast<std::size_t>(ot.frame_width) +
+                                        static_cast<std::size_t>(sx)) * 4ULL;
+                const std::uint8_t oa = ot.rgba_first_frame[si + 3];
+                if (cutout_test) {
+                    if (oa < 128U) continue;
+                    const std::size_t di = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                                            static_cast<std::size_t>(x)) * 4ULL;
+                    canvas[di + 0] = static_cast<std::uint8_t>(std::clamp(ot.rgba_first_frame[si + 0] * or_mul + 0.5f, 0.0f, 255.0f));
+                    canvas[di + 1] = static_cast<std::uint8_t>(std::clamp(ot.rgba_first_frame[si + 1] * og_mul + 0.5f, 0.0f, 255.0f));
+                    canvas[di + 2] = static_cast<std::uint8_t>(std::clamp(ot.rgba_first_frame[si + 2] * ob_mul + 0.5f, 0.0f, 255.0f));
+                    canvas[di + 3] = 255U;
+                } else {
+                    if (oa == 0U) continue;
+                    const float sa = static_cast<float>(oa) / 255.0f;
+                    const float inv_sa = 1.0f - sa;
+                    const float sr = ot.rgba_first_frame[si + 0] * or_mul;
+                    const float sg = ot.rgba_first_frame[si + 1] * og_mul;
+                    const float sb = ot.rgba_first_frame[si + 2] * ob_mul;
+                    const std::size_t di = (static_cast<std::size_t>(y) * static_cast<std::size_t>(w) +
+                                            static_cast<std::size_t>(x)) * 4ULL;
+                    canvas[di + 0] = static_cast<std::uint8_t>(std::clamp(sr * sa + canvas[di + 0] * inv_sa + 0.5f, 0.0f, 255.0f));
+                    canvas[di + 1] = static_cast<std::uint8_t>(std::clamp(sg * sa + canvas[di + 1] * inv_sa + 0.5f, 0.0f, 255.0f));
+                    canvas[di + 2] = static_cast<std::uint8_t>(std::clamp(sb * sa + canvas[di + 2] * inv_sa + 0.5f, 0.0f, 255.0f));
+                    canvas[di + 3] = 255U;
+                }
+            }
+        }
+    }
+
+    if (textures.register_procedural_texture(key, w, h_px, std::move(canvas), assets::AlphaClass::Opaque) == nullptr) {
+        return {};
+    }
+    return key;
+}
+
 bool is_connectable_fence_id(std::string_view id) noexcept {
     return id.ends_with("_fence") && !id.ends_with("fence_gate");
 }
@@ -2926,6 +3072,11 @@ io::Result<MeshResult> mesh_snapshot_box(
                     const bool self_is_leaves = assets::is_leaves_block_id(st.id);
                     const bool self_is_pane = is_glass_pane_or_bars(st.id);
 
+                    std::vector<std::uint8_t> consumed_overlay_face;
+                    if (options.deduplicate_double_sided_faces && model.elements.size() > 1) {
+                        consumed_overlay_face.assign(model.elements.size() * 6ULL, 0U);
+                    }
+
                     for (std::size_t elem_idx = 0; elem_idx < model.elements.size(); ++elem_idx) {
                         emitted_any_model_geo = true;
                         const auto& elem = model.elements[elem_idx];
@@ -2979,6 +3130,11 @@ io::Result<MeshResult> mesh_snapshot_box(
                              (std::fabs(hi[2] - lo[2]) < 0.005f * kInv16));
 
                         for (int di = 0; di < 6; ++di) {
+                            if (!consumed_overlay_face.empty() &&
+                                consumed_overlay_face[elem_idx * 6ULL + static_cast<std::size_t>(di)] != 0U) {
+                                ++result.stats.faces_culled;
+                                continue;
+                            }
                             const auto& face_opt = elem.faces[static_cast<std::size_t>(di)];
                             if (!face_opt.has_value()) {
                                 continue;
@@ -3004,7 +3160,8 @@ io::Result<MeshResult> mesh_snapshot_box(
                             const auto world_face_dir = rotate_direction(base_dir, part.rot_x, part.rot_y, part.rot_z);
 
                             // For double-sided raytracers (Blender Cycles OBJ/GLB), avoid emitting back-to-back twin faces
-                            // on zero-thickness cross plants (dripstone/poppy/grass) and thin powder_snow shells.
+                            // on zero-thickness cross plants (dripstone/poppy/grass/chain/lantern/bamboo/sculk_vein)
+                            // and thin powder_snow shells.
                             if (options.deduplicate_double_sided_faces) {
                                 const auto opp_dir = opposite_direction(base_dir);
                                 const auto& opp_face = elem.faces[static_cast<std::size_t>(opp_dir)];
@@ -3013,8 +3170,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                                     is_negative_axis_dir(base_dir) &&
                                     opp_face->texture == face.texture &&
                                     opp_face->tintindex == face.tintindex &&
-                                    !opp_face->cullface.has_value() &&
-                                    !face.cullface.has_value()) {
+                                    opp_face->cullface == face.cullface) {
                                     ++result.stats.faces_culled;
                                     continue;
                                 }
@@ -3043,6 +3199,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 (lo[0] >= -1e-3f && hi[0] <= 1.0f + 1e-3f &&
                                  lo[1] >= -1e-3f && hi[1] <= 1.0f + 1e-3f &&
                                  lo[2] >= -1e-3f && hi[2] <= 1.0f + 1e-3f);
+                            bool leaf_cross_species_inset = false;
                             if (options.face_culling && eff_cull_dir.has_value() && elem_within_unit_cube) {
                                 const auto world_cull_dir = rotate_direction(
                                     *eff_cull_dir, part.rot_x, part.rot_y, part.rot_z);
@@ -3089,11 +3246,16 @@ io::Result<MeshResult> mesh_snapshot_box(
                                                 if (options.solid_leaves && assets::is_leaves_block_id(n_st.id)) {
                                                     culled = true;
                                                 } else if (options.deduplicate_double_sided_faces &&
-                                                           n_st.id == st.id &&
+                                                           assets::is_leaves_block_id(n_st.id) &&
                                                            is_negative_axis_dir(world_cull_dir)) {
-                                                    // In double-sided export mode (Blender Cycles), emit only 1 shared face
-                                                    // between identical adjacent leaves (+X/+Y/+Z), eliminating coplanar Z-fighting.
-                                                    culled = true;
+                                                    if (n_st.id == st.id) {
+                                                        // Emit only 1 shared face between identical adjacent leaves (+X/+Y/+Z)
+                                                        culled = true;
+                                                    } else {
+                                                        // Different leaf species touching: micro-inset negative face inward
+                                                        // so double-sided Blender materials never Z-fight at the shared plane.
+                                                        leaf_cross_species_inset = true;
+                                                    }
                                                 }
                                             } else if (!self_is_opaque && app.is_full_opaque_cube) {
                                                 // Cull internal faces ONLY between identical non-opaque full cubes (glass/ice/slime),
@@ -3119,38 +3281,100 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 p = rotate_point_variant(p, part.rot_x, part.rot_y, part.rot_z);
                             }
 
-                            // Detect coplanar overlay faces (e.g. grass_block side overlay, redstone_dust_overlay)
-                            // so they receive a micro-offset along the outward normal, eliminating pitch-black
-                            // coplanar self-intersections in path tracers like Blender Cycles.
+                            // Detect coplanar overlapping faces inside the same model:
+                            // 1) Exact same-box overlays (grass_block_side_overlay, redstone_dust_overlay)
+                            // 2) Overlapping sub-elements on the same plane (modded Blockbench furniture/lockers/straps/papers)
                             std::size_t coplanar_layer_index = 0;
+                            bool exact_same_box_overlay = false;
+                            bool skip_exact_duplicate_face = false;
                             if (elem_idx > 0) {
+                                auto face_plane_and_rect = [](const std::array<float, 3>& f,
+                                                              const std::array<float, 3>& t,
+                                                              assets::Direction d) noexcept
+                                    -> std::array<float, 5> {
+                                    const float x0 = std::min(f[0], t[0]);
+                                    const float x1 = std::max(f[0], t[0]);
+                                    const float y0 = std::min(f[1], t[1]);
+                                    const float y1 = std::max(f[1], t[1]);
+                                    const float z0 = std::min(f[2], t[2]);
+                                    const float z1 = std::max(f[2], t[2]);
+                                    switch (d) {
+                                        case assets::Direction::Down:  return {y0, x0, x1, z0, z1};
+                                        case assets::Direction::Up:    return {y1, x0, x1, z0, z1};
+                                        case assets::Direction::North: return {z0, x0, x1, y0, y1};
+                                        case assets::Direction::South: return {z1, x0, x1, y0, y1};
+                                        case assets::Direction::West:  return {x0, z0, z1, y0, y1};
+                                        case assets::Direction::East:  return {x1, z0, z1, y0, y1};
+                                    }
+                                    return {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                                };
+                                const auto cur_pr = face_plane_and_rect(elem.from, elem.to, base_dir);
                                 for (std::size_t prev_idx = 0; prev_idx < elem_idx; ++prev_idx) {
                                     const auto& pe = model.elements[prev_idx];
-                                    if (pe.from == elem.from && pe.to == elem.to &&
-                                        pe.rotation.has_value() == elem.rotation.has_value() &&
-                                        pe.faces[static_cast<std::size_t>(di)].has_value()) {
-                                        bool rot_eq = true;
-                                        if (pe.rotation.has_value()) {
-                                            rot_eq = (pe.rotation->is_euler == elem.rotation->is_euler &&
-                                                      pe.rotation->rescale == elem.rotation->rescale &&
-                                                      pe.rotation->axis == elem.rotation->axis &&
-                                                      pe.rotation->origin == elem.rotation->origin &&
-                                                      std::fabs(pe.rotation->angle - elem.rotation->angle) < 1e-4f &&
-                                                      std::fabs(pe.rotation->euler_deg[0] - elem.rotation->euler_deg[0]) < 1e-4f &&
-                                                      std::fabs(pe.rotation->euler_deg[1] - elem.rotation->euler_deg[1]) < 1e-4f &&
-                                                      std::fabs(pe.rotation->euler_deg[2] - elem.rotation->euler_deg[2]) < 1e-4f);
+                                    const auto& pf_opt = pe.faces[static_cast<std::size_t>(di)];
+                                    if (!pf_opt.has_value() ||
+                                        pe.rotation.has_value() != elem.rotation.has_value()) {
+                                        continue;
+                                    }
+                                    bool rot_eq = true;
+                                    if (pe.rotation.has_value()) {
+                                        rot_eq = (pe.rotation->is_euler == elem.rotation->is_euler &&
+                                                  pe.rotation->rescale == elem.rotation->rescale &&
+                                                  pe.rotation->axis == elem.rotation->axis &&
+                                                  pe.rotation->origin == elem.rotation->origin &&
+                                                  std::fabs(pe.rotation->angle - elem.rotation->angle) < 1e-4f &&
+                                                  std::fabs(pe.rotation->euler_deg[0] - elem.rotation->euler_deg[0]) < 1e-4f &&
+                                                  std::fabs(pe.rotation->euler_deg[1] - elem.rotation->euler_deg[1]) < 1e-4f &&
+                                                  std::fabs(pe.rotation->euler_deg[2] - elem.rotation->euler_deg[2]) < 1e-4f);
+                                    }
+                                    if (!rot_eq) {
+                                        continue;
+                                    }
+                                    const auto prev_pr = face_plane_and_rect(pe.from, pe.to, base_dir);
+                                    if (std::fabs(cur_pr[0] - prev_pr[0]) > 1e-3f) {
+                                        continue;
+                                    }
+                                    const float ov_u = std::min(cur_pr[2], prev_pr[2]) - std::max(cur_pr[1], prev_pr[1]);
+                                    const float ov_v = std::min(cur_pr[4], prev_pr[4]) - std::max(cur_pr[3], prev_pr[3]);
+                                    if (ov_u > 1e-3f && ov_v > 1e-3f) {
+                                        const bool same_rect =
+                                            std::fabs(cur_pr[1] - prev_pr[1]) < 1e-3f &&
+                                            std::fabs(cur_pr[2] - prev_pr[2]) < 1e-3f &&
+                                            std::fabs(cur_pr[3] - prev_pr[3]) < 1e-3f &&
+                                            std::fabs(cur_pr[4] - prev_pr[4]) < 1e-3f;
+                                        if (same_rect &&
+                                            pf_opt->texture == face.texture &&
+                                            pf_opt->uv == face.uv &&
+                                            pf_opt->tintindex == face.tintindex &&
+                                            pf_opt->rotation == face.rotation) {
+                                            skip_exact_duplicate_face = true;
+                                            break;
                                         }
-                                        if (rot_eq) {
-                                            ++coplanar_layer_index;
+                                        ++coplanar_layer_index;
+                                        if (pe.from == elem.from && pe.to == elem.to) {
+                                            exact_same_box_overlay = true;
                                         }
                                     }
                                 }
                             }
+                            if (skip_exact_duplicate_face) {
+                                ++result.stats.faces_culled;
+                                continue;
+                            }
                             const bool is_multipart_planar_overlay =
                                 (app.parts.size() > 1 && part_idx > 0 &&
                                  is_zero_thick_plane && std::fabs(hi[1] - lo[1]) < 1e-4f);
+                            const bool is_floor_zero_thick_decal =
+                                is_zero_thick_plane &&
+                                !elem.rotation.has_value() &&
+                                part.rot_x == 0 && part.rot_z == 0 &&
+                                base_dir == assets::Direction::Up &&
+                                std::fabs(hi[1] - lo[1]) < 1e-4f &&
+                                std::fabs(lo[1]) < 1e-3f &&
+                                get_block_fast(wx, wy - 1, wz) != world::kAirStateId;
                             const bool is_overlay =
                                 (coplanar_layer_index > 0) ||
+                                is_floor_zero_thick_decal ||
                                 (!is_zero_thick_plane && elem_idx > 0 && face.tintindex >= 0 && tint_kind != TintKind::None);
                             if (options.face_culling && !is_overlay && !elem.rotation.has_value() && !self_is_pane && !self_is_separated_anim) {
                                 FaceMask256 quad_mask{};
@@ -3194,18 +3418,25 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 }
                             }
 
-                            // Micro-offset coplanar overlay faces (grass side overlay, redstone_dust_overlay, multipart wire)
-                            // ONLY. Never offset zero-thickness cross plants (prevents Cycles back-plane shadow dots).
+                            // Micro-offset coplanar overlay faces (grass side overlay, redstone_dust_overlay, multipart wire,
+                            // modded Blockbench overlapping sub-elements, and y=0 floor decals).
+                            // Never offset zero-thickness cross plants (prevents Cycles back-plane shadow dots).
                             float push = 0.0f;
                             if (coplanar_layer_index > 0) {
-                                // Strictly stratify overlay layers above all multipart base offsets
-                                const float step = is_zero_thick_plane ? 0.0015f : 0.001f;
-                                push += static_cast<float>(coplanar_layer_index) * step;
+                                const float step = exact_same_box_overlay
+                                    ? (is_zero_thick_plane ? 0.002f : 0.002f)
+                                    : (is_zero_thick_plane ? 0.0015f : 0.0008f);
+                                push += std::min(0.0045f, static_cast<float>(coplanar_layer_index) * step);
+                            } else if (is_floor_zero_thick_decal) {
+                                push += 0.002f;
                             } else if (is_overlay) {
-                                push += 0.001f;
+                                push += 0.0015f;
                             }
                             if (is_multipart_planar_overlay) {
-                                push += static_cast<float>(std::min<std::size_t>(part_idx, 6)) * 0.0002f;
+                                push += static_cast<float>(std::min<std::size_t>(part_idx, 6)) * 0.00025f;
+                            }
+                            if (leaf_cross_species_inset) {
+                                push -= 0.002f;
                             }
                             for (auto& p : corners) {
                                 p[0] += bx + normal[0] * push;
@@ -3223,39 +3454,44 @@ io::Result<MeshResult> mesh_snapshot_box(
                                     final_face_tex = *alias_tex;
                                 }
                             }
-                            bool apply_default_tint = (face.tintindex >= 0 && tint_kind != TintKind::None);
-                            if (apply_default_tint && adapter_tint_override == nullptr &&
-                                !st.id.starts_with("minecraft:") && !final_face_tex.empty()) {
-                                // Modded biome trees (e.g. autumn/blossom leaves) often inherit `minecraft:block/leaves`
-                                // (`tintindex: 0`) while shipping pre-colored textures; skip green biome tint when chromatic.
-                                if (auto loaded_t = textures.load_texture(final_face_tex)) {
-                                    if (!loaded_t.value()->is_grayscale) {
-                                        apply_default_tint = false;
+                            auto compute_face_tint = [&](const assets::ModelFace& f, std::string_view ftex) -> std::array<std::uint8_t, 4> {
+                                bool apply_def = (f.tintindex >= 0 && tint_kind != TintKind::None);
+                                if (apply_def && adapter_tint_override == nullptr &&
+                                    !st.id.starts_with("minecraft:") && !ftex.empty()) {
+                                    // Modded biome trees (e.g. autumn/blossom leaves) often inherit `minecraft:block/leaves`
+                                    // (`tintindex: 0`) while shipping pre-colored textures; skip green biome tint when chromatic.
+                                    if (auto loaded_t = textures.load_texture(ftex)) {
+                                        if (!loaded_t.value()->is_grayscale) {
+                                            apply_def = false;
+                                        }
                                     }
                                 }
-                            }
-                            auto color = apply_default_tint
-                                ? sample_blended_tint(wx, wy, wz, tint_kind, &st, face.tintindex)
-                                : std::array<std::uint8_t, 4>{255, 255, 255, 255};
-                            if (adapter_tint_override != nullptr) {
-                                switch (adapter_tint_override->kind) {
-                                    case assets::AdapterTintKind::Grass:
-                                        color = sample_blended_tint(wx, wy, wz, TintKind::Grass, &st, face.tintindex);
-                                        break;
-                                    case assets::AdapterTintKind::Foliage:
-                                        color = sample_blended_tint(wx, wy, wz, TintKind::Foliage, &st, face.tintindex);
-                                        break;
-                                    case assets::AdapterTintKind::Water:
-                                        color = sample_blended_tint(wx, wy, wz, TintKind::Water, &st, face.tintindex);
-                                        break;
-                                    case assets::AdapterTintKind::Fixed:
-                                        color = adapter_tint_override->fixed_rgba;
-                                        break;
-                                    case assets::AdapterTintKind::None:
-                                        color = {255, 255, 255, 255};
-                                        break;
+                                auto c = apply_def
+                                    ? sample_blended_tint(wx, wy, wz, tint_kind, &st, f.tintindex)
+                                    : std::array<std::uint8_t, 4>{255, 255, 255, 255};
+                                if (adapter_tint_override != nullptr) {
+                                    switch (adapter_tint_override->kind) {
+                                        case assets::AdapterTintKind::Grass:
+                                            c = sample_blended_tint(wx, wy, wz, TintKind::Grass, &st, f.tintindex);
+                                            break;
+                                        case assets::AdapterTintKind::Foliage:
+                                            c = sample_blended_tint(wx, wy, wz, TintKind::Foliage, &st, f.tintindex);
+                                            break;
+                                        case assets::AdapterTintKind::Water:
+                                            c = sample_blended_tint(wx, wy, wz, TintKind::Water, &st, f.tintindex);
+                                            break;
+                                        case assets::AdapterTintKind::Fixed:
+                                            c = adapter_tint_override->fixed_rgba;
+                                            break;
+                                        case assets::AdapterTintKind::None:
+                                            c = {255, 255, 255, 255};
+                                            break;
+                                    }
                                 }
-                            }
+                                return c;
+                            };
+
+                            auto color = compute_face_tint(face, final_face_tex);
 
                             // Respect actual texture alpha: plain glass/glass_pane (0/255 alpha) stays Cutout
                             // even if MC 26.x tags it force_translucent, preventing depth-write occlusion bugs & d=0.75 haze.
@@ -3267,9 +3503,81 @@ io::Result<MeshResult> mesh_snapshot_box(
                                     alpha_override = assets::AlphaClass::Translucent;
                                 }
                             }
-                            const std::uint8_t elem_emissive = std::max<std::uint8_t>(
+                            std::uint8_t elem_emissive = std::max<std::uint8_t>(
                                 static_cast<std::uint8_t>(std::clamp(elem.light_emission, 0, 15)),
                                 block_emissive_level(st));
+
+                            // In Blender export mode (deduplicate_double_sided_faces), CPU-composite exact same-box
+                            // Opaque base + Cutout/Translucent overlay faces (e.g. grass_block_side + grass_block_side_overlay
+                            // and modded *_grass_block variants) into ONE single Opaque quad -> 0% Z-fighting at ANY distance!
+                            if (!consumed_overlay_face.empty() &&
+                                !is_zero_thick_plane &&
+                                coplanar_layer_index == 0 &&
+                                elem_idx + 1 < model.elements.size() &&
+                                (!alpha_override.has_value() || *alpha_override == assets::AlphaClass::Opaque)) {
+                                std::vector<std::size_t> matched_ov_indices;
+                                std::vector<std::pair<std::string, std::array<std::uint8_t, 4>>> stacked_ovs;
+                                for (std::size_t ov_idx = elem_idx + 1; ov_idx < model.elements.size(); ++ov_idx) {
+                                    if (consumed_overlay_face[ov_idx * 6ULL + static_cast<std::size_t>(di)] != 0U) {
+                                        continue;
+                                    }
+                                    const auto& oe = model.elements[ov_idx];
+                                    const auto& of_opt = oe.faces[static_cast<std::size_t>(di)];
+                                    if (!of_opt.has_value() ||
+                                        oe.from != elem.from || oe.to != elem.to ||
+                                        oe.rotation.has_value() != elem.rotation.has_value() ||
+                                        of_opt->uv != face.uv || of_opt->rotation != face.rotation) {
+                                        continue;
+                                    }
+                                    bool rot_eq = true;
+                                    if (oe.rotation.has_value()) {
+                                        rot_eq = (oe.rotation->is_euler == elem.rotation->is_euler &&
+                                                  oe.rotation->rescale == elem.rotation->rescale &&
+                                                  oe.rotation->axis == elem.rotation->axis &&
+                                                  oe.rotation->origin == elem.rotation->origin &&
+                                                  std::fabs(oe.rotation->angle - elem.rotation->angle) < 1e-4f &&
+                                                  std::fabs(oe.rotation->euler_deg[0] - elem.rotation->euler_deg[0]) < 1e-4f &&
+                                                  std::fabs(oe.rotation->euler_deg[1] - elem.rotation->euler_deg[1]) < 1e-4f &&
+                                                  std::fabs(oe.rotation->euler_deg[2] - elem.rotation->euler_deg[2]) < 1e-4f);
+                                    }
+                                    if (!rot_eq) continue;
+                                    std::string_view ov_tex = of_opt->texture;
+                                    if (options.adapters != nullptr) {
+                                        if (auto alias_t = options.adapters->find_texture_alias(of_opt->texture)) {
+                                            ov_tex = *alias_t;
+                                        }
+                                    }
+                                    auto ov_loaded = textures.load_texture(ov_tex);
+                                    if (!ov_loaded || ov_loaded.value() == nullptr ||
+                                        ov_loaded.value()->alpha_class == assets::AlphaClass::Opaque) {
+                                        continue;
+                                    }
+                                    matched_ov_indices.push_back(ov_idx);
+                                    stacked_ovs.emplace_back(std::string(ov_tex), compute_face_tint(*of_opt, ov_tex));
+                                    elem_emissive = std::max<std::uint8_t>(
+                                        elem_emissive,
+                                        static_cast<std::uint8_t>(std::clamp(oe.light_emission, 0, 15)));
+                                }
+                                if (!stacked_ovs.empty()) {
+                                    const std::string comp_key =
+                                        bake_composited_overlay_texture(final_face_tex, color, stacked_ovs, textures);
+                                    if (!comp_key.empty()) {
+                                        for (const std::size_t ov_idx : matched_ov_indices) {
+                                            consumed_overlay_face[ov_idx * 6ULL + static_cast<std::size_t>(di)] = 1U;
+                                        }
+                                        collector.emit_quad(
+                                            comp_key,
+                                            assets::AlphaClass::Opaque,
+                                            corners,
+                                            shading_normal,
+                                            uvs,
+                                            {255, 255, 255, 255},
+                                            elem_emissive);
+                                        continue;
+                                    }
+                                }
+                            }
+
                             collector.emit_quad(
                                 std::string(final_face_tex), alpha_override, corners, shading_normal, uvs, color, elem_emissive);
                         }
@@ -3692,29 +4000,57 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 }
                             };
                             if (chest_type == "left" && double_matched) {
-                                constexpr unsigned kSkipEast = (1U << static_cast<unsigned>(assets::Direction::East));
+                                const auto seam_dir = rotate_direction(
+                                    assets::Direction::East, 0, facing_rot_y_deg(st), 0);
+                                const auto seam_off = direction_offset(seam_dir);
+                                const auto n_sid = get_block_fast(wx + seam_off.dx, wy, wz + seam_off.dz);
+                                bool has_partner = false;
+                                if (options.face_culling && n_sid != world::kAirStateId) {
+                                    const auto& n_st = block_interner.get(n_sid);
+                                    if (n_st.id == st.id) {
+                                        auto ntit = n_st.properties.find("type");
+                                        has_partner = (ntit != n_st.properties.end() && ntit->second == "right");
+                                    }
+                                }
+                                const unsigned skip_seam = has_partner
+                                    ? (1U << static_cast<unsigned>(assets::Direction::East))
+                                    : 0U;
                                 emit_chest_uv_box({1.0f, 0.0f, 1.0f}, {16.0f, 9.0f, 15.0f}, resolved_tex,
                                                   0.0f, 19.0f, 15.0f, 10.0f, 14.0f,
-                                                  facing_deg, true, kSkipEast | base_up_skip, 1.0f);
+                                                  facing_deg, true, skip_seam | base_up_skip, 1.0f);
                                 begin_lid_if_split();
                                 emit_chest_uv_box({1.0f, 9.0f, 1.0f}, {16.0f, 14.0f, 15.0f}, resolved_tex,
                                                   0.0f, 0.0f, 15.0f, 5.0f, 14.0f,
-                                                  facing_deg, true, kSkipEast | lid_down_skip, 0.0f);
+                                                  facing_deg, true, skip_seam | lid_down_skip, 0.0f);
                                 emit_chest_uv_box({15.0f, 7.0f, 0.0f}, {16.0f, 11.0f, 1.0f}, resolved_tex,
                                                   0.0f, 0.0f, 1.0f, 4.0f, 1.0f,
-                                                  facing_deg, true, kSkipEast, 0.0f);
+                                                  facing_deg, true, skip_seam, 0.0f);
                             } else if (chest_type == "right" && double_matched) {
-                                constexpr unsigned kSkipWest = (1U << static_cast<unsigned>(assets::Direction::West));
+                                const auto seam_dir = rotate_direction(
+                                    assets::Direction::West, 0, facing_rot_y_deg(st), 0);
+                                const auto seam_off = direction_offset(seam_dir);
+                                const auto n_sid = get_block_fast(wx + seam_off.dx, wy, wz + seam_off.dz);
+                                bool has_partner = false;
+                                if (options.face_culling && n_sid != world::kAirStateId) {
+                                    const auto& n_st = block_interner.get(n_sid);
+                                    if (n_st.id == st.id) {
+                                        auto ntit = n_st.properties.find("type");
+                                        has_partner = (ntit != n_st.properties.end() && ntit->second == "left");
+                                    }
+                                }
+                                const unsigned skip_seam = has_partner
+                                    ? (1U << static_cast<unsigned>(assets::Direction::West))
+                                    : 0U;
                                 emit_chest_uv_box({0.0f, 0.0f, 1.0f}, {15.0f, 9.0f, 15.0f}, resolved_tex,
                                                   0.0f, 19.0f, 15.0f, 10.0f, 14.0f,
-                                                  facing_deg, true, kSkipWest | base_up_skip, 1.0f);
+                                                  facing_deg, true, skip_seam | base_up_skip, 1.0f);
                                 begin_lid_if_split();
                                 emit_chest_uv_box({0.0f, 9.0f, 1.0f}, {15.0f, 14.0f, 15.0f}, resolved_tex,
                                                   0.0f, 0.0f, 15.0f, 5.0f, 14.0f,
-                                                  facing_deg, true, kSkipWest | lid_down_skip, 0.0f);
+                                                  facing_deg, true, skip_seam | lid_down_skip, 0.0f);
                                 emit_chest_uv_box({0.0f, 7.0f, 0.0f}, {1.0f, 11.0f, 1.0f}, resolved_tex,
                                                   0.0f, 0.0f, 1.0f, 4.0f, 1.0f,
-                                                  facing_deg, true, kSkipWest, 0.0f);
+                                                  facing_deg, true, skip_seam, 0.0f);
                             } else {
                                 emit_chest_uv_box({1.0f, 0.0f, 1.0f}, {15.0f, 9.0f, 15.0f}, resolved_tex,
                                                   0.0f, 19.0f, 14.0f, 10.0f, 14.0f,
@@ -3756,11 +4092,19 @@ io::Result<MeshResult> mesh_snapshot_box(
                             constexpr float inv64 = 1.0f / 64.0f;
                             const Vec3 blo{0.0f, 3.0f * kInv16, 0.0f};
                             const Vec3 bhi{1.0f, 9.0f * kInv16, 1.0f};
+                            // Only skip internal seam face when the adjacent partner bed half actually exists
+                            // (prevents hollow open mattresses on isolated beds in Debug Worlds!).
+                            const auto bed_seam_local = is_head ? assets::Direction::South : assets::Direction::North;
+                            const auto bed_seam_world = rotate_direction(bed_seam_local, 0, facing_rot_y_deg(st), 0);
+                            const auto bed_seam_off = direction_offset(bed_seam_world);
+                            const auto bed_n_sid = get_block_fast(wx + bed_seam_off.dx, wy, wz + bed_seam_off.dz);
+                            const bool has_bed_partner =
+                                options.face_culling &&
+                                bed_n_sid != world::kAirStateId &&
+                                block_interner.get(bed_n_sid).id.ends_with("_bed");
                             for (int di = 0; di < 6; ++di) {
                                 const auto dir = static_cast<assets::Direction>(di);
-                                // Skip internal seam face between head and foot halves
-                                if (is_head && dir == assets::Direction::South) continue;
-                                if (!is_head && dir == assets::Direction::North) continue;
+                                if (has_bed_partner && dir == bed_seam_local) continue;
                                 auto corners = build_face_corners(blo, bhi, dir);
                                 for (auto& p : corners) {
                                     p = rotate_vec_y_center(p, facing_deg);
@@ -3987,10 +4331,17 @@ io::Result<MeshResult> mesh_snapshot_box(
                             }
                             // Main pot body [1..15, 0..16, 1..15]: base top/bottom + 4 individual sherd sides
                             // NBT order: [0]=back(South), [1]=left(West), [2]=right(East), [3]=front(North)
+                            // Sherd textures are 16x16 with transparent 1px left/right margins (columns 0 and 15);
+                            // the 14px-wide pot wall maps strictly to u=[1..15]/16 (eliminates black corner stripes!).
                             const Vec3 blo{1.0f * kInv16, 0.0f, 1.0f * kInv16};
                             const Vec3 bhi{15.0f * kInv16, 1.0f, 15.0f * kInv16};
                             constexpr float inv32 = 1.0f / 32.0f;
-                            const std::array<Vec2, 4> full_uv{{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
+                            const std::array<Vec2, 4> sherd_uv{{
+                                {1.0f * kInv16, 0.0f},
+                                {1.0f * kInv16, 1.0f},
+                                {15.0f * kInv16, 1.0f},
+                                {15.0f * kInv16, 0.0f}
+                            }};
                             for (int di = 0; di < 6; ++di) {
                                 const auto dir = static_cast<assets::Direction>(di);
                                 auto corners = build_face_corners(blo, bhi, dir);
@@ -4017,12 +4368,17 @@ io::Result<MeshResult> mesh_snapshot_box(
                                     else if (dir == assets::Direction::West) sidx = 1;
                                     else if (dir == assets::Direction::East) sidx = 2;
                                     else sidx = 3;
-                                    collector.emit_quad(sherd_tex[sidx], assets::AlphaClass::Opaque, corners, n, full_uv, {255, 255, 255, 255});
+                                    collector.emit_quad(sherd_tex[sidx], assets::AlphaClass::Opaque, corners, n, sherd_uv, {255, 255, 255, 255});
                                 }
                             }
-                            // Neck [5..11, 16..17, 5..11] and Collar [4..12, 17..20, 4..12]
+                            // Neck [5..11, 16..17, 5..11] (sides live at y=11, x=0..23 in 32x32 decorated_pot_base.png -> v=5.0f + dz=6.0f = 11)
+                            // and Collar [4..12, 17..20, 4..12] (u=0, v=0 -> top/bottom y=0..7, sides y=8..10)
+                            constexpr unsigned kSkipUpDown =
+                                (1U << static_cast<unsigned>(assets::Direction::Up)) |
+                                (1U << static_cast<unsigned>(assets::Direction::Down));
                             emit_entity_uv_box({5.0f, 16.0f, 5.0f}, {11.0f, 17.0f, 11.0f}, base_tex,
-                                               0.0f, 0.0f, 6.0f, 1.0f, 6.0f, 32.0f, 32.0f, facing_deg);
+                                               0.0f, 5.0f, 6.0f, 1.0f, 6.0f, 32.0f, 32.0f, facing_deg,
+                                               false, kSkipUpDown);
                             emit_entity_uv_box({4.0f, 17.0f, 4.0f}, {12.0f, 20.0f, 12.0f}, base_tex,
                                                0.0f, 0.0f, 8.0f, 3.0f, 8.0f, 32.0f, 32.0f, facing_deg);
                         } else {
@@ -4112,6 +4468,10 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                         if (is_hanging) {
                             const std::string htex = probe_entity_sign_tex(true);
+                            const bool hs_attached =
+                                (!is_wall_hs) &&
+                                (st.properties.find("attached") != st.properties.end() &&
+                                 st.properties.at("attached") == "true");
                             if (!htex.empty()) {
                                 emit_entity_uv_box({1.0f, 0.0f, 7.0f}, {15.0f, 10.0f, 9.0f}, htex,
                                                    0.0f, 12.0f, 14.0f, 10.0f, 2.0f, 64.0f, 32.0f, syaw);
@@ -4119,11 +4479,58 @@ io::Result<MeshResult> mesh_snapshot_box(
                                     emit_entity_uv_box({0.0f, 14.0f, 6.0f}, {16.0f, 16.0f, 10.0f}, htex,
                                                        0.0f, 0.0f, 16.0f, 2.0f, 4.0f, 64.0f, 32.0f, syaw);
                                 }
+                                // Authentic vanilla HangingSignRenderer iron chains (64x32 entity/signs/hanging/<wood>.png):
+                                // - attached ceiling signs: V-chains sheet (14x6 px at u=14..28, v=6..12)
+                                // - wall & unattached ceiling signs: paired crossed chains at x=2.5 and x=13.5 (u=0..3 & u=6..9, v=6..12)
+                                auto emit_chain_plane = [&](float cx16, float half_w16, float y0_16, float y1_16,
+                                                            float local_yaw_deg, float u0_px, float u1_px,
+                                                            float v0_px, float v1_px) {
+                                    const Vec3 qlo{(cx16 - half_w16) * kInv16, y0_16 * kInv16, 8.0f * kInv16};
+                                    const Vec3 qhi{(cx16 + half_w16) * kInv16, y1_16 * kInv16, 8.0f * kInv16};
+                                    const Vec3 piv{cx16, (y0_16 + y1_16) * 0.5f, 8.0f};
+                                    const std::array<Vec2, 4> uvs{{
+                                        {u0_px / 64.0f, v0_px / 32.0f},
+                                        {u0_px / 64.0f, v1_px / 32.0f},
+                                        {u1_px / 64.0f, v1_px / 32.0f},
+                                        {u1_px / 64.0f, v0_px / 32.0f},
+                                    }};
+                                    auto emit_side = [&](assets::Direction d) {
+                                        auto c = build_face_corners(qlo, qhi, d);
+                                        for (auto& p : c) {
+                                            if (std::fabs(local_yaw_deg) > 1e-4f) {
+                                                p = rotate_vec_pivot_xyz(p, piv, {0.0f, local_yaw_deg, 0.0f});
+                                            }
+                                            p = rotate_vec_y_center(p, syaw);
+                                            p[0] += bx;
+                                            p[1] += by;
+                                            p[2] += bz;
+                                        }
+                                        const Vec3 n = compute_quad_normal(c[0], c[1], c[2]);
+                                        collector.emit_quad(htex, assets::AlphaClass::Cutout, c, n, uvs, {255, 255, 255, 255});
+                                    };
+                                    emit_side(assets::Direction::South);
+                                    if (!options.deduplicate_double_sided_faces) {
+                                        emit_side(assets::Direction::North);
+                                    }
+                                };
+                                if (hs_attached) {
+                                    emit_chain_plane(8.0f, 7.0f, 10.0f, 16.0f, 0.0f, 14.0f, 28.0f, 6.0f, 12.0f);
+                                } else {
+                                    const float ch_top = is_wall_hs ? 14.5f : 16.0f;
+                                    const float ch_v0 = is_wall_hs ? 7.5f : 6.0f;
+                                    for (const float cx16 : {2.5f, 13.5f}) {
+                                        emit_chain_plane(cx16, 1.5f, 10.0f, ch_top,  45.0f, 0.0f, 3.0f, ch_v0, 12.0f);
+                                        emit_chain_plane(cx16, 1.5f, 10.0f, ch_top, -45.0f, 6.0f, 9.0f, ch_v0, 12.0f);
+                                    }
+                                }
                             } else {
                                 emit_builtin_box({1.0f, 0.0f, 7.0f}, {15.0f, 10.0f, 9.0f}, builtin_particle_tex, {255, 255, 255, 255}, syaw);
                                 if (is_wall_hs) {
                                     emit_builtin_box({0.0f, 14.0f, 6.0f}, {16.0f, 16.0f, 10.0f}, builtin_particle_tex, {255, 255, 255, 255}, syaw);
                                 }
+                                const float ch_top = is_wall_hs ? 14.0f : 16.0f;
+                                emit_builtin_box({2.0f, 10.0f, 7.5f}, {3.0f, ch_top, 8.5f}, builtin_particle_tex, {110, 118, 126, 255}, syaw);
+                                emit_builtin_box({13.0f, 10.0f, 7.5f}, {14.0f, ch_top, 8.5f}, builtin_particle_tex, {110, 118, 126, 255}, syaw);
                             }
                         } else if (is_wall_sign) {
                             // Seat wall signs cleanly into an opaque supporting wall (+0.02 px back overlap) and cull
@@ -4296,9 +4703,11 @@ io::Result<MeshResult> mesh_snapshot_box(
                         const bool is_wall =
                             (bid.find("wall_skull") != std::string_view::npos ||
                              bid.find("wall_head") != std::string_view::npos);
+                        // Vanilla SkullBlock: floor rotation=0 faces North (-Z), matching emit_entity_uv_box local front!
+                        // (Unlike StandingSignBlock/BannerBlock, floor skulls do NOT add +180 deg.)
                         const float head_yaw = is_wall
                             ? facing_deg
-                            : (180.0f + static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f);
+                            : (static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f);
 
                         std::string head_tex;
                         bool is_piglin = false;

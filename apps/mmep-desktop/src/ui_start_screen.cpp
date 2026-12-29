@@ -753,7 +753,7 @@ void draw_start_home_workspace(
         ImGui::OpenPopup("Параметры открытия мира##WorldOpenOptsModal");
         state.world_opts_open_req = false;
     }
-    ImGui::SetNextWindowSize(ImVec2(580.0f, 0.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(580.0f, 0.0f), ImVec2(760.0f, 920.0f));
     if (ImGui::BeginPopupModal("Параметры открытия мира##WorldOpenOptsModal", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         const auto& target_dir = state.world_opts_target_dir;
         ImGui::TextColored(colors.accent_hover, "%s", mmep::io::path_to_utf8(target_dir.filename()).c_str());
