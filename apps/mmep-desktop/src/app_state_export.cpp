@@ -154,6 +154,10 @@ void AppState::apply_export_preset(ExportPreset preset) {
             glb_options.atlas_gutter_px = 4;
             glb_options.embed_textures = true;
             glb_options.double_sided_transparent = true;
+            glb_options.split_mode = mmep::exporter::GeometrySplitMode::Monolithic;
+            glb_options.texture_mode = mmep::exporter::TextureExportMode::Atlas;
+            glb_options.rotate_y_turns = 0;
+            glb_options.up_axis_z = false;
             break;
 
         case ExportPreset::BlenderObj:
@@ -169,6 +173,11 @@ void AppState::apply_export_preset(ExportPreset preset) {
             obj_options.export_textures = true;
             obj_options.flip_v = true;
             obj_options.split_groups_by_material = true;
+            obj_options.split_mode = mmep::exporter::GeometrySplitMode::SplitByMaterial;
+            obj_options.texture_mode = mmep::exporter::TextureExportMode::IndividualPngs;
+            obj_options.atlas_gutter_px = 4;
+            obj_options.rotate_y_turns = 0;
+            obj_options.up_axis_z = false;
             break;
 
         case ExportPreset::MineImatorSchem:
@@ -191,6 +200,10 @@ void AppState::apply_export_preset(ExportPreset preset) {
             glb_options.atlas_gutter_px = 4;
             glb_options.embed_textures = true;
             glb_options.double_sided_transparent = true;
+            glb_options.split_mode = mmep::exporter::GeometrySplitMode::Monolithic;
+            glb_options.texture_mode = mmep::exporter::TextureExportMode::Atlas;
+            glb_options.rotate_y_turns = 0;
+            glb_options.up_axis_z = false;
             break;
     }
 }
@@ -244,13 +257,19 @@ ExportEstimate AppState::estimate_current_export() const noexcept {
         std::max(12.0, footprint_chunks * tris_per_chunk * height_factor));
 
     if (export_format == ExportFormat::Glb) {
-        // ~68 байт/треуг. в бинарном glTF + ~450 КиБ атлас текстур
-        est.estimated_bytes = est.estimated_triangles * 68ULL +
-            (glb_options.embed_textures ? (450ULL * 1024ULL * static_cast<std::uint64_t>(est.total_tiles)) : 0ULL);
+        const std::uint64_t bytes_per_tri =
+            (glb_options.texture_mode == mmep::exporter::TextureExportMode::SolidColors) ? 54ULL : 68ULL;
+        const bool has_embedded_tex =
+            glb_options.embed_textures &&
+            (glb_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors);
+        est.estimated_bytes = est.estimated_triangles * bytes_per_tri +
+            (has_embedded_tex ? (450ULL * 1024ULL * static_cast<std::uint64_t>(est.total_tiles)) : 0ULL);
     } else if (export_format == ExportFormat::Obj) {
-        // Текстовый OBJ ~145 байт/треуг. + ~300 КиБ PNG текстур
-        est.estimated_bytes = est.estimated_triangles * 145ULL +
-            (obj_options.export_textures ? (300ULL * 1024ULL) : 0ULL);
+        const std::uint64_t bytes_per_tri =
+            (obj_options.texture_mode == mmep::exporter::TextureExportMode::SolidColors) ? 105ULL : 145ULL;
+        const bool has_tex = (obj_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors);
+        est.estimated_bytes = est.estimated_triangles * bytes_per_tri +
+            (has_tex ? (300ULL * 1024ULL) : 0ULL);
     } else {
         // Сжатый gzip .schem v2 (~0.18 байта на воксель в среднем)
         est.estimated_bytes = static_cast<std::uint64_t>(
@@ -288,7 +307,9 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
     mmep::mesher::MeshOptions m_opts = mesh_options;
     std::shared_ptr<const mmep::assets::AssetVfs> vfs_snap = vfs;
     std::shared_ptr<const mmep::assets::ModAdapterRegistry> adapters_snap = mod_adapters;
+    std::shared_ptr<const mmep::mod_codecs::ModCodecRegistry> codecs_snap = mod_codecs_registry;
     m_opts.adapters = adapters_snap.get();
+    m_opts.mod_codecs = codecs_snap.get();
     m_opts.cancel_flag = &job.cancel_requested;
     m_opts.world_min_y = session->min_valid_y();
     // При экспорте ВСЕГДА оставляем нижнюю грань на уровне пустоты и делаем сплошной срез по границе бокса,
@@ -298,9 +319,19 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
     // Для .schem дедупликация не применяется; для OBJ/GLB уважаем явный выбор пользователя в Export Studio.
     if (fmt == ExportFormat::SchemV2) {
         m_opts.deduplicate_double_sided_faces = false;
+        m_opts.split_by_block_type = false;
+    } else {
+        const auto active_split = (fmt == ExportFormat::Glb) ? glb_options.split_mode : obj_options.split_mode;
+        m_opts.split_by_block_type = (active_split == mmep::exporter::GeometrySplitMode::SplitByBlockType);
     }
-    const mmep::exporter::GlbExportOptions g_opts = glb_options;
-    const mmep::exporter::ObjExportOptions o_opts = obj_options;
+    mmep::exporter::GlbExportOptions g_opts = glb_options;
+    g_opts.scale = (std::isfinite(g_opts.scale) && g_opts.scale > 0.0f)
+        ? std::clamp(g_opts.scale, 1e-4f, 1e4f) : 1.0f;
+    mmep::exporter::ObjExportOptions o_opts = obj_options;
+    o_opts.scale = (std::isfinite(o_opts.scale) && o_opts.scale > 0.0f)
+        ? std::clamp(o_opts.scale, 1e-4f, 1e4f) : 1.0f;
+    o_opts.export_textures = (o_opts.texture_mode != mmep::exporter::TextureExportMode::SolidColors);
+    o_opts.split_groups_by_material = (o_opts.split_mode == mmep::exporter::GeometrySplitMode::SplitByMaterial);
     const mmep::exporter::SchemExportOptions s_opts = schem_options;
     mmep::world::WorldSession* session_ptr = session.get();
     last_export_path = output_path;
@@ -320,8 +351,10 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
     }
     worker_thread_ = std::thread(
         [this, session_ptr, vfs_snap = std::move(vfs_snap), adapters_snap = std::move(adapters_snap),
+         codecs_snap = std::move(codecs_snap),
          lo, hi, fmt, do_tiles, tile_chunks, m_opts, g_opts, o_opts, s_opts, output_path]() mutable {
             (void)adapters_snap;
+            (void)codecs_snap;
             const mmep::assets::AssetVfs* vfs_ptr = vfs_snap.get();
             const auto t0 = std::chrono::steady_clock::now();
 
@@ -353,10 +386,19 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                 }
             } else if (do_tiles) {
                 // Разбиение большой сцены на тайлы K×K чанков (<stem>_x0_z0.glb / .obj)
-                const std::int32_t tile_blocks = tile_chunks * 16;
-                const std::int32_t tx_cnt = std::max<std::int32_t>(1, ((hi.x - lo.x) / tile_blocks) + 1);
-                const std::int32_t tz_cnt = std::max<std::int32_t>(1, ((hi.z - lo.z) / tile_blocks) + 1);
-                const std::size_t total_tiles = static_cast<std::size_t>(tx_cnt) * static_cast<std::size_t>(tz_cnt);
+                const std::int64_t tile_blocks = static_cast<std::int64_t>(tile_chunks) * 16LL;
+                const std::int64_t span_x = static_cast<std::int64_t>(hi.x) - static_cast<std::int64_t>(lo.x) + 1LL;
+                const std::int64_t span_z = static_cast<std::int64_t>(hi.z) - static_cast<std::int64_t>(lo.z) + 1LL;
+                const std::int64_t tx_cnt = std::max<std::int64_t>(1LL, (span_x + tile_blocks - 1LL) / tile_blocks);
+                const std::int64_t tz_cnt = std::max<std::int64_t>(1LL, (span_z + tile_blocks - 1LL) / tile_blocks);
+                constexpr std::int64_t kMaxDesktopExportTiles = 65536LL;
+                if (tx_cnt > kMaxDesktopExportTiles || tz_cnt > kMaxDesktopExportTiles ||
+                    tx_cnt * tz_cnt > kMaxDesktopExportTiles) {
+                    sev = StatusSeverity::Error;
+                    notice = "Слишком большая сетка тайлов экспорта (" + std::to_string(tx_cnt) + "×" +
+                             std::to_string(tz_cnt) + "); уменьшите область выделения или увеличьте размер тайла.";
+                } else {
+                const std::size_t total_tiles = static_cast<std::size_t>(tx_cnt * tz_cnt);
                 {
                     std::lock_guard lock(job.mutex);
                     job.progress_total = total_tiles;
@@ -377,22 +419,26 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                 bool failed = false;
                 bool cancelled = false;
 
-                for (std::int32_t tz = 0; tz < tz_cnt && !failed; ++tz) {
-                    for (std::int32_t tx = 0; tx < tx_cnt && !failed; ++tx) {
+                for (std::int64_t tz = 0; tz < tz_cnt && !failed; ++tz) {
+                    for (std::int64_t tx = 0; tx < tx_cnt && !failed; ++tx) {
                         if (job.cancel_requested.load(std::memory_order_relaxed)) {
                             cancelled = true;
                             break;
                         }
                         ++tile_idx;
+                        const std::int64_t tlx = static_cast<std::int64_t>(lo.x) + tx * tile_blocks;
+                        const std::int64_t tlz = static_cast<std::int64_t>(lo.z) + tz * tile_blocks;
+                        const std::int64_t thx = std::min<std::int64_t>(hi.x, tlx + tile_blocks - 1LL);
+                        const std::int64_t thz = std::min<std::int64_t>(hi.z, tlz + tile_blocks - 1LL);
                         const mmep::world::BlockPos t_lo{
-                            lo.x + tx * tile_blocks,
+                            static_cast<std::int32_t>(tlx),
                             lo.y,
-                            lo.z + tz * tile_blocks,
+                            static_cast<std::int32_t>(tlz),
                         };
                         const mmep::world::BlockPos t_hi{
-                            std::min(hi.x, t_lo.x + tile_blocks - 1),
+                            static_cast<std::int32_t>(thx),
                             hi.y,
-                            std::min(hi.z, t_lo.z + tile_blocks - 1),
+                            static_cast<std::int32_t>(thz),
                         };
                         {
                             std::lock_guard lock(job.mutex);
@@ -484,6 +530,7 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                         notice = "Тайловый экспорт завершён: " + stem + "_x*_z*" + ext + " | " + summary;
                     }
                 }
+                }
             } else {
                 mmep::assets::ModelResolver models(*vfs_ptr);
                 mmep::assets::TextureRegistry textures(*vfs_ptr);
@@ -525,10 +572,18 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                         } else {
                             const auto& st = res.value();
                             std::ostringstream oss;
-                            oss << "GLB: " << st.triangles_written << " треуг., атлас "
-                                << st.atlas_width << "x" << st.atlas_height
-                                << " (" << st.textures_packed << " текст.), "
-                                << (st.glb_bytes / 1024) << " КиБ (" << ms << " мс)";
+                            oss << "GLB: " << st.triangles_written << " треуг., "
+                                << st.objects_written << " объ., "
+                                << st.materials_written << " мат.";
+                            if (st.atlas_width > 0 && st.atlas_height > 0) {
+                                oss << ", атлас " << st.atlas_width << "x" << st.atlas_height
+                                    << " (" << st.textures_packed << " текст.)";
+                            } else if (st.textures_packed > 0) {
+                                oss << ", " << st.textures_packed << " PNG";
+                            } else {
+                                oss << ", сплошные цвета";
+                            }
+                            oss << ", " << (st.glb_bytes / 1024) << " КиБ (" << ms << " мс)";
                             summary = oss.str();
                             notice = "Экспорт GLB завершен: " +
                                      mmep::io::path_to_utf8(output_path.filename()) + " | " + summary;

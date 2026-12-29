@@ -310,14 +310,23 @@ void append_section_code(std::string& out, char code) {
     out.push_back(code);
 }
 
+constexpr std::size_t kMaxSignLineBytes = 512;
+
+void append_bounded(std::string& out, std::string_view chunk) {
+    if (out.size() >= kMaxSignLineBytes || chunk.empty()) return;
+    const std::size_t avail = kMaxSignLineBytes - out.size();
+    out.append(chunk.substr(0, avail));
+}
+
 void flatten_json_text_component(const nlohmann::json& j, std::string& out, int depth = 0) {
-    if (depth > 12) return;
+    if (depth > 12 || out.size() >= kMaxSignLineBytes) return;
     if (j.is_string()) {
-        out.append(j.get<std::string>());
+        append_bounded(out, j.get_ref<const std::string&>());
         return;
     }
     if (j.is_array()) {
         for (const auto& elem : j) {
+            if (out.size() >= kMaxSignLineBytes) break;
             flatten_json_text_component(elem, out, depth + 1);
         }
         return;
@@ -343,19 +352,20 @@ void flatten_json_text_component(const nlohmann::json& j, std::string& out, int 
     if (json_flag_true(j, "bold")) append_section_code(out, 'l');
     if (json_flag_true(j, "italic")) append_section_code(out, 'o');
     if (j.contains("text") && j["text"].is_string()) {
-        out.append(j["text"].get<std::string>());
+        append_bounded(out, j["text"].get_ref<const std::string&>());
     } else if (j.contains("translate") && j["translate"].is_string()) {
-        out.append(j["translate"].get<std::string>());
+        append_bounded(out, j["translate"].get_ref<const std::string&>());
     }
     if (j.contains("extra") && j["extra"].is_array()) {
         for (const auto& ex : j["extra"]) {
+            if (out.size() >= kMaxSignLineBytes) break;
             flatten_json_text_component(ex, out, depth + 1);
         }
     }
 }
 
 void flatten_nbt_text_component(const nbt::NbtTag& tag, std::string& out, int depth = 0) {
-    if (depth > 12) return;
+    if (depth > 12 || out.size() >= kMaxSignLineBytes) return;
     if (const auto* s = tag.as_string()) {
         std::string_view sv = *s;
         while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
@@ -366,11 +376,12 @@ void flatten_nbt_text_component(const nbt::NbtTag& tag, std::string& out, int de
                 return;
             }
         }
-        out.append(*s);
+        append_bounded(out, *s);
         return;
     }
     if (const auto* list = tag.as_list()) {
         for (const auto& item : list->items) {
+            if (out.size() >= kMaxSignLineBytes) break;
             flatten_nbt_text_component(item, out, depth + 1);
         }
         return;
@@ -388,9 +399,9 @@ void flatten_nbt_text_component(const nbt::NbtTag& tag, std::string& out, int de
         if (read_flag("bold")) append_section_code(out, 'l');
         if (read_flag("italic")) append_section_code(out, 'o');
         if (const auto* txt = comp->get_string("text")) {
-            out.append(*txt);
+            append_bounded(out, *txt);
         } else if (const auto* tr = comp->get_string("translate")) {
-            out.append(*tr);
+            append_bounded(out, *tr);
         }
         if (const auto* extra = comp->get("extra")) {
             flatten_nbt_text_component(*extra, out, depth + 1);
@@ -782,10 +793,13 @@ ResolvedPlayerHeadSkin resolve_player_head_skin(
                 if (tw < 64 || th < 32) continue;
                 composite_skin_hat_onto_head(rgba, tw, th);
                 const float logical_h = (th * 2 == tw) ? 32.0f : 64.0f;
+                bool inserted = false;
                 auto ptr = textures.register_procedural_texture(
-                    key, tw, th, std::move(rgba), assets::AlphaClass::Opaque);
+                    key, tw, th, std::move(rgba), assets::AlphaClass::Opaque, &inserted);
                 if (ptr != nullptr) {
-                    textures.increment_procedural_head_count();
+                    if (inserted) {
+                        textures.increment_procedural_head_count();
+                    }
                     return {key, 64.0f, logical_h};
                 }
             }
@@ -1046,10 +1060,13 @@ std::string bake_sign_text_overlay_texture(
         }
     }
 
+    bool inserted = false;
     auto ptr = textures.register_procedural_texture(
-        key, canvas_w, canvas_h, std::move(rgba), assets::AlphaClass::Cutout);
+        key, canvas_w, canvas_h, std::move(rgba), assets::AlphaClass::Cutout, &inserted);
     if (ptr != nullptr) {
-        textures.increment_procedural_sign_count();
+        if (inserted) {
+            textures.increment_procedural_sign_count();
+        }
         return key;
     }
     return {};

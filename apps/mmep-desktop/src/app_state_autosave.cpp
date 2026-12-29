@@ -120,6 +120,37 @@ mmep::world::MmepProjectMetadata build_stashed_doc_mmep_snapshot(
         sa.use_programmer_art = doc.session_use_programmer_art.value_or(state.use_programmer_art);
         sa.programmer_art_path = mmep::io::path_to_utf8(state.programmer_art_path);
     }
+    {
+        auto& se = meta.session_export;
+        se.export_format = static_cast<int>(state.export_format);
+        se.export_preset = static_cast<int>(state.export_preset);
+        se.glb_scale = state.glb_options.scale;
+        se.glb_gutter_px = state.glb_options.atlas_gutter_px;
+        se.glb_embed_textures = state.glb_options.embed_textures;
+        se.glb_double_sided = state.glb_options.double_sided_transparent;
+        se.glb_split_mode = static_cast<int>(state.glb_options.split_mode);
+        se.glb_texture_mode = static_cast<int>(state.glb_options.texture_mode);
+        se.glb_rotate_y_turns = state.glb_options.rotate_y_turns;
+        se.glb_up_axis_z = state.glb_options.up_axis_z;
+        se.obj_scale = state.obj_options.scale;
+        se.obj_export_textures = state.obj_options.export_textures;
+        se.obj_flip_v = state.obj_options.flip_v;
+        se.obj_split_groups = state.obj_options.split_groups_by_material;
+        se.obj_split_mode = static_cast<int>(state.obj_options.split_mode);
+        se.obj_texture_mode = static_cast<int>(state.obj_options.texture_mode);
+        se.obj_atlas_gutter_px = state.obj_options.atlas_gutter_px;
+        se.obj_rotate_y_turns = state.obj_options.rotate_y_turns;
+        se.obj_up_axis_z = state.obj_options.up_axis_z;
+        se.schem_vanilla_only = state.schem_options.vanilla_only;
+        se.schem_include_be = state.schem_options.include_block_entities;
+        se.schem_name = state.schem_options.schematic_name;
+        se.hd_width = state.hd_screenshot.width;
+        se.hd_height = state.hd_screenshot.height;
+        se.hd_camera_mode = static_cast<int>(state.hd_screenshot.camera_mode);
+        se.hd_target_bounds = static_cast<int>(state.hd_screenshot.target_bounds);
+        se.hd_quarter_turn = state.hd_screenshot.ind_quarter_turn;
+        se.hd_transparent_bg = state.hd_screenshot.transparent_bg;
+    }
     return meta;
 }
 

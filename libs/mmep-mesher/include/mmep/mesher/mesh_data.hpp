@@ -15,6 +15,13 @@
 
 namespace mmep::mesher {
 
+// Mineways-style geometry grouping mode for 3D exports (GLB / OBJ).
+enum class GeometrySplitMode : std::uint8_t {
+    Monolithic       = 0, // Combined mesh (single world object / alpha buckets)
+    SplitByMaterial  = 1, // Separate mesh/object per material (texture)
+    SplitByBlockType = 2, // Separate mesh/object per Minecraft block/entity ID
+};
+
 // GPU-API and exporter neutral vertex (positions are relative to MeshResult::origin).
 // UV uses top-left origin [0..1] (native for SDL_GPU and glTF; OBJ exporter flips V).
 struct MeshVertex {
@@ -25,10 +32,11 @@ struct MeshVertex {
     std::uint8_t emissive = 0; // Self-illumination level 0..15 (lava, glowstone, torches, MC 1.21.11+ light_emission)
 };
 
-// Geometry batch sharing one texture and one transparency bucket.
+// Geometry batch sharing one texture, one transparency bucket, and (optionally) one block type.
 struct MeshBatch {
     std::uint32_t texture_index = 0; // Index into MeshResult::texture_ids
     assets::AlphaClass bucket = assets::AlphaClass::Opaque;
+    std::uint32_t block_type_index = 0; // Optional index into MeshResult::block_type_ids (when split_by_block_type is active)
     std::vector<MeshVertex> vertices;
     std::vector<std::uint32_t> indices;
 };
@@ -57,6 +65,7 @@ struct SeparatedMeshObject {
 struct MeshResult {
     world::BlockPos origin{0, 0, 0};          // World block coordinate mapped to local (0, 0, 0)
     std::vector<std::string> texture_ids;     // Unique resolved texture IDs referenced by batches
+    std::vector<std::string> block_type_ids;  // Unique block/entity IDs referenced by MeshBatch::block_type_index
     std::vector<MeshBatch> batches;
     std::vector<SeparatedMeshObject> separated_objects;
     MeshStats stats;

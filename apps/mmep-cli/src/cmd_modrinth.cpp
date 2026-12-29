@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_modrinth.hpp"
+#include "cli_utils.hpp"
 
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/net/modrinth_client.hpp"
@@ -12,17 +13,20 @@
 #include <algorithm>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace mmep::cli {
 namespace {
 
-net::ModrinthProjectType parse_project_type(std::string_view s) {
-    if (s == "mod")          return net::ModrinthProjectType::Mod;
-    if (s == "resourcepack") return net::ModrinthProjectType::ResourcePack;
-    if (s == "modpack")      return net::ModrinthProjectType::Modpack;
-    return net::ModrinthProjectType::Any;
+std::optional<net::ModrinthProjectType> parse_project_type(std::string_view s) {
+    const std::string low = to_lower_ascii(s);
+    if (low == "mod")          return net::ModrinthProjectType::Mod;
+    if (low == "resourcepack") return net::ModrinthProjectType::ResourcePack;
+    if (low == "modpack")      return net::ModrinthProjectType::Modpack;
+    if (low == "any")          return net::ModrinthProjectType::Any;
+    return std::nullopt;
 }
 
 } // namespace
@@ -41,18 +45,23 @@ int cmd_modrinth_search(int argc, char** argv) {
     for (int i = 2; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--type" && i + 1 < argc) {
-            q.project_type = parse_project_type(argv[++i]);
+            auto pt = parse_project_type(argv[++i]);
+            if (!pt) {
+                spdlog::error("Invalid --type '{}' (expected mod|resourcepack|modpack|any)", argv[i]);
+                return 1;
+            }
+            q.project_type = *pt;
         } else if (arg == "--mc" && i + 1 < argc) {
             q.game_version = argv[++i];
         } else if (arg == "--loader" && i + 1 < argc) {
             q.loader = argv[++i];
         } else if (arg == "--limit" && i + 1 < argc) {
-            try {
-                q.limit = static_cast<std::uint32_t>(std::clamp(std::stoi(argv[++i]), 1, 100));
-            } catch (...) {
-                spdlog::error("Invalid --limit value");
+            std::int32_t lim = 0;
+            if (!parse_i32_exact(argv[++i], lim) || lim < 1 || lim > 100) {
+                spdlog::error("Invalid --limit value '{}' (expected integer in 1..100)", argv[i]);
                 return 1;
             }
+            q.limit = static_cast<std::uint32_t>(lim);
         } else if (arg.starts_with('-')) {
             spdlog::error("Unknown option or missing value for modrinth-search: '{}'", arg);
             return 1;
@@ -88,7 +97,7 @@ int cmd_modrinth_search(int argc, char** argv) {
         {"shown", res.value().hits.size()},
         {"hits", std::move(hits)},
     };
-    std::cout << out.dump(2) << '\n';
+    std::cout << dump_json_safe(out) << '\n';
     return 0;
 }
 
@@ -108,6 +117,11 @@ int cmd_modrinth_download(int argc, char** argv) {
     }
 
     const std::string project = argv[2];
+    if (project.empty() || project.starts_with('-')) {
+        spdlog::error("Missing or invalid <slug-or-id>: '{}'", project);
+        print_help();
+        return 1;
+    }
     std::filesystem::path out_dir = "modrinth-downloads";
     std::string mc_ver;
     std::string loader;
@@ -115,7 +129,12 @@ int cmd_modrinth_download(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--out-dir" && i + 1 < argc) {
-            out_dir = io::path_from_utf8(argv[++i]);
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--out-dir cannot be empty");
+                return 1;
+            }
+            out_dir = io::path_from_utf8(v);
         } else if (arg == "--mc" && i + 1 < argc) {
             mc_ver = argv[++i];
         } else if (arg == "--loader" && i + 1 < argc) {
@@ -158,7 +177,7 @@ int cmd_modrinth_download(int argc, char** argv) {
         {"sha512", file->sha512},
         {"cached", cached},
     };
-    std::cout << out.dump(2) << '\n';
+    std::cout << dump_json_safe(out) << '\n';
     return 0;
 }
 
@@ -177,13 +196,28 @@ int cmd_install_mrpack(int argc, char** argv) {
         }
     }
 
-    const std::filesystem::path mrpack_path = io::path_from_utf8(argv[2]);
+    const std::string_view mrpack_arg(argv[2]);
+    if (mrpack_arg.empty() || mrpack_arg.starts_with('-')) {
+        spdlog::error("Missing or invalid <file.mrpack>: '{}'", mrpack_arg);
+        print_help();
+        return 1;
+    }
+    const std::filesystem::path mrpack_path = io::path_from_utf8(mrpack_arg);
     std::filesystem::path out_dir = mrpack_path.stem();
+    const std::string stem_u8 = io::path_to_utf8(out_dir);
+    if (stem_u8.empty() || stem_u8 == "." || stem_u8 == "..") {
+        out_dir = "mrpack-install";
+    }
 
     for (int i = 3; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--out-dir" && i + 1 < argc) {
-            out_dir = io::path_from_utf8(argv[++i]);
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--out-dir cannot be empty");
+                return 1;
+            }
+            out_dir = io::path_from_utf8(v);
         } else {
             spdlog::error("Unknown option or missing value for install-mrpack: '{}'", arg);
             return 1;
@@ -211,7 +245,7 @@ int cmd_install_mrpack(int argc, char** argv) {
         {"mod_jars", inst.mod_jars.size()},
         {"resource_packs", inst.resource_packs.size()},
     };
-    std::cout << out.dump(2) << '\n';
+    std::cout << dump_json_safe(out) << '\n';
     return 0;
 }
 

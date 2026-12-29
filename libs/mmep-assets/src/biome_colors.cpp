@@ -153,7 +153,8 @@ RgbColor BiomeColorRegistry::sample_colormap(
     float temperature,
     float downfall,
     RgbColor fallback) noexcept {
-    if (map.width <= 0 || map.height <= 0 || map.rgba.empty()) {
+    if (map.width <= 0 || map.height <= 0 || map.rgba.empty() ||
+        !std::isfinite(temperature) || !std::isfinite(downfall)) {
         return fallback;
     }
     const float t = std::clamp(temperature, 0.0f, 1.0f);
@@ -190,10 +191,16 @@ BiomeColors BiomeColorRegistry::get_colors(std::string_view raw_biome_id) {
         try {
             const auto j = nlohmann::json::parse(text.value());
             if (j.contains("temperature") && j["temperature"].is_number()) {
-                spec.temperature = j["temperature"].get<float>();
+                const double d = j["temperature"].get<double>();
+                if (std::isfinite(d)) {
+                    spec.temperature = static_cast<float>(std::clamp(d, -10.0, 10.0));
+                }
             }
             if (j.contains("downfall") && j["downfall"].is_number()) {
-                spec.downfall = j["downfall"].get<float>();
+                const double d = j["downfall"].get<double>();
+                if (std::isfinite(d)) {
+                    spec.downfall = static_cast<float>(std::clamp(d, -10.0, 10.0));
+                }
             }
             if (j.contains("effects") && j["effects"].is_object()) {
                 const auto& eff = j["effects"];

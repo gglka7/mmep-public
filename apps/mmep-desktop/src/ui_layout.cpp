@@ -809,6 +809,10 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
         {"Профиль MMEP (JSON)", "json"},
         {"Все файлы", "*"},
     };
+    static const SDL_DialogFileFilter kLuaFilters[] = {
+        {"Плагин MMEP (Lua 5.4)", "lua"},
+        {"Все файлы", "*"},
+    };
     static const SDL_DialogFileFilter kGlbFilters[] = {
         {"glTF 2.0 Binary", "glb"},
     };
@@ -910,6 +914,46 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
             SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, nullptr, false);
             break;
 
+        case DialogAction::SaveAdapterTemplateJson: {
+            {
+                std::lock_guard lock(state.job.mutex);
+                if (state.job.has_mesh_stats) {
+                    state.pending_adapter_template_missing = state.job.last_mesh_stats.missing_block_counts;
+                } else {
+                    state.pending_adapter_template_missing = std::map<std::string, std::size_t>{};
+                }
+            }
+            std::string p;
+            const auto adir = state.user_adapters_dir();
+            if (!adir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(adir, ec);
+                p = mmep::io::path_to_utf8(adir / "mmep_adapter.json");
+            } else {
+                p = resolve_default_save_path("mmep_adapter.json");
+            }
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, p.c_str());
+            break;
+        }
+
+        case DialogAction::AddLuaPluginFile:
+            SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kLuaFilters, 2, nullptr, true);
+            break;
+
+        case DialogAction::SaveLuaPluginTemplate: {
+            std::string p;
+            const auto pdir = state.user_plugins_dir();
+            if (!pdir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(pdir, ec);
+                p = mmep::io::path_to_utf8(pdir / "custom_mod_plugin.lua");
+            } else {
+                p = resolve_default_save_path("custom_mod_plugin.lua");
+            }
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kLuaFilters, 2, p.c_str());
+            break;
+        }
+
         case DialogAction::SaveMmepProjectFile: {
             const std::string p = resolve_default_save_path("world.mmep");
             SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kMmepFilters, 2, p.c_str());
@@ -971,6 +1015,8 @@ void process_pending_dialogs(AppState& state) {
                 state.exit_after_mmep_save = false;
                 state.pending_close_doc_idx = -1;
                 state.pending_close_doc_id = 0;
+            } else if (ev.action == DialogAction::SaveAdapterTemplateJson) {
+                state.pending_adapter_template_missing.reset();
             }
             continue;
         }
@@ -1006,6 +1052,19 @@ void process_pending_dialogs(AppState& state) {
                 break;
             case DialogAction::SaveProfileJson:
                 state.save_asset_profile(ev.path);
+                break;
+            case DialogAction::SaveAdapterTemplateJson:
+                state.save_missing_blocks_adapter_template(ev.path);
+                break;
+            case DialogAction::AddLuaPluginFile:
+                if (!ev.paths.empty()) {
+                    state.import_lua_plugin_files(ev.paths);
+                } else {
+                    state.import_lua_plugin_files({ev.path});
+                }
+                break;
+            case DialogAction::SaveLuaPluginTemplate:
+                state.save_starter_lua_plugin_template(ev.path);
                 break;
             case DialogAction::LoadProfileJson:
                 state.load_asset_profile(ev.path);

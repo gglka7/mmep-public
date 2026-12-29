@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_schem.hpp"
+#include "cli_utils.hpp"
 #include "mmep/export/structure_importer.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/world/clipboard.hpp"
@@ -27,7 +28,11 @@ bool parse_int(std::string_view sv, int& out) noexcept {
 } // namespace
 
 int cmd_schem_info(int argc, char** argv) {
-    if (argc < 3) {
+    if (argc >= 3 && (std::string_view(argv[2]) == "--help" || std::string_view(argv[2]) == "-h")) {
+        std::cout << "Usage: mmep-cli schem-info <file.schem|litematic|nbt>\n";
+        return 0;
+    }
+    if (argc != 3 || std::string_view(argv[2]).empty()) {
         spdlog::error("Usage: mmep-cli schem-info <file.schem|litematic|nbt>");
         return 1;
     }
@@ -59,16 +64,25 @@ int cmd_schem_info(int argc, char** argv) {
         {"source_offset", {clip.source_offset.x, clip.source_offset.y, clip.source_offset.z}}
     };
 
-    std::cout << out.dump(2) << '\n';
+    std::cout << dump_json_safe(out) << '\n';
     return 0;
 }
 
 int cmd_paste_schem(int argc, char** argv) {
-    if (argc < 4) {
-        spdlog::error(
-            "Usage: mmep-cli paste-schem <world_dir> <file.schem> "
-            "--x <X> --y <Y> --z <Z> [--dimension <id>] [--rotate 0|90|180|270] "
-            "[--flip-x] [--flip-z] [--include-air] [--no-block-entities] [--paste-biomes]");
+    auto print_help = []() {
+        std::cout
+            << "Usage: mmep-cli paste-schem <world_dir> <file.schem|litematic|nbt> "
+            << "--x <X> --y <Y> --z <Z> [--dimension|--dim <id>] [--rotate 0|90|180|270] "
+            << "[--flip-x] [--flip-z] [--include-air] [--no-block-entities] [--paste-biomes]\n";
+    };
+    for (int i = 2; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--help" || std::string_view(argv[i]) == "-h") {
+            print_help();
+            return 0;
+        }
+    }
+    if (argc < 4 || std::string_view(argv[2]).empty() || std::string_view(argv[3]).empty()) {
+        print_help();
         return 1;
     }
 
@@ -122,6 +136,16 @@ int cmd_paste_schem(int argc, char** argv) {
                 return 1;
             }
         } else if (auto v = take_val("--dimension")) {
+            if (v->empty()) {
+                spdlog::error("--dimension value cannot be empty");
+                return 1;
+            }
+            dimension = std::string(*v);
+        } else if (auto v = take_val("--dim")) {
+            if (v->empty()) {
+                spdlog::error("--dim value cannot be empty");
+                return 1;
+            }
             dimension = std::string(*v);
         } else if (arg == "--flip-x") {
             flip_x = true;
@@ -141,6 +165,13 @@ int cmd_paste_schem(int argc, char** argv) {
 
     if (!has_x || !has_y || !has_z) {
         spdlog::error("paste-schem requires --x, --y, and --z anchor coordinates");
+        return 1;
+    }
+    if (x < -world::kMinecraftPackedPosLimit || x >= world::kMinecraftPackedPosLimit ||
+        z < -world::kMinecraftPackedPosLimit || z >= world::kMinecraftPackedPosLimit ||
+        y < -2048 || y > 2048) {
+        spdlog::error("Anchor coordinates out of safe Minecraft range (XZ in [{}, {}], Y in [-2048, 2048])",
+                      -world::kMinecraftPackedPosLimit, world::kMinecraftPackedPosLimit - 1);
         return 1;
     }
 
@@ -201,7 +232,7 @@ int cmd_paste_schem(int argc, char** argv) {
         {"regions_written", ss.regions_written},
         {"chunks_written", ss.chunks_written}
     };
-    std::cout << out.dump(2) << '\n';
+    std::cout << dump_json_safe(out) << '\n';
     return 0;
 }
 

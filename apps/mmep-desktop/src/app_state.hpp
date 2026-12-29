@@ -20,6 +20,7 @@
 #include "mmep/export/schem_importer.hpp"
 #include "mmep/mesher/mesh_data.hpp"
 #include "mmep/mesher/world_mesher.hpp"
+#include "mmep/mod_codecs/lua_plugin_codec.hpp"
 #include "mmep/net/modrinth_client.hpp"
 #include "mmep/net/mojang_versions.hpp"
 #include "mmep/render/camera.hpp"
@@ -162,6 +163,9 @@ enum class DialogAction {
     SelectSessionVanillaJar,
     ExportSettingsJson,
     ImportSettingsJson,
+    SaveAdapterTemplateJson,
+    AddLuaPluginFile,
+    SaveLuaPluginTemplate,
 };
 
 enum class HdScreenshotCameraMode {
@@ -597,12 +601,18 @@ public:
     float hover_reload_last_mouse_x = -1e6f;
     float hover_reload_last_mouse_y = -1e6f;
     bool show_mods_manager_modal = false;
-    int mods_manager_tab = 0; // 0=Общие моды, 1=Локальные для мира, 2=Ресурспаки, 3=Клиент JAR, 4=Modrinth, 5=Сборки
+    int mods_manager_tab = 0; // 0=Общие моды, 1=Локальные для мира, 2=Ресурспаки, 3=Клиент JAR, 4=Modrinth, 5=Сборки, 6=Адаптеры (API v2), 7=Плагины MMEP (Lua)
     int selected_mod_idx = -1;
     int selected_local_mod_idx = -1;
     int selected_rp_idx = -1;
+    int selected_lua_plugin_idx = -1;
     std::string mod_list_filter;
     std::string rp_list_filter;
+    std::string adapter_rule_filter;
+    int adapter_rule_category = 0; // 0=Все, 1=Геометрия v2, 2=Алиасы, 3=Текстуры, 4=Оттенки, 5=Альфа, 6=Скрытые
+    std::string lua_plugin_filter;
+    int lua_plugin_status_filter = 0; // 0=Все, 1=Вкл, 2=Выкл, 3=Ошибки
+    std::string lua_plugin_delete_confirm_id;
     int mod_loader_filter = 0;   // 0=Все, 1=Fabric, 2=Forge, 3=NeoForge, 4=Quilt
     int mod_status_filter = 0;   // 0=Все, 1=Вкл, 2=Выкл, 3=С моделями/текстурами
     int left_res_subtab = 0;     // 0=Моды, 1=Паки, 2=Не хватает
@@ -707,6 +717,8 @@ public:
 
     std::shared_ptr<mmep::assets::AssetVfs> vfs;
     std::shared_ptr<const mmep::assets::ModAdapterRegistry> mod_adapters;
+    std::shared_ptr<const mmep::mod_codecs::LuaPluginRegistry> lua_plugins;
+    std::shared_ptr<const mmep::mod_codecs::ModCodecRegistry> mod_codecs_registry;
     std::size_t vfs_indexed_files = 0;
     std::uint64_t vfs_generation = 0;
     std::vector<std::string> vfs_block_ids;
@@ -851,6 +863,7 @@ public:
 
     // Асинхронные диалоги (shared_ptr предотвращает UAF, если OS-диалог вернётся после закрытия окна) и журнал
     std::shared_ptr<DialogQueue> dialog_queue = std::make_shared<DialogQueue>();
+    std::optional<std::map<std::string, std::size_t>> pending_adapter_template_missing;
     std::deque<StatusEntry> status_log;
     static constexpr std::size_t kMaxLogEntries = 128;
 
@@ -991,6 +1004,18 @@ public:
 
     void save_asset_profile(const std::filesystem::path& json_path);
     void load_asset_profile(const std::filesystem::path& json_path);
+    [[nodiscard]] std::filesystem::path user_adapters_dir() const;
+    void save_missing_blocks_adapter_template(const std::filesystem::path& json_path);
+    void reload_mod_adapters();
+    [[nodiscard]] std::filesystem::path user_plugins_dir() const;
+    void reload_lua_plugins_from_disk();
+    void reload_lua_plugins();
+    void set_lua_plugin_enabled(std::string_view plugin_id, bool enabled);
+    void set_all_lua_plugins_enabled(bool enabled);
+    void import_lua_plugin_files(const std::vector<std::filesystem::path>& paths);
+    void save_starter_lua_plugin_template(const std::filesystem::path& lua_path);
+    void delete_lua_plugin_file(std::string_view plugin_id);
+    [[nodiscard]] std::filesystem::path find_lua_skill_doc() const;
 
     // Редактирование, вьюпорт и выделение
     [[nodiscard]] std::pair<mmep::world::BlockPos, mmep::world::BlockPos> normalized_selection() const noexcept;

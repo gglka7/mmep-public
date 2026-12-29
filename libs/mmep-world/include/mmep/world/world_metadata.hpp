@@ -174,10 +174,19 @@ struct MmepSessionExport {
     int glb_gutter_px = 4;
     bool glb_embed_textures = true;
     bool glb_double_sided = true;
+    int glb_split_mode = 0;
+    int glb_texture_mode = 0;
+    int glb_rotate_y_turns = 0;
+    bool glb_up_axis_z = false;
     float obj_scale = 1.0f;
     bool obj_export_textures = true;
     bool obj_flip_v = true;
     bool obj_split_groups = true;
+    int obj_split_mode = 0;
+    int obj_texture_mode = 1;
+    int obj_atlas_gutter_px = 4;
+    int obj_rotate_y_turns = 0;
+    bool obj_up_axis_z = false;
     bool schem_vanilla_only = false;
     bool schem_include_be = true;
     std::string schem_name = "mmep_export";
@@ -259,6 +268,10 @@ struct MmepProjectMetadata {
 
 // Сканирует игроков одиночного и серверного мира (level.dat/Data/Player, playerdata/*.dat, usercache.json). Read-only!
 [[nodiscard]] std::vector<WorldPlayerInfo> scan_world_players(const std::filesystem::path& world_dir);
+
+// Схлопывает дубли одного игрока между оффлайн (UUID v3) и лицензионным (UUID v4) / одиночным профилями
+// при точном совпадении распознанного ника (предпочитая одиночный -> более свежий .dat -> лицензию).
+void deduplicate_world_players(std::vector<WorldPlayerInfo>& players);
 
 // Сериализует и читает файл метаданных .mmep (атомарная запись).
 [[nodiscard]] io::Result<std::string> serialize_mmep_metadata(const MmepProjectMetadata& meta);

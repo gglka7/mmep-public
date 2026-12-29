@@ -16,6 +16,7 @@
 #include "mmep/mesher/world_mesher.hpp"
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/region_file.hpp"
+#include "mmep/world/world_metadata.hpp"
 #include "mmep/world/world_session.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -523,4 +524,408 @@ TEST_CASE("Batch 10: Clean-room separated animatable blocks with hinge pivots an
     CHECK(obj_txt.find("o MMEP_Anim_Lever_lever_4_10_2\n") != std::string::npos);
 
     std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST_CASE("Mineways-style export options: Split modes, Texture modes, Y-up/Z-up, and 0/90/180/270 Y rotation (GLB + OBJ)", "[export][mineways]") {
+    using namespace mmep::assets;
+    using namespace mmep::world;
+    using namespace mmep::mesher;
+    using namespace mmep::exporter;
+
+    TempExportGuard tmp("mineways_matrix");
+
+    // Seed a mini-world with multi-textured grass_block (tinted top + untinted dirt/side), stone, oak_leaves (cutout), glass (translucent)
+    BlockStateInterner bi;
+    BiomeInterner bmi;
+    auto chunk = std::make_shared<ChunkData>();
+    chunk->pos = {0, 0};
+    chunk->data_version = 3465;
+    chunk->set_block(1, 64, 1, bi.intern_simple("minecraft:stone"));
+    chunk->set_block(2, 64, 1, bi.intern_simple("minecraft:grass_block"));
+    chunk->set_block(3, 64, 1, bi.intern_simple("minecraft:oak_leaves"));
+    chunk->set_block(4, 64, 1, bi.intern_simple("minecraft:glass"));
+    chunk->set_block(1, 65, 1, bi.intern_simple("minecraft:stone")); // Asymmetric height along Y at X=1, Z=1 to verify rotation & Z-up!
+
+    ChunkGridSnapshot snap;
+    snap.block_interner = &bi;
+    snap.biome_interner = &bmi;
+    snap.chunks.emplace(ChunkPos{0, 0}, chunk);
+
+    auto pack_zip = mmep::io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/stone.png", make_png_2x2(128, 128, 128, 255)},
+        {"assets/minecraft/textures/block/dirt.png", make_png_2x2(134, 96, 67, 255)},
+        {"assets/minecraft/textures/block/grass_block_top.png", make_png_2x2(180, 180, 180, 255)},
+        {"assets/minecraft/textures/block/grass_block_side.png", make_png_2x2(120, 140, 80, 255)},
+        {"assets/minecraft/textures/block/oak_leaves.png", make_cutout_png_2x2()},
+        {"assets/minecraft/textures/block/glass.png", make_png_2x2(180, 220, 255, 128)},
+        {"assets/minecraft/models/block/cube_all.json", to_bytes(R"({
+            "elements": [{
+                "from": [0, 0, 0], "to": [16, 16, 16],
+                "faces": {
+                    "down":  { "texture": "#all", "cullface": "down" },
+                    "up":    { "texture": "#all", "cullface": "up" },
+                    "north": { "texture": "#all", "cullface": "north" },
+                    "south": { "texture": "#all", "cullface": "south" },
+                    "west":  { "texture": "#all", "cullface": "west" },
+                    "east":  { "texture": "#all", "cullface": "east" }
+                }
+            }]
+        })")},
+        {"assets/minecraft/models/block/stone.json", to_bytes(R"({"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/stone"}})")},
+        {"assets/minecraft/models/block/oak_leaves.json", to_bytes(R"({"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/oak_leaves"}})")},
+        {"assets/minecraft/models/block/glass.json", to_bytes(R"({"parent":"minecraft:block/cube_all","textures":{"all":"minecraft:block/glass"}})")},
+        {"assets/minecraft/models/block/grass_block.json", to_bytes(R"({
+            "textures": {
+                "top": "minecraft:block/grass_block_top",
+                "bottom": "minecraft:block/dirt",
+                "side": "minecraft:block/grass_block_side"
+            },
+            "elements": [{
+                "from": [0, 0, 0], "to": [16, 16, 16],
+                "faces": {
+                    "down":  { "texture": "#bottom", "cullface": "down" },
+                    "up":    { "texture": "#top",    "cullface": "up", "tintindex": 0 },
+                    "north": { "texture": "#side",   "cullface": "north" },
+                    "south": { "texture": "#side",   "cullface": "south" },
+                    "west":  { "texture": "#side",   "cullface": "west" },
+                    "east":  { "texture": "#side",   "cullface": "east" }
+                }
+            }]
+        })")},
+        {"assets/minecraft/blockstates/stone.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/stone"}}})")},
+        {"assets/minecraft/blockstates/grass_block.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/grass_block"}}})")},
+        {"assets/minecraft/blockstates/oak_leaves.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/oak_leaves"}}})")},
+        {"assets/minecraft/blockstates/glass.json", to_bytes(R"({"variants":{"":{"model":"minecraft:block/glass"}}})")}
+    });
+    REQUIRE(pack_zip.ok());
+
+    AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"pack", "Pack", SourceLayer::VanillaBase, {}, true, 0}, pack_zip.value()).ok());
+    ModelResolver models(vfs);
+    TextureRegistry textures(vfs);
+    BiomeColorRegistry biomes(vfs);
+
+    MeshOptions mopt{};
+    mopt.split_by_block_type = true;
+    mopt.treat_outside_bounds_as_air = true;
+    auto mesh_res = mesh_snapshot_box(snap, models, textures, biomes, {1, 64, 1}, {4, 65, 1}, mopt);
+    REQUIRE(mesh_res.ok());
+    const auto& mesh = mesh_res.value();
+    REQUIRE(mesh.block_type_ids.size() == 4);
+
+    auto parse_glb_json = [](const std::filesystem::path& p) -> nlohmann::json {
+        auto bytes = mmep::io::read_file_bytes(p);
+        REQUIRE(bytes.ok());
+        const auto& b = bytes.value();
+        REQUIRE(b.size() >= 28);
+        REQUIRE(read_le32(b.data() + 0) == 0x46546C67U);
+        const std::uint32_t jlen = read_le32(b.data() + 12);
+        return nlohmann::json::parse(std::string(reinterpret_cast<const char*>(b.data() + 20), jlen));
+    };
+
+    auto read_text_file = [](const std::filesystem::path& p) -> std::string {
+        auto bytes = mmep::io::read_file_bytes(p);
+        REQUIRE(bytes.ok());
+        return std::string(bytes.value().begin(), bytes.value().end());
+    };
+
+    // --- 1. GLB Split Modes (Monolithic / SplitByMaterial / SplitByBlockType) ---
+    {
+        GlbExportOptions opt{};
+        opt.split_mode = GeometrySplitMode::Monolithic;
+        opt.texture_mode = TextureExportMode::Atlas;
+        const auto p = tmp.dir / "out" / "glb_mono_atlas.glb";
+        auto st = export_mesh_to_glb(mesh, textures, p, opt);
+        REQUIRE(st.ok());
+        const auto gltf = parse_glb_json(p);
+        CHECK(gltf["asset"]["extras"]["split_mode"] == "monolithic");
+        CHECK(gltf["asset"]["extras"]["texture_mode"] == "atlas");
+        CHECK(gltf["asset"]["extras"]["up_axis"] == "Y");
+        CHECK(gltf["asset"]["extras"]["rotate_y_deg"] == 0);
+        // 4 layer buckets: Opaque, Opaque_Tinted (grass top), Cutout (leaves), Translucent (glass)
+        CHECK(gltf["meshes"].size() == 4);
+        CHECK(gltf["images"].size() == 1);
+    }
+
+    {
+        GlbExportOptions opt{};
+        opt.split_mode = GeometrySplitMode::SplitByMaterial;
+        opt.texture_mode = TextureExportMode::Atlas;
+        const auto p = tmp.dir / "out" / "glb_mat_atlas.glb";
+        auto st = export_mesh_to_glb(mesh, textures, p, opt);
+        REQUIRE(st.ok());
+        const auto gltf = parse_glb_json(p);
+        CHECK(gltf["asset"]["extras"]["split_mode"] == "material");
+        // 6 unique textures: stone, dirt, grass_block_top(tinted), grass_block_side, oak_leaves, glass
+        CHECK(gltf["meshes"].size() == 6);
+        CHECK(gltf["materials"].size() == 6);
+        CHECK(gltf["images"].size() == 1);
+        bool found_stone_mat = false;
+        for (const auto& n : gltf["nodes"]) {
+            if (n.value("name", "").find("MMEP_Mat_minecraft_block_stone_opaque") != std::string::npos) {
+                found_stone_mat = true;
+            }
+        }
+        CHECK(found_stone_mat);
+    }
+
+    {
+        GlbExportOptions opt{};
+        opt.split_mode = GeometrySplitMode::SplitByBlockType;
+        opt.texture_mode = TextureExportMode::IndividualPngs;
+        opt.embed_textures = true;
+        const auto p = tmp.dir / "out" / "glb_block_indiv_embed.glb";
+        auto st = export_mesh_to_glb(mesh, textures, p, opt);
+        REQUIRE(st.ok());
+        CHECK(st.value().atlas_width == 0);
+        CHECK(st.value().textures_packed == 6);
+        const auto gltf = parse_glb_json(p);
+        CHECK(gltf["asset"]["extras"]["split_mode"] == "block_type");
+        CHECK(gltf["asset"]["extras"]["texture_mode"] == "individual");
+        CHECK(gltf["meshes"].size() == 4); // stone, grass_block, oak_leaves, glass
+        CHECK(gltf["images"].size() == 6);
+        CHECK(gltf["textures"].size() == 6);
+        bool found_grass = false;
+        for (const auto& m : gltf["meshes"]) {
+            if (m.value("name", "") == "MMEP_Block_minecraft_grass_block") {
+                found_grass = true;
+                // grass_block has 3 materials (bottom dirt, side, tinted top) inside 1 block mesh!
+                CHECK(m["primitives"].size() == 3);
+            }
+        }
+        CHECK(found_grass);
+    }
+
+    {
+        // GLB IndividualPngs external (embed_textures = false -> textures/*.png)
+        GlbExportOptions opt{};
+        opt.split_mode = GeometrySplitMode::SplitByBlockType;
+        opt.texture_mode = TextureExportMode::IndividualPngs;
+        opt.embed_textures = false;
+        const auto ext_dir = tmp.dir / "out" / "glb_ext_indiv";
+        const auto p = ext_dir / "scene.glb";
+        auto st = export_mesh_to_glb(mesh, textures, p, opt);
+        REQUIRE(st.ok());
+        CHECK(std::filesystem::exists(ext_dir / "textures" / "minecraft_block_stone.png"));
+        const auto gltf = parse_glb_json(p);
+        REQUIRE(gltf["images"].size() == 6);
+        CHECK(gltf["images"][0]["uri"].get<std::string>().starts_with("textures/"));
+    }
+
+    {
+        // GLB SolidColors (zero images, zero textures, zero samplers, baseColorFactor present!)
+        GlbExportOptions opt{};
+        opt.split_mode = GeometrySplitMode::SplitByBlockType;
+        opt.texture_mode = TextureExportMode::SolidColors;
+        const auto p = tmp.dir / "out" / "glb_block_solid.glb";
+        auto st = export_mesh_to_glb(mesh, textures, p, opt);
+        REQUIRE(st.ok());
+        CHECK(st.value().textures_packed == 0);
+        CHECK(st.value().atlas_width == 0);
+        const auto gltf = parse_glb_json(p);
+        CHECK(gltf["asset"]["extras"]["texture_mode"] == "solid");
+        CHECK_FALSE(gltf.contains("images"));
+        CHECK_FALSE(gltf.contains("textures"));
+        CHECK_FALSE(gltf.contains("samplers"));
+        CHECK(gltf["meshes"].size() == 4);
+        CHECK_FALSE(gltf["meshes"][0]["primitives"][0]["attributes"].contains("TEXCOORD_0"));
+        bool found_translucent_blend = false;
+        for (const auto& mat : gltf["materials"]) {
+            REQUIRE(mat["pbrMetallicRoughness"].contains("baseColorFactor"));
+            if (mat.value("alphaMode", "") == "BLEND") {
+                found_translucent_blend = true;
+                CHECK(mat["pbrMetallicRoughness"]["baseColorFactor"][3].get<float>() < 0.95f);
+            }
+        }
+        CHECK(found_translucent_blend);
+    }
+
+    // --- 2. GLB Orientation & Rotation Math (Y-up vs Z-up and 0 / 90 / 180 / 270 deg) ---
+    // Bounding box in Minecraft local coords: X in [0..4], Y in [0..2], Z in [0..1]
+    {
+        auto glb_bbox = [&](bool z_up, int turns) -> std::pair<std::array<float, 3>, std::array<float, 3>> {
+            GlbExportOptions opt{};
+            opt.up_axis_z = z_up;
+            opt.rotate_y_turns = turns;
+            opt.split_mode = GeometrySplitMode::Monolithic;
+            opt.texture_mode = TextureExportMode::SolidColors;
+            const auto p = tmp.dir / "out" / ("rot_" + std::to_string(z_up ? 1 : 0) + "_" + std::to_string(turns) + ".glb");
+            auto st = export_mesh_to_glb(mesh, textures, p, opt);
+            REQUIRE(st.ok());
+            const auto gltf = parse_glb_json(p);
+            CHECK(gltf["asset"]["extras"]["up_axis"] == (z_up ? "Z" : "Y"));
+            CHECK(gltf["asset"]["extras"]["rotate_y_deg"] == turns * 90);
+            std::array<float, 3> lo = {1e9f, 1e9f, 1e9f};
+            std::array<float, 3> hi = {-1e9f, -1e9f, -1e9f};
+            for (const auto& acc : gltf["accessors"]) {
+                if (acc.contains("min") && acc.contains("max")) {
+                    for (int k = 0; k < 3; ++k) {
+                        lo[k] = std::min(lo[k], acc["min"][k].get<float>());
+                        hi[k] = std::max(hi[k], acc["max"][k].get<float>());
+                    }
+                }
+            }
+            return {lo, hi};
+        };
+
+        // Y-up, 0 deg: X=[0,4], Y=[0,2], Z=[0,1]
+        auto [lo0, hi0] = glb_bbox(false, 0);
+        CHECK(std::fabs(lo0[0] - 0.0f) < 1e-4f); CHECK(std::fabs(hi0[0] - 4.0f) < 1e-4f);
+        CHECK(std::fabs(lo0[1] - 0.0f) < 1e-4f); CHECK(std::fabs(hi0[1] - 2.0f) < 1e-4f);
+        CHECK(std::fabs(lo0[2] - 0.0f) < 1e-4f); CHECK(std::fabs(hi0[2] - 1.0f) < 1e-4f);
+
+        // Y-up, 90 deg CW: (x,y,z)->(-z,y,x) => X=[-1,0], Y=[0,2], Z=[0,4]
+        auto [lo1, hi1] = glb_bbox(false, 1);
+        CHECK(std::fabs(lo1[0] - (-1.0f)) < 1e-4f); CHECK(std::fabs(hi1[0] - 0.0f) < 1e-4f);
+        CHECK(std::fabs(lo1[1] - 0.0f) < 1e-4f);    CHECK(std::fabs(hi1[1] - 2.0f) < 1e-4f);
+        CHECK(std::fabs(lo1[2] - 0.0f) < 1e-4f);    CHECK(std::fabs(hi1[2] - 4.0f) < 1e-4f);
+
+        // Y-up, 180 deg: (-x,y,-z) => X=[-4,0], Y=[0,2], Z=[-1,0]
+        auto [lo2, hi2] = glb_bbox(false, 2);
+        CHECK(std::fabs(lo2[0] - (-4.0f)) < 1e-4f); CHECK(std::fabs(hi2[0] - 0.0f) < 1e-4f);
+        CHECK(std::fabs(lo2[2] - (-1.0f)) < 1e-4f); CHECK(std::fabs(hi2[2] - 0.0f) < 1e-4f);
+
+        // Y-up, 270 deg: (z,y,-x) => X=[0,1], Y=[0,2], Z=[-4,0]
+        auto [lo3, hi3] = glb_bbox(false, 3);
+        CHECK(std::fabs(lo3[0] - 0.0f) < 1e-4f);    CHECK(std::fabs(hi3[0] - 1.0f) < 1e-4f);
+        CHECK(std::fabs(lo3[2] - (-4.0f)) < 1e-4f); CHECK(std::fabs(hi3[2] - 0.0f) < 1e-4f);
+
+        // Z-up, 0 deg: (x,-z,y) => X=[0,4], Y=[-1,0], Z=[0,2] (height is now along +Z!)
+        auto [lz0, hz0] = glb_bbox(true, 0);
+        CHECK(std::fabs(lz0[0] - 0.0f) < 1e-4f);    CHECK(std::fabs(hz0[0] - 4.0f) < 1e-4f);
+        CHECK(std::fabs(lz0[1] - (-1.0f)) < 1e-4f); CHECK(std::fabs(hz0[1] - 0.0f) < 1e-4f);
+        CHECK(std::fabs(lz0[2] - 0.0f) < 1e-4f);    CHECK(std::fabs(hz0[2] - 2.0f) < 1e-4f);
+
+        // Z-up, 90 deg: (rx,-rz,ry) where rx=-z, rz=x, ry=y => X=[-1,0], Y=[-4,0], Z=[0,2]
+        auto [lz1, hz1] = glb_bbox(true, 1);
+        CHECK(std::fabs(lz1[0] - (-1.0f)) < 1e-4f); CHECK(std::fabs(hz1[0] - 0.0f) < 1e-4f);
+        CHECK(std::fabs(lz1[1] - (-4.0f)) < 1e-4f); CHECK(std::fabs(hz1[1] - 0.0f) < 1e-4f);
+        CHECK(std::fabs(lz1[2] - 0.0f) < 1e-4f);    CHECK(std::fabs(hz1[2] - 2.0f) < 1e-4f);
+    }
+
+    // --- 3. OBJ Split Modes + Texture Modes (Atlas / IndividualPngs / SolidColors) + Z-up + Rotation ---
+    {
+        // OBJ Monolithic + Atlas
+        ObjExportOptions opt{};
+        opt.split_mode = GeometrySplitMode::Monolithic;
+        opt.split_groups_by_material = false;
+        opt.texture_mode = TextureExportMode::Atlas;
+        opt.up_axis_z = true;
+        opt.rotate_y_turns = 1;
+        const auto p = tmp.dir / "out" / "obj_mono_atlas.obj";
+        auto st = export_mesh_to_obj(mesh, textures, p, opt);
+        REQUIRE(st.ok());
+        CHECK(st.value().objects_written == 1);
+        CHECK(st.value().atlas_width > 0);
+        CHECK(st.value().atlas_height > 0);
+        CHECK(st.value().materials_written == 3); // MMEP_Atlas_Opaque / Cutout / Translucent
+        CHECK(std::filesystem::exists(tmp.dir / "out" / "obj_mono_atlas_atlas.png"));
+        CHECK(std::filesystem::exists(tmp.dir / "out" / "obj_mono_atlas_atlas_cutout_alpha.png"));
+        CHECK(std::filesystem::exists(tmp.dir / "out" / "obj_mono_atlas_atlas_blend_alpha.png"));
+        const std::string obj = read_text_file(p);
+        CHECK(obj.find("# Up-Axis: Z-up\n") != std::string::npos);
+        CHECK(obj.find("# Rotation-Y: 90 deg\n") != std::string::npos);
+        CHECK(obj.find("# Split-Mode: monolithic\n") != std::string::npos);
+        CHECK(obj.find("# Texture-Mode: atlas\n") != std::string::npos);
+        CHECK(obj.find("o MMEP_World\n") != std::string::npos);
+        CHECK(obj.find("\ng ") == std::string::npos);
+    }
+
+    {
+        // OBJ SplitByMaterial + IndividualPngs
+        ObjExportOptions opt{};
+        opt.split_mode = GeometrySplitMode::SplitByMaterial;
+        opt.texture_mode = TextureExportMode::IndividualPngs;
+        const auto p = tmp.dir / "out" / "obj_mat_indiv.obj";
+        auto st = export_mesh_to_obj(mesh, textures, p, opt);
+        REQUIRE(st.ok());
+        CHECK(st.value().objects_written == 6);
+        CHECK(st.value().materials_written == 6);
+        const std::string obj = read_text_file(p);
+        CHECK(obj.find("o MMEP_Mat_minecraft_block_stone_opaque\n") != std::string::npos);
+        CHECK(obj.find("o MMEP_Mat_minecraft_block_glass_blend\n") != std::string::npos);
+    }
+
+    {
+        // OBJ SplitByBlockType + SolidColors (zero PNGs, zero vt lines, 4 block objects, stone gray Kd!)
+        ObjExportOptions opt{};
+        opt.split_mode = GeometrySplitMode::SplitByBlockType;
+        opt.texture_mode = TextureExportMode::SolidColors;
+        const auto p = tmp.dir / "out" / "obj_block_solid.obj";
+        auto st = export_mesh_to_obj(mesh, textures, p, opt);
+        REQUIRE(st.ok());
+        CHECK(st.value().objects_written == 4);
+        CHECK(st.value().textures_exported == 0);
+        const std::string obj = read_text_file(p);
+        CHECK(obj.find("o MMEP_Block_minecraft_stone\n") != std::string::npos);
+        CHECK(obj.find("o MMEP_Block_minecraft_grass_block\n") != std::string::npos);
+        CHECK(obj.find("o MMEP_Block_minecraft_oak_leaves\n") != std::string::npos);
+        CHECK(obj.find("o MMEP_Block_minecraft_glass\n") != std::string::npos);
+        CHECK(obj.find("\nvt ") == std::string::npos);
+        CHECK(obj.find("//") != std::string::npos);
+        const std::string mtl = read_text_file(tmp.dir / "out" / "obj_block_solid.mtl");
+        CHECK(mtl.find("map_Kd") == std::string::npos);
+        // Stone 128/255 in linear RGB (~0.2159) -> verify real average linear color is written instead of 1.0000!
+        CHECK(mtl.find("Kd 0.2159 0.2159 0.2159") != std::string::npos);
+    }
+
+    {
+        // OBJ SplitByMaterial + Atlas (separate material objects sharing one packed atlas PNG!)
+        ObjExportOptions opt{};
+        opt.split_mode = GeometrySplitMode::SplitByMaterial;
+        opt.texture_mode = TextureExportMode::Atlas;
+        const auto p = tmp.dir / "out" / "obj_mat_atlas.obj";
+        auto st = export_mesh_to_obj(mesh, textures, p, opt);
+        REQUIRE(st.ok());
+        CHECK(st.value().objects_written == 6);
+        CHECK(st.value().materials_written == 6);
+        CHECK(st.value().atlas_width > 0);
+        const std::string mtl = read_text_file(tmp.dir / "out" / "obj_mat_atlas.mtl");
+        CHECK(mtl.find("map_Kd obj_mat_atlas_atlas.png") != std::string::npos);
+    }
+
+    {
+        // GLB Monolithic + IndividualPngs (4 alpha/tint layer nodes with multi-material primitives)
+        GlbExportOptions opt{};
+        opt.split_mode = GeometrySplitMode::Monolithic;
+        opt.texture_mode = TextureExportMode::IndividualPngs;
+        opt.embed_textures = true;
+        const auto p = tmp.dir / "out" / "glb_mono_indiv.glb";
+        auto st = export_mesh_to_glb(mesh, textures, p, opt);
+        REQUIRE(st.ok());
+        CHECK(st.value().textures_packed == 6);
+        const auto gltf = parse_glb_json(p);
+        CHECK(gltf["meshes"].size() == 4);
+        CHECK(gltf["images"].size() == 6);
+        CHECK(gltf["materials"].size() == 6);
+    }
+
+    // --- 4. .mmep session_export JSON round-trip for new Mineways fields ---
+    {
+        MmepProjectMetadata meta{};
+        meta.has_session_state = true;
+        meta.session_export.glb_split_mode = 2;
+        meta.session_export.glb_texture_mode = 1;
+        meta.session_export.glb_rotate_y_turns = 3;
+        meta.session_export.glb_up_axis_z = true;
+        meta.session_export.obj_split_mode = 1;
+        meta.session_export.obj_texture_mode = 0;
+        meta.session_export.obj_atlas_gutter_px = 6;
+        meta.session_export.obj_rotate_y_turns = 2;
+        meta.session_export.obj_up_axis_z = true;
+        auto s = serialize_mmep_metadata(meta);
+        REQUIRE(s.ok());
+        auto parsed = parse_mmep_metadata(s.value());
+        REQUIRE(parsed.ok());
+        const auto& se = parsed.value().session_export;
+        CHECK(se.glb_split_mode == 2);
+        CHECK(se.glb_texture_mode == 1);
+        CHECK(se.glb_rotate_y_turns == 3);
+        CHECK(se.glb_up_axis_z == true);
+        CHECK(se.obj_split_mode == 1);
+        CHECK(se.obj_texture_mode == 0);
+        CHECK(se.obj_atlas_gutter_px == 6);
+        CHECK(se.obj_rotate_y_turns == 2);
+        CHECK(se.obj_up_axis_z == true);
+    }
 }

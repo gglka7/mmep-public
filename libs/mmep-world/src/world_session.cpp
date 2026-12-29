@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <fstream>
 #include <random>
@@ -186,36 +187,79 @@ std::vector<DimensionInfo> discover_dimensions(const std::filesystem::path& raw_
         }
     };
 
-    // 1. Modern 26.1+ & modded dimensions: dimensions/<namespace>/<name>/region
+    // 1. Modern 26.1+ & modded/datapack dimensions: dimensions/<namespace>/<path...>/region (nested depth <= 6)
     const auto dims_root = world_dir / "dimensions";
     if (std::filesystem::is_directory(dims_root, ec) && !ec) {
-        for (const auto& ns_entry : std::filesystem::directory_iterator(dims_root, ec)) {
-            if (ec) {
-                break;
-            }
-            std::error_code nsec;
-            if (!ns_entry.is_directory(nsec) || nsec) {
-                continue;
-            }
-            const std::string ns = io::path_to_utf8(ns_entry.path().filename());
-            for (const auto& dim_entry : std::filesystem::directory_iterator(ns_entry.path(), nsec)) {
-                if (nsec) {
-                    break;
-                }
-                std::error_code dec;
-                if (!dim_entry.is_directory(dec) || dec) {
+        std::error_code nsec;
+        auto scan_dim_subtree = [&](auto&& self,
+                                    const std::string& ns,
+                                    const std::filesystem::path& cur_dir,
+                                    const std::string& rel_prefix,
+                                    int depth) -> void {
+            if (depth > 6) return;
+            std::error_code dec;
+            for (auto it = std::filesystem::directory_iterator(
+                     cur_dir, std::filesystem::directory_options::skip_permission_denied, dec);
+                 !dec && it != std::filesystem::directory_iterator();
+                 it.increment(dec)) {
+                std::error_code fec;
+                if (it->is_symlink(fec) || fec || !it->is_directory(fec) || fec) {
                     continue;
                 }
-                const std::string dim_name = io::path_to_utf8(dim_entry.path().filename());
-                add_if_valid(ns + ":" + dim_name, dim_entry.path());
+                const std::string seg = io::path_to_utf8(it->path().filename());
+                if (seg.empty() || seg == "region" || seg == "entities" || seg == "poi" || seg == "data") {
+                    continue;
+                }
+                const std::string rel = rel_prefix.empty() ? seg : (rel_prefix + "/" + seg);
+                std::error_code rec;
+                if (std::filesystem::is_directory(it->path() / "region", rec) && !rec) {
+                    add_if_valid(ns + ":" + rel, it->path());
+                } else {
+                    self(self, ns, it->path(), rel, depth + 1);
+                }
+            }
+        };
+        for (auto ns_it = std::filesystem::directory_iterator(
+                 dims_root, std::filesystem::directory_options::skip_permission_denied, nsec);
+             !nsec && ns_it != std::filesystem::directory_iterator();
+             ns_it.increment(nsec)) {
+            std::error_code fec;
+            if (ns_it->is_symlink(fec) || fec || !ns_it->is_directory(fec) || fec) {
+                continue;
+            }
+            const std::string ns = io::path_to_utf8(ns_it->path().filename());
+            if (!ns.empty()) {
+                scan_dim_subtree(scan_dim_subtree, ns, ns_it->path(), {}, 1);
             }
         }
     }
 
-    // 2. Classic 1.18 - 1.21.11 layout
+    // 2. Classic 1.2 - 1.21.11 layout + pre-1.13 Forge/Bukkit modded DIM<N> directories
     add_if_valid("minecraft:overworld", world_dir);
     add_if_valid("minecraft:the_nether", world_dir / "DIM-1");
     add_if_valid("minecraft:the_end", world_dir / "DIM1");
+    {
+        std::error_code dec;
+        for (auto it = std::filesystem::directory_iterator(
+                 world_dir, std::filesystem::directory_options::skip_permission_denied, dec);
+             !dec && it != std::filesystem::directory_iterator();
+             it.increment(dec)) {
+            std::error_code fec;
+            if (it->is_symlink(fec) || fec || !it->is_directory(fec) || fec) {
+                continue;
+            }
+            const std::string fname = io::path_to_utf8(it->path().filename());
+            if (fname.size() > 3 && fname.starts_with("DIM")) {
+                std::int32_t dim_num = 0;
+                const char* p0 = fname.data() + 3;
+                const char* p1 = fname.data() + fname.size();
+                const auto fc = std::from_chars(p0, p1, dim_num);
+                if (fc.ec == std::errc{} && fc.ptr == p1 && dim_num != -1 && dim_num != 0 && dim_num != 1) {
+                    add_if_valid("legacy:dim_" + std::to_string(dim_num), it->path());
+                }
+            }
+        }
+    }
 
     // 3. Paper / Spigot / Bukkit server sibling folders (<world>_nether/DIM-1, <world>_the_end/DIM1)
     if (world_dir.has_parent_path()) {
@@ -255,22 +299,38 @@ io::Result<std::unique_ptr<WorldSession>> WorldSession::open(
             break;
         }
     }
-    if (!chosen.has_value()) {
-        // Detect Purpur / LeavesMC .linear zstd region format and provide clear guidance
-        auto has_linear_files = [&](const std::filesystem::path& rdir) -> bool {
-            std::error_code lec;
-            if (!std::filesystem::is_directory(rdir, lec) || lec) return false;
-            for (const auto& entry : std::filesystem::directory_iterator(rdir, lec)) {
-                if (lec) break;
-                if (entry.is_regular_file(lec) && !lec &&
-                    io::path_to_utf8(entry.path().extension()) == ".linear") {
-                    return true;
-                }
+    auto has_files_with_ext = [](const std::filesystem::path& rdir, std::string_view ext) -> bool {
+        std::error_code lec;
+        if (!std::filesystem::is_directory(rdir, lec) || lec) return false;
+        for (auto it = std::filesystem::directory_iterator(
+                 rdir, std::filesystem::directory_options::skip_permission_denied, lec);
+             !lec && it != std::filesystem::directory_iterator();
+             it.increment(lec)) {
+            std::error_code fec;
+            if (it->is_regular_file(fec) && !fec &&
+                io::path_to_utf8(it->path().extension()) == ext) {
+                return true;
             }
-            return false;
-        };
-        if (has_linear_files(world_dir / "region") ||
-            has_linear_files(world_dir / "dimensions" / "minecraft" / "overworld" / "region")) {
+        }
+        return false;
+    };
+
+    if (chosen.has_value() && list_region_files(chosen->region_dir).empty()) {
+        if (has_files_with_ext(chosen->region_dir, ".linear")) {
+            return io::make_error(
+                "Обнаружен серверный формат регионов .linear (Purpur/LeavesMC zstd). "
+                "MMEP поддерживает стандартный формат Anvil (.mca); сконвертируйте мир обратно в Anvil утилитой LinearRegionFileFormat.");
+        }
+        if (has_files_with_ext(chosen->region_dir, ".mcr")) {
+            return io::make_error(
+                "Обнаружен устаревший формат регионов McRegion (.mcr, Minecraft Beta 1.3 – 1.1). "
+                "MMEP поддерживает формат Anvil (.mca, Minecraft 1.2+); откройте мир в Minecraft 1.2–1.12 для конвертации в Anvil.");
+        }
+    }
+    if (!chosen.has_value()) {
+        // Detect Purpur / LeavesMC .linear zstd region format or legacy .mcr and provide clear guidance
+        if (has_files_with_ext(world_dir / "region", ".linear") ||
+            has_files_with_ext(world_dir / "dimensions" / "minecraft" / "overworld" / "region", ".linear")) {
             return io::make_error(
                 "Обнаружен серверный формат регионов .linear (Purpur/LeavesMC zstd). "
                 "Конвертируйте мир в стандартный Anvil (.mca) перед открытием в MMEP.");

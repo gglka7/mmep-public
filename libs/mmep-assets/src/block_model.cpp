@@ -129,8 +129,11 @@ namespace {
 
 float json_float_or(const nlohmann::json& j, float def) noexcept {
     if (j.is_number()) {
-        const float v = j.get<float>();
-        return std::isfinite(v) ? v : def;
+        const double d = j.get<double>();
+        if (std::isfinite(d) &&
+            std::fabs(d) <= static_cast<double>(std::numeric_limits<float>::max())) {
+            return static_cast<float>(d);
+        }
     }
     return def;
 }
@@ -139,6 +142,13 @@ int json_int_field(const nlohmann::json& obj, const char* key, int def) noexcept
     if (!obj.is_object()) return def;
     auto it = obj.find(key);
     if (it == obj.end() || !it->is_number()) return def;
+    if (it->is_number_unsigned()) {
+        const auto u = it->get<std::uint64_t>();
+        if (u >= static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+            return std::numeric_limits<int>::max();
+        }
+        return static_cast<int>(u);
+    }
     if (it->is_number_integer()) {
         const auto v = it->get<std::int64_t>();
         return static_cast<int>(std::clamp<std::int64_t>(
@@ -155,8 +165,11 @@ float json_float_field(const nlohmann::json& obj, const char* key, float def) no
     if (!obj.is_object()) return def;
     auto it = obj.find(key);
     if (it != obj.end() && it->is_number()) {
-        const float v = it->get<float>();
-        return std::isfinite(v) ? v : def;
+        const double d = it->get<double>();
+        if (std::isfinite(d) &&
+            std::fabs(d) <= static_cast<double>(std::numeric_limits<float>::max())) {
+            return static_cast<float>(d);
+        }
     }
     return def;
 }
@@ -337,13 +350,44 @@ bool value_matches_pipe_list(std::string_view actual, std::string_view allowed_p
     return false;
 }
 
+bool is_block_default_property_value(
+    std::string_view block_id,
+    std::string_view key,
+    std::string_view val) noexcept;
+
+bool pattern_matches_block_default(
+    std::string_view block_id,
+    std::string_view key,
+    std::string_view allowed_pattern) noexcept {
+    if (value_matches_pipe_list("false", allowed_pattern) ||
+        value_matches_pipe_list("none", allowed_pattern)) {
+        return true;
+    }
+    std::size_t pos = 0;
+    while (pos <= allowed_pattern.size()) {
+        std::size_t bar = allowed_pattern.find('|', pos);
+        if (bar == std::string_view::npos) {
+            bar = allowed_pattern.size();
+        }
+        const std::string_view token = allowed_pattern.substr(pos, bar - pos);
+        if (!token.empty() && is_block_default_property_value(block_id, key, token)) {
+            return true;
+        }
+        if (bar == allowed_pattern.size()) {
+            break;
+        }
+        pos = bar + 1;
+    }
+    return false;
+}
+
 struct WhenCondition {
     enum class Kind { Always, MatchAllProps, OrGroup, AndGroup };
     Kind kind = Kind::Always;
     std::map<std::string, std::string> props;
     std::vector<WhenCondition> children;
 
-    bool evaluate(const std::map<std::string, std::string>& state_props) const {
+    bool evaluate(const std::map<std::string, std::string>& state_props, std::string_view block_id) const {
         switch (kind) {
             case Kind::Always:
                 return true;
@@ -351,8 +395,7 @@ struct WhenCondition {
                 for (const auto& [k, pattern] : props) {
                     auto it = state_props.find(k);
                     if (it == state_props.end()) {
-                        if (!value_matches_pipe_list("false", pattern) &&
-                            !value_matches_pipe_list("none", pattern)) {
+                        if (!pattern_matches_block_default(block_id, k, pattern)) {
                             return false;
                         }
                     } else if (!value_matches_pipe_list(it->second, pattern)) {
@@ -362,14 +405,14 @@ struct WhenCondition {
                 return true;
             case Kind::OrGroup:
                 for (const auto& child : children) {
-                    if (child.evaluate(state_props)) {
+                    if (child.evaluate(state_props, block_id)) {
                         return true;
                     }
                 }
                 return false;
             case Kind::AndGroup:
                 for (const auto& child : children) {
-                    if (!child.evaluate(state_props)) {
+                    if (!child.evaluate(state_props, block_id)) {
                         return false;
                     }
                 }
@@ -389,26 +432,44 @@ WhenCondition parse_when_condition(
         cond.kind = WhenCondition::Kind::Always;
         return cond;
     }
-    if (j.contains("OR") && j["OR"].is_array()) {
-        cond.kind = WhenCondition::Kind::OrGroup;
-        for (const auto& item : j["OR"]) {
-            cond.children.push_back(parse_when_condition(item, relevant_out, depth + 1));
+
+    std::vector<WhenCondition> parts;
+    WhenCondition prop_cond;
+    prop_cond.kind = WhenCondition::Kind::MatchAllProps;
+
+    for (auto it = j.begin(); it != j.end(); ++it) {
+        if (it.key() == "OR" && it.value().is_array()) {
+            WhenCondition or_c;
+            or_c.kind = WhenCondition::Kind::OrGroup;
+            for (const auto& item : it.value()) {
+                or_c.children.push_back(parse_when_condition(item, relevant_out, depth + 1));
+            }
+            parts.push_back(std::move(or_c));
+        } else if (it.key() == "AND" && it.value().is_array()) {
+            WhenCondition and_c;
+            and_c.kind = WhenCondition::Kind::AndGroup;
+            for (const auto& item : it.value()) {
+                and_c.children.push_back(parse_when_condition(item, relevant_out, depth + 1));
+            }
+            parts.push_back(std::move(and_c));
+        } else {
+            relevant_out.insert(it.key());
+            prop_cond.props.emplace(it.key(), json_scalar_to_string(it.value()));
         }
-        return cond;
-    }
-    if (j.contains("AND") && j["AND"].is_array()) {
-        cond.kind = WhenCondition::Kind::AndGroup;
-        for (const auto& item : j["AND"]) {
-            cond.children.push_back(parse_when_condition(item, relevant_out, depth + 1));
-        }
-        return cond;
     }
 
-    cond.kind = WhenCondition::Kind::MatchAllProps;
-    for (auto it = j.begin(); it != j.end(); ++it) {
-        relevant_out.insert(it.key());
-        cond.props.emplace(it.key(), json_scalar_to_string(it.value()));
+    if (!prop_cond.props.empty()) {
+        parts.push_back(std::move(prop_cond));
     }
+    if (parts.empty()) {
+        cond.kind = WhenCondition::Kind::Always;
+        return cond;
+    }
+    if (parts.size() == 1) {
+        return std::move(parts.front());
+    }
+    cond.kind = WhenCondition::Kind::AndGroup;
+    cond.children = std::move(parts);
     return cond;
 }
 
@@ -578,8 +639,22 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
         ~ActiveModelPop() { stack.erase(id); }
     } pop_guard{active_model_stack_, model_id};
 
-    const std::string vfs_path = resource_location_to_vfs_path(model_id, "assets", "models", ".json");
+    std::string vfs_path = resource_location_to_vfs_path(model_id, "assets", "models", ".json");
     auto text_res = vfs_.read_string(vfs_path);
+    if (!text_res) {
+        // Legacy/ported mods (e.g. NiftyBlocks) sometimes omit `block/` in blockstate model refs (`mod:name`).
+        const auto colon = model_id.find(':');
+        if (colon != std::string::npos && model_id.find('/', colon + 1) == std::string::npos) {
+            const std::string block_model_id =
+                model_id.substr(0, colon + 1) + "block/" + model_id.substr(colon + 1);
+            const std::string fallback_path =
+                resource_location_to_vfs_path(block_model_id, "assets", "models", ".json");
+            if (auto fb_res = vfs_.read_string(fallback_path)) {
+                vfs_path = fallback_path;
+                text_res = std::move(fb_res);
+            }
+        }
+    }
     if (!text_res) {
         return text_res.error();
     }
@@ -602,7 +677,8 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
             if (parent_res) {
                 const BlockModel& parent = *parent_res.value();
                 model->ambient_occlusion = parent.ambient_occlusion;
-                model->textures = parent.textures;
+                model->raw_textures = !parent.raw_textures.empty() ? parent.raw_textures : parent.textures;
+                model->textures = model->raw_textures;
                 model->force_translucent_textures = parent.force_translucent_textures;
                 model->elements = parent.elements;
                 model->obj_triangles = parent.obj_triangles;
@@ -618,12 +694,16 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     if (j.contains("textures") && j["textures"].is_object()) {
         for (auto it = j["textures"].begin(); it != j["textures"].end(); ++it) {
             if (it.value().is_string()) {
-                model->textures[it.key()] = it.value().get<std::string>();
+                const std::string val = it.value().get<std::string>();
+                model->raw_textures[it.key()] = val;
+                model->textures[it.key()] = val;
                 model->force_translucent_textures.erase(it.key());
             } else if (it.value().is_object()) {
                 const auto& tobj = it.value();
                 if (tobj.contains("sprite") && tobj["sprite"].is_string()) {
-                    model->textures[it.key()] = tobj["sprite"].get<std::string>();
+                    const std::string val = tobj["sprite"].get<std::string>();
+                    model->raw_textures[it.key()] = val;
+                    model->textures[it.key()] = val;
                 }
                 if (json_bool_field(tobj, "force_translucent", false)) {
                     model->force_translucent_textures.insert(it.key());
@@ -638,26 +718,55 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
     // Guard against exponential DAG expansion bombs (e.g. 30-level binary composite DAG -> 2^30 elements).
     constexpr std::size_t kMaxModelElements = 8192;
     constexpr std::size_t kMaxModelObjTriangles = 200'000;
+    // Helper to load Wavefront OBJ + sibling .mtl `map_Kd` definitions into a BlockModel.
+    auto load_obj_with_mtl = [&](const std::string& obj_loc, bool flip_v, BlockModel& dst_model) {
+        std::string obj_path = resource_location_to_vfs_path(obj_loc, "assets", "", "");
+        if (!vfs_.exists(obj_path)) {
+            obj_path = resource_location_to_vfs_path(obj_loc, "assets", "models", "");
+        }
+        auto obj_text = vfs_.read_string(obj_path);
+        if (!obj_text) {
+            return;
+        }
+        // Parse any sibling `mtllib` files so `usemtl` names resolve to `#texture` keys or resource IDs!
+        std::string obj_dir;
+        if (const auto last_slash = obj_path.rfind('/'); last_slash != std::string::npos) {
+            obj_dir = obj_path.substr(0, last_slash + 1);
+        }
+        for (const auto& mtl_file : extract_obj_mtllibs(obj_text.value())) {
+            std::string mtl_path;
+            if (mtl_file.find(':') != std::string::npos) {
+                mtl_path = resource_location_to_vfs_path(mtl_file, "assets", "", "");
+                if (!vfs_.exists(mtl_path)) {
+                    mtl_path = resource_location_to_vfs_path(mtl_file, "assets", "models", "");
+                }
+            } else {
+                mtl_path = obj_dir + mtl_file;
+            }
+            if (auto mtl_text = vfs_.read_string(mtl_path)) {
+                for (const auto& [mname, map_kd] : parse_wavefront_mtl(mtl_text.value())) {
+                    dst_model.raw_textures.try_emplace(mname, map_kd);
+                    dst_model.textures.try_emplace(mname, map_kd);
+                }
+            }
+        }
+        if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
+            for (auto& tri : tris.value()) {
+                if (dst_model.obj_triangles.size() >= kMaxModelObjTriangles) break;
+                dst_model.obj_triangles.push_back(std::move(tri));
+            }
+        }
+    };
+
     if (j.contains("loader") && j["loader"].is_string()) {
         const std::string loader = j["loader"].get<std::string>();
+        model->custom_loader = loader;
         if ((loader == "neoforge:obj" || loader == "forge:obj") &&
             j.contains("model") && j["model"].is_string()) {
             const std::string obj_loc = j["model"].get<std::string>();
             const bool flip_v = json_bool_field(j, "flip_v", true);
-
-            // Try direct assets/<ns>/<path> first, then assets/<ns>/models/<path>
-            std::string obj_path = resource_location_to_vfs_path(obj_loc, "assets", "", "");
-            if (!vfs_.exists(obj_path)) {
-                obj_path = resource_location_to_vfs_path(obj_loc, "assets", "models", "");
-            }
-            if (auto obj_text = vfs_.read_string(obj_path)) {
-                if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
-                    if (tris.value().size() > kMaxModelObjTriangles) {
-                        tris.value().resize(kMaxModelObjTriangles);
-                    }
-                    model->obj_triangles = std::move(tris.value());
-                }
-            }
+            model->obj_triangles.clear();
+            load_obj_with_mtl(obj_loc, flip_v, *model);
         } else if ((loader == "neoforge:composite" || loader == "forge:composite") &&
                    j.contains("children") && j["children"].is_object()) {
             // Merge each child inline JSON (resolving its own #textures before merge to avoid collisions)
@@ -670,30 +779,65 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                     break;
                 }
                 const auto& cj = cit.value();
-                std::shared_ptr<BlockModel> child_model;
-                if (cj.contains("model") && cj["model"].is_string() && !cj.contains("elements")) {
+                const std::string child_key = cit.key();
+                const bool has_custom_loader = cj.contains("loader") && cj["loader"].is_string();
+                const bool is_external_json_child =
+                    !has_custom_loader &&
+                    cj.contains("model") && cj["model"].is_string() &&
+                    !cj.contains("elements") &&
+                    !cj["model"].get<std::string>().ends_with(".obj");
+
+                auto merge_child_obj_triangles = [&](const BlockModel& src_child) {
+                    for (auto tri : src_child.obj_triangles) {
+                        if (model->obj_triangles.size() >= kMaxModelObjTriangles) break;
+                        if (!tri.material.empty()) {
+                            const std::string scoped_mat = child_key + "::" + tri.material;
+                            auto tit = src_child.textures.find(tri.material);
+                            if (tit != src_child.textures.end() && !tit->second.empty()) {
+                                auto [rt, ft] = resolve_texture_ref(
+                                    tit->second, src_child.textures, src_child.force_translucent_textures);
+                                if (!rt.empty() && rt.front() != '#') {
+                                    model->raw_textures[scoped_mat] = rt;
+                                    model->textures[scoped_mat] = std::move(rt);
+                                    if (ft) {
+                                        model->force_translucent_textures.insert(scoped_mat);
+                                    }
+                                    tri.material = scoped_mat;
+                                }
+                            }
+                        }
+                        model->obj_triangles.push_back(std::move(tri));
+                    }
+                };
+
+                if (is_external_json_child) {
                     if (auto cm = load_model_locked(cj["model"].get<std::string>(), depth + 1)) {
                         for (const auto& elem : cm.value()->elements) {
                             if (model->elements.size() >= kMaxModelElements) break;
                             model->elements.push_back(elem);
                         }
-                        for (const auto& tri : cm.value()->obj_triangles) {
-                            if (model->obj_triangles.size() >= kMaxModelObjTriangles) break;
-                            model->obj_triangles.push_back(tri);
-                        }
+                        merge_child_obj_triangles(*cm.value());
                     }
                     continue;
                 }
-                child_model = std::make_shared<BlockModel>();
-                child_model->textures = model->textures;
+                auto child_model = std::make_shared<BlockModel>();
+                child_model->raw_textures = model->raw_textures;
+                child_model->textures = model->raw_textures;
                 child_model->force_translucent_textures = model->force_translucent_textures;
                 if (cj.contains("parent") && cj["parent"].is_string()) {
                     const std::string pid = cj["parent"].get<std::string>();
                     if (pid != "builtin/generated" && pid != "builtin/entity" &&
                         pid != "minecraft:builtin/generated" && pid != "minecraft:builtin/entity") {
                         if (auto pr = load_model_locked(pid, depth + 1)) {
-                            for (const auto& [tk, tv] : pr.value()->textures) {
+                            const auto& pt = !pr.value()->raw_textures.empty()
+                                ? pr.value()->raw_textures
+                                : pr.value()->textures;
+                            for (const auto& [tk, tv] : pt) {
+                                child_model->raw_textures.try_emplace(tk, tv);
                                 child_model->textures.try_emplace(tk, tv);
+                            }
+                            for (const auto& ftk : pr.value()->force_translucent_textures) {
+                                child_model->force_translucent_textures.insert(ftk);
                             }
                             child_model->elements = pr.value()->elements;
                             child_model->obj_triangles = pr.value()->obj_triangles;
@@ -703,11 +847,15 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                 if (cj.contains("textures") && cj["textures"].is_object()) {
                     for (auto tit = cj["textures"].begin(); tit != cj["textures"].end(); ++tit) {
                         if (tit.value().is_string()) {
-                            child_model->textures[tit.key()] = tit.value().get<std::string>();
+                            const std::string val = tit.value().get<std::string>();
+                            child_model->raw_textures[tit.key()] = val;
+                            child_model->textures[tit.key()] = val;
                             child_model->force_translucent_textures.erase(tit.key());
                         } else if (tit.value().is_object() && tit.value().contains("sprite") &&
                                    tit.value()["sprite"].is_string()) {
-                            child_model->textures[tit.key()] = tit.value()["sprite"].get<std::string>();
+                            const std::string val = tit.value()["sprite"].get<std::string>();
+                            child_model->raw_textures[tit.key()] = val;
+                            child_model->textures[tit.key()] = val;
                             if (json_bool_field(tit.value(), "force_translucent", false)) {
                                 child_model->force_translucent_textures.insert(tit.key());
                             } else {
@@ -716,22 +864,23 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                         }
                     }
                 }
-                if (cj.contains("loader") && cj["loader"].is_string()) {
+                if (has_custom_loader) {
                     const std::string cl = cj["loader"].get<std::string>();
                     if ((cl == "neoforge:obj" || cl == "forge:obj") &&
                         cj.contains("model") && cj["model"].is_string()) {
                         const std::string obj_loc = cj["model"].get<std::string>();
                         const bool flip_v = json_bool_field(cj, "flip_v", true);
-                        std::string obj_path = resource_location_to_vfs_path(obj_loc, "assets", "", "");
-                        if (!vfs_.exists(obj_path)) {
-                            obj_path = resource_location_to_vfs_path(obj_loc, "assets", "models", "");
-                        }
-                        if (auto obj_text = vfs_.read_string(obj_path)) {
-                            if (auto tris = parse_wavefront_obj(obj_text.value(), flip_v)) {
-                                for (const auto& tri : tris.value()) {
-                                    if (model->obj_triangles.size() >= kMaxModelObjTriangles) break;
-                                    model->obj_triangles.push_back(tri);
-                                }
+                        load_obj_with_mtl(obj_loc, flip_v, *child_model);
+                    }
+                }
+                for (const auto& [mname, mval] : child_model->textures) {
+                    auto [rt, ft] = resolve_texture_ref(
+                        mval, child_model->textures, child_model->force_translucent_textures);
+                    if (!rt.empty() && rt.front() != '#') {
+                        if (model->textures.try_emplace(mname, rt).second) {
+                            model->raw_textures.try_emplace(mname, std::move(rt));
+                            if (ft) {
+                                model->force_translucent_textures.insert(mname);
                             }
                         }
                     }
@@ -761,18 +910,22 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                     }
                     model->elements.push_back(std::move(elem));
                 }
-                for (auto& tri : child_model->obj_triangles) {
-                    if (model->obj_triangles.size() >= kMaxModelObjTriangles) break;
-                    model->obj_triangles.push_back(std::move(tri));
-                }
+                merge_child_obj_triangles(*child_model);
             }
         } else if ((loader == "neoforge:separate_transforms" || loader == "forge:separate_transforms") &&
                    j.contains("base") && j["base"].is_object()) {
             const auto& bj = j["base"];
             if (bj.contains("parent") && bj["parent"].is_string()) {
                 if (auto pr = load_model_locked(bj["parent"].get<std::string>(), depth + 1)) {
-                    for (const auto& [tk, tv] : pr.value()->textures) {
+                    const auto& pt = !pr.value()->raw_textures.empty()
+                        ? pr.value()->raw_textures
+                        : pr.value()->textures;
+                    for (const auto& [tk, tv] : pt) {
+                        model->raw_textures.try_emplace(tk, tv);
                         model->textures.try_emplace(tk, tv);
+                    }
+                    for (const auto& ftk : pr.value()->force_translucent_textures) {
+                        model->force_translucent_textures.insert(ftk);
                     }
                     model->elements = pr.value()->elements;
                     model->obj_triangles = pr.value()->obj_triangles;
@@ -781,17 +934,31 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
             if (bj.contains("textures") && bj["textures"].is_object()) {
                 for (auto tit = bj["textures"].begin(); tit != bj["textures"].end(); ++tit) {
                     if (tit.value().is_string()) {
-                        model->textures[tit.key()] = tit.value().get<std::string>();
+                        const std::string val = tit.value().get<std::string>();
+                        model->raw_textures[tit.key()] = val;
+                        model->textures[tit.key()] = val;
                         model->force_translucent_textures.erase(tit.key());
                     } else if (tit.value().is_object() && tit.value().contains("sprite") &&
                                tit.value()["sprite"].is_string()) {
-                        model->textures[tit.key()] = tit.value()["sprite"].get<std::string>();
+                        const std::string val = tit.value()["sprite"].get<std::string>();
+                        model->raw_textures[tit.key()] = val;
+                        model->textures[tit.key()] = val;
                         if (json_bool_field(tit.value(), "force_translucent", false)) {
                             model->force_translucent_textures.insert(tit.key());
                         } else {
                             model->force_translucent_textures.erase(tit.key());
                         }
                     }
+                }
+            }
+            if (bj.contains("loader") && bj["loader"].is_string()) {
+                const std::string bl = bj["loader"].get<std::string>();
+                if ((bl == "neoforge:obj" || bl == "forge:obj") &&
+                    bj.contains("model") && bj["model"].is_string()) {
+                    const std::string obj_loc = bj["model"].get<std::string>();
+                    const bool flip_v = json_bool_field(bj, "flip_v", true);
+                    model->obj_triangles.clear();
+                    load_obj_with_mtl(obj_loc, flip_v, *model);
                 }
             }
             if (bj.contains("elements") && bj["elements"].is_array()) {
@@ -802,6 +969,52 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                         model->elements.push_back(std::move(*parsed_elem));
                     }
                 }
+            }
+        } else if (loader == "buildersdelight:connectedblockloader" ||
+                   loader == "buildersdelight:connectedpaneloader") {
+            // BuildersDelight omits `textures` in connected model JSONs and derives texture IDs from the
+            // model path (e.g. `buildersdelight:block/glass_2` + optional `_top` for top/bottom or pane edges).
+            const bool is_pane = (loader == "buildersdelight:connectedpaneloader");
+            std::string base_tex = model_id;
+            if (is_pane) {
+                // Pane models are named `*_glass_pane_N` while their base texture is `*_glass_N`
+                const auto pane_pos = base_tex.find("_pane");
+                if (pane_pos != std::string::npos) {
+                    const std::string candidate = base_tex.substr(0, pane_pos) + base_tex.substr(pane_pos + 5);
+                    if (vfs_.exists(resource_location_to_vfs_path(candidate, "assets", "textures", ".png"))) {
+                        base_tex = candidate;
+                    }
+                }
+            }
+            if (!vfs_.exists(resource_location_to_vfs_path(base_tex, "assets", "textures", ".png"))) {
+                // Some BuildersDelight textures sit under textures/block/connected/<name>.png
+                const auto colon = base_tex.find(':');
+                const auto slash = base_tex.rfind('/');
+                if (colon != std::string::npos && slash != std::string::npos && slash > colon) {
+                    const std::string conn_tex =
+                        base_tex.substr(0, slash + 1) + "connected/" + base_tex.substr(slash + 1);
+                    if (vfs_.exists(resource_location_to_vfs_path(conn_tex, "assets", "textures", ".png"))) {
+                        base_tex = conn_tex;
+                    }
+                }
+            }
+            std::string top_tex = base_tex + "_top";
+            if (!vfs_.exists(resource_location_to_vfs_path(top_tex, "assets", "textures", ".png"))) {
+                top_tex = base_tex;
+            }
+            model->textures.try_emplace("all", base_tex);
+            model->textures.try_emplace("north", base_tex);
+            model->textures.try_emplace("south", base_tex);
+            model->textures.try_emplace("east", base_tex);
+            model->textures.try_emplace("west", base_tex);
+            model->textures.try_emplace("up", top_tex);
+            model->textures.try_emplace("down", top_tex);
+            model->textures.try_emplace("particle", base_tex);
+            if (is_pane) {
+                model->textures.try_emplace("pane", base_tex);
+                model->textures.try_emplace("edge", top_tex);
+                // Clear inherited cube elements so ConnectedTexturesCodec renders authentic pane geometry
+                model->elements.clear();
             }
         }
     }
@@ -899,8 +1112,8 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
         }
     }
 
-    // 5. Resolve all #texture references from preserved raw_texture across inherited and own faces
-    //    so child models overriding parent #variables always resolve their own textures cleanly!
+    // 5. Resolve all #texture references from preserved raw_texture across inherited and own faces,
+    //    and resolve OBJ material names via .mtl map_Kd -> #textures -> normalized resource IDs.
     for (auto& elem : model->elements) {
         for (auto& face_opt : elem.faces) {
             if (face_opt.has_value()) {
@@ -916,6 +1129,19 @@ io::Result<std::shared_ptr<const BlockModel>> ModelResolver::load_model_locked(
                     src_ref, model->textures, model->force_translucent_textures);
                 face_opt->texture = std::move(resolved_tex);
                 face_opt->force_translucent = is_forced_translucent;
+            }
+        }
+    }
+    // Resolve #indirections and normalize resource IDs inside model->textures (preserving model->raw_textures
+    // untouched so child models can override #variables cleanly), and propagate force_translucent across aliases.
+    for (auto& [tk, tv] : model->textures) {
+        if (!tv.empty()) {
+            auto [rt, ft] = resolve_texture_ref(tv, model->raw_textures, model->force_translucent_textures);
+            if (ft) {
+                model->force_translucent_textures.insert(tk);
+            }
+            if (!rt.empty() && rt.front() != '#') {
+                tv = std::move(rt);
             }
         }
     }
@@ -1075,7 +1301,7 @@ ResolvedBlockAppearance ModelResolver::resolve(
         auto eval_multipart = [&](const std::map<std::string, std::string>& props_map) {
             std::uint64_t part_idx = 0;
             for (const auto& rule : bs->multipart) {
-                if (rule.when.evaluate(props_map)) {
+                if (rule.when.evaluate(props_map, block_id)) {
                     const auto& chosen = pick_weighted_variant(
                         rule.apply, position_hash ^ (part_idx * 0x9E3779B97F4A7C15ULL));
                     attach_variant(chosen);
@@ -1163,7 +1389,10 @@ ResolvedBlockAppearance ModelResolver::resolve(
     }
 
     if (!bs->has_weighted_variants) {
-        appearance_cache_.emplace(std::move(cache_key), result);
+        constexpr std::size_t kMaxAppearanceCacheEntries = 65536;
+        if (appearance_cache_.size() < kMaxAppearanceCacheEntries) {
+            appearance_cache_.emplace(std::move(cache_key), result);
+        }
     }
     return result;
 }
@@ -1194,6 +1423,9 @@ std::vector<std::string> ModelResolver::list_block_ids() const {
             continue;
         }
         auto name = rest.substr(12);
+        if (name.size() <= 5) {
+            continue;
+        }
         name.remove_suffix(5); // strip ".json"
         ids.push_back(std::string(ns) + ":" + std::string(name));
     }

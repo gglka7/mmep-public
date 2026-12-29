@@ -243,14 +243,23 @@ std::string bake_composited_banner_texture(
     const std::vector<BannerPatternLayer>& layers,
     const std::string& cloth_base_tex,
     assets::TextureRegistry& textures) {
-    std::string key = "mmep:banner/";
-    key.append(color_name);
+    std::string sig;
+    sig.reserve(64 + layers.size() * 24);
+    sig.append(color_name.substr(0, 64));
     for (const auto& l : layers) {
-        key.push_back('|');
-        key.append(l.pattern_name);
-        key.push_back(':');
-        key.append(l.color_name);
+        sig.push_back('|');
+        sig.append(std::string_view(l.pattern_name).substr(0, 64));
+        sig.push_back(':');
+        sig.append(std::string_view(l.color_name).substr(0, 32));
     }
+    std::uint64_t key_hash = 14695981039346656037ULL;
+    for (unsigned char c : sig) {
+        key_hash ^= static_cast<std::uint64_t>(c);
+        key_hash *= 1099511628211ULL;
+    }
+    char hex_buf[17];
+    std::snprintf(hex_buf, sizeof(hex_buf), "%016llx", static_cast<unsigned long long>(key_hash));
+    const std::string key = std::string("mmep:banner/") + hex_buf;
     if (textures.find_cached_texture(key) != nullptr) {
         return key;
     }
@@ -381,7 +390,9 @@ std::string bake_composited_banner_texture(
         if (!any) break;
     }
 
-    if (textures.register_procedural_texture(key, w, h, std::move(canvas), assets::AlphaClass::Opaque) != nullptr) {
+    bool inserted = false;
+    if (textures.register_procedural_texture(key, w, h, std::move(canvas), assets::AlphaClass::Opaque, &inserted) != nullptr &&
+        inserted) {
         textures.increment_procedural_banner_count();
     }
     return key;
@@ -503,7 +514,8 @@ Vec3 rotate_point_element(Vec3 p, const assets::ElementRotation& rot) noexcept {
     const float rad = rot.angle * (kPi / 180.0f);
     const float c = std::cos(rad);
     const float s = std::sin(rad);
-    const float scale = (rot.rescale && std::fabs(c) > 1e-4f) ? (1.0f / std::fabs(c)) : 1.0f;
+    const float max_cs = std::max(std::fabs(c), std::fabs(s));
+    const float scale = (rot.rescale && max_cs > 1e-4f) ? (1.0f / max_cs) : 1.0f;
 
     float rx = x;
     float ry = y;
@@ -961,6 +973,12 @@ bool compute_quad_boundary_mask(
         v_max = std::max(v_max, v);
     }
 
+    if (!conservative_inward &&
+        (u_min < -1e-3f || u_max > 16.0f + 1e-3f || v_min < -1e-3f || v_max > 16.0f + 1e-3f)) {
+        // Oversized modded block faces overhanging outside [0..16] cannot be occluded by a single 1x1 neighbor
+        return false;
+    }
+
     int iu0 = 0, iu1 = 0, iv0 = 0, iv1 = 0;
     if (conservative_inward) {
         iu0 = static_cast<int>(std::ceil(u_min - 1e-3f));
@@ -981,6 +999,7 @@ bool compute_quad_boundary_mask(
 struct BatchKey {
     std::uint32_t texture_index = 0;
     assets::AlphaClass bucket = assets::AlphaClass::Opaque;
+    std::uint32_t block_type_index = 0;
 
     [[nodiscard]] friend bool operator==(const BatchKey&, const BatchKey&) noexcept = default;
     [[nodiscard]] friend auto operator<=>(const BatchKey&, const BatchKey&) noexcept = default;
@@ -988,8 +1007,24 @@ struct BatchKey {
 
 class BatchCollector {
 public:
-    BatchCollector(assets::TextureRegistry& textures, MeshResult& out)
-        : textures_(textures), out_(out) {}
+    BatchCollector(assets::TextureRegistry& textures, MeshResult& out, bool track_block_types = false)
+        : textures_(textures), out_(out), track_block_types_(track_block_types) {}
+
+    void set_active_block_type(std::string_view block_id) {
+        if (!track_block_types_) {
+            active_block_type_idx_ = 0;
+            return;
+        }
+        const std::string key = block_id.empty() ? std::string("mmep:unknown") : std::string(block_id);
+        if (auto it = block_type_to_index_.find(key); it != block_type_to_index_.end()) {
+            active_block_type_idx_ = it->second;
+            return;
+        }
+        const auto idx = static_cast<std::uint32_t>(out_.block_type_ids.size());
+        out_.block_type_ids.push_back(key);
+        block_type_to_index_.emplace(key, idx);
+        active_block_type_idx_ = idx;
+    }
 
     std::uint32_t intern_texture(const std::string& tex_id, assets::AlphaClass& out_bucket) {
         if (auto it = tex_to_index_.find(tex_id); it != tex_to_index_.end()) {
@@ -1011,20 +1046,22 @@ public:
     }
 
     MeshBatch& get_batch(std::uint32_t tex_idx, assets::AlphaClass bucket) {
+        const std::uint32_t bt_idx = track_block_types_ ? active_block_type_idx_ : 0U;
         if (in_separated_) {
             auto& sep_batches = out_.separated_objects[active_sep_idx_].batches;
             for (auto& b : sep_batches) {
-                if (b.texture_index == tex_idx && b.bucket == bucket) {
+                if (b.texture_index == tex_idx && b.bucket == bucket && b.block_type_index == bt_idx) {
                     return b;
                 }
             }
             MeshBatch batch;
             batch.texture_index = tex_idx;
             batch.bucket = bucket;
+            batch.block_type_index = bt_idx;
             sep_batches.push_back(std::move(batch));
             return sep_batches.back();
         }
-        const BatchKey key{tex_idx, bucket};
+        const BatchKey key{tex_idx, bucket, bt_idx};
         if (auto it = batch_map_.find(key); it != batch_map_.end()) {
             return out_.batches[it->second];
         }
@@ -1032,6 +1069,7 @@ public:
         MeshBatch batch;
         batch.texture_index = tex_idx;
         batch.bucket = bucket;
+        batch.block_type_index = bt_idx;
         out_.batches.push_back(std::move(batch));
         batch_map_.emplace(key, idx);
         return out_.batches[idx];
@@ -1176,7 +1214,10 @@ public:
 private:
     assets::TextureRegistry& textures_;
     MeshResult& out_;
+    bool track_block_types_ = false;
+    std::uint32_t active_block_type_idx_ = 0;
     std::unordered_map<std::string, std::uint32_t> tex_to_index_;
+    std::unordered_map<std::string, std::uint32_t> block_type_to_index_;
     std::vector<assets::AlphaClass> tex_buckets_;
     std::map<BatchKey, std::size_t> batch_map_;
     std::map<world::BlockPos, std::size_t> sep_index_by_key_;
@@ -1507,6 +1548,8 @@ io::Result<MeshResult> mesh_snapshot_box(
     std::unordered_map<world::RuntimeStateId, bool> full_opaque_cache;
     std::unordered_map<world::RuntimeStateId, bool> full_cube_cache;
     std::unordered_map<world::RuntimeStateId, BlockFaceMasks> face_mask_cache;
+    const mod_codecs::ModCodecRegistry& active_mod_codecs =
+        options.mod_codecs ? *options.mod_codecs : mod_codecs::default_mod_codec_registry();
 
     // Helper to resolve ModAdapter block alias, property_overrides, texture aliases & alpha overrides
     // consistently across is_full_geometry_cube, is_full_opaque_occluder, and get_opaque_face_masks.
@@ -1586,6 +1629,10 @@ io::Result<MeshResult> mesh_snapshot_box(
             full_opaque_cache.emplace(sid, false);
             return false;
         }
+        if (auto codec_occ = active_mod_codecs.occluder_override(st.id, options.adapters); codec_occ.has_value()) {
+            full_opaque_cache.emplace(sid, *codec_occ);
+            return *codec_occ;
+        }
         std::string resolve_id;
         std::map<std::string, std::string> eff_props;
         std::optional<assets::AlphaClass> adapter_alpha;
@@ -1661,6 +1708,10 @@ io::Result<MeshResult> mesh_snapshot_box(
             is_glass_pane_or_bars(st.id) ||
             (options.animatable_split.any_category_enabled() &&
              options.animatable_split.is_category_enabled(classify_animatable_block(st.id)))) {
+            return face_mask_cache.emplace(sid, masks).first->second;
+        }
+        if (auto codec_occ = active_mod_codecs.occluder_override(st.id, options.adapters);
+            codec_occ.has_value() && !(*codec_occ)) {
             return face_mask_cache.emplace(sid, masks).first->second;
         }
         std::string resolve_id;
@@ -1742,7 +1793,7 @@ io::Result<MeshResult> mesh_snapshot_box(
             kind = TintKind::Grass;
         }
 
-        const int r = std::max(0, options.biome_blend_radius);
+        const int r = std::clamp(options.biome_blend_radius, 0, 7);
         std::uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
         for (int dz = -r; dz <= r; ++dz) {
             for (int dx = -r; dx <= r; ++dx) {
@@ -1769,17 +1820,21 @@ io::Result<MeshResult> mesh_snapshot_box(
         };
     };
 
-    // Build lightweight BlockPos -> RawBlockEntity* lookups for banners, pots, signs, & player heads
+    // Build lightweight BlockPos -> RawBlockEntity* lookups for banners, pots, signs, player heads & modded BEs
     std::map<world::BlockPos, const world::RawBlockEntity*> banner_be_map;
     std::map<world::BlockPos, const world::RawBlockEntity*> decorated_pot_be_map;
     std::map<world::BlockPos, const world::RawBlockEntity*> sign_be_map;
     std::map<world::BlockPos, const world::RawBlockEntity*> skull_be_map;
+    std::map<world::BlockPos, const world::RawBlockEntity*> mod_be_map;
     for (const auto& [cpos, ch_ptr] : chunk_cache) {
         (void)cpos;
         if (ch_ptr == nullptr || ch_ptr->block_entities.empty()) {
             continue;
         }
         for (const auto& be : ch_ptr->block_entities) {
+            if (!be.id.empty() && !be.id.starts_with("minecraft:")) {
+                mod_be_map.emplace(be.pos, &be);
+            }
             if (be.id.find("banner") != std::string::npos || be.id.find("Banner") != std::string::npos) {
                 banner_be_map.emplace(be.pos, &be);
             } else if (be.id.find("decorated_pot") != std::string::npos) {
@@ -1791,6 +1846,14 @@ io::Result<MeshResult> mesh_snapshot_box(
             }
         }
     }
+
+    // Zero-allocation bridge between world_mesher internals and modular IModBlockCodec plugins
+    struct ModCodecHost {
+        decltype(get_block_fast)* get_block_ptr = nullptr;
+        decltype(is_full_opaque_occluder)* is_opaque_ptr = nullptr;
+        decltype(sample_blended_tint)* sample_tint_ptr = nullptr;
+    };
+    ModCodecHost mod_codec_host{&get_block_fast, &is_full_opaque_occluder, &sample_blended_tint};
 
     // Fast Surface-Only mode for giant multi-hundred/multi-thousand chunk areas
     const std::int64_t span_x64 = static_cast<std::int64_t>(x1) - static_cast<std::int64_t>(x0) + 1;
@@ -1813,7 +1876,9 @@ io::Result<MeshResult> mesh_snapshot_box(
         static_cast<std::uint64_t>(surf_stride_z) <= (kMaxSurfaceOnlyCols / std::max<std::uint64_t>(1ULL, surf_stride_x));
 
     if (use_surface_only) {
-        const std::int32_t kNoBlock = y0 - 1;
+        const std::int32_t kNoBlock = (y0 > std::numeric_limits<std::int32_t>::min())
+            ? (y0 - 1)
+            : std::numeric_limits<std::int32_t>::min();
         const std::int32_t scan_y_hi = options.surface_skip_nether_ceiling
             ? std::min<std::int32_t>(y1, 126)
             : y1;
@@ -2042,7 +2107,18 @@ io::Result<MeshResult> mesh_snapshot_box(
         }
     }
 
-    BatchCollector collector(textures, result);
+    BatchCollector collector(textures, result, options.split_by_block_type);
+    class CollectorQuadEmitter final : public mod_codecs::ModQuadEmitter {
+    public:
+        explicit CollectorQuadEmitter(BatchCollector& c) noexcept : collector_(c) {}
+        void emit_quad(const mod_codecs::ModQuad& q) override {
+            collector_.emit_quad(
+                q.texture_id, q.alpha_override, q.corners, q.normal, q.uvs, q.color, q.emissive);
+        }
+    private:
+        BatchCollector& collector_;
+    };
+    CollectorQuadEmitter mod_quad_emitter(collector);
     const bool has_water_tex = textures.load_texture("minecraft:block/water_still").ok();
     const bool has_water_flow_tex = textures.load_texture("minecraft:block/water_flow").ok();
     const bool has_lava_tex = textures.load_texture("minecraft:block/lava_still").ok();
@@ -2140,6 +2216,7 @@ io::Result<MeshResult> mesh_snapshot_box(
 
                 const FluidKind fluid = detect_fluid_kind(st);
                 const bool pure_fluid = (st.id == "minecraft:water" || st.id == "minecraft:lava");
+                collector.set_active_block_type(st.id);
 
                 // 1. Fluid volume (authentic Minecraft 4-corner sloped water/lava + inset waterlogged)
                 if (options.include_fluids && fluid != FluidKind::None) {
@@ -2186,6 +2263,8 @@ io::Result<MeshResult> mesh_snapshot_box(
                     const std::array<Vec2, 4> full_uv = {{{0.0f, 0.0f}, {0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}}};
 
                     if (!pure_fluid) {
+                        collector.set_active_block_type(
+                            fluid == FluidKind::Water ? "minecraft:water" : "minecraft:lava");
                         // Micro-inset water inside waterlogged blocks so translucent water faces never
                         // Z-fight ("shimmer") against coplanar copper_grate/trapdoor/slab/wall faces.
                         constexpr float kInset = 0.003f;
@@ -2218,6 +2297,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             const Vec3 n{static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)};
                             collector.emit_quad(ftex_still, fbucket, corners, n, full_uv, fcolor, fluid_emissive);
                         }
+                        collector.set_active_block_type(st.id);
                     } else {
                         // Authentic Minecraft 4-corner fluid height interpolation (smooth waterfalls & flowing streams)
                         auto cell_fluid_height = [&](std::int32_t fx, std::int32_t fy, std::int32_t fz, bool& out_is_source_or_falling, bool& out_is_solid) -> float {
@@ -2644,6 +2724,51 @@ io::Result<MeshResult> mesh_snapshot_box(
                     adapter_alpha_override = options.adapters->find_alpha_override(st.id);
                 }
                 const auto app = models.resolve(resolve_block_id, *effective_props, pos_hash);
+                // Dispatch modular C++ mod codecs (LittleTiles, Chisels & Bits, Yuushya, Create, FramedBlocks, Parametric API v2, Fusion/CTM)
+                if (active_mod_codecs.codec_count() > 0 && !is_skipped_technical_block(st.id, options)) {
+                    const world::RawBlockEntity* mod_be = nullptr;
+                    if (!mod_be_map.empty()) {
+                        if (auto mbit = mod_be_map.find(world::BlockPos{wx, wy, wz}); mbit != mod_be_map.end()) {
+                            mod_be = mbit->second;
+                        }
+                    }
+                    if (active_mod_codecs.find_codec(st.id, mod_be, &app, options.adapters) != nullptr) {
+                        mod_codecs::ModCodecContext cctx{};
+                        cctx.pos = {wx, wy, wz};
+                        cctx.local_base = {bx, by, bz};
+                        cctx.state = &st;
+                        cctx.block_entity = mod_be;
+                        cctx.appearance = &app;
+                        cctx.block_interner = &block_interner;
+                        cctx.models = &models;
+                        cctx.textures = &textures;
+                        cctx.biomes = &biomes;
+                        cctx.adapters = options.adapters;
+                        cctx.face_culling = options.face_culling;
+                        cctx.solid_leaves = options.solid_leaves;
+                        cctx.cull_void_bottom = options.cull_void_bottom;
+                        cctx.world_min_y = options.world_min_y;
+                        cctx.host_ctx = &mod_codec_host;
+                        cctx.get_block_fn = [](void* h, std::int32_t x, std::int32_t y, std::int32_t z) {
+                            return (*static_cast<ModCodecHost*>(h)->get_block_ptr)(x, y, z);
+                        };
+                        cctx.is_full_opaque_neighbor_fn = [](void* h, world::RuntimeStateId nsid) {
+                            return (*static_cast<ModCodecHost*>(h)->is_opaque_ptr)(nsid);
+                        };
+                        cctx.sample_biome_tint_fn = [](void* h,
+                                                       std::int32_t tx,
+                                                       std::int32_t ty,
+                                                       std::int32_t tz,
+                                                       assets::BlockTintKind tk,
+                                                       const world::BlockState* tst,
+                                                       int ti) {
+                            return (*static_cast<ModCodecHost*>(h)->sample_tint_ptr)(tx, ty, tz, tk, tst, ti);
+                        };
+                        if (active_mod_codecs.try_emit_block(cctx, mod_quad_emitter)) {
+                            continue;
+                        }
+                    }
+                }
                 const bool is_direct_entity =
                     (st.id != "minecraft:piston_head") &&
                     (st.id.ends_with("chest") ||
@@ -2755,19 +2880,43 @@ io::Result<MeshResult> mesh_snapshot_box(
                         emitted_any_model_geo = true;
                         std::array<Vec3, 3> tp{};
                         std::array<Vec3, 3> tn{};
+                        bool tri_finite = true;
                         for (std::size_t k = 0; k < 3; ++k) {
                             Vec3 p = rotate_point_variant(tri.pos[k], part.rot_x, part.rot_y, part.rot_z);
                             tp[k] = {p[0] + bx, p[1] + by, p[2] + bz};
+                            if (!std::isfinite(tp[k][0]) || !std::isfinite(tp[k][1]) || !std::isfinite(tp[k][2])) {
+                                tri_finite = false;
+                                break;
+                            }
+                        }
+                        if (!tri_finite) continue;
+                        const Vec3 geo_n = compute_quad_normal(tp[0], tp[1], tp[2]);
+                        for (std::size_t k = 0; k < 3; ++k) {
                             Vec3 n = rotate_point_variant(
                                 {tri.normal[k][0] + 0.5f, tri.normal[k][1] + 0.5f, tri.normal[k][2] + 0.5f},
                                 part.rot_x, part.rot_y, part.rot_z);
-                            tn[k] = {n[0] - 0.5f, n[1] - 0.5f, n[2] - 0.5f};
+                            const float nx = n[0] - 0.5f;
+                            const float ny = n[1] - 0.5f;
+                            const float nz = n[2] - 0.5f;
+                            const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                            if (std::isfinite(nlen) && nlen > 1e-6f) {
+                                tn[k] = {nx / nlen, ny / nlen, nz / nlen};
+                            } else {
+                                tn[k] = geo_n;
+                            }
                         }
                         std::string tex_id;
-                        if (auto it = model.textures.find(tri.material); it != model.textures.end()) {
+                        if (tri.material.find(':') != std::string::npos && tri.material.find('/') != std::string::npos) {
+                            tex_id = tri.material;
+                        } else if (auto it = model.textures.find(tri.material); it != model.textures.end()) {
                             tex_id = it->second;
                         } else if (auto pit = model.textures.find("particle"); pit != model.textures.end()) {
                             tex_id = pit->second;
+                        }
+                        if (!tex_id.empty() && options.adapters != nullptr) {
+                            if (auto alias = options.adapters->find_texture_alias(tex_id)) {
+                                tex_id = std::string(*alias);
+                            }
                         }
                         collector.emit_triangle(tex_id, tp, tn, tri.uv, {255, 255, 255, 255});
                     }
@@ -2836,15 +2985,36 @@ io::Result<MeshResult> mesh_snapshot_box(
                             }
                             const auto& face = *face_opt;
                             const auto base_dir = static_cast<assets::Direction>(di);
+
+                            // Skip degenerate zero-area edge slivers exported by Blockbench on flat 0-thickness planes
+                            // (e.g. modded clover petals or fallen leaves where one axis span is 0.0).
+                            if (is_zero_thick_plane) {
+                                const float sx = std::fabs(hi[0] - lo[0]);
+                                const float sy = std::fabs(hi[1] - lo[1]);
+                                const float sz = std::fabs(hi[2] - lo[2]);
+                                const bool degenerate_face =
+                                    ((base_dir == assets::Direction::Down || base_dir == assets::Direction::Up) && (sx < 1e-4f || sz < 1e-4f)) ||
+                                    ((base_dir == assets::Direction::North || base_dir == assets::Direction::South) && (sx < 1e-4f || sy < 1e-4f)) ||
+                                    ((base_dir == assets::Direction::West || base_dir == assets::Direction::East) && (sy < 1e-4f || sz < 1e-4f));
+                                if (degenerate_face) {
+                                    continue;
+                                }
+                            }
+
                             const auto world_face_dir = rotate_direction(base_dir, part.rot_x, part.rot_y, part.rot_z);
 
                             // For double-sided raytracers (Blender Cycles OBJ/GLB), avoid emitting back-to-back twin faces
                             // on zero-thickness cross plants (dripstone/poppy/grass) and thin powder_snow shells.
                             if (options.deduplicate_double_sided_faces) {
                                 const auto opp_dir = opposite_direction(base_dir);
+                                const auto& opp_face = elem.faces[static_cast<std::size_t>(opp_dir)];
                                 if (is_zero_thick_plane &&
-                                    elem.faces[static_cast<std::size_t>(opp_dir)].has_value() &&
-                                    is_negative_axis_dir(base_dir)) {
+                                    opp_face.has_value() &&
+                                    is_negative_axis_dir(base_dir) &&
+                                    opp_face->texture == face.texture &&
+                                    opp_face->tintindex == face.tintindex &&
+                                    !opp_face->cullface.has_value() &&
+                                    !face.cullface.has_value()) {
                                     ++result.stats.faces_culled;
                                     continue;
                                 }
@@ -2867,8 +3037,13 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 }
                             }
 
-                            // Face culling against rotated neighbor direction (and optional void-bottom culling)
-                            if (options.face_culling && eff_cull_dir.has_value()) {
+                            // Face culling against rotated neighbor direction (and optional void-bottom culling).
+                            // Oversized modded elements overhanging outside [0..1] cannot be fully occluded by a single 1x1 neighbor.
+                            const bool elem_within_unit_cube =
+                                (lo[0] >= -1e-3f && hi[0] <= 1.0f + 1e-3f &&
+                                 lo[1] >= -1e-3f && hi[1] <= 1.0f + 1e-3f &&
+                                 lo[2] >= -1e-3f && hi[2] <= 1.0f + 1e-3f);
+                            if (options.face_culling && eff_cull_dir.has_value() && elem_within_unit_cube) {
                                 const auto world_cull_dir = rotate_direction(
                                     *eff_cull_dir, part.rot_x, part.rot_y, part.rot_z);
                                 if (options.cull_void_bottom &&
@@ -3042,7 +3217,24 @@ io::Result<MeshResult> mesh_snapshot_box(
                             if (part.uvlock && (part.rot_x != 0 || part.rot_y != 0 || part.rot_z != 0)) {
                                 apply_uvlock_to_face_uvs(uvs, base_dir, part.rot_x, part.rot_y, part.rot_z);
                             }
-                            auto color = (face.tintindex >= 0 && tint_kind != TintKind::None)
+                            std::string_view final_face_tex = face.texture;
+                            if (options.adapters != nullptr) {
+                                if (auto alias_tex = options.adapters->find_texture_alias(face.texture)) {
+                                    final_face_tex = *alias_tex;
+                                }
+                            }
+                            bool apply_default_tint = (face.tintindex >= 0 && tint_kind != TintKind::None);
+                            if (apply_default_tint && adapter_tint_override == nullptr &&
+                                !st.id.starts_with("minecraft:") && !final_face_tex.empty()) {
+                                // Modded biome trees (e.g. autumn/blossom leaves) often inherit `minecraft:block/leaves`
+                                // (`tintindex: 0`) while shipping pre-colored textures; skip green biome tint when chromatic.
+                                if (auto loaded_t = textures.load_texture(final_face_tex)) {
+                                    if (!loaded_t.value()->is_grayscale) {
+                                        apply_default_tint = false;
+                                    }
+                                }
+                            }
+                            auto color = apply_default_tint
                                 ? sample_blended_tint(wx, wy, wz, tint_kind, &st, face.tintindex)
                                 : std::array<std::uint8_t, 4>{255, 255, 255, 255};
                             if (adapter_tint_override != nullptr) {
@@ -3060,6 +3252,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                                         color = adapter_tint_override->fixed_rgba;
                                         break;
                                     case assets::AdapterTintKind::None:
+                                        color = {255, 255, 255, 255};
                                         break;
                                 }
                             }
@@ -3072,12 +3265,6 @@ io::Result<MeshResult> mesh_snapshot_box(
                                     alpha_override = assets::AlphaClass::Opaque;
                                 } else if (face.force_translucent && is_genuinely_translucent_block(st.id)) {
                                     alpha_override = assets::AlphaClass::Translucent;
-                                }
-                            }
-                            std::string_view final_face_tex = face.texture;
-                            if (options.adapters != nullptr) {
-                                if (auto alias_tex = options.adapters->find_texture_alias(face.texture)) {
-                                    final_face_tex = *alias_tex;
                                 }
                             }
                             const std::uint8_t elem_emissive = std::max<std::uint8_t>(
@@ -3164,14 +3351,26 @@ io::Result<MeshResult> mesh_snapshot_box(
                     const float facing_deg = static_cast<float>(facing_rot_y_deg(st));
 
                     auto rotate_vec_y_center = [](Vec3 p, float deg) noexcept -> Vec3 {
-                        if (std::fabs(deg) < 1e-4f) {
+                        float norm = std::fmod(deg, 360.0f);
+                        if (norm < 0.0f) norm += 360.0f;
+                        if (norm < 1e-4f || std::fabs(norm - 360.0f) < 1e-4f) {
                             return p;
                         }
-                        const float rad = deg * (kPi / 180.0f);
-                        const float c = std::cos(rad);
-                        const float s = std::sin(rad);
                         const float x = p[0] - 0.5f;
                         const float z = p[2] - 0.5f;
+                        // Snap exact quarter turns (90/180/270 deg) so wall-mounted signs/banners never get float drift!
+                        if (std::fabs(norm - 90.0f) < 1e-4f) {
+                            return {-z + 0.5f, p[1], x + 0.5f};
+                        }
+                        if (std::fabs(norm - 180.0f) < 1e-4f) {
+                            return {-x + 0.5f, p[1], -z + 0.5f};
+                        }
+                        if (std::fabs(norm - 270.0f) < 1e-4f) {
+                            return {z + 0.5f, p[1], -x + 0.5f};
+                        }
+                        const float rad = norm * (kPi / 180.0f);
+                        const float c = std::cos(rad);
+                        const float s = std::sin(rad);
                         // CW around +Y (matches rotate_point_variant: 90 -> North(-Z) becomes East(+X))
                         return {x * c - z * s + 0.5f, p[1], x * s + z * c + 0.5f};
                     };
@@ -3214,11 +3413,15 @@ io::Result<MeshResult> mesh_snapshot_box(
                                                 std::array<float, 3> to16,
                                                 const std::string& tex,
                                                 std::array<std::uint8_t, 4> col = {255, 255, 255, 255},
-                                                float yaw_deg = -999.0f) {
+                                                float yaw_deg = -999.0f,
+                                                unsigned skip_face_mask = 0U) {
                         const float eff_yaw = (yaw_deg < -500.0f) ? facing_deg : yaw_deg;
                         const Vec3 blo{from16[0] * kInv16, from16[1] * kInv16, from16[2] * kInv16};
                         const Vec3 bhi{to16[0] * kInv16, to16[1] * kInv16, to16[2] * kInv16};
                         for (int di = 0; di < 6; ++di) {
+                            if ((skip_face_mask & (1U << static_cast<unsigned>(di))) != 0U) {
+                                continue;
+                            }
                             const auto dir = static_cast<assets::Direction>(di);
                             auto corners = build_face_corners(blo, bhi, dir);
                             for (auto& p : corners) {
@@ -3845,16 +4048,61 @@ io::Result<MeshResult> mesh_snapshot_box(
                     } else if (bid.find("hanging_sign") != std::string_view::npos ||
                                bid.find("wall_sign") != std::string_view::npos ||
                                bid.find("sign") != std::string_view::npos) {
-                        const bool is_hanging = (bid.find("hanging_sign") != std::string_view::npos);
-                        const bool is_wall_hs = (bid.find("wall_hanging_sign") != std::string_view::npos);
-                        const bool is_wall_sign = (!is_hanging && bid.find("wall_sign") != std::string_view::npos);
+                        std::string_view ns = "minecraft";
+                        std::string_view path = bid;
+                        if (const auto colon = bid.find(':'); colon != std::string_view::npos) {
+                            ns = bid.substr(0, colon);
+                            path = bid.substr(colon + 1);
+                        }
+                        // Handles standard `<wood>_sign` / `<wood>_wall_sign` / `<wood>_hanging_sign` / `<wood>_wall_hanging_sign`
+                        // AND Farmer's Delight `<color>_canvas_sign` / `<color>_hanging_canvas_sign` / `<color>_wall_hanging_canvas_sign`!
+                        const bool is_hanging = (path.find("hanging") != std::string_view::npos);
+                        const bool is_wall_hs = (is_hanging && path.find("wall") != std::string_view::npos);
+                        const bool is_wall_sign = (!is_hanging && path.find("wall") != std::string_view::npos);
 
-                        std::string_view wood = bid;
-                        if (wood.starts_with("minecraft:")) wood.remove_prefix(10);
-                        if (const auto pos = wood.find("_wall_hanging_sign"); pos != std::string_view::npos) wood = wood.substr(0, pos);
-                        else if (const auto pos2 = wood.find("_hanging_sign"); pos2 != std::string_view::npos) wood = wood.substr(0, pos2);
-                        else if (const auto pos3 = wood.find("_wall_sign"); pos3 != std::string_view::npos) wood = wood.substr(0, pos3);
-                        else if (const auto pos4 = wood.find("_sign"); pos4 != std::string_view::npos) wood = wood.substr(0, pos4);
+                        std::string_view wood = path;
+                        if (path == "canvas_sign" || path == "canvas_wall_sign" ||
+                            path == "hanging_canvas_sign" || path == "wall_hanging_canvas_sign") {
+                            wood = "canvas";
+                        } else if (const auto p = wood.find("_wall_hanging_canvas_sign"); p != std::string_view::npos) wood = wood.substr(0, p);
+                        else if (const auto p2 = wood.find("_hanging_canvas_sign"); p2 != std::string_view::npos) wood = wood.substr(0, p2);
+                        else if (const auto p3 = wood.find("_canvas_wall_sign"); p3 != std::string_view::npos) wood = wood.substr(0, p3);
+                        else if (const auto p4 = wood.find("_canvas_sign"); p4 != std::string_view::npos) wood = wood.substr(0, p4);
+                        else if (const auto p5 = wood.find("_wall_hanging_sign"); p5 != std::string_view::npos) wood = wood.substr(0, p5);
+                        else if (const auto p6 = wood.find("_hanging_sign"); p6 != std::string_view::npos) wood = wood.substr(0, p6);
+                        else if (const auto p7 = wood.find("_wall_sign"); p7 != std::string_view::npos) wood = wood.substr(0, p7);
+                        else if (const auto p8 = wood.find("_sign"); p8 != std::string_view::npos) wood = wood.substr(0, p8);
+
+                        auto probe_entity_sign_tex = [&](bool hanging_sheet) -> std::string {
+                            const std::string sub = hanging_sheet ? "entity/signs/hanging/" : "entity/signs/";
+                            std::vector<std::string> candidates;
+                            const bool is_canvas = (path.find("canvas") != std::string_view::npos);
+                            if (is_canvas) {
+                                const bool undyed = (wood == "canvas" || wood == "wall_hanging_canvas" ||
+                                                     wood == "hanging_canvas" || wood == "canvas_wall" || wood.empty());
+                                if (undyed) {
+                                    candidates.push_back(std::string(ns) + ":" + sub + "canvas");
+                                } else {
+                                    candidates.push_back(std::string(ns) + ":" + sub + "canvas_" + std::string(wood));
+                                    candidates.push_back(std::string(ns) + ":" + sub + std::string(wood) + "_canvas");
+                                }
+                            }
+                            if (!wood.empty()) {
+                                candidates.push_back(std::string(ns) + ":" + sub + std::string(wood));
+                                if (ns != "minecraft") {
+                                    candidates.push_back("minecraft:" + sub + std::string(wood));
+                                }
+                            }
+                            for (const auto& cand : candidates) {
+                                if (auto loaded = textures.load_texture(cand); loaded.ok()) {
+                                    // Authentic Minecraft sign entity atlases are 2:1 (e.g. 64x32); avoid UV-distorting 1:1 block icons
+                                    if (loaded.value()->frame_width >= loaded.value()->frame_height * 2) {
+                                        return cand;
+                                    }
+                                }
+                            }
+                            return {};
+                        };
 
                         // Minecraft block `rotation=0` faces South (+Z), while our local model front faces North (-Z),
                         // so standing signs & ceiling hanging signs require +180 deg offset!
@@ -3863,8 +4111,8 @@ io::Result<MeshResult> mesh_snapshot_box(
                             : (180.0f + static_cast<float>(parse_small_int_prop(st, "rotation", 0) & 15) * 22.5f);
 
                         if (is_hanging) {
-                            const std::string htex = "minecraft:entity/signs/hanging/" + std::string(wood);
-                            if (textures.load_texture(htex).ok()) {
+                            const std::string htex = probe_entity_sign_tex(true);
+                            if (!htex.empty()) {
                                 emit_entity_uv_box({1.0f, 0.0f, 7.0f}, {15.0f, 10.0f, 9.0f}, htex,
                                                    0.0f, 12.0f, 14.0f, 10.0f, 2.0f, 64.0f, 32.0f, syaw);
                                 if (is_wall_hs) {
@@ -3873,18 +4121,42 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 }
                             } else {
                                 emit_builtin_box({1.0f, 0.0f, 7.0f}, {15.0f, 10.0f, 9.0f}, builtin_particle_tex, {255, 255, 255, 255}, syaw);
+                                if (is_wall_hs) {
+                                    emit_builtin_box({0.0f, 14.0f, 6.0f}, {16.0f, 16.0f, 10.0f}, builtin_particle_tex, {255, 255, 255, 255}, syaw);
+                                }
                             }
                         } else if (is_wall_sign) {
-                            const std::string stex = "minecraft:entity/signs/" + std::string(wood);
-                            if (textures.load_texture(stex).ok()) {
-                                emit_entity_uv_box({0.0f, 4.5f, 14.67f}, {16.0f, 12.5f, 16.0f}, stex,
-                                                   0.0f, 0.0f, 24.0f, 12.0f, 2.0f, 64.0f, 32.0f, syaw);
+                            // Seat wall signs cleanly into an opaque supporting wall (+0.02 px back overlap) and cull
+                            // the hidden coplanar South back face so zero micro-gap or Z-fighting appears on any GPU backend.
+                            std::int32_t back_dx = 0;
+                            std::int32_t back_dz = 1; // facing=north (0 deg) attaches to +Z wall
+                            const int facing_i = facing_rot_y_deg(st);
+                            if (facing_i == 90) {
+                                back_dx = -1; back_dz = 0; // east -> -X wall
+                            } else if (facing_i == 180) {
+                                back_dx = 0; back_dz = -1; // south -> -Z wall
+                            } else if (facing_i == 270) {
+                                back_dx = 1; back_dz = 0;  // west -> +X wall
+                            }
+                            const bool back_is_opaque =
+                                options.face_culling && !self_is_separated_anim &&
+                                is_full_opaque_occluder(get_block_fast(wx + back_dx, wy, wz + back_dz));
+                            const float wall_z1 = back_is_opaque ? 16.02f : 16.0f;
+                            const unsigned wall_skip_mask = back_is_opaque
+                                ? (1U << static_cast<unsigned>(assets::Direction::South))
+                                : 0U;
+                            const std::string stex = probe_entity_sign_tex(false);
+                            if (!stex.empty()) {
+                                emit_entity_uv_box({0.0f, 4.5f, 14.67f}, {16.0f, 12.5f, wall_z1}, stex,
+                                                   0.0f, 0.0f, 24.0f, 12.0f, 2.0f, 64.0f, 32.0f, syaw,
+                                                   false, wall_skip_mask);
                             } else {
-                                emit_builtin_box({0.0f, 4.5f, 14.67f}, {16.0f, 12.5f, 16.0f}, builtin_particle_tex, {255, 255, 255, 255}, syaw);
+                                emit_builtin_box({0.0f, 4.5f, 14.67f}, {16.0f, 12.5f, wall_z1},
+                                                 builtin_particle_tex, {255, 255, 255, 255}, syaw, wall_skip_mask);
                             }
                         } else {
-                            const std::string stex = "minecraft:entity/signs/" + std::string(wood);
-                            if (textures.load_texture(stex).ok()) {
+                            const std::string stex = probe_entity_sign_tex(false);
+                            if (!stex.empty()) {
                                 emit_entity_uv_box({7.33f, 0.0f, 7.33f}, {8.67f, 9.33f, 8.67f}, stex,
                                                    0.0f, 14.0f, 2.0f, 14.0f, 2.0f, 64.0f, 32.0f, syaw);
                                 emit_entity_uv_box({0.0f, 9.0f, 7.33f}, {16.0f, 17.0f, 8.67f}, stex,
@@ -3926,13 +4198,13 @@ io::Result<MeshResult> mesh_snapshot_box(
                                     face_txt.glowing ? 15U : 0U);
                             };
                             if (is_hanging) {
-                                emit_sign_text_quad(decoded_sign.front, assets::Direction::North, 1.4f, 0.4f, 14.6f, 9.6f, 6.82f);
-                                emit_sign_text_quad(decoded_sign.back,  assets::Direction::South, 1.4f, 0.4f, 14.6f, 9.6f, 9.18f);
+                                emit_sign_text_quad(decoded_sign.front, assets::Direction::North, 1.4f, 0.4f, 14.6f, 9.6f, 6.96f);
+                                emit_sign_text_quad(decoded_sign.back,  assets::Direction::South, 1.4f, 0.4f, 14.6f, 9.6f, 9.04f);
                             } else if (is_wall_sign) {
-                                emit_sign_text_quad(decoded_sign.front, assets::Direction::North, 0.4f, 4.8f, 15.6f, 12.2f, 14.48f);
+                                emit_sign_text_quad(decoded_sign.front, assets::Direction::North, 0.4f, 4.8f, 15.6f, 12.2f, 14.63f);
                             } else {
-                                emit_sign_text_quad(decoded_sign.front, assets::Direction::North, 0.4f, 9.3f, 15.6f, 16.7f, 7.15f);
-                                emit_sign_text_quad(decoded_sign.back,  assets::Direction::South, 0.4f, 9.3f, 15.6f, 16.7f, 8.85f);
+                                emit_sign_text_quad(decoded_sign.front, assets::Direction::North, 0.4f, 9.3f, 15.6f, 16.7f, 7.29f);
+                                emit_sign_text_quad(decoded_sign.back,  assets::Direction::South, 0.4f, 9.3f, 15.6f, 16.7f, 8.71f);
                             }
                         }
                     } else if (bid.find("banner") != std::string_view::npos) {
@@ -3966,7 +4238,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                         const std::string wool_tex = "minecraft:block/" + std::string(color_sv) + "_wool";
                         const std::string fallback_cloth_tex = textures.load_texture(wool_tex).ok() ? wool_tex : builtin_particle_tex;
 
-                        const float z_off = is_wall_banner ? 6.5f : 0.0f;
+                        const float z_off = is_wall_banner ? 7.33f : 0.0f;
                         const float y_off = is_wall_banner ? -12.0f : 0.0f;
                         // Cloth hangs in front of the pole on the -Z front face (cloth_z0 = 6.45, z1 = 7.25)
                         // so the front pattern faces outward instead of into the wooden pole!
@@ -4191,15 +4463,19 @@ io::Result<MeshResult> mesh_snapshot_box(
                                  std::optional<assets::AlphaClass> alpha_ov = assets::AlphaClass::Opaque) {
             const float inv_tw = 1.0f / std::max(1.0f, tex_w);
             const float inv_th = 1.0f / std::max(1.0f, tex_h);
-            const float yaw_rad = ent_yaw_deg * (kPi / 180.0f);
+            const float safe_ent_yaw = std::isfinite(ent_yaw_deg) ? ent_yaw_deg : 0.0f;
+            const float safe_rx = std::isfinite(part_rot_deg[0]) ? part_rot_deg[0] : 0.0f;
+            const float safe_ry = std::isfinite(part_rot_deg[1]) ? part_rot_deg[1] : 0.0f;
+            const float safe_rz = std::isfinite(part_rot_deg[2]) ? part_rot_deg[2] : 0.0f;
+            const float yaw_rad = safe_ent_yaw * (kPi / 180.0f);
             const float cy = std::cos(yaw_rad);
             const float sy = std::sin(yaw_rad);
-            const float rx_rad = part_rot_deg[0] * (kPi / 180.0f);
-            const float ry_rad = part_rot_deg[1] * (kPi / 180.0f);
-            const float rz_rad = part_rot_deg[2] * (kPi / 180.0f);
-            const bool has_rx = std::fabs(part_rot_deg[0]) > 1e-4f;
-            const bool has_ry = std::fabs(part_rot_deg[1]) > 1e-4f;
-            const bool has_rz = std::fabs(part_rot_deg[2]) > 1e-4f;
+            const float rx_rad = safe_rx * (kPi / 180.0f);
+            const float ry_rad = safe_ry * (kPi / 180.0f);
+            const float rz_rad = safe_rz * (kPi / 180.0f);
+            const bool has_rx = std::fabs(safe_rx) > 1e-4f;
+            const bool has_ry = std::fabs(safe_ry) > 1e-4f;
+            const bool has_rz = std::fabs(safe_rz) > 1e-4f;
             const float crx = std::cos(rx_rad), srx = std::sin(rx_rad);
             const float cry = std::cos(ry_rad), sry = std::sin(ry_rad);
             const float crz = std::cos(rz_rad), srz = std::sin(rz_rad);
@@ -4342,10 +4618,11 @@ io::Result<MeshResult> mesh_snapshot_box(
                     if (ent.invisible && !is_item_frame_ent && !is_display_ent) {
                         continue;
                     }
-                    // Strict half-open [x0, x1+1) bounds prevent duplicate entities along tile seams
-                    if (ent.x < static_cast<double>(x0) || ent.x >= static_cast<double>(x1) + 1.0 ||
-                        ent.y < static_cast<double>(y0) || ent.y >= static_cast<double>(y1) + 1.0 ||
-                        ent.z < static_cast<double>(z0) || ent.z >= static_cast<double>(z1) + 1.0) {
+                    // Strict half-open [x0, x1+1) bounds + explicit isfinite guard (prevents NaN bypass & floor(NaN) UB)
+                    if (!std::isfinite(ent.x) || !std::isfinite(ent.y) || !std::isfinite(ent.z) ||
+                        !(ent.x >= static_cast<double>(x0) && ent.x < static_cast<double>(x1) + 1.0 &&
+                          ent.y >= static_cast<double>(y0) && ent.y < static_cast<double>(y1) + 1.0 &&
+                          ent.z >= static_cast<double>(z0) && ent.z < static_cast<double>(z1) + 1.0)) {
                         continue;
                     }
                     const Vec3 c_rel{
@@ -4353,6 +4630,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                         static_cast<float>(ent.y - static_cast<double>(result.origin.y)),
                         static_cast<float>(ent.z - static_cast<double>(result.origin.z)),
                     };
+                    collector.set_active_block_type(ent.id.empty() ? std::string("entity:unknown") : ("entity:" + ent.id));
 
                     if (options.include_entities && eid == "minecraft:painting") {
                         std::string motif = ent.variant.empty() ? "kebab" : ent.variant;
@@ -4990,14 +5268,18 @@ io::Result<MeshResult> mesh_snapshot_box(
                         // MC 1.19.4-26.4+ Display Entities (server datapack custom decorations/models!)
                         // Apply entity Rotation (yaw/pitch) * display_matrix (row-major 4x4), guarding degenerate/mirrored scales.
                         const auto& m = ent.display_matrix;
+                        const bool all_m_finite = std::all_of(
+                            m.begin(), m.begin() + 12, [](float v) noexcept { return std::isfinite(v); });
                         const float det3 =
                             m[0] * (m[5] * m[10] - m[6] * m[9]) -
                             m[1] * (m[4] * m[10] - m[6] * m[8]) +
                             m[2] * (m[4] * m[9]  - m[5] * m[8]);
-                        if (std::isfinite(det3) && std::fabs(det3) > 1e-7f) {
+                        if (all_m_finite && std::isfinite(det3) && std::fabs(det3) > 1e-7f) {
                             const bool flip_winding = (det3 < 0.0f);
-                            const float yr = -ent.yaw_deg * (kPi / 180.0f);
-                            const float pr = ent.pitch_deg * (kPi / 180.0f);
+                            const float safe_yaw = std::isfinite(ent.yaw_deg) ? ent.yaw_deg : 0.0f;
+                            const float safe_pitch = std::isfinite(ent.pitch_deg) ? ent.pitch_deg : 0.0f;
+                            const float yr = -safe_yaw * (kPi / 180.0f);
+                            const float pr = safe_pitch * (kPi / 180.0f);
                             const float cy = std::cos(yr), sy = std::sin(yr);
                             const float cp = std::cos(pr), sp = std::sin(pr);
                             const bool is_item_disp = (eid == "minecraft:item_display");
@@ -5045,6 +5327,9 @@ io::Result<MeshResult> mesh_snapshot_box(
                                         for (const auto& elem : part.model->elements) {
                                             const Vec3 elo{elem.from[0] * kInv16, elem.from[1] * kInv16, elem.from[2] * kInv16};
                                             const Vec3 ehi{elem.to[0] * kInv16, elem.to[1] * kInv16, elem.to[2] * kInv16};
+                                            const float esx = std::fabs(ehi[0] - elo[0]);
+                                            const float esy = std::fabs(ehi[1] - elo[1]);
+                                            const float esz = std::fabs(ehi[2] - elo[2]);
                                             const std::uint8_t disp_emissive = std::max<std::uint8_t>(
                                                 static_cast<std::uint8_t>(std::clamp(elem.light_emission, 0, 15)),
                                                 disp_block_emissive);
@@ -5052,14 +5337,24 @@ io::Result<MeshResult> mesh_snapshot_box(
                                                 const auto& fopt = elem.faces[static_cast<std::size_t>(di)];
                                                 if (!fopt.has_value() || fopt->texture.empty()) continue;
                                                 const auto base_dir = static_cast<assets::Direction>(di);
+                                                const bool degen =
+                                                    ((base_dir == assets::Direction::Down || base_dir == assets::Direction::Up) && (esx < 1e-4f || esz < 1e-4f)) ||
+                                                    ((base_dir == assets::Direction::North || base_dir == assets::Direction::South) && (esx < 1e-4f || esy < 1e-4f)) ||
+                                                    ((base_dir == assets::Direction::West || base_dir == assets::Direction::East) && (esy < 1e-4f || esz < 1e-4f));
+                                                if (degen) continue;
                                                 auto corners = build_face_corners(elo, ehi, base_dir);
+                                                bool finite_quad = true;
                                                 for (auto& p : corners) {
                                                     if (elem.rotation.has_value()) {
                                                         p = rotate_point_element(p, *elem.rotation);
                                                     }
                                                     p = rotate_point_variant(p, part.rot_x, part.rot_y, part.rot_z);
                                                     p = xform_display_pt(p);
+                                                    if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) {
+                                                        finite_quad = false;
+                                                    }
                                                 }
+                                                if (!finite_quad) continue;
                                                 auto uvs = build_face_uvs(fopt->uv, fopt->rotation);
                                                 if (part.uvlock && (part.rot_x != 0 || part.rot_y != 0 || part.rot_z != 0)) {
                                                     apply_uvlock_to_face_uvs(uvs, base_dir, part.rot_x, part.rot_y, part.rot_z);
@@ -5068,12 +5363,18 @@ io::Result<MeshResult> mesh_snapshot_box(
                                                     std::swap(corners[1], corners[3]);
                                                     std::swap(uvs[1], uvs[3]);
                                                 }
+                                                std::string disp_tex = fopt->texture;
+                                                if (options.adapters != nullptr) {
+                                                    if (auto alias_t = options.adapters->find_texture_alias(disp_tex)) {
+                                                        disp_tex = std::string(*alias_t);
+                                                    }
+                                                }
                                                 const auto col = (fopt->tintindex >= 0 && disp_tint != TintKind::None)
                                                     ? sample_blended_tint(disp_wx, disp_wy, disp_wz, disp_tint,
                                                                           &ent.display_block_state, fopt->tintindex)
                                                     : std::array<std::uint8_t, 4>{255, 255, 255, 255};
                                                 const Vec3 n = compute_quad_normal(corners[0], corners[1], corners[2]);
-                                                collector.emit_quad(fopt->texture, std::nullopt, corners, n, uvs, col, disp_emissive);
+                                                collector.emit_quad(disp_tex, std::nullopt, corners, n, uvs, col, disp_emissive);
                                                 emitted_disp = true;
                                             }
                                         }
@@ -5377,6 +5678,7 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
     struct LodCell {
         bool valid = false;
         std::int32_t top_y = 0;
+        std::int32_t min_y = 0;
         std::array<std::uint8_t, 4> rgba{140, 140, 140, 255};
     };
 
@@ -5393,12 +5695,12 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
             const std::int32_t cell_wz0 = base_wz + gz * step;
             const bool is_border = (gx < 0 || gx >= grid_n || gz < 0 || gz >= grid_n);
 
-            // Внутри чанка берём медианную высоту по выборке (чтобы отдельные верхушки елей не раздували 4x4 столбы)
-            // и усредняем палитру; на границе берём 1 точку для плавных стыков склонов.
+            // Используем одинаковый шаг выборки внутри чанка И на 1-ячеечной рамке соседей,
+            // чтобы смежные чанки всегда получали согласованную медиану и минимум высоты на стыках!
             std::int32_t sample_ys[16];
             int sample_y_cnt = 0;
             std::uint32_t sr = 0, sg = 0, sb = 0, scnt = 0;
-            const int sample_step = is_border ? step : std::max(1, step / 2);
+            const int sample_step = std::max(1, step / 2);
             for (int dz = 0; dz < step; dz += sample_step) {
                 for (int dx = 0; dx < step; dx += sample_step) {
                     std::int32_t sy = 0;
@@ -5421,6 +5723,9 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
                             else if (cinfo.tint_kind == TintKind::BirchFixed) tint = {0x80, 0xA7, 0x55, 255};
                             else if (cinfo.tint_kind == TintKind::LilyPadFixed) tint = {0x20, 0x80, 0x30, 255};
                             else if (cinfo.tint_kind == TintKind::DryFoliage) tint = {0xA3, 0x75, 0x46, 255};
+                            else if (cinfo.tint_kind == TintKind::RedstoneWire) tint = {0x88, 0x18, 0x14, 255};
+                            else if (cinfo.tint_kind == TintKind::Stem || cinfo.tint_kind == TintKind::AttachedStem) tint = {0x90, 0xC0, 0x20, 255};
+                            else if (cinfo.tint_kind == TintKind::FlowerbedStemOnly) tint = {255, 255, 255, 255};
                             else {
                                 const auto bc = biomes.get_colors(biome_interner.get(sbid));
                                 const assets::RgbColor c = (cinfo.tint_kind == TintKind::Foliage)
@@ -5446,6 +5751,7 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
                 LodCell& cell = grid[static_cast<std::size_t>((gz + 1) * stride + (gx + 1))];
                 cell.valid = true;
                 cell.top_y = chosen_y;
+                cell.min_y = sample_ys[0];
                 if (scnt > 0) {
                     cell.rgba = {
                         static_cast<std::uint8_t>(sr / scnt),
@@ -5476,6 +5782,9 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
             const float z0 = static_cast<float>(gz * step);
             const float z1 = z0 + fstep;
             const float y_top = static_cast<float>(cell.top_y + 1);
+            // Respect world_min_y floor (e.g. pre-1.18 y=0 or 1.18+ y=-64) without clipping valid sub-floor blocks
+            const std::int32_t y_floor =
+                (y0 <= options.world_min_y && cell.top_y >= options.world_min_y) ? options.world_min_y : y0;
 
             // 1. Верхняя горизонтальная грань макро-колонны
             const std::array<Vec3, 4> top_q{{
@@ -5486,7 +5795,7 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
             }};
             collector.emit_quad(lod_tex, assets::AlphaClass::Opaque, top_q, {0.0f, 1.0f, 0.0f}, full_uv, cell.rgba);
 
-            // 2. Вертикальные обрывы (skirts) к более низким соседним макро-колоннам
+            // 2. Вертикальные обрывы (skirts) к более низким соседним макро-колоннам и краям пустых чанков
             const std::array<std::uint8_t, 4> side_rgba{
                 static_cast<std::uint8_t>((static_cast<unsigned>(cell.rgba[0]) * 215U) / 255U),
                 static_cast<std::uint8_t>((static_cast<unsigned>(cell.rgba[1]) * 215U) / 255U),
@@ -5495,15 +5804,26 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
             };
 
             auto emit_skirt = [&](int ngx, int ngz, assets::Direction dir) {
+                const bool is_chunk_edge = (ngx < 0 || ngx >= grid_n || ngz < 0 || ngz >= grid_n);
                 const LodCell& nb = grid[static_cast<std::size_t>((ngz + 1) * stride + (ngx + 1))];
-                std::int32_t bot_y = cell.top_y - 3;
+                std::int32_t bot_y = cell.top_y;
                 if (nb.valid) {
-                    if (nb.top_y >= cell.top_y) {
+                    // On chunk edges, check neighbor's minimum sampled height (seals detailed<->LOD and LOD2<->LOD4
+                    // slope seams without adding any extra quads on flat terrain where min_y == top_y!).
+                    const std::int32_t nb_floor_y = is_chunk_edge ? nb.min_y : nb.top_y;
+                    if (nb_floor_y >= cell.top_y) {
                         return;
                     }
-                    bot_y = nb.top_y;
+                    bot_y = nb_floor_y;
+                } else {
+                    // Neighbor chunk/column is empty (void edge / empty ring): seal cleanly down to world_min_y
+                    // on low/superflat terrain (<=16 blocks above y_floor), or drop 8 blocks (matching surface_margin_below).
+                    const std::int32_t dist_to_floor = std::max<std::int32_t>(0, cell.top_y - y_floor);
+                    const std::int32_t drop = (dist_to_floor <= 16) ? dist_to_floor : 8;
+                    bot_y = cell.top_y - drop;
                 }
-                const float y_bot = static_cast<float>(std::max(y0, bot_y));
+                const std::int32_t clamped_bot = std::min(cell.top_y, std::max(y_floor, bot_y));
+                const float y_bot = static_cast<float>(clamped_bot);
                 if (y_top - y_bot < 0.5f) {
                     return;
                 }
@@ -5541,11 +5861,15 @@ io::Result<MeshResult> mesh_world_box(
     const std::int32_t z0 = std::min(min_pos.z, max_pos.z);
     const std::int32_t z1 = std::max(min_pos.z, max_pos.z);
 
-    const int border = std::max(1, options.biome_blend_radius);
-    const std::int32_t cx_min = world::block_to_chunk(x0 - border);
-    const std::int32_t cx_max = world::block_to_chunk(x1 + border);
-    const std::int32_t cz_min = world::block_to_chunk(z0 - border);
-    const std::int32_t cz_max = world::block_to_chunk(z1 + border);
+    const std::int64_t border = static_cast<std::int64_t>(std::clamp(options.biome_blend_radius, 1, 7));
+    auto clamp_i32 = [](std::int64_t v) noexcept -> std::int32_t {
+        return static_cast<std::int32_t>(std::clamp<std::int64_t>(
+            v, std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int32_t>::max()));
+    };
+    const std::int32_t cx_min = world::block_to_chunk(clamp_i32(static_cast<std::int64_t>(x0) - border));
+    const std::int32_t cx_max = world::block_to_chunk(clamp_i32(static_cast<std::int64_t>(x1) + border));
+    const std::int32_t cz_min = world::block_to_chunk(clamp_i32(static_cast<std::int64_t>(z0) - border));
+    const std::int32_t cz_max = world::block_to_chunk(clamp_i32(static_cast<std::int64_t>(z1) + border));
 
     ChunkGridSnapshot snapshot{};
     snapshot.block_interner = &session.block_interner();

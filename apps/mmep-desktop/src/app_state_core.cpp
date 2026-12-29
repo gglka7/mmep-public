@@ -4,6 +4,7 @@
 #include "app_bug_report.hpp"
 #include "app_logging.hpp"
 #include "app_state_internal.hpp"
+#include "ui_layout_internal.hpp"
 
 #include "mmep/assets/biome_colors.hpp"
 #include "mmep/assets/block_model.hpp"
@@ -817,7 +818,9 @@ AppState::AppState()
     init_adapters->load_builtin_defaults();
     mod_adapters = std::move(init_adapters);
     mesh_options.adapters = mod_adapters.get();
+    mesh_options.mod_codecs = mod_codecs_registry.get();
     settings = load_user_settings();
+    reload_lua_plugins_from_disk();
     apply_export_preset(ExportPreset::BlenderGlb);
     apply_settings_to_runtime();
     vfs_block_ids = default_fallback_block_ids();
@@ -1279,8 +1282,7 @@ void AppState::generate_bug_report_zip() {
                "Баг-репорт сохранён (без паролей и личных путей): " + mmep::io::path_to_utf8(res.value()));
     show_toast("Баг-репорт ZIP сохранён: " + mmep::io::path_to_utf8(res.value().filename()),
                res.value().parent_path());
-    const std::string url = "file://" + mmep::io::path_to_utf8(res.value().parent_path());
-    (void)SDL_OpenURL(url.c_str());
+    (void)open_path_in_os(res.value().parent_path(), this);
 }
 
 const StatusEntry* AppState::latest_status() const noexcept {
@@ -1309,6 +1311,8 @@ void AppState::clear_active_world_fields() {
     {
         std::lock_guard lock(job.mutex);
         job.has_mesh_stats = false;
+        job.last_mesh_stats = mmep::mesher::MeshStats{};
+        job.last_texture_count = 0;
         job.last_export_summary.clear();
         job.stream_batches.clear();
         job.progress_done = 0;
@@ -1376,6 +1380,7 @@ void AppState::clear_active_world_fields() {
     mesh_options.colorize_missing_blocks = settings.colorize_without_client_jar;
     mesh_options.show_barrier_blocks = settings.show_barrier_blocks;
     mesh_options.adapters = mod_adapters.get();
+    mesh_options.mod_codecs = mod_codecs_registry.get();
     export_animatable_counts_valid = false;
     world_summary = mmep::world::WorldSummary{};
     mmep_metadata = mmep::world::MmepProjectMetadata{};
@@ -1570,6 +1575,7 @@ void AppState::restore_doc_to_active(int doc_index) {
         mesh_options = doc.mesh_options;
         // Always rebind to live mod_adapters (prevents dangling pointer UAF if global VFS rebuilt on another tab!)
         mesh_options.adapters = mod_adapters.get();
+    mesh_options.mod_codecs = mod_codecs_registry.get();
         surface_render_mode = doc.surface_render_mode;
         stream_radius_chunks = doc.stream_radius_chunks;
         stream_auto_follow_camera = doc.stream_auto_follow_camera;
@@ -2262,6 +2268,8 @@ bool AppState::open_world(
     {
         std::lock_guard lock(job.mutex);
         job.has_mesh_stats = false;
+        job.last_mesh_stats = mmep::mesher::MeshStats{};
+        job.last_texture_count = 0;
         job.last_export_summary.clear();
         job.stream_batches.clear();
         job.progress_done = 0;
@@ -3337,6 +3345,7 @@ void AppState::poll_background_job() {
                         p.name_resolved = true;
                     }
                 }
+                mmep::world::deduplicate_world_players(world_players);
             }
             if (has_pl_notice) {
                 log_status(pl_sev, std::move(pl_msg));
@@ -3366,7 +3375,7 @@ void AppState::poll_background_job() {
             modrinth.versions.clear();
             modrinth.versions_project_id.clear();
             modrinth.selected_version_idx = 0;
-            if (modrinth.hits.size() == 1 && !is_modrinth_job_running()) {
+            if (!modrinth.hits.empty() && !is_modrinth_job_running()) {
                 start_modrinth_fetch_versions(0);
             }
         }
@@ -3865,10 +3874,19 @@ mmep::world::MmepProjectMetadata AppState::build_mmep_metadata_snapshot(
         se.glb_gutter_px = glb_options.atlas_gutter_px;
         se.glb_embed_textures = glb_options.embed_textures;
         se.glb_double_sided = glb_options.double_sided_transparent;
+        se.glb_split_mode = static_cast<int>(glb_options.split_mode);
+        se.glb_texture_mode = static_cast<int>(glb_options.texture_mode);
+        se.glb_rotate_y_turns = glb_options.rotate_y_turns;
+        se.glb_up_axis_z = glb_options.up_axis_z;
         se.obj_scale = obj_options.scale;
         se.obj_export_textures = obj_options.export_textures;
         se.obj_flip_v = obj_options.flip_v;
         se.obj_split_groups = obj_options.split_groups_by_material;
+        se.obj_split_mode = static_cast<int>(obj_options.split_mode);
+        se.obj_texture_mode = static_cast<int>(obj_options.texture_mode);
+        se.obj_atlas_gutter_px = obj_options.atlas_gutter_px;
+        se.obj_rotate_y_turns = obj_options.rotate_y_turns;
+        se.obj_up_axis_z = obj_options.up_axis_z;
         se.schem_vanilla_only = schem_options.vanilla_only;
         se.schem_include_be = schem_options.include_block_entities;
         se.schem_name = schem_options.schematic_name;
@@ -4129,14 +4147,24 @@ void AppState::apply_mmep_session_state(
         const auto& se = loaded.session_export;
         export_format = static_cast<ExportFormat>(std::clamp(se.export_format, 0, 2));
         export_preset = static_cast<ExportPreset>(std::clamp(se.export_preset, 0, 3));
-        glb_options.scale = se.glb_scale;
+        glb_options.scale = std::isfinite(se.glb_scale) ? std::clamp(se.glb_scale, 0.001f, 100.0f) : 1.0f;
         glb_options.atlas_gutter_px = std::clamp(se.glb_gutter_px, 0, 8);
         glb_options.embed_textures = se.glb_embed_textures;
         glb_options.double_sided_transparent = se.glb_double_sided;
-        obj_options.scale = se.obj_scale;
-        obj_options.export_textures = se.obj_export_textures;
+        glb_options.split_mode = static_cast<mmep::exporter::GeometrySplitMode>(std::clamp(se.glb_split_mode, 0, 2));
+        glb_options.texture_mode = static_cast<mmep::exporter::TextureExportMode>(std::clamp(se.glb_texture_mode, 0, 2));
+        glb_options.rotate_y_turns = ((se.glb_rotate_y_turns % 4) + 4) % 4;
+        glb_options.up_axis_z = se.glb_up_axis_z;
+        obj_options.scale = std::isfinite(se.obj_scale) ? std::clamp(se.obj_scale, 0.001f, 100.0f) : 1.0f;
         obj_options.flip_v = se.obj_flip_v;
-        obj_options.split_groups_by_material = se.obj_split_groups;
+        obj_options.split_mode = static_cast<mmep::exporter::GeometrySplitMode>(std::clamp(se.obj_split_mode, 0, 2));
+        obj_options.texture_mode = static_cast<mmep::exporter::TextureExportMode>(std::clamp(se.obj_texture_mode, 0, 2));
+        obj_options.export_textures = (obj_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors);
+        obj_options.split_groups_by_material =
+            (obj_options.split_mode == mmep::exporter::GeometrySplitMode::SplitByMaterial);
+        obj_options.atlas_gutter_px = std::clamp(se.obj_atlas_gutter_px, 0, 8);
+        obj_options.rotate_y_turns = ((se.obj_rotate_y_turns % 4) + 4) % 4;
+        obj_options.up_axis_z = se.obj_up_axis_z;
         schem_options.vanilla_only = se.schem_vanilla_only;
         schem_options.include_block_entities = se.schem_include_be;
         schem_options.schematic_name = se.schem_name;

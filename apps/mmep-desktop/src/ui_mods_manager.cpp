@@ -1316,6 +1316,49 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
         : std::max(130.0f, avail_h * 0.52f - load_more_h);
 
     // 2-панельная раскладка в стиле Prism Launcher: слева каталог с иконками, справа полная сводка проекта!
+    auto fit_utf8_ellipsis = [](const std::string& text, float max_px) -> std::string {
+        if (text.empty() || max_px <= 16.0f || ImGui::CalcTextSize(text.c_str()).x <= max_px) {
+            return text;
+        }
+        const float dots_w = ImGui::CalcTextSize("...").x;
+        const float budget = std::max(8.0f, max_px - dots_w);
+        std::size_t lo = 0;
+        std::size_t hi = text.size();
+        while (lo < hi) {
+            std::size_t mid = lo + (hi - lo + 1) / 2;
+            while (mid > lo && (static_cast<unsigned char>(text[mid]) & 0xC0) == 0x80) {
+                --mid;
+            }
+            if (mid == lo) {
+                // Step forward across a multi-byte UTF-8 codepoint (3-4 bytes) when binary search rounds down to lo
+                std::size_t next_cp = lo + 1;
+                while (next_cp < hi && (static_cast<unsigned char>(text[next_cp]) & 0xC0) == 0x80) {
+                    ++next_cp;
+                }
+                if (next_cp <= hi &&
+                    ImGui::CalcTextSize(text.data(), text.data() + next_cp).x <= budget) {
+                    lo = next_cp;
+                    continue;
+                }
+                break;
+            }
+            const ImVec2 sz = ImGui::CalcTextSize(text.data(), text.data() + mid);
+            if (sz.x <= budget) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        while (lo > 0 && (static_cast<unsigned char>(text[lo]) & 0xC0) == 0x80) {
+            --lo;
+        }
+        while (lo > 0 && text[lo - 1] == ' ') {
+            --lo;
+        }
+        return text.substr(0, lo) + "...";
+    };
+
+    const float row_h = std::max(40.0f, ImGui::GetTextLineHeightWithSpacing() * 2.0f + 8.0f);
     ImGui::BeginGroup();
     if (ImGui::BeginTable(
             "##MrModalTable",
@@ -1325,13 +1368,13 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
             ImVec2(left_w, left_tbl_h))) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableSetupColumn("Проект", ImGuiTableColumnFlags_WidthStretch, 2.4f);
-        ImGui::TableSetupColumn("Автор / Тип", ImGuiTableColumnFlags_WidthFixed, 126.0f);
+        ImGui::TableSetupColumn("Автор / Тип", ImGuiTableColumnFlags_WidthFixed, 128.0f);
         ImGui::TableSetupColumn("Загрузки", ImGuiTableColumnFlags_WidthFixed, 68.0f);
         ImGui::TableHeadersRow();
 
         for (int i = 0; i < static_cast<int>(state.modrinth.hits.size()); ++i) {
             const auto& h = state.modrinth.hits[static_cast<std::size_t>(i)];
-            ImGui::TableNextRow(ImGuiTableRowFlags_None, 36.0f);
+            ImGui::TableNextRow(ImGuiTableRowFlags_None, row_h);
             ImGui::PushID(i);
             ImGui::TableSetColumnIndex(0);
             const bool sel = (state.modrinth.selected_hit_idx == i);
@@ -1339,14 +1382,15 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
             const ImVec2 row_start = ImGui::GetCursorPos();
             if (ImGui::Selectable(("##mrmhit_" + std::to_string(i)).c_str(),
                                   sel, ImGuiSelectableFlags_SpanAllColumns | ImGuiSelectableFlags_AllowOverlap,
-                                  ImVec2(0.0f, 34.0f))) {
+                                  ImVec2(0.0f, row_h - 2.0f))) {
                 state.modrinth.selected_hit_idx = i;
                 const std::string pid = h.project_id.empty() ? h.slug : h.project_id;
                 if (!busy && state.modrinth.versions_project_id != pid) {
                     state.start_modrinth_fetch_versions(i);
                 }
             }
-            ImGui::SetCursorPos(ImVec2(row_start.x + 2.0f, row_start.y + 3.0f));
+            const float icon_y_off = std::max(2.0f, (row_h - 30.0f) * 0.5f);
+            ImGui::SetCursorPos(ImVec2(row_start.x + 2.0f, row_start.y + icon_y_off));
             const ImTextureID icon_tex = state.thumbnails.get_remote_icon(h.icon_url);
             if (icon_tex != 0) {
                 ImGui::Image(icon_tex, ImVec2(28.0f, 28.0f));
@@ -1365,23 +1409,21 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
                     ImGui::ColorConvertFloat4ToU32(colors.accent));
                 ImGui::Dummy(ImVec2(28.0f, 28.0f));
             }
-            ImGui::SameLine(0.0f, 8.0f);
+            ImGui::SetCursorPos(ImVec2(row_start.x + 38.0f, row_start.y + 4.0f));
+            const float col0_text_w = std::max(48.0f, ImGui::GetContentRegionAvail().x - 4.0f);
             ImGui::BeginGroup();
-            ImGui::TextUnformatted(clean_title.c_str());
+            const std::string fitted_title = fit_utf8_ellipsis(clean_title, col0_text_w);
+            ImGui::TextUnformatted(fitted_title.c_str());
             if (!h.description.empty()) {
-                std::string short_desc = sanitize_mr_text(h.description);
-                if (short_desc.size() > 64) {
-                    std::size_t cut = 61;
-                    while (cut > 0 && (static_cast<unsigned char>(short_desc[cut]) & 0xC0) == 0x80) --cut;
-                    short_desc.resize(cut);
-                    short_desc += "...";
-                }
-                ImGui::TextDisabled("%s", short_desc.c_str());
+                const std::string fitted_desc = fit_utf8_ellipsis(sanitize_mr_text(h.description), col0_text_w);
+                ImGui::TextDisabled("%s", fitted_desc.c_str());
             }
             ImGui::EndGroup();
 
             ImGui::TableSetColumnIndex(1);
-            ImGui::TextDisabled("%s", sanitize_mr_text(h.author).c_str());
+            const float col1_w = std::max(40.0f, ImGui::GetContentRegionAvail().x - 2.0f);
+            const std::string fitted_author = fit_utf8_ellipsis(sanitize_mr_text(h.author), col1_w);
+            ImGui::TextDisabled("%s", fitted_author.c_str());
             if (h.project_type == "resourcepack") {
                 ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(loader_badge_color("ResourcePack")), "Ресурспак");
             } else if (h.project_type == "modpack") {
@@ -1579,8 +1621,23 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
                 open_native_dialog(window, state, DialogAction::ImportMrpackFile);
             }
         } else {
-            ImGui::TextDisabled("Выберите мод, ресурспак или модпак в списке слева,");
-            ImGui::TextDisabled("чтобы увидеть подробную сводку, описание и версии для установки.");
+            if (state.modrinth.hits.empty()) {
+                ImGui::TextWrapped(
+                    "Введите название мода, ресурспака или модпака выше, либо нажмите кнопку ниже, "
+                    "чтобы открыть самые популярные проекты на Modrinth.");
+                ImGui::Spacing();
+                ImGui::BeginDisabled(busy);
+                if (draw_icon_button(UiIcon::Search, "Показать популярные проекты", colors, true, ImVec2(-1.0f, 30.0f))) {
+                    state.modrinth.offset = 0;
+                    state.modrinth.append_next_results = false;
+                    state.start_modrinth_search();
+                }
+                ImGui::EndDisabled();
+            } else {
+                ImGui::TextWrapped(
+                    "Выберите мод, ресурспак или модпак в списке слева, "
+                    "чтобы увидеть подробную сводку, описание и версии для установки.");
+            }
             ImGui::Spacing();
             if (draw_icon_small_button(UiIcon::InstanceBox, "Установить локальный .mrpack...", colors)) {
                 open_native_dialog(window, state, DialogAction::ImportMrpackFile);
@@ -2027,6 +2084,771 @@ void draw_instances_tab_prism(SDL_Window* window, AppState& state, const UiColor
     ImGui::EndChild();
 }
 
+void draw_mod_adapters_tab_prism(
+    SDL_Window* window,
+    AppState& state,
+    const UiColors& colors,
+    float body_h) {
+    const bool non_stream_busy = state.is_job_running() && !state.is_streaming_3d_running();
+    const auto adapters = state.mod_adapters;
+
+    std::map<std::string, std::size_t> missing_counts;
+    std::size_t missing_instances = 0;
+    {
+        std::lock_guard lock(state.job.mutex);
+        if (state.job.has_mesh_stats) {
+            missing_counts = state.job.last_mesh_stats.missing_block_counts;
+            for (const auto& [bid, cnt] : missing_counts) {
+                (void)bid;
+                missing_instances += cnt;
+            }
+        }
+    }
+
+    if (ImGui::BeginChild("##PrismAdaptersMain", ImVec2(0.0f, body_h), ImGuiChildFlags_None)) {
+        ImGui::SeparatorText("Адаптеры модов (API v2)");
+
+        const std::size_t total_rules = adapters ? adapters->total_rule_count() : 0;
+        const std::size_t geom_cnt = adapters ? adapters->geometry_template_count() : 0;
+        const std::size_t alias_cnt = adapters ? adapters->block_alias_count() : 0;
+        const std::size_t tex_cnt = adapters ? adapters->texture_alias_count() : 0;
+        const std::size_t tint_cnt = adapters ? adapters->block_tint_count() : 0;
+        const std::size_t alpha_cnt = adapters ? adapters->alpha_override_count() : 0;
+        const std::size_t hidden_cnt = adapters ? adapters->hidden_block_count() : 0;
+        const std::size_t src_cnt = adapters ? adapters->loaded_sources().size() : 0;
+
+        ImGui::Text(
+            "Загружено правил: %zu (геометрия v2: %zu | алиасы: %zu | текстуры: %zu | оттенки: %zu | альфа: %zu | скрытые: %zu)",
+            total_rules, geom_cnt, alias_cnt, tex_cnt, tint_cnt, alpha_cnt, hidden_cnt);
+        ImGui::TextDisabled(
+            "Встроенные C++ кодеки (9): LittleTiles, Chisels & Bits, Yuushya, Create (+CTM/Vault/Tank), FramedBlocks, Domum Ornamentum, API v2, Athena CTM, CTM/Fusion.");
+
+        ImGui::Spacing();
+
+        // Блок генерации v2 JSON-шаблона для неизвестных блоков текущей сцены
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+        if (ImGui::BeginChild(
+                "##AdapterGenBox",
+                ImVec2(0.0f, 0.0f),
+                ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY)) {
+            if (!missing_counts.empty()) {
+                ImGui::TextColored(
+                    colors.status_warn,
+                    "В текущей 3D-сцене найдено неизвестных блоков: %zu видов (%zu шт.)",
+                    missing_counts.size(),
+                    missing_instances);
+            } else {
+                ImGui::TextColored(
+                    colors.status_ok,
+                    "В текущей 3D-сцене неизвестных блоков нет (0 видов). Можно сохранить пустой стартовый шаблон API v2.");
+            }
+
+            ImGui::Spacing();
+            ImGui::BeginDisabled(non_stream_busy);
+            if (draw_icon_button(
+                    UiIcon::Save,
+                    "Сохранить шаблон mmep_adapter.json для неизвестных блоков карты",
+                    colors,
+                    !missing_counts.empty(),
+                    ImVec2(0.0f, 28.0f))) {
+                open_native_dialog(window, state, DialogAction::SaveAdapterTemplateJson);
+            }
+            if (ImGui::IsItemHovered()) {
+                if (!missing_counts.empty()) {
+                    std::string tip = "Сгенерировать валидный JSON схемы v2 (geometry_templates) для всех неизвестных блоков сцены:";
+                    std::size_t shown = 0;
+                    for (const auto& [bid, cnt] : missing_counts) {
+                        if (shown >= 8) {
+                            tip += "\n  ...и ещё " + std::to_string(missing_counts.size() - shown) + " видов";
+                            break;
+                        }
+                        tip += "\n  • " + bid + " (" + std::to_string(cnt) + ")";
+                        ++shown;
+                    }
+                    ImGui::SetTooltip("%s", tip.c_str());
+                } else {
+                    ImGui::SetTooltip("Сохранить пустой валидный шаблон mmep_adapter.json (schema_version: 2).");
+                }
+            }
+            ImGui::SameLine(0.0f, 8.0f);
+            if (draw_icon_button(UiIcon::Refresh, "Обновить адаптеры", colors, false, ImVec2(0.0f, 28.0f))) {
+                state.reload_mod_adapters();
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Перечитать mmep_adapter.json из VFS и папок adapters/ и обновить 3D-сцену");
+            }
+            ImGui::SameLine(0.0f, 8.0f);
+            if (draw_icon_button(UiIcon::Folder, "Папка adapters/", colors, false, ImVec2(0.0f, 28.0f))) {
+                const auto adir = state.user_adapters_dir();
+                if (!adir.empty()) {
+                    std::error_code ec;
+                    std::filesystem::create_directories(adir, ec);
+                    (void)open_path_in_os(adir, &state);
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                const auto adir = state.user_adapters_dir();
+                ImGui::SetTooltip("Открыть пользовательскую папку адаптеров:\n%s",
+                                  mmep::io::path_to_utf8(adir).c_str());
+            }
+            ImGui::EndDisabled();
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+
+        ImGui::Spacing();
+
+        if (adapters && src_cnt > 0) {
+            char src_hdr[96];
+            std::snprintf(src_hdr, sizeof(src_hdr), "Источники адаптеров (%zu)##AdaptersSrcHdr", src_cnt);
+            if (ImGui::CollapsingHeader(src_hdr)) {
+                for (const auto& src : adapters->loaded_sources()) {
+                    ImGui::BulletText("%s", src.c_str());
+                }
+            }
+            ImGui::Spacing();
+        }
+
+        // Строка фильтра + категории правил
+        {
+            const ImVec2 ic_pos = ImGui::GetCursorScreenPos();
+            draw_ui_icon(
+                ImGui::GetWindowDrawList(),
+                ImVec2(ic_pos.x + 2.0f, ic_pos.y + 4.0f),
+                15.0f,
+                UiIcon::Search,
+                ImGui::ColorConvertFloat4ToU32(colors.text_muted));
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 22.0f);
+            ImGui::SetNextItemWidth(std::max(160.0f, ImGui::GetContentRegionAvail().x - (state.adapter_rule_filter.empty() ? 4.0f : 68.0f)));
+            input_text_mod("##AdapterRuleFilter", state.adapter_rule_filter);
+            if (state.adapter_rule_filter.empty() && !ImGui::IsItemActive()) {
+                const ImVec2 r0 = ImGui::GetItemRectMin();
+                ImGui::GetWindowDrawList()->AddText(
+                    ImVec2(r0.x + 8.0f, r0.y + 4.0f),
+                    ImGui::ColorConvertFloat4ToU32(colors.text_muted),
+                    "Фильтр правил (ID блока, примитив, цель)...");
+            }
+            if (!state.adapter_rule_filter.empty()) {
+                ImGui::SameLine(0.0f, 4.0f);
+                if (ImGui::SmallButton("Сброс##AdapterFilterReset")) {
+                    state.adapter_rule_filter.clear();
+                }
+            }
+
+            static constexpr const char* kCatLabels[] = {
+                "Все", "Геометрия v2", "Алиасы", "Текстуры", "Оттенки", "Альфа", "Скрытые"
+            };
+            for (int ci = 0; ci < 7; ++ci) {
+                if (ci > 0) ImGui::SameLine(0.0f, 3.0f);
+                const bool act = (state.adapter_rule_category == ci);
+                if (act) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                }
+                char lbl[48];
+                std::snprintf(lbl, sizeof(lbl), "%s##AdCatChip_%d", kCatLabels[ci], ci);
+                if (ImGui::SmallButton(lbl)) {
+                    state.adapter_rule_category = ci;
+                }
+                if (act) ImGui::PopStyleColor(4);
+            }
+        }
+
+        ImGui::Spacing();
+
+        struct AdapterRuleRow {
+            int category = 0;
+            const char* kind_label = "";
+            ImVec4 kind_color{};
+            std::string key;
+            std::string detail;
+            std::string tooltip;
+            bool has_swatch = false;
+            std::array<std::uint8_t, 4> swatch_rgba{255, 255, 255, 255};
+        };
+
+        auto prim_kind_name = [](mmep::assets::ParametricPrimitiveKind k) noexcept -> const char* {
+            switch (k) {
+                case mmep::assets::ParametricPrimitiveKind::Box:        return "box";
+                case mmep::assets::ParametricPrimitiveKind::Cylinder:   return "cylinder";
+                case mmep::assets::ParametricPrimitiveKind::SlopedRoof: return "sloped_roof";
+                case mmep::assets::ParametricPrimitiveKind::SignBoard:  return "sign_board";
+            }
+            return "box";
+        };
+        auto format_tint = [](const mmep::assets::AdapterTintSpec& t) -> std::string {
+            switch (t.kind) {
+                case mmep::assets::AdapterTintKind::None:    return "none";
+                case mmep::assets::AdapterTintKind::Grass:   return "grass";
+                case mmep::assets::AdapterTintKind::Foliage: return "foliage";
+                case mmep::assets::AdapterTintKind::Water:   return "water";
+                case mmep::assets::AdapterTintKind::Fixed: {
+                    char hex[16];
+                    std::snprintf(hex, sizeof(hex), "#%02X%02X%02X",
+                                  t.fixed_rgba[0], t.fixed_rgba[1], t.fixed_rgba[2]);
+                    return hex;
+                }
+            }
+            return "none";
+        };
+        auto alpha_name = [](mmep::assets::AlphaClass a) noexcept -> const char* {
+            switch (a) {
+                case mmep::assets::AlphaClass::Opaque:      return "opaque";
+                case mmep::assets::AlphaClass::Cutout:      return "cutout";
+                case mmep::assets::AlphaClass::Translucent: return "translucent";
+            }
+            return "opaque";
+        };
+
+        std::vector<AdapterRuleRow> rows;
+        if (adapters) {
+            rows.reserve(total_rules);
+
+            if (state.adapter_rule_category == 0 || state.adapter_rule_category == 1) {
+                for (const auto& [bid, rule] : adapters->geometry_templates()) {
+                    AdapterRuleRow r{};
+                    r.category = 1;
+                    r.kind_label = "Геометрия v2";
+                    r.kind_color = colors.accent_hover;
+                    r.key = bid;
+
+                    std::string prims_summary;
+                    std::string tip = "Шаблон v2: " + bid;
+                    std::size_t per_face_cnt = 0;
+                    for (std::size_t pi = 0; pi < rule.primitives.size(); ++pi) {
+                        const auto& p = rule.primitives[pi];
+                        if (pi > 0) prims_summary += ", ";
+                        prims_summary += prim_kind_name(p.kind);
+                        std::size_t pfaces = 0;
+                        for (const auto& ft : p.face_textures) {
+                            if (!ft.empty()) ++pfaces;
+                        }
+                        per_face_cnt += pfaces;
+                        if (pi < 8) {
+                            tip += "\n  [" + std::to_string(pi) + "] " + prim_kind_name(p.kind);
+                            if (!p.texture.empty()) tip += " tex=" + p.texture;
+                            if (pfaces > 0) tip += " faces=" + std::to_string(pfaces);
+                            if (p.rotation_deg[0] != 0.0f || p.rotation_deg[1] != 0.0f || p.rotation_deg[2] != 0.0f) {
+                                char rbuf[64];
+                                std::snprintf(rbuf, sizeof(rbuf), " rot=[%.1f,%.1f,%.1f]",
+                                              p.rotation_deg[0], p.rotation_deg[1], p.rotation_deg[2]);
+                                tip += rbuf;
+                            }
+                        }
+                    }
+                    r.detail = std::to_string(rule.primitives.size()) + " прим. [" + prims_summary + "]";
+                    if (rule.facing_rotate) r.detail += " | facing";
+                    if (per_face_cnt > 0) r.detail += " | faces:" + std::to_string(per_face_cnt);
+                    if (rule.rotation_deg[0] != 0.0f || rule.rotation_deg[1] != 0.0f || rule.rotation_deg[2] != 0.0f) {
+                        char rbuf[64];
+                        std::snprintf(rbuf, sizeof(rbuf), " | rot=[%.0f,%.0f,%.0f]",
+                                      rule.rotation_deg[0], rule.rotation_deg[1], rule.rotation_deg[2]);
+                        r.detail += rbuf;
+                    }
+                    r.tooltip = std::move(tip);
+                    rows.push_back(std::move(r));
+                }
+            }
+
+            if (state.adapter_rule_category == 0 || state.adapter_rule_category == 2) {
+                for (const auto& [bid, rule] : adapters->block_aliases()) {
+                    AdapterRuleRow r{};
+                    r.category = 2;
+                    r.kind_label = "Алиас блока";
+                    r.kind_color = ImVec4(0.48f, 0.78f, 0.96f, 1.0f);
+                    r.key = bid;
+                    r.detail = "-> " + rule.target_block_id;
+                    if (!rule.property_overrides.empty()) {
+                        r.detail += " (" + std::to_string(rule.property_overrides.size()) + " св-в)";
+                    }
+                    if (rule.tint.has_value()) {
+                        r.detail += " | tint=" + format_tint(*rule.tint);
+                        if (rule.tint->kind == mmep::assets::AdapterTintKind::Fixed) {
+                            r.has_swatch = true;
+                            r.swatch_rgba = rule.tint->fixed_rgba;
+                        }
+                    }
+                    rows.push_back(std::move(r));
+                }
+            }
+
+            if (state.adapter_rule_category == 0 || state.adapter_rule_category == 3) {
+                for (const auto& [src_t, dst_t] : adapters->texture_aliases()) {
+                    AdapterRuleRow r{};
+                    r.category = 3;
+                    r.kind_label = "Алиас текстуры";
+                    r.kind_color = ImVec4(0.75f, 0.62f, 0.94f, 1.0f);
+                    r.key = src_t;
+                    r.detail = "-> " + dst_t;
+                    rows.push_back(std::move(r));
+                }
+            }
+
+            if (state.adapter_rule_category == 0 || state.adapter_rule_category == 4) {
+                for (const auto& [bid, spec] : adapters->block_tints()) {
+                    AdapterRuleRow r{};
+                    r.category = 4;
+                    r.kind_label = "Оттенок";
+                    r.kind_color = colors.status_ok;
+                    r.key = bid;
+                    r.detail = format_tint(spec);
+                    if (spec.kind == mmep::assets::AdapterTintKind::Fixed) {
+                        r.has_swatch = true;
+                        r.swatch_rgba = spec.fixed_rgba;
+                    }
+                    rows.push_back(std::move(r));
+                }
+            }
+
+            if (state.adapter_rule_category == 0 || state.adapter_rule_category == 5) {
+                for (const auto& [bid, ac] : adapters->alpha_overrides()) {
+                    AdapterRuleRow r{};
+                    r.category = 5;
+                    r.kind_label = "Альфа";
+                    r.kind_color = ImVec4(0.92f, 0.78f, 0.44f, 1.0f);
+                    r.key = bid;
+                    r.detail = alpha_name(ac);
+                    rows.push_back(std::move(r));
+                }
+            }
+
+            if (state.adapter_rule_category == 0 || state.adapter_rule_category == 6) {
+                for (const auto& bid : adapters->hidden_technical_blocks()) {
+                    AdapterRuleRow r{};
+                    r.category = 6;
+                    r.kind_label = "Скрытый";
+                    r.kind_color = colors.text_muted;
+                    r.key = bid;
+                    r.detail = "Технический блок (пропускается без куба)";
+                    rows.push_back(std::move(r));
+                }
+            }
+        }
+
+        if (!state.adapter_rule_filter.empty()) {
+            std::erase_if(rows, [&](const AdapterRuleRow& r) {
+                return !icontains(r.key, state.adapter_rule_filter) &&
+                       !icontains(r.detail, state.adapter_rule_filter) &&
+                       !icontains(r.kind_label, state.adapter_rule_filter);
+            });
+        }
+        std::sort(rows.begin(), rows.end(), [](const AdapterRuleRow& a, const AdapterRuleRow& b) {
+            if (a.category != b.category) return a.category < b.category;
+            return a.key < b.key;
+        });
+
+        const float tbl_h = std::max(140.0f, ImGui::GetContentRegionAvail().y);
+        if (ImGui::BeginTable(
+                "##PrismAdapterRulesTbl",
+                3,
+                ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+                    ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp,
+                ImVec2(0.0f, tbl_h))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Тип", ImGuiTableColumnFlags_WidthFixed, 114.0f);
+            ImGui::TableSetupColumn("ID блока / текстуры", ImGuiTableColumnFlags_WidthStretch, 1.5f);
+            ImGui::TableSetupColumn("Правило / параметры", ImGuiTableColumnFlags_WidthStretch, 1.8f);
+            ImGui::TableHeadersRow();
+
+            if (rows.empty()) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextDisabled("Нет загруженных правил по текущему фильтру.");
+            } else {
+                for (std::size_t ri = 0; ri < rows.size(); ++ri) {
+                    const auto& r = rows[ri];
+                    ImGui::TableNextRow();
+                    ImGui::PushID(static_cast<int>(ri));
+
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::TextColored(r.kind_color, "%s", r.kind_label);
+
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextUnformatted(r.key.c_str());
+
+                    ImGui::TableSetColumnIndex(2);
+                    if (r.has_swatch) {
+                        const ImVec2 p = ImGui::GetCursorScreenPos();
+                        const ImU32 col = IM_COL32(r.swatch_rgba[0], r.swatch_rgba[1], r.swatch_rgba[2], 255);
+                        ImGui::GetWindowDrawList()->AddRectFilled(
+                            ImVec2(p.x, p.y + 2.0f),
+                            ImVec2(p.x + 12.0f, p.y + 14.0f),
+                            col,
+                            2.0f);
+                        ImGui::GetWindowDrawList()->AddRect(
+                            ImVec2(p.x, p.y + 2.0f),
+                            ImVec2(p.x + 12.0f, p.y + 14.0f),
+                            IM_COL32(255, 255, 255, 90),
+                            2.0f);
+                        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 17.0f);
+                    }
+                    ImGui::TextUnformatted(r.detail.c_str());
+                    if (!r.tooltip.empty() && ImGui::IsItemHovered()) {
+                        ImGui::SetTooltip("%s", r.tooltip.c_str());
+                    }
+
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndTable();
+        }
+    }
+    ImGui::EndChild();
+}
+
+void draw_lua_plugins_tab_prism(
+    SDL_Window* window,
+    AppState& state,
+    const UiColors& colors,
+    float body_h) {
+    const bool non_stream_busy = state.is_job_running() && !state.is_streaming_3d_running();
+    const auto registry = state.lua_plugins;
+    const float actions_w = 212.0f;
+    const float table_area_w = std::max(260.0f, ImGui::GetContentRegionAvail().x - actions_w - 10.0f);
+
+    if (ImGui::BeginChild("##PrismLuaLeft", ImVec2(table_area_w, body_h), ImGuiChildFlags_None)) {
+        ImGui::SeparatorText("Менеджер плагинов MMEP (Lua 5.4, песочница)");
+
+        const std::size_t total_cnt = registry ? registry->total_plugin_count() : 0;
+        const std::size_t active_cnt = registry ? registry->active_plugin_count() : 0;
+        const std::size_t handles_cnt = registry ? registry->handled_pattern_count() : 0;
+        std::size_t error_cnt = 0;
+        if (registry) {
+            for (const auto& p : registry->plugins()) {
+                if (!p.valid || p.runtime_tripped() || p.runtime_error_count() > 0) {
+                    ++error_cnt;
+                }
+            }
+        }
+
+        ImGui::Text(
+            "Активно: %zu / %zu | Шаблонов блоков (handles): %zu",
+            active_cnt, total_cnt, handles_cnt);
+        if (error_cnt > 0) {
+            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::TextColored(colors.status_err, "С ошибками: %zu", error_cnt);
+        }
+        ImGui::TextColored(
+            colors.status_ok,
+            "Песочница Lua 5.4: без os/io/сети/loadfile | лимиты: 50K оп./блок, 8 МиБ ОЗУ | 0%% накладных расходов на ванильные блоки.");
+
+        ImGui::Spacing();
+
+        // Поиск + фильтры статуса
+        {
+            const ImVec2 ic_pos = ImGui::GetCursorScreenPos();
+            draw_ui_icon(
+                ImGui::GetWindowDrawList(),
+                ImVec2(ic_pos.x + 2.0f, ic_pos.y + 4.0f),
+                15.0f,
+                UiIcon::Search,
+                ImGui::ColorConvertFloat4ToU32(colors.text_muted));
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 22.0f);
+            ImGui::SetNextItemWidth(std::max(140.0f, ImGui::GetContentRegionAvail().x - 240.0f));
+            input_text_mod("##LuaPluginSearch", state.lua_plugin_filter);
+            if (state.lua_plugin_filter.empty() && !ImGui::IsItemActive()) {
+                const ImVec2 r0 = ImGui::GetItemRectMin();
+                ImGui::GetWindowDrawList()->AddText(
+                    ImVec2(r0.x + 8.0f, r0.y + 4.0f),
+                    ImGui::ColorConvertFloat4ToU32(colors.text_muted),
+                    "Фильтр плагинов (имя, автор, ID блока)...");
+            }
+
+            static constexpr const char* kLuaStLabels[] = {"Все", "Вкл", "Выкл", "Ошибки"};
+            for (int si = 0; si < 4; ++si) {
+                ImGui::SameLine(0.0f, si == 0 ? 8.0f : 3.0f);
+                const bool act = (state.lua_plugin_status_filter == si);
+                if (act) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                }
+                char lbl[40];
+                std::snprintf(lbl, sizeof(lbl), "%s##LuaStChip_%d", kLuaStLabels[si], si);
+                if (ImGui::SmallButton(lbl)) {
+                    state.lua_plugin_status_filter = si;
+                }
+                if (act) ImGui::PopStyleColor(4);
+            }
+        }
+
+        ImGui::Spacing();
+        const float detail_h = 112.0f;
+        const float list_h = std::max(140.0f, ImGui::GetContentRegionAvail().y - detail_h - 8.0f);
+
+        std::string pending_toggle_id;
+        bool pending_toggle_val = false;
+
+        if (ImGui::BeginTable(
+                "##PrismLuaPluginsTable",
+                5,
+                ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+                    ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp,
+                ImVec2(0.0f, list_h))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("##En", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize, 30.0f);
+            ImGui::TableSetupColumn("Плагин MMEP", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+            ImGui::TableSetupColumn("Версия / Автор", ImGuiTableColumnFlags_WidthFixed, 126.0f);
+            ImGui::TableSetupColumn("Блоки", ImGuiTableColumnFlags_WidthFixed, 56.0f);
+            ImGui::TableSetupColumn("Статус", ImGuiTableColumnFlags_WidthFixed, 84.0f);
+            ImGui::TableHeadersRow();
+
+            if (!registry || registry->plugins().empty()) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextDisabled(
+                    "Lua-плагинов пока нет. Нажмите «+ Добавить плагин (.lua)...» или «Создать шаблон (.lua)» справа.");
+            } else {
+                const auto& plist = registry->plugins();
+                for (std::size_t i = 0; i < plist.size(); ++i) {
+                    const auto& pl = plist[i];
+                    const bool has_err = !pl.valid || pl.runtime_tripped() || pl.runtime_error_count() > 0;
+                    if (state.lua_plugin_status_filter == 1 && !(pl.enabled && pl.valid && !pl.runtime_tripped())) continue;
+                    if (state.lua_plugin_status_filter == 2 && pl.enabled) continue;
+                    if (state.lua_plugin_status_filter == 3 && !has_err) continue;
+                    if (!state.lua_plugin_filter.empty()) {
+                        bool match = icontains(pl.name, state.lua_plugin_filter) ||
+                                     icontains(pl.id, state.lua_plugin_filter) ||
+                                     icontains(pl.author, state.lua_plugin_filter) ||
+                                     icontains(pl.source_label, state.lua_plugin_filter);
+                        if (!match) {
+                            for (const auto& h : pl.handles) {
+                                if (icontains(h, state.lua_plugin_filter)) {
+                                    match = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!match) continue;
+                    }
+
+                    ImGui::TableNextRow();
+                    ImGui::PushID(static_cast<int>(i));
+
+                    ImGui::TableSetColumnIndex(0);
+                    bool en = pl.enabled;
+                    ImGui::BeginDisabled(non_stream_busy);
+                    if (ImGui::Checkbox("##LuaEnChk", &en)) {
+                        pending_toggle_id = pl.id;
+                        pending_toggle_val = en;
+                    }
+                    ImGui::EndDisabled();
+
+                    ImGui::TableSetColumnIndex(1);
+                    const bool sel = (state.selected_lua_plugin_idx == static_cast<int>(i));
+                    if (!pl.enabled) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, colors.text_muted);
+                    }
+                    const std::string row_lbl = pl.name + "##luarow_" + std::to_string(i);
+                    if (ImGui::Selectable(row_lbl.c_str(), sel, ImGuiSelectableFlags_SpanAllColumns)) {
+                        state.selected_lua_plugin_idx = static_cast<int>(i);
+                        state.lua_plugin_delete_confirm_id.clear();
+                    }
+                    if (!pl.enabled) {
+                        ImGui::PopStyleColor();
+                    }
+
+                    ImGui::TableSetColumnIndex(2);
+                    std::string ver_auth;
+                    if (!pl.version.empty()) ver_auth = "v" + pl.version;
+                    if (!pl.author.empty()) {
+                        if (!ver_auth.empty()) ver_auth += " · ";
+                        ver_auth += pl.author;
+                    }
+                    ImGui::TextDisabled("%s", ver_auth.empty() ? "--" : ver_auth.c_str());
+
+                    ImGui::TableSetColumnIndex(3);
+                    ImGui::TextDisabled("%zu", pl.handles.size());
+
+                    ImGui::TableSetColumnIndex(4);
+                    if (!pl.valid) {
+                        ImGui::TextColored(colors.status_err, "Ошибка");
+                    } else if (pl.runtime_tripped()) {
+                        ImGui::TextColored(colors.status_err, "Откл.(сбой)");
+                    } else if (!pl.enabled) {
+                        ImGui::TextDisabled("Выкл");
+                    } else if (pl.runtime_error_count() > 0) {
+                        ImGui::TextColored(colors.status_warn, "Ош.(%llu)",
+                                           static_cast<unsigned long long>(pl.runtime_error_count()));
+                    } else {
+                        ImGui::TextColored(colors.status_ok, "Активен");
+                    }
+
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndTable();
+        }
+
+        if (!pending_toggle_id.empty()) {
+            state.set_lua_plugin_enabled(pending_toggle_id, pending_toggle_val);
+        }
+
+        // Нижняя карточка деталей выбранного Lua-плагина
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 6.0f));
+        if (ImGui::BeginChild("##LuaDetailBox", ImVec2(0.0f, detail_h), ImGuiChildFlags_Borders)) {
+            if (registry && state.selected_lua_plugin_idx >= 0 &&
+                state.selected_lua_plugin_idx < static_cast<int>(registry->plugins().size())) {
+                const auto& pl = registry->plugins()[static_cast<std::size_t>(state.selected_lua_plugin_idx)];
+                ImGui::TextUnformatted(pl.name.c_str());
+                ImGui::SameLine();
+                ImGui::TextDisabled("(ID: %s | файл: %s)", pl.id.c_str(), pl.source_label.c_str());
+                if (!pl.load_error.empty()) {
+                    ImGui::TextColored(colors.status_err, "Ошибка загрузки: %s", pl.load_error.c_str());
+                } else if (const std::string rerr = pl.last_runtime_error(); !rerr.empty()) {
+                    ImGui::TextColored(colors.status_warn, "Последняя ошибка выполнения (%llu): %s",
+                                       static_cast<unsigned long long>(pl.runtime_error_count()),
+                                       rerr.c_str());
+                }
+                if (!pl.description.empty()) {
+                    ImGui::TextWrapped("%s", pl.description.c_str());
+                }
+                if (!pl.handles.empty()) {
+                    std::string hlist = "Блоки (handles): ";
+                    for (std::size_t hi = 0; hi < std::min<std::size_t>(pl.handles.size(), 8); ++hi) {
+                        if (hi > 0) hlist += ", ";
+                        hlist += pl.handles[hi];
+                    }
+                    if (pl.handles.size() > 8) {
+                        hlist += " (+ещё " + std::to_string(pl.handles.size() - 8) + ")";
+                    }
+                    ImGui::TextDisabled("%s", hlist.c_str());
+                }
+                if (!pl.file_path.empty()) {
+                    ImGui::TextDisabled("Путь: %s", mmep::io::path_to_utf8(pl.file_path).c_str());
+                }
+            } else {
+                ImGui::TextDisabled("Выберите Lua-плагин в таблице выше, чтобы увидеть обрабатываемые блоки, автора и диагностику.");
+                ImGui::TextDisabled("Как создать плагин через ИИ: выполните `mmep-cli inspect-mod <mod.jar>` и отправьте вывод + docs/MMEP_LUA_SKILL.md в чат с ИИ.");
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+    }
+    ImGui::EndChild();
+
+    ImGui::SameLine(0.0f, 10.0f);
+
+    // Правая вертикальная панель действий менеджера плагинов MMEP
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 8.0f));
+    if (ImGui::BeginChild("##PrismLuaActions", ImVec2(actions_w, body_h), ImGuiChildFlags_Borders)) {
+        ImGui::BeginDisabled(non_stream_busy);
+
+        if (draw_icon_button(UiIcon::Plus, "Добавить плагин (.lua)", colors, true, ImVec2(-1.0f, 30.0f))) {
+            open_native_dialog(window, state, DialogAction::AddLuaPluginFile);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Установить один или несколько .lua файлов в папку plugins/ и сразу применить");
+        }
+        if (draw_icon_button(UiIcon::Save, "Создать шаблон (.lua)", colors, false, ImVec2(-1.0f, 28.0f))) {
+            open_native_dialog(window, state, DialogAction::SaveLuaPluginTemplate);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Сохранить готовый стартовый Lua-плагин (с неизвестными блоками текущей сцены)");
+        }
+        if (draw_icon_button(UiIcon::Refresh, "Обновить плагины", colors, false, ImVec2(-1.0f, 28.0f))) {
+            state.reload_lua_plugins();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Перечитать папку plugins/ и перестроить 3D-сцену");
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        const bool has_plugins = registry && !registry->plugins().empty();
+        const bool has_sel = registry &&
+            state.selected_lua_plugin_idx >= 0 &&
+            state.selected_lua_plugin_idx < static_cast<int>(registry->plugins().size());
+
+        ImGui::BeginDisabled(!has_plugins);
+        if (draw_icon_button(UiIcon::Check, "Включить все", colors, false, ImVec2(-1.0f, 26.0f))) {
+            state.set_all_lua_plugins_enabled(true);
+        }
+        if (draw_icon_button(UiIcon::Stop, "Выключить все", colors, false, ImVec2(-1.0f, 26.0f))) {
+            state.set_all_lua_plugins_enabled(false);
+        }
+        ImGui::EndDisabled();
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        if (draw_icon_button(UiIcon::Folder, "Папка plugins/", colors, false, ImVec2(-1.0f, 26.0f))) {
+            const auto pdir = state.user_plugins_dir();
+            if (!pdir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(pdir, ec);
+                (void)open_path_in_os(pdir, &state);
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            const auto pdir = state.user_plugins_dir();
+            ImGui::SetTooltip("Открыть пользовательскую папку Lua-плагинов:\n%s",
+                              mmep::io::path_to_utf8(pdir).c_str());
+        }
+        if (draw_icon_button(UiIcon::Layers, "Гайд AI (SKILL.md)", colors, false, ImVec2(-1.0f, 26.0f))) {
+            const auto doc = state.find_lua_skill_doc();
+            if (!doc.empty()) {
+                (void)open_path_in_os(doc, &state);
+            } else {
+                state.show_toast("Гайд docs/MMEP_LUA_SKILL.md входит в архив MMEP (папка docs/).");
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Открыть docs/MMEP_LUA_SKILL.md — полную документацию API и скилл для ИИ");
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::BeginDisabled(!has_sel);
+        if (has_sel) {
+            const auto& sel_pl = registry->plugins()[static_cast<std::size_t>(state.selected_lua_plugin_idx)];
+            if (draw_icon_button(UiIcon::Folder, "Открыть файл", colors, false, ImVec2(-1.0f, 26.0f))) {
+                if (!sel_pl.file_path.empty()) {
+                    (void)open_path_in_os(sel_pl.file_path, &state);
+                }
+            }
+            const bool confirming = (state.lua_plugin_delete_confirm_id == sel_pl.id);
+            if (draw_icon_button(
+                    UiIcon::Trash,
+                    confirming ? "Подтвердить удаление?" : "Удалить плагин",
+                    colors,
+                    false,
+                    ImVec2(-1.0f, 26.0f),
+                    ImGui::ColorConvertFloat4ToU32(colors.status_err))) {
+                if (confirming) {
+                    state.delete_lua_plugin_file(sel_pl.id);
+                } else {
+                    state.lua_plugin_delete_confirm_id = sel_pl.id;
+                }
+            }
+        } else {
+            (void)draw_icon_button(UiIcon::Folder, "Открыть файл", colors, false, ImVec2(-1.0f, 26.0f));
+            (void)draw_icon_button(UiIcon::Trash, "Удалить плагин", colors, false, ImVec2(-1.0f, 26.0f),
+                                   ImGui::ColorConvertFloat4ToU32(colors.status_err));
+        }
+        ImGui::EndDisabled();
+
+        ImGui::EndDisabled();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+}
+
 void draw_mods_manager_inner(
     SDL_Window* window,
     AppState& state,
@@ -2043,11 +2865,17 @@ void draw_mods_manager_inner(
         char local_lbl[48];
         char rp_lbl[48];
         char inst_lbl[48];
+        char adapters_lbl[64];
+        char lua_lbl[64];
         std::snprintf(mods_lbl, sizeof(mods_lbl), "Общие моды (%zu)", state.asset_profile.mods.size());
         std::snprintf(local_lbl, sizeof(local_lbl), "Эта карта (%zu)",
                       state.local_mods.size() + state.local_resource_packs.size());
         std::snprintf(rp_lbl, sizeof(rp_lbl), "Ресурспаки (%zu)", state.asset_profile.resource_packs.size());
         std::snprintf(inst_lbl, sizeof(inst_lbl), "Сборки (%zu)", state.local_instances.size());
+        const std::size_t adapter_rules_cnt = state.mod_adapters ? state.mod_adapters->total_rule_count() : 0;
+        std::snprintf(adapters_lbl, sizeof(adapters_lbl), "Адаптеры API v2 (%zu)", adapter_rules_cnt);
+        const std::size_t lua_total_cnt = state.lua_plugins ? state.lua_plugins->total_plugin_count() : 0;
+        std::snprintf(lua_lbl, sizeof(lua_lbl), "Плагины MMEP (%zu)", lua_total_cnt);
 
         if (state.session != nullptr) {
             if (draw_icon_nav_item(UiIcon::World, local_lbl, state.mods_manager_tab == 1, 30.0f, colors,
@@ -2083,6 +2911,14 @@ void draw_mods_manager_inner(
         if (draw_icon_nav_item(UiIcon::InstanceBox, inst_lbl, state.mods_manager_tab == 5, 30.0f, colors)) {
             state.mods_manager_tab = 5;
         }
+        ImGui::Separator();
+        if (draw_icon_nav_item(UiIcon::Layers, adapters_lbl, state.mods_manager_tab == 6, 30.0f, colors)) {
+            state.mods_manager_tab = 6;
+        }
+        if (draw_icon_nav_item(UiIcon::ModPuzzle, lua_lbl, state.mods_manager_tab == 7, 30.0f, colors,
+                               ImGui::ColorConvertFloat4ToU32(colors.accent_hover))) {
+            state.mods_manager_tab = 7;
+        }
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();
@@ -2103,8 +2939,12 @@ void draw_mods_manager_inner(
             draw_client_jar_tab_prism(window, state, colors);
         } else if (state.mods_manager_tab == 4) {
             draw_modrinth_tab_prism(window, state, colors);
-        } else {
+        } else if (state.mods_manager_tab == 5) {
             draw_instances_tab_prism(window, state, colors);
+        } else if (state.mods_manager_tab == 6) {
+            draw_mod_adapters_tab_prism(window, state, colors, inner_h);
+        } else {
+            draw_lua_plugins_tab_prism(window, state, colors, inner_h);
         }
     }
     ImGui::EndChild();

@@ -146,8 +146,20 @@ bool parse_overlay_range(const nlohmann::json& entry, int& out_min, int& out_max
             return true;
         }
         if (f.is_object()) {
-            out_min = f.value("min_inclusive", 0);
-            out_max = f.value("max_inclusive", std::numeric_limits<int>::max());
+            out_min = 0;
+            out_max = std::numeric_limits<int>::max();
+            if (f.contains("min_inclusive") && f["min_inclusive"].is_number_integer()) {
+                out_min = static_cast<int>(std::clamp<std::int64_t>(
+                    f["min_inclusive"].get<std::int64_t>(),
+                    std::numeric_limits<int>::min(),
+                    std::numeric_limits<int>::max()));
+            }
+            if (f.contains("max_inclusive") && f["max_inclusive"].is_number_integer()) {
+                out_max = static_cast<int>(std::clamp<std::int64_t>(
+                    f["max_inclusive"].get<std::int64_t>(),
+                    std::numeric_limits<int>::min(),
+                    std::numeric_limits<int>::max()));
+            }
             return true;
         }
     }
@@ -358,7 +370,10 @@ struct AssetVfs::SourceEntry {
     }
 };
 
-AssetVfs::AssetVfs() = default;
+AssetVfs::AssetVfs() {
+    static std::atomic<std::uint64_t> s_next_vfs_id{1};
+    instance_id_ = s_next_vfs_id.fetch_add(1, std::memory_order_relaxed);
+}
 AssetVfs::~AssetVfs() = default;
 
 void AssetVfs::set_target_pack_format(int pack_format) {
@@ -670,6 +685,7 @@ std::size_t AssetVfs::indexed_file_count() const {
 
 void AssetVfs::rebuild_index_locked() {
     active_index_.clear();
+    revision_.fetch_add(1, std::memory_order_release);
 
     std::vector<std::shared_ptr<SourceEntry>> ordered;
     ordered.reserve(sources_.size());

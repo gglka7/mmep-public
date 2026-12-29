@@ -55,14 +55,28 @@ assets::Direction rotate_dir_y_cw(assets::Direction d) noexcept {
     }
 }
 
-assets::Direction rotate_dir(assets::Direction dir, int rot_x, int rot_y) noexcept {
+assets::Direction rotate_dir_z_cw(assets::Direction dir) noexcept {
+    switch (dir) {
+        case assets::Direction::Up:   return assets::Direction::East;
+        case assets::Direction::East: return assets::Direction::Down;
+        case assets::Direction::Down: return assets::Direction::West;
+        case assets::Direction::West: return assets::Direction::Up;
+        default:                      return dir;
+    }
+}
+
+assets::Direction rotate_dir(assets::Direction dir, int rot_x, int rot_y, int rot_z = 0) noexcept {
     const int sx = ((rot_x / 90) % 4 + 4) % 4;
     const int sy = ((rot_y / 90) % 4 + 4) % 4;
+    const int sz = ((rot_z / 90) % 4 + 4) % 4;
     for (int i = 0; i < sx; ++i) {
         dir = rotate_dir_x_cw(dir);
     }
     for (int i = 0; i < sy; ++i) {
         dir = rotate_dir_y_cw(dir);
+    }
+    for (int i = 0; i < sz; ++i) {
+        dir = rotate_dir_z_cw(dir);
     }
     return dir;
 }
@@ -245,7 +259,7 @@ private:
                             continue;
                         }
                         const auto local_dir = static_cast<assets::Direction>(di);
-                        const auto world_dir = rotate_dir(local_dir, part.rot_x, part.rot_y);
+                        const auto world_dir = rotate_dir(local_dir, part.rot_x, part.rot_y, part.rot_z);
 
                         float area = 0.0f;
                         switch (local_dir) {
@@ -367,17 +381,31 @@ SelectedChunkBounds select_chunks_for_map(
 
     // Режим радиуса вокруг focus_chunk (быстрый детальный 2D-вид для гигантских миров)
     if (options.max_radius_chunks.has_value() && *options.max_radius_chunks > 0) {
-        const int r = std::clamp(*options.max_radius_chunks, 2, 256);
+        const std::int64_t r = std::clamp(*options.max_radius_chunks, 1, 512);
         world::ChunkPos center{};
         if (options.focus_chunk.has_value()) {
             center = *options.focus_chunk;
         } else {
-            center = unique[unique.size() / 2];
+            std::vector<std::int32_t> xs;
+            std::vector<std::int32_t> zs;
+            xs.reserve(unique.size());
+            zs.reserve(unique.size());
+            for (const auto& c : unique) {
+                xs.push_back(c.x);
+                zs.push_back(c.z);
+            }
+            std::nth_element(xs.begin(), xs.begin() + static_cast<std::ptrdiff_t>(xs.size() / 2), xs.end());
+            std::nth_element(zs.begin(), zs.begin() + static_cast<std::ptrdiff_t>(zs.size() / 2), zs.end());
+            center = {xs[xs.size() / 2], zs[zs.size() / 2]};
         }
         std::vector<world::ChunkPos> localized;
-        localized.reserve(std::min<std::size_t>(unique.size(), static_cast<std::size_t>((2 * r + 1) * (2 * r + 1))));
+        localized.reserve(std::min<std::size_t>(
+            unique.size(),
+            static_cast<std::size_t>((2 * r + 1) * (2 * r + 1))));
         for (const auto& c : unique) {
-            if (std::abs(c.x - center.x) <= r && std::abs(c.z - center.z) <= r) {
+            const std::int64_t dx = static_cast<std::int64_t>(c.x) - static_cast<std::int64_t>(center.x);
+            const std::int64_t dz = static_cast<std::int64_t>(c.z) - static_cast<std::int64_t>(center.z);
+            if (std::llabs(dx) <= r && std::llabs(dz) <= r) {
                 localized.push_back(c);
             }
         }
@@ -386,8 +414,8 @@ SelectedChunkBounds select_chunks_for_map(
         }
     }
 
-    const int max_tex = std::clamp(options.max_texture_dim, 256, 8192);
-    const int base_max_axis = std::clamp(options.max_chunks_per_axis, 1, max_tex / 16);
+    const int max_tex = std::clamp(options.max_texture_dim, 64, 16384);
+    const int base_max_axis = std::clamp(options.max_chunks_per_axis, 1, std::max(1, max_tex / 16));
 
     std::int32_t raw_min_x = unique.front().x;
     std::int32_t raw_max_x = unique.front().x;
@@ -458,15 +486,17 @@ SelectedChunkBounds select_chunks_for_map(
         center = {xs[xs.size() / 2], zs[zs.size() / 2]};
     }
 
-    const std::int32_t half = max_axis / 2;
-    const std::int32_t win_min_x = center.x - half;
-    const std::int32_t win_max_x = win_min_x + max_axis - 1;
-    const std::int32_t win_min_z = center.z - half;
-    const std::int32_t win_max_z = win_min_z + max_axis - 1;
+    const std::int64_t half = static_cast<std::int64_t>(max_axis) / 2LL;
+    const std::int64_t win_min_x = static_cast<std::int64_t>(center.x) - half;
+    const std::int64_t win_max_x = win_min_x + static_cast<std::int64_t>(max_axis) - 1LL;
+    const std::int64_t win_min_z = static_cast<std::int64_t>(center.z) - half;
+    const std::int64_t win_max_z = win_min_z + static_cast<std::int64_t>(max_axis) - 1LL;
 
     out.chunks.reserve(unique.size());
     for (const auto& c : unique) {
-        if (c.x >= win_min_x && c.x <= win_max_x && c.z >= win_min_z && c.z <= win_max_z) {
+        const std::int64_t cx64 = static_cast<std::int64_t>(c.x);
+        const std::int64_t cz64 = static_cast<std::int64_t>(c.z);
+        if (cx64 >= win_min_x && cx64 <= win_max_x && cz64 >= win_min_z && cz64 <= win_max_z) {
             out.chunks.push_back(c);
         }
     }

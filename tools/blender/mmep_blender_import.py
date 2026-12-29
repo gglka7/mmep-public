@@ -101,13 +101,17 @@ def _ensure_vertex_color_multiply(mat, color_attr_name):
 
 
 def _classify_material(mat_name_lower):
-    # 1. Explicit MMEP bucket tags ALWAYS win over block-name heuristics
-    if any(k in mat_name_lower for k in ("_cutout", "mmep_cutout")):
-        return "cutout"
-    if any(k in mat_name_lower for k in ("_blend", "mmep_translucent", "translucent")):
-        return "translucent"
-    if any(k in mat_name_lower for k in ("_opaque", "mmep_opaque")):
+    # 1. Explicit MMEP bucket suffix tags ALWAYS win over block-name substrings
+    #    (strip optional _tRRGGBB tint, _tinted, _hXXXXXXXX collision hash, and Blender .001 suffix)
+    base = re.sub(r"(_h[0-9a-f]{8})?(\.\d+)?$", "", mat_name_lower)
+    base = re.sub(r"_tinted$", "", base)
+    base = re.sub(r"_t[0-9a-f]{6}$", "", base)
+    if base.endswith(("_opaque", "mmep_opaque")):
         return "opaque"
+    if base.endswith(("_cutout", "mmep_cutout")):
+        return "cutout"
+    if base.endswith(("_blend", "_translucent", "mmep_translucent")):
+        return "translucent"
 
     # 2. Explicit opaque exceptions whose names contain translucent/cutout substrings
     if any(k in mat_name_lower for k in (
@@ -143,13 +147,14 @@ def tune_mmep_objects(
     tuned_materials = set()
     tuned_images = set()
 
-    # Pass 1: discover COLOR_0 across ALL meshes sharing a material AND track materials
-    # used by any mesh WITHOUT COLOR_0. Wiring ShaderNodeVertexColor onto a material shared
-    # with an untinted mesh makes Blender Cycles evaluate COLOR_0 as [0,0,0,1] (pitch black)!
+    # Pass 1: discover COLOR_0 across ALL scene meshes sharing a material AND track materials
+    # used by ANY mesh WITHOUT COLOR_0 (including unselected scene objects so partial selection
+    # never blackens an unselected untinted mesh!).
     mat_color_attr = {}
     mat_used_without_color = set()
     if wire_vertex_colors:
-        for obj in objects:
+        all_scan_objs = list(bpy.data.objects) if hasattr(bpy, "data") else list(objects)
+        for obj in all_scan_objs:
             if obj.type != "MESH" or obj.data is None:
                 continue
             ca = _mesh_color_attribute_name(obj)
@@ -162,6 +167,7 @@ def tune_mmep_objects(
                 else:
                     mat_used_without_color.add(slot.material.name)
 
+    cloned_tinted_by_name = {}
     for obj in objects:
         if obj.type != "MESH" or obj.data is None:
             continue
@@ -173,19 +179,26 @@ def tune_mmep_objects(
                 continue
             _ensure_use_nodes(mat)
             # Check explicit MMEP untinted slots BEFORE cloning!
-            # Mixed GLB meshes (e.g. MMEP_DisplayEntities, MMEP_Missing_Blocks) can hold BOTH
-            # tinted primitives (COLOR_0) and untinted primitives (MMEP_Opaque, no COLOR_0 -> default black [0,0,0,1]).
+            # Strip both MMEP _hXXXXXXXX collision hash and Blender .001 numeric suffixes.
             mat_name_l = mat.name.lower()
+            mat_base_l = re.sub(r"(_h[0-9a-f]{8})?(\.\d+)?$", "", mat_name_l)
             is_mmep_untinted_slot = (
-                mat_name_l in ("mmep_opaque", "mmep_cutout", "mmep_translucent")
-                or mat_name_l.startswith(("mmep_opaque.", "mmep_cutout.", "mmep_translucent."))
+                mat_base_l in ("mmep_opaque", "mmep_cutout", "mmep_translucent", "mmep_atlas_translucent")
+                or (
+                    "_tinted" not in mat_base_l
+                    and mat_base_l.endswith(("_opaque", "_cutout", "_blend", "_translucent"))
+                )
             )
             # If this tinted mesh shares a non-untinted material also used by untinted meshes, duplicate
-            # the material on this slot so untinted meshes never receive a black COLOR_0 multiply!
+            # once per original material and reuse the clone across all tinted objects!
             if (not is_mmep_untinted_slot and obj_ca and mat.name in mat_used_without_color
                     and not _has_vertex_color_node(mat.node_tree)):
-                cloned = mat.copy()
-                cloned.name = f"{mat.name}_Tinted"
+                orig_name = mat.name
+                cloned = cloned_tinted_by_name.get(orig_name)
+                if cloned is None:
+                    cloned = mat.copy()
+                    cloned.name = f"{orig_name}_Tinted"
+                    cloned_tinted_by_name[orig_name] = cloned
                 slot.material = cloned
                 mat = cloned
                 mat_color_attr[mat.name] = obj_ca
@@ -524,10 +537,25 @@ class MMEP_OT_import_world(bpy.types.Operator, ImportHelper):
                 bpy.ops.import_scene.gltf(filepath=path)
                 imported_files += 1
             elif ext == ".obj":
+                # Detect MMEP Z-up OBJ exports so Blender does not apply a second +90 deg X rotation
+                is_obj_z_up = False
+                try:
+                    with open(path, "rb") as fh:
+                        head = fh.read(512).decode("utf-8", errors="ignore")
+                        if "# Up-Axis: Z-up" in head:
+                            is_obj_z_up = True
+                except OSError:
+                    pass
                 if hasattr(bpy.ops.wm, "obj_import"):
-                    bpy.ops.wm.obj_import(filepath=path)
+                    if is_obj_z_up:
+                        bpy.ops.wm.obj_import(filepath=path, forward_axis="Y", up_axis="Z")
+                    else:
+                        bpy.ops.wm.obj_import(filepath=path)
                 else:
-                    bpy.ops.import_scene.obj(filepath=path)
+                    if is_obj_z_up:
+                        bpy.ops.import_scene.obj(filepath=path, axis_forward="Y", axis_up="Z")
+                    else:
+                        bpy.ops.import_scene.obj(filepath=path)
                 imported_files += 1
             else:
                 self.report({"WARNING"}, f"Skipped unsupported file: {os.path.basename(path)}")

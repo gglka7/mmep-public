@@ -246,7 +246,7 @@ io::Result<BrushResult> apply_smooth_brush(
     };
 
     ChunkPos cached_cpos{std::numeric_limits<std::int32_t>::min(), 0};
-    ChunkData* cached_chunk = nullptr;
+    std::shared_ptr<const ChunkData> cached_chunk;
 
     for (int ly = 0; ly < dim; ++ly) {
         const std::int32_t wy = base_y + ly;
@@ -257,8 +257,8 @@ io::Result<BrushResult> apply_smooth_brush(
                 const ChunkPos cpos{block_to_chunk(wx), block_to_chunk(wz)};
                 if (cpos != cached_cpos) {
                     cached_cpos = cpos;
-                    auto chunk_res = session.get_chunk(cpos);
-                    cached_chunk = (chunk_res && chunk_res.value() != nullptr) ? chunk_res.value() : nullptr;
+                    auto chunk_res = session.get_chunk_shared(cpos);
+                    cached_chunk = chunk_res ? chunk_res.value() : nullptr;
                 }
                 const std::size_t idx = cell_idx(lx, ly, lz);
                 if (cached_chunk != nullptr) {

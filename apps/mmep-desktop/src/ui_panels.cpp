@@ -819,7 +819,11 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         if (ImGui::Checkbox("Показывать minecraft:barrier", &state.mesh_options.show_barrier_blocks)) {
             state.settings.show_barrier_blocks = state.mesh_options.show_barrier_blocks;
         }
-        ImGui::Checkbox("Показывать отсутствующие блоки", &state.mesh_options.emit_missing_cubes);
+        if (ImGui::Checkbox("Показывать отсутствующие блоки", &state.mesh_options.emit_missing_cubes)) {
+            state.mesh_options.missing_block_mode = state.mesh_options.emit_missing_cubes
+                ? mmep::mesher::MissingBlockMode::Include
+                : mmep::mesher::MissingBlockMode::Exclude;
+        }
         ImGui::EndPopup();
     }
     if (ImGui::IsItemHovered()) {
@@ -1052,14 +1056,16 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
     std::uint64_t missing_hash = 14695981039346656037ULL;
     {
         std::lock_guard lock(state.job.mutex);
-        missing_size = state.job.last_mesh_stats.missing_block_counts.size();
-        for (const auto& [mid, cnt] : state.job.last_mesh_stats.missing_block_counts) {
-            for (unsigned char ch : mid) {
-                missing_hash ^= static_cast<std::uint64_t>(ch);
+        if (state.job.has_mesh_stats) {
+            missing_size = state.job.last_mesh_stats.missing_block_counts.size();
+            for (const auto& [mid, cnt] : state.job.last_mesh_stats.missing_block_counts) {
+                for (unsigned char ch : mid) {
+                    missing_hash ^= static_cast<std::uint64_t>(ch);
+                    missing_hash *= 1099511628211ULL;
+                }
+                missing_hash ^= static_cast<std::uint64_t>(cnt) + 0x9E3779B97F4A7C15ULL;
                 missing_hash *= 1099511628211ULL;
             }
-            missing_hash ^= static_cast<std::uint64_t>(cnt) + 0x9E3779B97F4A7C15ULL;
-            missing_hash *= 1099511628211ULL;
         }
     }
     const std::uint64_t cur_doc_id =
@@ -1082,7 +1088,9 @@ void draw_inspector_block_filter(AppState& state, const UiColors& colors) {
         std::map<std::string, std::size_t> fresh_missing_counts;
         {
             std::lock_guard lock(state.job.mutex);
-            fresh_missing_counts = state.job.last_mesh_stats.missing_block_counts;
+            if (state.job.has_mesh_stats) {
+                fresh_missing_counts = state.job.last_mesh_stats.missing_block_counts;
+            }
         }
         std::vector<std::string> rebuilt;
         if (state.filter_picker_scope == 0) {
@@ -1309,7 +1317,9 @@ void draw_inspector_export(
     if (state.export_format != ExportFormat::SchemV2) {
         ImGui::SeparatorText("Ресурспаки в экспорте (приоритет сверху вниз)");
 
-        const std::size_t total_rps = state.local_resource_packs.size() + state.asset_profile.resource_packs.size();
+        const bool show_global_rps = (state.session == nullptr || !state.session_isolate_global_assets);
+        const std::size_t total_rps = state.local_resource_packs.size() +
+            (show_global_rps ? state.asset_profile.resource_packs.size() : 0ULL);
         const float rp_box_h = std::clamp(
             static_cast<float>(total_rps + 1) * 24.0f + 10.0f,
             48.0f,
@@ -1338,31 +1348,35 @@ void draw_inspector_export(
                     "[Карта] %s", lrp.display_name.c_str());
                 ImGui::PopID();
             }
-            for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
-                const auto& rp = state.asset_profile.resource_packs[i];
-                ImGui::PushID(static_cast<int>(i + 5000));
-                bool en = rp.enabled;
-                if (ImGui::Checkbox("##en", &en)) {
-                    state.set_resource_pack_enabled(i, en);
+            if (show_global_rps) {
+                for (std::size_t i = 0; i < state.asset_profile.resource_packs.size(); ++i) {
+                    const auto& rp = state.asset_profile.resource_packs[i];
+                    ImGui::PushID(static_cast<int>(i + 5000));
+                    bool en = rp.enabled;
+                    if (ImGui::Checkbox("##en", &en)) {
+                        state.set_resource_pack_enabled(i, en);
+                    }
+                    ImGui::SameLine(0.0f, 4.0f);
+                    ImGui::BeginDisabled(i == 0);
+                    if (ImGui::SmallButton("^")) { mv_grp_idx = static_cast<int>(i); mv_grp_delta = -1; }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine(0.0f, 2.0f);
+                    ImGui::BeginDisabled(i + 1 >= state.asset_profile.resource_packs.size());
+                    if (ImGui::SmallButton("v")) { mv_grp_idx = static_cast<int>(i); mv_grp_delta = +1; }
+                    ImGui::EndDisabled();
+                    ImGui::SameLine(0.0f, 5.0f);
+                    if (!en) {
+                        ImGui::TextDisabled("%s", rp.display_name.c_str());
+                    } else {
+                        ImGui::TextUnformatted(rp.display_name.c_str());
+                    }
+                    ImGui::PopID();
                 }
-                ImGui::SameLine(0.0f, 4.0f);
-                ImGui::BeginDisabled(i == 0);
-                if (ImGui::SmallButton("^")) { mv_grp_idx = static_cast<int>(i); mv_grp_delta = -1; }
-                ImGui::EndDisabled();
-                ImGui::SameLine(0.0f, 2.0f);
-                ImGui::BeginDisabled(i + 1 >= state.asset_profile.resource_packs.size());
-                if (ImGui::SmallButton("v")) { mv_grp_idx = static_cast<int>(i); mv_grp_delta = +1; }
-                ImGui::EndDisabled();
-                ImGui::SameLine(0.0f, 5.0f);
-                if (!en) {
-                    ImGui::TextDisabled("%s", rp.display_name.c_str());
-                } else {
-                    ImGui::TextUnformatted(rp.display_name.c_str());
-                }
-                ImGui::PopID();
             }
             if (total_rps == 0) {
-                ImGui::TextDisabled("Ресурспаки не подключены (база из client.jar).");
+                ImGui::TextDisabled(show_global_rps
+                    ? "Ресурспаки не подключены (база из client.jar)."
+                    : "Изоляция карты активна: локальных ресурспаков нет.");
             }
         }
         ImGui::EndChild();
@@ -1396,7 +1410,12 @@ void draw_inspector_export(
         ImGui::Checkbox("Включать сущности (картины/лодки/рамки)", &state.mesh_options.include_entities);
         ImGui::Checkbox("Центрировать XZ в (0, 0, 0)", &state.mesh_options.center_xz_origin);
         ImGui::Checkbox("Включать жидкости (вода/лава)", &state.mesh_options.include_fluids);
-        ImGui::Checkbox("Прокси-кубы для неизвестных", &state.mesh_options.emit_missing_cubes);
+        if (ImGui::Checkbox("Прокси-кубы для неизвестных", &state.mesh_options.emit_missing_cubes)) {
+            state.mesh_options.missing_block_mode = state.mesh_options.emit_missing_cubes
+                ? mmep::mesher::MissingBlockMode::Include
+                : mmep::mesher::MissingBlockMode::Exclude;
+            state.mark_session_modified();
+        }
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::SliderInt("##BiomeBlend", &state.mesh_options.biome_blend_radius, 0, 4, "Сглаживание биомов: %d");
     }
@@ -1404,26 +1423,99 @@ void draw_inspector_export(
     ImGui::Spacing();
     if (state.export_format == ExportFormat::Glb) {
         ImGui::SeparatorText("Параметры glTF Binary (.glb)");
+        static constexpr const char* kSplitLbls[] = {"Монолитный", "По материалам", "По типам блоков"};
+        static constexpr const char* kTexLbls[] = {"Атлас", "Отдельные PNG", "Сплошные цвета"};
+        int sm = static_cast<int>(state.glb_options.split_mode);
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::DragFloat("##GlbScale", &state.glb_options.scale, 0.05f, 0.01f, 100.0f, "Масштаб: %.2f м/бл");
+        if (ImGui::Combo("Разбиение##GlbSplit", &sm, kSplitLbls, 3)) {
+            state.glb_options.split_mode = static_cast<mmep::exporter::GeometrySplitMode>(sm);
+            state.mark_session_modified();
+        }
+        int tm = static_cast<int>(state.glb_options.texture_mode);
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::SliderInt("##GlbGutter", &state.glb_options.atlas_gutter_px, 0, 8, "Отступ атласа: %d px");
-        ImGui::Checkbox("Встроить текстуры в .glb", &state.glb_options.embed_textures);
-        ImGui::Checkbox("Двусторонние прозрачные", &state.glb_options.double_sided_transparent);
-        if (state.glb_options.embed_textures) {
+        if (ImGui::Combo("Текстуры##GlbTex", &tm, kTexLbls, 3)) {
+            state.glb_options.texture_mode = static_cast<mmep::exporter::TextureExportMode>(tm);
+            state.mark_session_modified();
+        }
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::DragFloat("##GlbScale", &state.glb_options.scale, 0.05f, 0.01f, 100.0f, "Масштаб: %.2f м/бл", ImGuiSliderFlags_AlwaysClamp)) {
+            state.mark_session_modified();
+        }
+        if (ImGui::Checkbox("Ось Z-Up##GlbZup", &state.glb_options.up_axis_z)) {
+            state.mark_session_modified();
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        static constexpr const char* kRots[] = {"0°", "90°", "180°", "270°"};
+        ImGui::SetNextItemWidth(76.0f);
+        if (ImGui::Combo("Пов. Y##GlbRot", &state.glb_options.rotate_y_turns, kRots, 4)) {
+            state.mark_session_modified();
+        }
+        if (state.glb_options.texture_mode == mmep::exporter::TextureExportMode::Atlas) {
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderInt("##GlbGutter", &state.glb_options.atlas_gutter_px, 0, 8, "Отступ атласа: %d px")) {
+                state.mark_session_modified();
+            }
+        }
+        if (state.glb_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors) {
+            if (ImGui::Checkbox("Встроить текстуры в .glb", &state.glb_options.embed_textures)) {
+                state.mark_session_modified();
+            }
+        }
+        if (ImGui::Checkbox("Двусторонние прозрачные", &state.glb_options.double_sided_transparent)) {
+            state.mark_session_modified();
+        }
+        if (state.glb_options.embed_textures &&
+            state.glb_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors) {
             ImGui::PushStyleColor(ImGuiCol_Text, colors.text_muted);
             ImGui::TextWrapped(
-                "Примечание: встроенный атлас содержит текстуры из client.jar/модов. "
+                "Примечание: встроенные текстуры из client.jar/модов. "
                 "Не распространяйте и не продавайте .glb с чужими текстурами без разрешения правообладателей.");
             ImGui::PopStyleColor();
         }
     } else if (state.export_format == ExportFormat::Obj) {
         ImGui::SeparatorText("Параметры Wavefront OBJ (.obj)");
+        static constexpr const char* kSplitLbls[] = {"Монолитный", "По материалам", "По типам блоков"};
+        static constexpr const char* kTexLbls[] = {"Атлас", "Отдельные PNG", "Сплошные цвета"};
+        int sm = static_cast<int>(state.obj_options.split_mode);
         ImGui::SetNextItemWidth(-1.0f);
-        ImGui::DragFloat("##ObjScale", &state.obj_options.scale, 0.05f, 0.01f, 100.0f, "Масштаб: %.2f м/бл");
-        ImGui::Checkbox("Экспортировать PNG текстуры", &state.obj_options.export_textures);
-        ImGui::Checkbox("Перевернуть V (UV)", &state.obj_options.flip_v);
-        ImGui::Checkbox("Группы по материалам", &state.obj_options.split_groups_by_material);
+        if (ImGui::Combo("Разбиение##ObjSplit", &sm, kSplitLbls, 3)) {
+            state.obj_options.split_mode = static_cast<mmep::exporter::GeometrySplitMode>(sm);
+            state.obj_options.split_groups_by_material =
+                (state.obj_options.split_mode == mmep::exporter::GeometrySplitMode::SplitByMaterial);
+            state.mark_session_modified();
+        }
+        int tm = static_cast<int>(state.obj_options.texture_mode);
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::Combo("Текстуры##ObjTex", &tm, kTexLbls, 3)) {
+            state.obj_options.texture_mode = static_cast<mmep::exporter::TextureExportMode>(tm);
+            state.obj_options.export_textures =
+                (state.obj_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors);
+            state.mark_session_modified();
+        }
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::DragFloat("##ObjScale", &state.obj_options.scale, 0.05f, 0.01f, 100.0f, "Масштаб: %.2f м/бл", ImGuiSliderFlags_AlwaysClamp)) {
+            state.mark_session_modified();
+        }
+        if (ImGui::Checkbox("Ось Z-Up##ObjZup", &state.obj_options.up_axis_z)) {
+            state.mark_session_modified();
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        static constexpr const char* kRots[] = {"0°", "90°", "180°", "270°"};
+        ImGui::SetNextItemWidth(76.0f);
+        if (ImGui::Combo("Пов. Y##ObjRot", &state.obj_options.rotate_y_turns, kRots, 4)) {
+            state.mark_session_modified();
+        }
+        if (state.obj_options.texture_mode == mmep::exporter::TextureExportMode::Atlas) {
+            ImGui::SetNextItemWidth(-1.0f);
+            if (ImGui::SliderInt("##ObjGutter", &state.obj_options.atlas_gutter_px, 0, 8, "Отступ атласа: %d px")) {
+                state.mark_session_modified();
+            }
+        }
+        if (state.obj_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors) {
+            if (ImGui::Checkbox("Перевернуть V (UV)", &state.obj_options.flip_v)) {
+                state.mark_session_modified();
+            }
+        }
     } else {
         ImGui::SeparatorText("Sponge Schematic v2 (.schem)");
         ImGui::Checkbox("Только ванильные блоки", &state.schem_options.vanilla_only);
@@ -1488,14 +1580,21 @@ void draw_inspector_export(
             ImGui::EndCombo();
         }
 
-        const bool is_indev_hd = (state.hd_screenshot.camera_mode == HdScreenshotCameraMode::IndevAutoFit);
+        static constexpr const char* kHdCamLabels[] = {
+            "2.5D Indev (авто-кадр)",
+            "Текущий ракурс камеры",
+            "Вид сверху (Орто, авто-кадр)",
+        };
+        const int hd_cam_idx = std::clamp(static_cast<int>(state.hd_screenshot.camera_mode), 0, 2);
         ImGui::SetNextItemWidth(-1.0f);
-        if (ImGui::BeginCombo("##HdCamCombo", is_indev_hd ? "2.5D Indev (авто-кадр)" : "Текущий ракурс камеры")) {
-            if (ImGui::Selectable("2.5D Indev (авто-кадр)", is_indev_hd)) {
-                state.hd_screenshot.camera_mode = HdScreenshotCameraMode::IndevAutoFit;
-            }
-            if (ImGui::Selectable("Текущий ракурс камеры", !is_indev_hd)) {
-                state.hd_screenshot.camera_mode = HdScreenshotCameraMode::CurrentView;
+        if (ImGui::BeginCombo("##HdCamCombo", kHdCamLabels[hd_cam_idx])) {
+            for (int ci = 0; ci < 3; ++ci) {
+                const bool sel = (hd_cam_idx == ci);
+                if (ImGui::Selectable(kHdCamLabels[ci], sel)) {
+                    state.hd_screenshot.camera_mode = static_cast<HdScreenshotCameraMode>(ci);
+                    state.mark_session_modified();
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
             }
             ImGui::EndCombo();
         }

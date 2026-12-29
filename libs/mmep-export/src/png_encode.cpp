@@ -30,11 +30,12 @@ io::Result<std::vector<std::uint8_t>> encode_rgba_to_png(
     int width,
     int height,
     std::span<const std::uint8_t> rgba) {
-    if (width <= 0 || height <= 0) {
+    if (width <= 0 || height <= 0 || width > 65536 || height > 65536) {
         return io::make_error("Invalid PNG dimensions");
     }
-    const std::size_t expected = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4;
-    if (rgba.size() < expected) {
+    const std::uint64_t expected_u64 =
+        static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4ULL;
+    if (rgba.size() < expected_u64) {
         return io::make_error("RGBA buffer smaller than width*height*4");
     }
 

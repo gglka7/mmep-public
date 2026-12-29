@@ -28,8 +28,9 @@ std::uint16_t ChunkSection::find_or_add_block_palette(RuntimeStateId state) {
     for (std::size_t i = 0; i < block_palette_.size(); ++i) {
         if (block_palette_[i] == state) return static_cast<std::uint16_t>(i);
     }
-    if (block_palette_.size() == 256 && !block_indices8_.empty()) {
-        // Reclaim unused palette slots before promoting from 8-bit to 16-bit storage.
+    if ((block_palette_.size() == 256 && !block_indices8_.empty()) ||
+        block_palette_.size() >= kBlockCount) {
+        // Reclaim unused palette slots before promoting to 16-bit or exceeding 4096 entries (uint16_t safety).
         compact_block_palette();
         for (std::size_t i = 0; i < block_palette_.size(); ++i) {
             if (block_palette_[i] == state) return static_cast<std::uint16_t>(i);
@@ -113,7 +114,10 @@ std::uint16_t ChunkSection::find_or_add_biome_palette(BiomeId biome) {
     for (std::size_t i = 0; i < biome_palette_.size(); ++i) {
         if (biome_palette_[i] == biome) return static_cast<std::uint16_t>(i);
     }
-    if (biome_palette_.size() == 256 && !biome_indices8_.empty()) {
+    const std::size_t max_biome_slots =
+        (biome_res_ == BiomeResolution::PerBlock16x16x16) ? kBlockCount : kBiome4x4x4Count;
+    if ((biome_palette_.size() == 256 && !biome_indices8_.empty()) ||
+        biome_palette_.size() >= max_biome_slots) {
         compact_biome_palette();
         for (std::size_t i = 0; i < biome_palette_.size(); ++i) {
             if (biome_palette_[i] == biome) return static_cast<std::uint16_t>(i);

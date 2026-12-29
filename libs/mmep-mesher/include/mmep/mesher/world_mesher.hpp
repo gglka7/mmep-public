@@ -9,6 +9,7 @@
 #include "mmep/assets/texture_registry.hpp"
 #include "mmep/io/result.hpp"
 #include "mmep/mesher/mesh_data.hpp"
+#include "mmep/mod_codecs/mod_codec.hpp"
 #include "mmep/world/world_session.hpp"
 
 #include <atomic>
@@ -121,6 +122,7 @@ struct MeshOptions {
     bool highlight_missing_blocks = false; // Яркая контрастная подсветка неизвестных/недокачанных блоков (во вьюпорте и экспорте)
     bool colorize_missing_blocks = true; // Use procedural block colors instead of magenta checkerboards when models are missing
     bool deduplicate_double_sided_faces = false; // For Blender/OBJ/GLB raytracers: emit single sheet for cross plants & internal leaf seams (zero Z-fighting/shadow acne)
+    bool split_by_block_type = false;    // Partition MeshBatch by block/entity ID (populates MeshResult::block_type_ids for SplitByBlockType export)
 
     // Опциональный фильтр видимости блоков (для 3D-вьюпорта и экспорта)
     bool hide_plants = false;            // Скрыть траву, цветы, листву, саженцы
@@ -128,6 +130,7 @@ struct MeshOptions {
     std::set<std::string> excluded_block_ids; // Точные ID блоков, исключённых из меша
     std::string only_block_substring;    // Если не пусто — строить только блоки, содержащие подстроку (без учёта регистра)
     const assets::ModAdapterRegistry* adapters = nullptr; // Опциональный реестр декларативных JSON-адаптеров модов
+    const mod_codecs::ModCodecRegistry* mod_codecs = nullptr; // Опциональный реестр модульных C++ кодеков модов (nullptr = встроенные)
     AnimatableSplitOptions animatable_split{}; // Разделение анимируемых блоков на отдельные объекты (Blender GLB/OBJ)
     const std::atomic<bool>* cancel_flag = nullptr; // Опциональный флаг отмены мешинга (при отмене экспорта)
 };

@@ -87,6 +87,7 @@ target_link_libraries(mmep-desktop
         mmep::nbt
         mmep::world
         mmep::assets
+        mmep::mod-codecs
         mmep::mesher
         mmep::export
         mmep::net

@@ -7,6 +7,31 @@
 #include <cmath>
 
 namespace mmep::assets {
+namespace {
+
+std::string_view strip_namespace(std::string_view id) noexcept {
+    if (const auto colon = id.find(':'); colon != std::string_view::npos) {
+        return id.substr(colon + 1);
+    }
+    return id;
+}
+
+bool path_has_token(std::string_view path, std::string_view token) noexcept {
+    if (path == token) return true;
+    std::size_t pos = 0;
+    while ((pos = path.find(token, pos)) != std::string_view::npos) {
+        const bool left_ok = (pos == 0 || path[pos - 1] == '_' || path[pos - 1] == '/');
+        const std::size_t end = pos + token.size();
+        const bool right_ok = (end == path.size() || path[end] == '_' || path[end] == '/');
+        if (left_ok && right_ok) {
+            return true;
+        }
+        pos += 1;
+    }
+    return false;
+}
+
+} // namespace
 
 BlockTintKind classify_block_tint(std::string_view block_id) noexcept {
     if (block_id == "minecraft:redstone_wire") {
@@ -62,12 +87,42 @@ BlockTintKind classify_block_tint(std::string_view block_id) noexcept {
     if (block_id.starts_with("minecraft:")) {
         return BlockTintKind::None;
     }
-    // Heuristic for modded blocks that define tintindex in their JSON models
-    if (block_id.find("leaves") != std::string_view::npos || block_id.find("vine") != std::string_view::npos) {
+    // Heuristic for modded blocks that define tintindex in their JSON models.
+    // Always inspect only the path component after `:` so mod namespaces like `vinery:*` or `waterframes:*`
+    // do not falsely classify unrelated blocks.
+    const std::string_view path = strip_namespace(block_id);
+    if (path.find("spruce_hedge") != std::string_view::npos) {
+        return BlockTintKind::SpruceFixed;
+    }
+    if (path.find("birch_hedge") != std::string_view::npos) {
+        return BlockTintKind::BirchFixed;
+    }
+    if (path.find("lily_pad") != std::string_view::npos) {
+        return BlockTintKind::LilyPadFixed;
+    }
+    if (path.find("leaves") != std::string_view::npos ||
+        path_has_token(path, "vine") || path_has_token(path, "vines") ||
+        path.find("hedge") != std::string_view::npos ||
+        path.find("shrub") != std::string_view::npos ||
+        path_has_token(path, "bush") ||
+        path_has_token(path, "ivy") ||
+        path.find("foliage") != std::string_view::npos ||
+        path.find("leaf_litter") != std::string_view::npos) {
         return BlockTintKind::Foliage;
     }
-    if (block_id.find("grass") != std::string_view::npos || block_id.find("fern") != std::string_view::npos) {
+    if (path.find("grass") != std::string_view::npos ||
+        path.find("fern") != std::string_view::npos ||
+        path.find("clover") != std::string_view::npos ||
+        path.find("lawn") != std::string_view::npos ||
+        path.find("moss") != std::string_view::npos ||
+        path.find("duckweed") != std::string_view::npos ||
+        path_has_token(path, "reed") || path_has_token(path, "reeds") ||
+        path.find("cattail") != std::string_view::npos ||
+        path.find("turf") != std::string_view::npos) {
         return BlockTintKind::Grass;
+    }
+    if (path_has_token(path, "water") || path.ends_with("_water") || path.starts_with("water_")) {
+        return BlockTintKind::Water;
     }
     return BlockTintKind::None;
 }
@@ -104,18 +159,19 @@ bool is_invisible_technical_block(std::string_view id) noexcept {
 }
 
 bool is_leaves_block_id(std::string_view id) noexcept {
-    return id.find("leaves") != std::string_view::npos;
+    return strip_namespace(id).find("leaves") != std::string_view::npos;
 }
 
 bool is_plant_or_foliage_block(std::string_view id) noexcept {
-    if (id.find("leaves") != std::string_view::npos ||
-        id.find("flower") != std::string_view::npos ||
-        id.find("tulip") != std::string_view::npos ||
-        id.find("sapling") != std::string_view::npos ||
-        id.find("mushroom") != std::string_view::npos ||
-        id.find("fern") != std::string_view::npos ||
-        id.find("vines") != std::string_view::npos ||
-        id.find("coral") != std::string_view::npos) {
+    const std::string_view path = strip_namespace(id);
+    if (path.find("leaves") != std::string_view::npos ||
+        path.find("flower") != std::string_view::npos ||
+        path.find("tulip") != std::string_view::npos ||
+        path.find("sapling") != std::string_view::npos ||
+        path.find("mushroom") != std::string_view::npos ||
+        path.find("fern") != std::string_view::npos ||
+        path_has_token(path, "vines") ||
+        path.find("coral") != std::string_view::npos) {
         return true;
     }
     return id == "minecraft:grass" ||
@@ -156,33 +212,34 @@ bool is_known_non_opaque_fallback(std::string_view id) noexcept {
     if (is_invisible_technical_block(id) || is_plant_or_foliage_block(id)) {
         return true;
     }
-    if (id.find("glass") != std::string_view::npos ||
-        id.find("ice") != std::string_view::npos ||
-        id.find("slab") != std::string_view::npos ||
-        id.find("stairs") != std::string_view::npos ||
-        id.find("fence") != std::string_view::npos ||
-        id.find("wall") != std::string_view::npos ||
-        id.find("door") != std::string_view::npos ||
-        id.find("gate") != std::string_view::npos ||
-        id.find("bars") != std::string_view::npos ||
-        id.find("rail") != std::string_view::npos ||
-        id.find("carpet") != std::string_view::npos ||
-        id.find("torch") != std::string_view::npos ||
-        id.find("lantern") != std::string_view::npos ||
-        id.find("sign") != std::string_view::npos ||
-        id.find("banner") != std::string_view::npos ||
-        id.find("button") != std::string_view::npos ||
-        id.find("pressure_plate") != std::string_view::npos ||
-        id.find("bed") != std::string_view::npos ||
-        id.find("chest") != std::string_view::npos ||
-        id.find("golem_statue") != std::string_view::npos ||
-        id.find("lightning_rod") != std::string_view::npos ||
-        id.find("skull") != std::string_view::npos ||
-        id.find("head") != std::string_view::npos ||
-        id.find("candle") != std::string_view::npos ||
-        id.find("chain") != std::string_view::npos ||
-        id.find("anvil") != std::string_view::npos ||
-        id.find("piston") != std::string_view::npos) {
+    const std::string_view path = strip_namespace(id);
+    if (path.find("glass") != std::string_view::npos ||
+        path_has_token(path, "ice") ||
+        path.find("slab") != std::string_view::npos ||
+        path.find("stairs") != std::string_view::npos ||
+        path.find("fence") != std::string_view::npos ||
+        path_has_token(path, "wall") ||
+        path.find("door") != std::string_view::npos ||
+        path_has_token(path, "gate") ||
+        path_has_token(path, "bars") ||
+        path_has_token(path, "rail") ||
+        path.find("carpet") != std::string_view::npos ||
+        path.find("torch") != std::string_view::npos ||
+        path.find("lantern") != std::string_view::npos ||
+        path_has_token(path, "sign") ||
+        path.find("banner") != std::string_view::npos ||
+        path.find("button") != std::string_view::npos ||
+        path.find("pressure_plate") != std::string_view::npos ||
+        path_has_token(path, "bed") ||
+        path.find("chest") != std::string_view::npos ||
+        path.find("golem_statue") != std::string_view::npos ||
+        path.find("lightning_rod") != std::string_view::npos ||
+        path.find("skull") != std::string_view::npos ||
+        path_has_token(path, "head") ||
+        path.find("candle") != std::string_view::npos ||
+        path_has_token(path, "chain") ||
+        path.find("anvil") != std::string_view::npos ||
+        path.find("piston") != std::string_view::npos) {
         return true;
     }
     return id == "minecraft:water" ||
@@ -239,7 +296,12 @@ std::array<std::uint8_t, 4> procedural_fallback_block_color(
         return {104, 146, 72, 255};
     }
     if (id == "minecraft:grass" || id == "minecraft:short_grass" ||
-        id == "minecraft:tall_grass" || id == "minecraft:fern" || id == "minecraft:vine") {
+        id == "minecraft:tall_grass" || id == "minecraft:fern") {
+        out_use_biome_tint = true;
+        out_tint = BlockTintKind::Grass;
+        return {162, 162, 162, 255};
+    }
+    if (id == "minecraft:vine") {
         out_use_biome_tint = true;
         out_tint = BlockTintKind::Foliage;
         return {162, 162, 162, 255};
@@ -292,12 +354,15 @@ std::array<std::uint8_t, 4> procedural_fallback_block_color(
         id.find("bamboo") != std::string_view::npos) {
         return {154, 122, 82, 255};
     }
+    if (id.find("netherrack") != std::string_view::npos || id.find("nether_brick") != std::string_view::npos) {
+        return {116, 52, 52, 255};
+    }
+    if (id.find("stone_brick") != std::string_view::npos) {
+        return {130, 132, 136, 255};
+    }
     if (id.find("brick") != std::string_view::npos || id.find("terracotta") != std::string_view::npos ||
         id.find("granite") != std::string_view::npos) {
         return {156, 98, 82, 255};
-    }
-    if (id.find("netherrack") != std::string_view::npos || id.find("nether_brick") != std::string_view::npos) {
-        return {116, 52, 52, 255};
     }
     if (id.find("end_stone") != std::string_view::npos) return {214, 212, 164, 255};
     if (id.find("clay") != std::string_view::npos) return {158, 166, 180, 255};

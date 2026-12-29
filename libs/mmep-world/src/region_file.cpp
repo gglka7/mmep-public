@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -81,6 +82,12 @@ std::optional<RegionPos> parse_region_filename(const std::filesystem::path& path
     const auto r2 = std::from_chars(sz.data(), sz.data() + sz.size(), rz);
     if (r1.ec != std::errc{} || r1.ptr != sx.data() + sx.size() ||
         r2.ec != std::errc{} || r2.ptr != sz.data() + sz.size()) return std::nullopt;
+    // Guard against signed 32-bit overflow in rx*32, cx*16, and chunk-span arithmetic (±536M blocks = 16x MC limit).
+    constexpr std::int64_t kMaxSafeRegionCoord = 1'048'576;
+    if (std::llabs(static_cast<std::int64_t>(rx)) > kMaxSafeRegionCoord ||
+        std::llabs(static_cast<std::int64_t>(rz)) > kMaxSafeRegionCoord) {
+        return std::nullopt;
+    }
     return RegionPos{rx, rz};
 }
 

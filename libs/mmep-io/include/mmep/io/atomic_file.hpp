@@ -11,6 +11,15 @@
 
 namespace mmep::io {
 
+// Generates a unique sibling temporary file path (PID + monotonic sequence).
+[[nodiscard]] std::filesystem::path make_unique_temp_sibling(const std::filesystem::path& target);
+
+// Atomically replaces target with tmp (with Windows Defender retry on sharing violation
+// and best-effort parent directory fsync on POSIX). Removes tmp on failure.
+[[nodiscard]] Result<bool> rename_file_atomic_durable(
+    const std::filesystem::path& tmp,
+    const std::filesystem::path& target);
+
 // Writes bytes to a sibling temporary file, flushes OS buffers to disk (fsync / FlushFileBuffers),
 // atomically replaces target, and syncs the parent directory on POSIX.
 // On any error, the temporary file is removed and the original target remains untouched.

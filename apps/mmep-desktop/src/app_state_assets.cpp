@@ -29,6 +29,7 @@
 #include <limits>
 #include <set>
 #include <sstream>
+#include <unordered_set>
 
 namespace mmep::desktop {
 using namespace mmep::desktop::detail;
@@ -740,7 +741,10 @@ void AppState::clear_all_mods() {
 void AppState::move_mod(std::size_t idx, int delta) {
     if (is_streaming_3d_running()) {
         cancel_and_join_worker();
-    } else if (is_job_running() || idx >= asset_profile.mods.size()) {
+    } else if (is_job_running()) {
+        return;
+    }
+    if (idx >= asset_profile.mods.size()) {
         return;
     }
     const int target = static_cast<int>(idx) + delta;
@@ -999,9 +1003,13 @@ void AppState::remove_resource_pack(std::size_t idx) {
 }
 
 void AppState::rebuild_vfs() {
-    if (is_job_running()) {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед пересборкой VFS.");
         return;
     }
+    cancel_and_join_map_worker();
 
     // Объединяем Общие ресурсы (Ванила + глобальные моды/паки) и Локальные ресурсы текущей сессии мира.
     // При session_isolate_global_assets==true текущая сессия полностью изолирована от глобальных модов/паков!
@@ -1255,8 +1263,317 @@ void AppState::save_asset_profile(const std::filesystem::path& json_path) {
         "Профиль ассетов сохранён: " + mmep::io::path_to_utf8(json_path.filename()));
 }
 
+std::filesystem::path AppState::user_adapters_dir() const {
+    const auto cfg_dir = resolve_settings_file_path().parent_path();
+    if (cfg_dir.empty()) {
+        return {};
+    }
+    return cfg_dir / "adapters";
+}
+
+void AppState::save_missing_blocks_adapter_template(const std::filesystem::path& json_path) {
+    if (json_path.empty()) {
+        pending_adapter_template_missing.reset();
+        return;
+    }
+
+    std::filesystem::path out_path = json_path;
+    if (!out_path.has_extension()) {
+        out_path += ".json";
+    }
+
+    std::map<std::string, std::size_t> missing_counts;
+    if (pending_adapter_template_missing.has_value()) {
+        missing_counts = std::move(*pending_adapter_template_missing);
+        pending_adapter_template_missing.reset();
+    } else {
+        std::lock_guard lock(job.mutex);
+        if (job.has_mesh_stats) {
+            missing_counts = job.last_mesh_stats.missing_block_counts;
+        }
+    }
+
+    const std::string payload = mmep::assets::generate_missing_blocks_adapter_template_v2(missing_counts);
+
+    std::error_code ec;
+    if (out_path.has_parent_path()) {
+        std::filesystem::create_directories(out_path.parent_path(), ec);
+    }
+
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(payload.data());
+    auto wr = mmep::io::write_file_atomic_durable(
+        out_path,
+        std::span<const std::uint8_t>(bytes, payload.size()));
+    if (!wr) {
+        log_status(
+            StatusSeverity::Error,
+            "Не удалось сохранить шаблон mmep_adapter.json: " + wr.error().message);
+        return;
+    }
+
+    const std::string msg =
+        "Шаблон mmep_adapter.json (API v2) сохранён (" +
+        std::to_string(missing_counts.size()) + " видов блоков): " +
+        mmep::io::path_to_utf8(out_path.filename());
+    log_status(StatusSeverity::Success, msg);
+    show_toast(msg, out_path.parent_path());
+}
+
+void AppState::reload_mod_adapters() {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения текущей фоновой задачи.");
+        return;
+    }
+    cancel_and_join_map_worker();
+    reload_mod_adapters_from_vfs();
+    ++vfs_generation;
+    reset_editor_asset_caches();
+    refresh_views_after_vfs_change();
+
+    const std::size_t total = mod_adapters ? mod_adapters->total_rule_count() : 0;
+    const std::size_t geom = mod_adapters ? mod_adapters->geometry_template_count() : 0;
+    log_status(
+        StatusSeverity::Success,
+        "Адаптеры модов (API v2) перезагружены: правил " + std::to_string(total) +
+            " (шаблонов геометрии: " + std::to_string(geom) + ")");
+}
+
+std::filesystem::path AppState::user_plugins_dir() const {
+    const auto cfg_dir = resolve_settings_file_path().parent_path();
+    if (cfg_dir.empty()) {
+        return {};
+    }
+    return cfg_dir / "plugins";
+}
+
+void AppState::reload_lua_plugins_from_disk() {
+    auto fresh_lua = std::make_shared<mmep::mod_codecs::LuaPluginRegistry>();
+    std::unordered_set<std::string> disabled(
+        settings.disabled_lua_plugins.begin(),
+        settings.disabled_lua_plugins.end());
+
+    // Пользовательская папка plugins/ имеет приоритет (загружается первой, предотвращая дубли)
+    const auto udir = user_plugins_dir();
+    if (!udir.empty()) {
+        (void)fresh_lua->load_from_directory(udir, disabled);
+    }
+    if (const char* base = SDL_GetBasePath(); base != nullptr && base[0] != '\0') {
+        const auto bdir = mmep::io::path_from_utf8(base) / "plugins";
+        std::error_code ec1, ec2;
+        if (udir.empty() || !std::filesystem::equivalent(bdir, udir, ec1) || ec1) {
+            (void)ec2;
+            (void)fresh_lua->load_from_directory(bdir, disabled);
+        }
+    }
+
+    lua_plugins = fresh_lua;
+    mod_codecs_registry = mmep::mod_codecs::build_codec_registry_with_lua(std::move(fresh_lua));
+    mesh_options.mod_codecs = mod_codecs_registry.get();
+    lua_plugin_delete_confirm_id.clear();
+    if (selected_lua_plugin_idx >= static_cast<int>(lua_plugins->total_plugin_count())) {
+        selected_lua_plugin_idx = static_cast<int>(lua_plugins->total_plugin_count()) - 1;
+    }
+}
+
+void AppState::reload_lua_plugins() {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения текущей фоновой задачи.");
+        return;
+    }
+    cancel_and_join_map_worker();
+    reload_lua_plugins_from_disk();
+    ++vfs_generation;
+    reset_editor_asset_caches();
+    refresh_views_after_vfs_change();
+
+    const std::size_t total = lua_plugins ? lua_plugins->total_plugin_count() : 0;
+    const std::size_t active = lua_plugins ? lua_plugins->active_plugin_count() : 0;
+    log_status(
+        StatusSeverity::Success,
+        "Плагины MMEP (Lua 5.4) перезагружены: активно " + std::to_string(active) +
+            " из " + std::to_string(total));
+}
+
+void AppState::set_lua_plugin_enabled(std::string_view plugin_id, bool enabled) {
+    if (plugin_id.empty()) return;
+    auto& dis = settings.disabled_lua_plugins;
+    const std::string pid(plugin_id);
+    if (enabled) {
+        std::erase(dis, pid);
+    } else if (std::find(dis.begin(), dis.end(), pid) == dis.end()) {
+        dis.push_back(pid);
+    }
+    save_settings();
+    reload_lua_plugins();
+}
+
+void AppState::set_all_lua_plugins_enabled(bool enabled) {
+    if (!lua_plugins) return;
+    settings.disabled_lua_plugins.clear();
+    if (!enabled) {
+        for (const auto& p : lua_plugins->plugins()) {
+            settings.disabled_lua_plugins.push_back(p.id);
+        }
+    }
+    save_settings();
+    reload_lua_plugins();
+}
+
+void AppState::import_lua_plugin_files(const std::vector<std::filesystem::path>& paths) {
+    if (paths.empty()) return;
+    const auto udir = user_plugins_dir();
+    if (udir.empty()) {
+        log_status(StatusSeverity::Error, "Не удалось определить папку plugins/ для установки плагинов.");
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(udir, ec);
+    if (ec) {
+        log_status(StatusSeverity::Error, "Не удалось создать папку plugins/: " + ec.message());
+        return;
+    }
+
+    std::size_t copied = 0;
+    for (const auto& src : paths) {
+        std::string ext = mmep::io::path_to_utf8(src.extension());
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (ext != ".lua") {
+            log_status(StatusSeverity::Warning, "Пропущен файл (ожидается .lua): " + mmep::io::path_to_utf8(src.filename()));
+            continue;
+        }
+        auto bytes_res = mmep::io::read_file_bytes(src, mmep::mod_codecs::LuaPluginRegistry::kMaxPluginFileBytes);
+        if (!bytes_res) {
+            log_status(StatusSeverity::Error, "Не удалось прочитать плагин " + mmep::io::path_to_utf8(src.filename()) + ": " + bytes_res.error().message);
+            continue;
+        }
+        const auto dst = udir / src.filename();
+        auto wr = mmep::io::write_file_atomic_durable(dst, bytes_res.value());
+        if (!wr) {
+            log_status(StatusSeverity::Error, "Не удалось установить плагин " + mmep::io::path_to_utf8(src.filename()) + ": " + wr.error().message);
+            continue;
+        }
+        const std::string stem = mmep::io::path_to_utf8(dst.stem());
+        std::erase(settings.disabled_lua_plugins, stem);
+        ++copied;
+    }
+
+    if (copied > 0) {
+        save_settings();
+        reload_lua_plugins();
+        const std::string msg = "Установлено Lua-плагинов MMEP: " + std::to_string(copied);
+        log_status(StatusSeverity::Success, msg);
+        show_toast(msg, udir);
+    }
+}
+
+void AppState::save_starter_lua_plugin_template(const std::filesystem::path& lua_path) {
+    if (lua_path.empty()) return;
+    std::filesystem::path out_path = lua_path;
+    if (!out_path.has_extension()) {
+        out_path += ".lua";
+    }
+
+    std::vector<std::string> sample_blocks;
+    {
+        std::lock_guard lock(job.mutex);
+        if (job.has_mesh_stats) {
+            for (const auto& [bid, cnt] : job.last_mesh_stats.missing_block_counts) {
+                (void)cnt;
+                sample_blocks.push_back(bid);
+                if (sample_blocks.size() >= 12) break;
+            }
+        }
+    }
+
+    const std::string stem = mmep::io::path_to_utf8(out_path.stem());
+    const std::string payload = mmep::mod_codecs::generate_starter_lua_plugin_template(
+        stem.empty() ? "My Mod Connected Blocks" : stem,
+        sample_blocks);
+
+    std::error_code ec;
+    if (out_path.has_parent_path()) {
+        std::filesystem::create_directories(out_path.parent_path(), ec);
+    }
+    const auto* raw = reinterpret_cast<const std::uint8_t*>(payload.data());
+    auto wr = mmep::io::write_file_atomic_durable(out_path, std::span<const std::uint8_t>(raw, payload.size()));
+    if (!wr) {
+        log_status(StatusSeverity::Error, "Не удалось сохранить шаблон Lua-плагина: " + wr.error().message);
+        return;
+    }
+    reload_lua_plugins();
+    const std::string msg = "Шаблон Lua-плагина сохранён: " + mmep::io::path_to_utf8(out_path.filename());
+    log_status(StatusSeverity::Success, msg);
+    show_toast(msg, out_path.parent_path());
+}
+
+void AppState::delete_lua_plugin_file(std::string_view plugin_id) {
+    if (!lua_plugins || plugin_id.empty()) return;
+    std::filesystem::path target_path;
+    for (const auto& p : lua_plugins->plugins()) {
+        if (p.id == plugin_id) {
+            target_path = p.file_path;
+            break;
+        }
+    }
+    if (target_path.empty()) return;
+
+    const auto udir = user_plugins_dir();
+    std::error_code ec1, ec2, ec3;
+    const auto u_canon = std::filesystem::weakly_canonical(udir, ec1);
+    const auto t_canon = std::filesystem::weakly_canonical(target_path, ec2);
+    const auto rel = (!ec1 && !ec2 && !u_canon.empty() && !t_canon.empty())
+        ? std::filesystem::relative(t_canon, u_canon, ec3)
+        : std::filesystem::path{};
+    if (ec1 || ec2 || ec3 || rel.empty() || rel.is_absolute() ||
+        mmep::io::path_to_utf8(*rel.begin()) == "..") {
+        log_status(
+            StatusSeverity::Warning,
+            "Удалять через менеджер можно только плагины из пользовательской папки plugins/.");
+        return;
+    }
+
+    std::error_code rm_ec;
+    if (!std::filesystem::remove(t_canon, rm_ec) || rm_ec) {
+        log_status(StatusSeverity::Error, "Не удалось удалить плагин: " + rm_ec.message());
+        return;
+    }
+    std::erase(settings.disabled_lua_plugins, std::string(plugin_id));
+    save_settings();
+    reload_lua_plugins();
+    log_status(StatusSeverity::Info, "Плагин удалён: " + std::string(plugin_id));
+}
+
+std::filesystem::path AppState::find_lua_skill_doc() const {
+    std::vector<std::filesystem::path> candidates;
+    if (const char* base = SDL_GetBasePath(); base != nullptr && base[0] != '\0') {
+        const auto bp = mmep::io::path_from_utf8(base);
+        candidates.push_back(bp / "docs" / "MMEP_LUA_SKILL.md");
+        candidates.push_back(bp / "MMEP_LUA_SKILL.md");
+    }
+    std::error_code ec;
+    const auto cwd = std::filesystem::current_path(ec);
+    if (!ec && !cwd.empty()) {
+        candidates.push_back(cwd / "docs" / "MMEP_LUA_SKILL.md");
+    }
+    for (const auto& c : candidates) {
+        if (std::filesystem::is_regular_file(c, ec) && !ec) {
+            return c;
+        }
+    }
+    return {};
+}
+
 void AppState::load_asset_profile(const std::filesystem::path& json_path) {
-    if (is_job_running()) {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед загрузкой профиля ассетов.");
         return;
     }
 

@@ -71,7 +71,9 @@ struct ObjTriangle {
 
 struct BlockModel {
     std::string id;
+    std::string custom_loader;                                    // Optional Forge/NeoForge/Fusion/BuildersDelight loader ID
     bool ambient_occlusion = true;
+    std::unordered_map<std::string, std::string> raw_textures;    // Unresolved key -> #var or resource location (preserved for child inheritance)
     std::unordered_map<std::string, std::string> textures;        // key -> resolved resource location
     std::unordered_set<std::string> force_translucent_textures;   // keys marked force_translucent=true (MC 26.x)
     std::vector<ModelElement> elements;

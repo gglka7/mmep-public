@@ -8,8 +8,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <unordered_set>
+#include <utility>
 
 namespace mmep::assets {
 namespace {
@@ -122,7 +125,7 @@ bool parse_finite_float(std::string_view tok, float& out) noexcept {
 
     double val = mantissa;
     if (val != 0.0 && exp10 != 0) {
-        if (exp10 > 308) {
+        if (exp10 > 38) {
             return false;
         }
         if (exp10 < -324) {
@@ -133,6 +136,10 @@ bool parse_finite_float(std::string_view tok, float& out) noexcept {
     }
     if (neg) {
         val = -val;
+    }
+    if (!std::isfinite(val) ||
+        std::fabs(val) > static_cast<double>(std::numeric_limits<float>::max())) {
+        return false;
     }
     const float fv = static_cast<float>(val);
     if (!std::isfinite(fv)) {
@@ -195,25 +202,44 @@ FaceVertexRef parse_face_token(
     return ref;
 }
 
-std::array<float, 3> compute_face_normal(
+std::pair<bool, std::array<float, 3>> compute_face_normal(
     const std::array<float, 3>& a,
     const std::array<float, 3>& b,
     const std::array<float, 3>& c) noexcept {
-    const float ux = b[0] - a[0];
-    const float uy = b[1] - a[1];
-    const float uz = b[2] - a[2];
-    const float vx = c[0] - a[0];
-    const float vy = c[1] - a[1];
-    const float vz = c[2] - a[2];
+    const double ux = static_cast<double>(b[0]) - static_cast<double>(a[0]);
+    const double uy = static_cast<double>(b[1]) - static_cast<double>(a[1]);
+    const double uz = static_cast<double>(b[2]) - static_cast<double>(a[2]);
+    const double vx = static_cast<double>(c[0]) - static_cast<double>(a[0]);
+    const double vy = static_cast<double>(c[1]) - static_cast<double>(a[1]);
+    const double vz = static_cast<double>(c[2]) - static_cast<double>(a[2]);
 
-    const float nx = uy * vz - uz * vy;
-    const float ny = uz * vx - ux * vz;
-    const float nz = ux * vy - uy * vx;
-    const float len = std::sqrt(nx * nx + ny * ny + nz * nz);
-    if (len <= 1e-6f) {
-        return {0.0f, 1.0f, 0.0f};
+    const double nx = uy * vz - uz * vy;
+    const double ny = uz * vx - ux * vz;
+    const double nz = ux * vy - uy * vx;
+    const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+    if (!std::isfinite(len) || len <= 1e-9) {
+        return {false, {0.0f, 1.0f, 0.0f}};
     }
-    return {nx / len, ny / len, nz / len};
+    return {true, {
+        static_cast<float>(nx / len),
+        static_cast<float>(ny / len),
+        static_cast<float>(nz / len),
+    }};
+}
+
+std::pair<bool, std::array<float, 3>> normalize_vec3_checked(float x, float y, float z) noexcept {
+    const double dx = static_cast<double>(x);
+    const double dy = static_cast<double>(y);
+    const double dz = static_cast<double>(z);
+    const double len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(len) || len <= 1e-6) {
+        return {false, {0.0f, 0.0f, 0.0f}};
+    }
+    return {true, {
+        static_cast<float>(dx / len),
+        static_cast<float>(dy / len),
+        static_cast<float>(dz / len),
+    }};
 }
 
 } // namespace
@@ -285,7 +311,9 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
                 if (normals.size() >= kMaxObjVertices) {
                     return io::make_error("Wavefront OBJ exceeds normal safety limit");
                 }
-                normals.push_back({x, y, z});
+                // Store unit-length normal, or {0,0,0} sentinel when zero/overflowed so faces fall back to geometric normal
+                const auto [ok_n, unit_n] = normalize_vec3_checked(x, y, z);
+                normals.push_back(ok_n ? unit_n : std::array<float, 3>{0.0f, 0.0f, 0.0f});
             }
         } else if (cmd == "usemtl") {
             std::string_view mtl;
@@ -294,17 +322,20 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
             }
         } else if (cmd == "f") {
             poly.clear();
+            bool face_valid = true;
             std::string_view tok;
             while (next_ws_token(line, pos, tok)) {
                 auto ref = parse_face_token(tok, positions.size(), texcoords.size(), normals.size());
-                if (ref.v_idx >= 0) {
-                    if (poly.size() >= kMaxObjFaceVerts) {
-                        return io::make_error("Wavefront OBJ face exceeds vertex safety limit");
-                    }
-                    poly.push_back(ref);
+                if (ref.v_idx < 0) {
+                    face_valid = false;
+                    break;
                 }
+                if (poly.size() >= kMaxObjFaceVerts) {
+                    return io::make_error("Wavefront OBJ face exceeds vertex safety limit");
+                }
+                poly.push_back(ref);
             }
-            if (poly.size() < 3) {
+            if (!face_valid || poly.size() < 3) {
                 continue;
             }
 
@@ -314,6 +345,11 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
                     return io::make_error("Wavefront OBJ exceeds triangle safety limit");
                 }
                 const std::array<FaceVertexRef, 3> refs = {poly[0], poly[i], poly[i + 1]};
+                if (refs[0].v_idx == refs[1].v_idx ||
+                    refs[1].v_idx == refs[2].v_idx ||
+                    refs[0].v_idx == refs[2].v_idx) {
+                    continue;
+                }
                 ObjTriangle tri;
                 tri.material = current_material;
 
@@ -324,10 +360,15 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
                     }
                 }
 
-                const auto fallback_n = compute_face_normal(tri.pos[0], tri.pos[1], tri.pos[2]);
+                const auto [valid_n, fallback_n] = compute_face_normal(tri.pos[0], tri.pos[1], tri.pos[2]);
+                if (!valid_n) {
+                    continue;
+                }
                 for (std::size_t k = 0; k < 3; ++k) {
                     if (refs[k].vn_idx >= 0) {
-                        tri.normal[k] = normals[static_cast<std::size_t>(refs[k].vn_idx)];
+                        const auto& vn = normals[static_cast<std::size_t>(refs[k].vn_idx)];
+                        const float vn_len2 = vn[0] * vn[0] + vn[1] * vn[1] + vn[2] * vn[2];
+                        tri.normal[k] = (vn_len2 > 0.5f) ? vn : fallback_n;
                     } else {
                         tri.normal[k] = fallback_n;
                     }
@@ -338,6 +379,74 @@ io::Result<std::vector<ObjTriangle>> parse_wavefront_obj(std::string_view obj_te
     }
 
     return triangles;
+}
+
+std::vector<std::string> extract_obj_mtllibs(std::string_view obj_text) {
+    constexpr std::size_t kMaxObjMtllibs = 16;
+    std::vector<std::string> libs;
+    std::unordered_set<std::string> seen;
+    std::size_t line_start = 0;
+    const std::size_t text_len = obj_text.size();
+    while (line_start < text_len && libs.size() < kMaxObjMtllibs) {
+        std::size_t line_end = obj_text.find('\n', line_start);
+        if (line_end == std::string_view::npos) line_end = text_len;
+        std::string_view line = obj_text.substr(line_start, line_end - line_start);
+        line_start = (line_end < text_len) ? (line_end + 1) : text_len;
+        if (const auto hash = line.find('#'); hash != std::string_view::npos) {
+            line = line.substr(0, hash);
+        }
+        std::size_t pos = 0;
+        std::string_view cmd;
+        if (next_ws_token(line, pos, cmd) && cmd == "mtllib") {
+            std::string_view lib_tok;
+            while (libs.size() < kMaxObjMtllibs && next_ws_token(line, pos, lib_tok)) {
+                std::string s(lib_tok);
+                if (seen.insert(s).second) {
+                    libs.push_back(std::move(s));
+                }
+            }
+        }
+    }
+    return libs;
+}
+
+std::unordered_map<std::string, std::string> parse_wavefront_mtl(std::string_view mtl_text) {
+    constexpr std::size_t kMaxMtlMaterials = 4096;
+    std::unordered_map<std::string, std::string> map_kd;
+    std::string current_mtl;
+    std::size_t line_start = 0;
+    const std::size_t text_len = mtl_text.size();
+    while (line_start < text_len) {
+        std::size_t line_end = mtl_text.find('\n', line_start);
+        if (line_end == std::string_view::npos) line_end = text_len;
+        std::string_view line = mtl_text.substr(line_start, line_end - line_start);
+        line_start = (line_end < text_len) ? (line_end + 1) : text_len;
+        // NOTE: Do NOT strip '#' mid-line because Forge/NeoForge MTLs use `map_Kd #texture_key`!
+        std::size_t pos = 0;
+        std::string_view cmd;
+        if (!next_ws_token(line, pos, cmd) || cmd.starts_with('#')) {
+            continue;
+        }
+        if (cmd == "newmtl") {
+            std::string_view name;
+            if (next_ws_token(line, pos, name)) {
+                current_mtl.assign(name.data(), name.size());
+            }
+        } else if (cmd == "map_Kd" && !current_mtl.empty()) {
+            // Take the last whitespace token on the line (skips optional -o / -s flags)
+            std::string_view tok;
+            std::string_view last;
+            while (next_ws_token(line, pos, tok)) {
+                last = tok;
+            }
+            if (!last.empty()) {
+                if (map_kd.contains(current_mtl) || map_kd.size() < kMaxMtlMaterials) {
+                    map_kd[current_mtl] = std::string(last);
+                }
+            }
+        }
+    }
+    return map_kd;
 }
 
 } // namespace mmep::assets
