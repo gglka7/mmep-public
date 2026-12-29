@@ -307,7 +307,9 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
     mmep::mesher::MeshOptions m_opts = mesh_options;
     std::shared_ptr<const mmep::assets::AssetVfs> vfs_snap = vfs;
     std::shared_ptr<const mmep::assets::ModAdapterRegistry> adapters_snap = mod_adapters;
+    std::shared_ptr<const mmep::mod_codecs::ModCodecRegistry> codecs_snap = mod_codecs_registry;
     m_opts.adapters = adapters_snap.get();
+    m_opts.mod_codecs = codecs_snap.get();
     m_opts.cancel_flag = &job.cancel_requested;
     m_opts.world_min_y = session->min_valid_y();
     // При экспорте ВСЕГДА оставляем нижнюю грань на уровне пустоты и делаем сплошной срез по границе бокса,
@@ -349,8 +351,10 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
     }
     worker_thread_ = std::thread(
         [this, session_ptr, vfs_snap = std::move(vfs_snap), adapters_snap = std::move(adapters_snap),
+         codecs_snap = std::move(codecs_snap),
          lo, hi, fmt, do_tiles, tile_chunks, m_opts, g_opts, o_opts, s_opts, output_path]() mutable {
             (void)adapters_snap;
+            (void)codecs_snap;
             const mmep::assets::AssetVfs* vfs_ptr = vfs_snap.get();
             const auto t0 = std::chrono::steady_clock::now();
 

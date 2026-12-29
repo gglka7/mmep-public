@@ -2121,7 +2121,7 @@ void draw_mod_adapters_tab_prism(
             "Загружено правил: %zu (геометрия v2: %zu | алиасы: %zu | текстуры: %zu | оттенки: %zu | альфа: %zu | скрытые: %zu)",
             total_rules, geom_cnt, alias_cnt, tex_cnt, tint_cnt, alpha_cnt, hidden_cnt);
         ImGui::TextDisabled(
-            "Встроенные C++ кодеки (8): LittleTiles, Chisels & Bits, Yuushya, Create, FramedBlocks, Domum Ornamentum, API v2, CTM/Fusion.");
+            "Встроенные C++ кодеки (9): LittleTiles, Chisels & Bits, Yuushya, Create (+CTM/Vault/Tank), FramedBlocks, Domum Ornamentum, API v2, Athena CTM, CTM/Fusion.");
 
         ImGui::Spacing();
 
@@ -2500,6 +2500,355 @@ void draw_mod_adapters_tab_prism(
     ImGui::EndChild();
 }
 
+void draw_lua_plugins_tab_prism(
+    SDL_Window* window,
+    AppState& state,
+    const UiColors& colors,
+    float body_h) {
+    const bool non_stream_busy = state.is_job_running() && !state.is_streaming_3d_running();
+    const auto registry = state.lua_plugins;
+    const float actions_w = 212.0f;
+    const float table_area_w = std::max(260.0f, ImGui::GetContentRegionAvail().x - actions_w - 10.0f);
+
+    if (ImGui::BeginChild("##PrismLuaLeft", ImVec2(table_area_w, body_h), ImGuiChildFlags_None)) {
+        ImGui::SeparatorText("Менеджер плагинов MMEP (Lua 5.4, песочница)");
+
+        const std::size_t total_cnt = registry ? registry->total_plugin_count() : 0;
+        const std::size_t active_cnt = registry ? registry->active_plugin_count() : 0;
+        const std::size_t handles_cnt = registry ? registry->handled_pattern_count() : 0;
+        std::size_t error_cnt = 0;
+        if (registry) {
+            for (const auto& p : registry->plugins()) {
+                if (!p.valid || p.runtime_tripped() || p.runtime_error_count() > 0) {
+                    ++error_cnt;
+                }
+            }
+        }
+
+        ImGui::Text(
+            "Активно: %zu / %zu | Шаблонов блоков (handles): %zu",
+            active_cnt, total_cnt, handles_cnt);
+        if (error_cnt > 0) {
+            ImGui::SameLine(0.0f, 10.0f);
+            ImGui::TextColored(colors.status_err, "С ошибками: %zu", error_cnt);
+        }
+        ImGui::TextColored(
+            colors.status_ok,
+            "Песочница Lua 5.4: без os/io/сети/loadfile | лимиты: 50K оп./блок, 8 МиБ ОЗУ | 0%% накладных расходов на ванильные блоки.");
+
+        ImGui::Spacing();
+
+        // Поиск + фильтры статуса
+        {
+            const ImVec2 ic_pos = ImGui::GetCursorScreenPos();
+            draw_ui_icon(
+                ImGui::GetWindowDrawList(),
+                ImVec2(ic_pos.x + 2.0f, ic_pos.y + 4.0f),
+                15.0f,
+                UiIcon::Search,
+                ImGui::ColorConvertFloat4ToU32(colors.text_muted));
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 22.0f);
+            ImGui::SetNextItemWidth(std::max(140.0f, ImGui::GetContentRegionAvail().x - 240.0f));
+            input_text_mod("##LuaPluginSearch", state.lua_plugin_filter);
+            if (state.lua_plugin_filter.empty() && !ImGui::IsItemActive()) {
+                const ImVec2 r0 = ImGui::GetItemRectMin();
+                ImGui::GetWindowDrawList()->AddText(
+                    ImVec2(r0.x + 8.0f, r0.y + 4.0f),
+                    ImGui::ColorConvertFloat4ToU32(colors.text_muted),
+                    "Фильтр плагинов (имя, автор, ID блока)...");
+            }
+
+            static constexpr const char* kLuaStLabels[] = {"Все", "Вкл", "Выкл", "Ошибки"};
+            for (int si = 0; si < 4; ++si) {
+                ImGui::SameLine(0.0f, si == 0 ? 8.0f : 3.0f);
+                const bool act = (state.lua_plugin_status_filter == si);
+                if (act) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, colors.accent);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.accent_hover);
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.accent_active);
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                }
+                char lbl[40];
+                std::snprintf(lbl, sizeof(lbl), "%s##LuaStChip_%d", kLuaStLabels[si], si);
+                if (ImGui::SmallButton(lbl)) {
+                    state.lua_plugin_status_filter = si;
+                }
+                if (act) ImGui::PopStyleColor(4);
+            }
+        }
+
+        ImGui::Spacing();
+        const float detail_h = 112.0f;
+        const float list_h = std::max(140.0f, ImGui::GetContentRegionAvail().y - detail_h - 8.0f);
+
+        std::string pending_toggle_id;
+        bool pending_toggle_val = false;
+
+        if (ImGui::BeginTable(
+                "##PrismLuaPluginsTable",
+                5,
+                ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+                    ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp,
+                ImVec2(0.0f, list_h))) {
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("##En", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_NoResize, 30.0f);
+            ImGui::TableSetupColumn("Плагин MMEP", ImGuiTableColumnFlags_WidthStretch, 2.2f);
+            ImGui::TableSetupColumn("Версия / Автор", ImGuiTableColumnFlags_WidthFixed, 126.0f);
+            ImGui::TableSetupColumn("Блоки", ImGuiTableColumnFlags_WidthFixed, 56.0f);
+            ImGui::TableSetupColumn("Статус", ImGuiTableColumnFlags_WidthFixed, 84.0f);
+            ImGui::TableHeadersRow();
+
+            if (!registry || registry->plugins().empty()) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextDisabled(
+                    "Lua-плагинов пока нет. Нажмите «+ Добавить плагин (.lua)...» или «Создать шаблон (.lua)» справа.");
+            } else {
+                const auto& plist = registry->plugins();
+                for (std::size_t i = 0; i < plist.size(); ++i) {
+                    const auto& pl = plist[i];
+                    const bool has_err = !pl.valid || pl.runtime_tripped() || pl.runtime_error_count() > 0;
+                    if (state.lua_plugin_status_filter == 1 && !(pl.enabled && pl.valid && !pl.runtime_tripped())) continue;
+                    if (state.lua_plugin_status_filter == 2 && pl.enabled) continue;
+                    if (state.lua_plugin_status_filter == 3 && !has_err) continue;
+                    if (!state.lua_plugin_filter.empty()) {
+                        bool match = icontains(pl.name, state.lua_plugin_filter) ||
+                                     icontains(pl.id, state.lua_plugin_filter) ||
+                                     icontains(pl.author, state.lua_plugin_filter) ||
+                                     icontains(pl.source_label, state.lua_plugin_filter);
+                        if (!match) {
+                            for (const auto& h : pl.handles) {
+                                if (icontains(h, state.lua_plugin_filter)) {
+                                    match = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!match) continue;
+                    }
+
+                    ImGui::TableNextRow();
+                    ImGui::PushID(static_cast<int>(i));
+
+                    ImGui::TableSetColumnIndex(0);
+                    bool en = pl.enabled;
+                    ImGui::BeginDisabled(non_stream_busy);
+                    if (ImGui::Checkbox("##LuaEnChk", &en)) {
+                        pending_toggle_id = pl.id;
+                        pending_toggle_val = en;
+                    }
+                    ImGui::EndDisabled();
+
+                    ImGui::TableSetColumnIndex(1);
+                    const bool sel = (state.selected_lua_plugin_idx == static_cast<int>(i));
+                    if (!pl.enabled) {
+                        ImGui::PushStyleColor(ImGuiCol_Text, colors.text_muted);
+                    }
+                    const std::string row_lbl = pl.name + "##luarow_" + std::to_string(i);
+                    if (ImGui::Selectable(row_lbl.c_str(), sel, ImGuiSelectableFlags_SpanAllColumns)) {
+                        state.selected_lua_plugin_idx = static_cast<int>(i);
+                        state.lua_plugin_delete_confirm_id.clear();
+                    }
+                    if (!pl.enabled) {
+                        ImGui::PopStyleColor();
+                    }
+
+                    ImGui::TableSetColumnIndex(2);
+                    std::string ver_auth;
+                    if (!pl.version.empty()) ver_auth = "v" + pl.version;
+                    if (!pl.author.empty()) {
+                        if (!ver_auth.empty()) ver_auth += " · ";
+                        ver_auth += pl.author;
+                    }
+                    ImGui::TextDisabled("%s", ver_auth.empty() ? "--" : ver_auth.c_str());
+
+                    ImGui::TableSetColumnIndex(3);
+                    ImGui::TextDisabled("%zu", pl.handles.size());
+
+                    ImGui::TableSetColumnIndex(4);
+                    if (!pl.valid) {
+                        ImGui::TextColored(colors.status_err, "Ошибка");
+                    } else if (pl.runtime_tripped()) {
+                        ImGui::TextColored(colors.status_err, "Откл.(сбой)");
+                    } else if (!pl.enabled) {
+                        ImGui::TextDisabled("Выкл");
+                    } else if (pl.runtime_error_count() > 0) {
+                        ImGui::TextColored(colors.status_warn, "Ош.(%llu)",
+                                           static_cast<unsigned long long>(pl.runtime_error_count()));
+                    } else {
+                        ImGui::TextColored(colors.status_ok, "Активен");
+                    }
+
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndTable();
+        }
+
+        if (!pending_toggle_id.empty()) {
+            state.set_lua_plugin_enabled(pending_toggle_id, pending_toggle_val);
+        }
+
+        // Нижняя карточка деталей выбранного Lua-плагина
+        ImGui::Spacing();
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 6.0f));
+        if (ImGui::BeginChild("##LuaDetailBox", ImVec2(0.0f, detail_h), ImGuiChildFlags_Borders)) {
+            if (registry && state.selected_lua_plugin_idx >= 0 &&
+                state.selected_lua_plugin_idx < static_cast<int>(registry->plugins().size())) {
+                const auto& pl = registry->plugins()[static_cast<std::size_t>(state.selected_lua_plugin_idx)];
+                ImGui::TextUnformatted(pl.name.c_str());
+                ImGui::SameLine();
+                ImGui::TextDisabled("(ID: %s | файл: %s)", pl.id.c_str(), pl.source_label.c_str());
+                if (!pl.load_error.empty()) {
+                    ImGui::TextColored(colors.status_err, "Ошибка загрузки: %s", pl.load_error.c_str());
+                } else if (const std::string rerr = pl.last_runtime_error(); !rerr.empty()) {
+                    ImGui::TextColored(colors.status_warn, "Последняя ошибка выполнения (%llu): %s",
+                                       static_cast<unsigned long long>(pl.runtime_error_count()),
+                                       rerr.c_str());
+                }
+                if (!pl.description.empty()) {
+                    ImGui::TextWrapped("%s", pl.description.c_str());
+                }
+                if (!pl.handles.empty()) {
+                    std::string hlist = "Блоки (handles): ";
+                    for (std::size_t hi = 0; hi < std::min<std::size_t>(pl.handles.size(), 8); ++hi) {
+                        if (hi > 0) hlist += ", ";
+                        hlist += pl.handles[hi];
+                    }
+                    if (pl.handles.size() > 8) {
+                        hlist += " (+ещё " + std::to_string(pl.handles.size() - 8) + ")";
+                    }
+                    ImGui::TextDisabled("%s", hlist.c_str());
+                }
+                if (!pl.file_path.empty()) {
+                    ImGui::TextDisabled("Путь: %s", mmep::io::path_to_utf8(pl.file_path).c_str());
+                }
+            } else {
+                ImGui::TextDisabled("Выберите Lua-плагин в таблице выше, чтобы увидеть обрабатываемые блоки, автора и диагностику.");
+                ImGui::TextDisabled("Как создать плагин через ИИ: выполните `mmep-cli inspect-mod <mod.jar>` и отправьте вывод + docs/MMEP_LUA_SKILL.md в чат с ИИ.");
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+    }
+    ImGui::EndChild();
+
+    ImGui::SameLine(0.0f, 10.0f);
+
+    // Правая вертикальная панель действий менеджера плагинов MMEP
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, colors.bg_panel_alt);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 8.0f));
+    if (ImGui::BeginChild("##PrismLuaActions", ImVec2(actions_w, body_h), ImGuiChildFlags_Borders)) {
+        ImGui::BeginDisabled(non_stream_busy);
+
+        if (draw_icon_button(UiIcon::Plus, "Добавить плагин (.lua)", colors, true, ImVec2(-1.0f, 30.0f))) {
+            open_native_dialog(window, state, DialogAction::AddLuaPluginFile);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Установить один или несколько .lua файлов в папку plugins/ и сразу применить");
+        }
+        if (draw_icon_button(UiIcon::Save, "Создать шаблон (.lua)", colors, false, ImVec2(-1.0f, 28.0f))) {
+            open_native_dialog(window, state, DialogAction::SaveLuaPluginTemplate);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Сохранить готовый стартовый Lua-плагин (с неизвестными блоками текущей сцены)");
+        }
+        if (draw_icon_button(UiIcon::Refresh, "Обновить плагины", colors, false, ImVec2(-1.0f, 28.0f))) {
+            state.reload_lua_plugins();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Перечитать папку plugins/ и перестроить 3D-сцену");
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        const bool has_plugins = registry && !registry->plugins().empty();
+        const bool has_sel = registry &&
+            state.selected_lua_plugin_idx >= 0 &&
+            state.selected_lua_plugin_idx < static_cast<int>(registry->plugins().size());
+
+        ImGui::BeginDisabled(!has_plugins);
+        if (draw_icon_button(UiIcon::Check, "Включить все", colors, false, ImVec2(-1.0f, 26.0f))) {
+            state.set_all_lua_plugins_enabled(true);
+        }
+        if (draw_icon_button(UiIcon::Stop, "Выключить все", colors, false, ImVec2(-1.0f, 26.0f))) {
+            state.set_all_lua_plugins_enabled(false);
+        }
+        ImGui::EndDisabled();
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        if (draw_icon_button(UiIcon::Folder, "Папка plugins/", colors, false, ImVec2(-1.0f, 26.0f))) {
+            const auto pdir = state.user_plugins_dir();
+            if (!pdir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(pdir, ec);
+                (void)open_path_in_os(pdir, &state);
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            const auto pdir = state.user_plugins_dir();
+            ImGui::SetTooltip("Открыть пользовательскую папку Lua-плагинов:\n%s",
+                              mmep::io::path_to_utf8(pdir).c_str());
+        }
+        if (draw_icon_button(UiIcon::Layers, "Гайд AI (SKILL.md)", colors, false, ImVec2(-1.0f, 26.0f))) {
+            const auto doc = state.find_lua_skill_doc();
+            if (!doc.empty()) {
+                (void)open_path_in_os(doc, &state);
+            } else {
+                state.show_toast("Гайд docs/MMEP_LUA_SKILL.md входит в архив MMEP (папка docs/).");
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Открыть docs/MMEP_LUA_SKILL.md — полную документацию API и скилл для ИИ");
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::BeginDisabled(!has_sel);
+        if (has_sel) {
+            const auto& sel_pl = registry->plugins()[static_cast<std::size_t>(state.selected_lua_plugin_idx)];
+            if (draw_icon_button(UiIcon::Folder, "Открыть файл", colors, false, ImVec2(-1.0f, 26.0f))) {
+                if (!sel_pl.file_path.empty()) {
+                    (void)open_path_in_os(sel_pl.file_path, &state);
+                }
+            }
+            const bool confirming = (state.lua_plugin_delete_confirm_id == sel_pl.id);
+            if (draw_icon_button(
+                    UiIcon::Trash,
+                    confirming ? "Подтвердить удаление?" : "Удалить плагин",
+                    colors,
+                    false,
+                    ImVec2(-1.0f, 26.0f),
+                    ImGui::ColorConvertFloat4ToU32(colors.status_err))) {
+                if (confirming) {
+                    state.delete_lua_plugin_file(sel_pl.id);
+                } else {
+                    state.lua_plugin_delete_confirm_id = sel_pl.id;
+                }
+            }
+        } else {
+            (void)draw_icon_button(UiIcon::Folder, "Открыть файл", colors, false, ImVec2(-1.0f, 26.0f));
+            (void)draw_icon_button(UiIcon::Trash, "Удалить плагин", colors, false, ImVec2(-1.0f, 26.0f),
+                                   ImGui::ColorConvertFloat4ToU32(colors.status_err));
+        }
+        ImGui::EndDisabled();
+
+        ImGui::EndDisabled();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+}
+
 void draw_mods_manager_inner(
     SDL_Window* window,
     AppState& state,
@@ -2517,6 +2866,7 @@ void draw_mods_manager_inner(
         char rp_lbl[48];
         char inst_lbl[48];
         char adapters_lbl[64];
+        char lua_lbl[64];
         std::snprintf(mods_lbl, sizeof(mods_lbl), "Общие моды (%zu)", state.asset_profile.mods.size());
         std::snprintf(local_lbl, sizeof(local_lbl), "Эта карта (%zu)",
                       state.local_mods.size() + state.local_resource_packs.size());
@@ -2524,6 +2874,8 @@ void draw_mods_manager_inner(
         std::snprintf(inst_lbl, sizeof(inst_lbl), "Сборки (%zu)", state.local_instances.size());
         const std::size_t adapter_rules_cnt = state.mod_adapters ? state.mod_adapters->total_rule_count() : 0;
         std::snprintf(adapters_lbl, sizeof(adapters_lbl), "Адаптеры API v2 (%zu)", adapter_rules_cnt);
+        const std::size_t lua_total_cnt = state.lua_plugins ? state.lua_plugins->total_plugin_count() : 0;
+        std::snprintf(lua_lbl, sizeof(lua_lbl), "Плагины MMEP (%zu)", lua_total_cnt);
 
         if (state.session != nullptr) {
             if (draw_icon_nav_item(UiIcon::World, local_lbl, state.mods_manager_tab == 1, 30.0f, colors,
@@ -2563,6 +2915,10 @@ void draw_mods_manager_inner(
         if (draw_icon_nav_item(UiIcon::Layers, adapters_lbl, state.mods_manager_tab == 6, 30.0f, colors)) {
             state.mods_manager_tab = 6;
         }
+        if (draw_icon_nav_item(UiIcon::ModPuzzle, lua_lbl, state.mods_manager_tab == 7, 30.0f, colors,
+                               ImGui::ColorConvertFloat4ToU32(colors.accent_hover))) {
+            state.mods_manager_tab = 7;
+        }
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();
@@ -2585,8 +2941,10 @@ void draw_mods_manager_inner(
             draw_modrinth_tab_prism(window, state, colors);
         } else if (state.mods_manager_tab == 5) {
             draw_instances_tab_prism(window, state, colors);
-        } else {
+        } else if (state.mods_manager_tab == 6) {
             draw_mod_adapters_tab_prism(window, state, colors, inner_h);
+        } else {
+            draw_lua_plugins_tab_prism(window, state, colors, inner_h);
         }
     }
     ImGui::EndChild();

@@ -809,6 +809,10 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
         {"Профиль MMEP (JSON)", "json"},
         {"Все файлы", "*"},
     };
+    static const SDL_DialogFileFilter kLuaFilters[] = {
+        {"Плагин MMEP (Lua 5.4)", "lua"},
+        {"Все файлы", "*"},
+    };
     static const SDL_DialogFileFilter kGlbFilters[] = {
         {"glTF 2.0 Binary", "glb"},
     };
@@ -932,6 +936,24 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
             break;
         }
 
+        case DialogAction::AddLuaPluginFile:
+            SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kLuaFilters, 2, nullptr, true);
+            break;
+
+        case DialogAction::SaveLuaPluginTemplate: {
+            std::string p;
+            const auto pdir = state.user_plugins_dir();
+            if (!pdir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(pdir, ec);
+                p = mmep::io::path_to_utf8(pdir / "custom_mod_plugin.lua");
+            } else {
+                p = resolve_default_save_path("custom_mod_plugin.lua");
+            }
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kLuaFilters, 2, p.c_str());
+            break;
+        }
+
         case DialogAction::SaveMmepProjectFile: {
             const std::string p = resolve_default_save_path("world.mmep");
             SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kMmepFilters, 2, p.c_str());
@@ -1033,6 +1055,16 @@ void process_pending_dialogs(AppState& state) {
                 break;
             case DialogAction::SaveAdapterTemplateJson:
                 state.save_missing_blocks_adapter_template(ev.path);
+                break;
+            case DialogAction::AddLuaPluginFile:
+                if (!ev.paths.empty()) {
+                    state.import_lua_plugin_files(ev.paths);
+                } else {
+                    state.import_lua_plugin_files({ev.path});
+                }
+                break;
+            case DialogAction::SaveLuaPluginTemplate:
+                state.save_starter_lua_plugin_template(ev.path);
                 break;
             case DialogAction::LoadProfileJson:
                 state.load_asset_profile(ev.path);

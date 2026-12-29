@@ -162,9 +162,10 @@ jobs:
               cp "$doc" "${STAGE_DIR}/"
             fi
           done
-          if [ -f "docs/MODDING_API.md" ]; then
+          if [ -f "docs/MODDING_API.md" ] || [ -f "docs/MMEP_LUA_SKILL.md" ]; then
             mkdir -p "${STAGE_DIR}/docs"
-            cp "docs/MODDING_API.md" "${STAGE_DIR}/docs/"
+            [ -f "docs/MODDING_API.md" ] && cp "docs/MODDING_API.md" "${STAGE_DIR}/docs/"
+            [ -f "docs/MMEP_LUA_SKILL.md" ] && cp "docs/MMEP_LUA_SKILL.md" "${STAGE_DIR}/docs/"
           fi
 
           cat > "${STAGE_DIR}/PORTABLE_README.txt" <<EOF
@@ -180,10 +181,12 @@ jobs:
             - Консольная утилита (CPU-only CLI, без GPU/SDL):
                 ./mmep-cli --help
                 ./mmep-cli inspect-world /path/to/world
+                ./mmep-cli inspect-mod /path/to/mod.jar
                 ./mmep-cli check-mods /path/to/world --mods-dir /path/to/mods --jar /path/to/client.jar
                 ./mmep-cli render-map /path/to/world --out map.png
                 ./mmep-cli export /path/to/world --out scene.glb --min -16 60 -16 --max 16 96 16 --split block --up-axis z --rotate 90 --textures atlas
             - Адаптеры модов (mmep_adapter.json v1/v2): положите *.json в ./adapters/ (см. docs/MODDING_API.md).
+            - Плагины MMEP на Lua 5.4 (песочница): положите *.lua в ./plugins/ (см. docs/MMEP_LUA_SKILL.md).
             - Логи: ./logs/mmep-desktop.log (или ~/Library/Logs/MMEP/mmep-desktop.log).
             - Аддон для Blender 3.6–5.x: папка blender/ (см. blender/README.md).
 
@@ -197,6 +200,7 @@ jobs:
           "${STAGE_DIR}/mmep-cli" version
           CLI_HELP="$("${STAGE_DIR}/mmep-cli" --help)"
           printf '%s\n' "${CLI_HELP}" | grep -F -q "check-mods"
+          printf '%s\n' "${CLI_HELP}" | grep -F -q "inspect-mod"
           printf '%s\n' "${CLI_HELP}" | grep -F -q "render-map"
           EXPORT_HELP="$("${STAGE_DIR}/mmep-cli" export --help)"
           printf '%s\n' "${EXPORT_HELP}" | grep -F -q -- "--up-axis"

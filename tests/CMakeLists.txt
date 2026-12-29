@@ -32,6 +32,7 @@ add_executable(mmep-tests
     test_egm_audit_p2.cpp
     test_egm_audit_p3.cpp
     test_mod_codecs.cpp
+    test_wave4_ctm_lua.cpp
     test_cli_commands.cpp
 )
 

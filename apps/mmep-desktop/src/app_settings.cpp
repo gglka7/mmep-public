@@ -660,6 +660,17 @@ UserSettings load_user_settings_from_path(const std::filesystem::path& path, boo
         };
         load_sources("saved_mods", s.saved_mods, 512);
         load_sources("saved_resource_packs", s.saved_resource_packs, 128);
+        if (j.contains("disabled_lua_plugins") && j["disabled_lua_plugins"].is_array()) {
+            for (const auto& item : j["disabled_lua_plugins"]) {
+                if (item.is_string()) {
+                    const std::string pid = item.get<std::string>();
+                    if (!pid.empty()) {
+                        s.disabled_lua_plugins.push_back(pid);
+                    }
+                }
+                if (s.disabled_lua_plugins.size() >= 256) break;
+            }
+        }
         if (loaded_ok != nullptr) {
             *loaded_ok = true;
         }
@@ -824,6 +835,7 @@ bool save_user_settings_to_path(const UserSettings& s, const std::filesystem::pa
     };
     j["saved_mods"] = encode_sources(s.saved_mods);
     j["saved_resource_packs"] = encode_sources(s.saved_resource_packs);
+    j["disabled_lua_plugins"] = s.disabled_lua_plugins;
 
     const std::string dumped = j.dump(2);
     const std::span<const std::uint8_t> raw(

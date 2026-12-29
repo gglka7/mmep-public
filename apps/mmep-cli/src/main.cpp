@@ -6,6 +6,7 @@
 #include "cmd_check_mods.hpp"
 #include "cmd_export.hpp"
 #include "cmd_gen_world.hpp"
+#include "cmd_inspect_mod.hpp"
 #include "cmd_inspect_world.hpp"
 #include "cmd_map.hpp"
 #include "cmd_modrinth.hpp"
@@ -38,6 +39,7 @@ void print_usage() {
         << "Usage:\n"
         << "  mmep-cli version\n"
         << "  mmep-cli inspect-jar <path-to-jar-or-zip>\n"
+        << "  mmep-cli inspect-mod <mod.jar|dir> [--filter <substr>] [--limit N] [--json]\n"
         << "  mmep-cli inspect-nbt <path-to-dat-schem-litematic> [max_depth]\n"
         << "  mmep-cli inspect-mca <path-to-region.mca> [local_cx local_cz]\n"
         << "  mmep-cli inspect-world <path-to-world-dir>\n"
@@ -255,6 +257,9 @@ int main(int argc, char** argv) {
     if (cmd == "--help" || cmd == "-h" || cmd == "help") {
         print_usage();
         return 0;
+    }
+    if (cmd == "inspect-mod") {
+        return mmep::cli::cmd_inspect_mod(argc, argv);
     }
     if (cmd == "inspect-jar") {
         if (argc >= 3 && (std::string_view(argv[2]) == "--help" || std::string_view(argv[2]) == "-h")) {

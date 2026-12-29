@@ -155,6 +155,9 @@ struct UserSettings {
     // Общий стек модов и ресурспаков (восстанавливается при запуске)
     std::vector<SavedSourceEntry> saved_mods;
     std::vector<SavedSourceEntry> saved_resource_packs;
+
+    // Отключённые пользователем Lua-плагины MMEP (по ID плагина / имени файла без .lua)
+    std::vector<std::string> disabled_lua_plugins;
 };
 
 [[nodiscard]] std::filesystem::path resolve_settings_file_path();

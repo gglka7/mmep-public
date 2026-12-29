@@ -349,10 +349,11 @@ jobs:
               Copy-Item -Path $doc -Destination $stageDir
             }
           }
-          if (Test-Path "docs\MODDING_API.md") {
+          if ((Test-Path "docs\MODDING_API.md") -or (Test-Path "docs\MMEP_LUA_SKILL.md")) {
             $docsDir = Join-Path $stageDir "docs"
             New-Item -ItemType Directory -Force -Path $docsDir | Out-Null
-            Copy-Item -Path "docs\MODDING_API.md" -Destination $docsDir
+            if (Test-Path "docs\MODDING_API.md") { Copy-Item -Path "docs\MODDING_API.md" -Destination $docsDir }
+            if (Test-Path "docs\MMEP_LUA_SKILL.md") { Copy-Item -Path "docs\MMEP_LUA_SKILL.md" -Destination $docsDir }
           }
           if (Test-Path "tools\blender\mmep_blender_import.py") {
             $blenderDir = Join-Path $stageDir "blender"
@@ -379,9 +380,11 @@ jobs:
                 Сохраняются рядом с программой в .\logs\mmep-desktop.log (или %LOCALAPPDATA%\mmep\logs).
                 Собрать баг-репорт без личных путей: Справка -> «Собрать баг-репорт (.zip)».
             - Адаптеры модов (mmep_adapter.json v1/v2): положите *.json в .\adapters\ (см. docs\MODDING_API.md).
+            - Плагины MMEP на Lua 5.4 (песочница): положите *.lua в .\plugins\ и управляйте ими в Ресурсы -> «Плагины MMEP (Lua)» (гайд и AI-скилл: docs\MMEP_LUA_SKILL.md).
             - Консольная утилита (CPU-only CLI, без GPU/SDL):
                 mmep-cli.exe --help
                 mmep-cli.exe inspect-world "C:\path\to\world"
+                mmep-cli.exe inspect-mod "C:\path\to\mod.jar"
                 mmep-cli.exe check-mods "C:\path\to\world" --mods-dir "C:\path\to\mods" --jar "C:\path\to\client.jar"
                 mmep-cli.exe render-map "C:\path\to\world" --out map.png
                 mmep-cli.exe export "C:\path\to\world" --out scene.glb --min -16 60 -16 --max 16 96 16 --split block --up-axis z --rotate 90 --textures atlas
@@ -412,7 +415,7 @@ jobs:
               throw "Portable CLI version smoke test failed with exit code $LASTEXITCODE"
             }
             $helpOut = (& (Join-Path $stageDir "mmep-cli.exe") --help) -join "`n"
-            if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "check-mods" -or $helpOut -notmatch "render-map") {
+            if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "check-mods" -or $helpOut -notmatch "inspect-mod" -or $helpOut -notmatch "render-map") {
               throw "Portable CLI --help smoke test failed or missing expected commands!"
             }
             $expHelpOut = (& (Join-Path $stageDir "mmep-cli.exe") export --help) -join "`n"

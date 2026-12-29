@@ -14,6 +14,7 @@
 #include "mmep/export/schem_exporter.hpp"
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/mesher/world_mesher.hpp"
+#include "mmep/mod_codecs/lua_plugin_codec.hpp"
 #include "mmep/world/world_session.hpp"
 
 #include <nlohmann/json.hpp>
@@ -127,6 +128,7 @@ void print_export_help() {
         << "    --min <x> <y> <z> --max <x> <y> <z>\n"
         << "    [--dim <minecraft:overworld>] [--jar <client.jar>]\n"
         << "    [--mod <mod.jar> ...] [--mods-dir <dir> ...] [--rp <pack.zip|dir> ...]\n"
+        << "    [--plugins-dir <dir> ...] [--plugin <script.lua> ...]\n"
         << "  Mineways-style 3D options (GLB & OBJ):\n"
         << "    [--split monolithic|material|block]   Geometry splitting mode\n"
         << "    [--up-axis y|z] [--z-up]              Up-axis orientation (default: y)\n"
@@ -167,6 +169,8 @@ int cmd_export(int argc, char** argv) {
     std::vector<std::filesystem::path> mod_jars;
     std::vector<std::filesystem::path> mod_dirs;
     std::vector<std::filesystem::path> resource_packs;
+    std::vector<std::filesystem::path> plugin_dirs;
+    std::vector<std::filesystem::path> plugin_files;
     std::string dimension_id = "minecraft:overworld";
 
     world::BlockPos min_pos{0, 60, 0};
@@ -233,6 +237,20 @@ int cmd_export(int argc, char** argv) {
                 return 1;
             }
             resource_packs.emplace_back(io::path_from_utf8(v));
+        } else if (arg == "--plugins-dir" && i + 1 < argc) {
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--plugins-dir path cannot be empty");
+                return 1;
+            }
+            plugin_dirs.emplace_back(io::path_from_utf8(v));
+        } else if (arg == "--plugin" && i + 1 < argc) {
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--plugin path cannot be empty");
+                return 1;
+            }
+            plugin_files.emplace_back(io::path_from_utf8(v));
         } else if (arg == "--dim" && i + 1 < argc) {
             const std::string_view v(argv[++i]);
             if (v.empty()) {
@@ -585,7 +603,29 @@ int cmd_export(int argc, char** argv) {
     adapters.load_builtin_defaults();
     (void)adapters.load_from_vfs(vfs);
 
+    std::shared_ptr<const mod_codecs::ModCodecRegistry> custom_codecs;
+    if (!plugin_dirs.empty() || !plugin_files.empty()) {
+        auto lua_reg = std::make_shared<mod_codecs::LuaPluginRegistry>();
+        for (const auto& pdir : plugin_dirs) {
+            std::error_code pec;
+            if (!std::filesystem::is_directory(pdir, pec) || pec) {
+                spdlog::error("Lua plugins directory not found: {}", io::path_to_utf8(pdir));
+                return 1;
+            }
+            (void)lua_reg->load_from_directory(pdir);
+        }
+        for (const auto& pfile : plugin_files) {
+            auto lr = lua_reg->load_from_file(pfile, true);
+            if (!lr) {
+                spdlog::error("Failed loading Lua plugin {}: {}", io::path_to_utf8(pfile), lr.error().message);
+                return 1;
+            }
+        }
+        custom_codecs = mod_codecs::build_codec_registry_with_lua(std::move(lua_reg));
+    }
+
     mopt.adapters = &adapters;
+    mopt.mod_codecs = custom_codecs.get();
     mopt.world_min_y = ws.min_valid_y();
     mopt.split_by_block_type = (split_mode == exporter::GeometrySplitMode::SplitByBlockType);
 

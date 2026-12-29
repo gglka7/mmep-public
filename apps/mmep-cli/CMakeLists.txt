@@ -6,6 +6,7 @@ add_library(mmep-cli-lib STATIC
     src/cmd_check_mods.cpp
     src/cmd_export.cpp
     src/cmd_gen_world.cpp
+    src/cmd_inspect_mod.cpp
     src/cmd_inspect_world.cpp
     src/cmd_map.cpp
     src/cmd_schem.cpp
@@ -25,6 +26,7 @@ target_link_libraries(mmep-cli-lib
         mmep::nbt
         mmep::world
         mmep::assets
+        mmep::mod-codecs
         mmep::mesher
         mmep::export
         mmep::net

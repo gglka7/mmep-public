@@ -14,6 +14,7 @@ MMEP's C++20 core, CLI, and desktop application (`MPL-2.0`) use the following pe
 - **SDL3** — zlib License (https://www.libsdl.org/)
 - **Dear ImGui** (docking + SDL3/SDL_GPU3 backends) — MIT License (https://github.com/ocornut/imgui)
 - **glm** — **MIT License** explicitly chosen from dual `Happy Bunny OR MIT` licensing (https://github.com/g-truc/glm)
+- **Lua 5.4.7** (sandboxed core VM + safe base/math/string/table/utf8 libraries only; `os`/`io`/`package`/`debug` excluded) — MIT License (https://www.lua.org/)
 - **Catch2** (test binaries only, not shipped in release builds) — Boost Software License 1.0 (https://github.com/catchorg/Catch2)
 
 ## Standalone Companion Add-on

@@ -43,6 +43,8 @@ find_package(miniz CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 
+include(cmake/FetchLua.cmake)
+
 add_subdirectory(libs/mmep-io)
 add_subdirectory(libs/mmep-nbt)
 add_subdirectory(libs/mmep-world)

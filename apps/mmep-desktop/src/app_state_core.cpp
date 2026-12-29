@@ -818,7 +818,9 @@ AppState::AppState()
     init_adapters->load_builtin_defaults();
     mod_adapters = std::move(init_adapters);
     mesh_options.adapters = mod_adapters.get();
+    mesh_options.mod_codecs = mod_codecs_registry.get();
     settings = load_user_settings();
+    reload_lua_plugins_from_disk();
     apply_export_preset(ExportPreset::BlenderGlb);
     apply_settings_to_runtime();
     vfs_block_ids = default_fallback_block_ids();
@@ -1378,6 +1380,7 @@ void AppState::clear_active_world_fields() {
     mesh_options.colorize_missing_blocks = settings.colorize_without_client_jar;
     mesh_options.show_barrier_blocks = settings.show_barrier_blocks;
     mesh_options.adapters = mod_adapters.get();
+    mesh_options.mod_codecs = mod_codecs_registry.get();
     export_animatable_counts_valid = false;
     world_summary = mmep::world::WorldSummary{};
     mmep_metadata = mmep::world::MmepProjectMetadata{};
@@ -1572,6 +1575,7 @@ void AppState::restore_doc_to_active(int doc_index) {
         mesh_options = doc.mesh_options;
         // Always rebind to live mod_adapters (prevents dangling pointer UAF if global VFS rebuilt on another tab!)
         mesh_options.adapters = mod_adapters.get();
+    mesh_options.mod_codecs = mod_codecs_registry.get();
         surface_render_mode = doc.surface_render_mode;
         stream_radius_chunks = doc.stream_radius_chunks;
         stream_auto_follow_camera = doc.stream_auto_follow_camera;

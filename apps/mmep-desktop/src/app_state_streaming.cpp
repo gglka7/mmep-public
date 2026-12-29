@@ -1423,7 +1423,9 @@ void AppState::start_streaming_3d_chunks(
     mmep::world::WorldSession* session_ptr = session.get();
     const std::shared_ptr<const mmep::assets::AssetVfs> vfs_snap = vfs;
     const std::shared_ptr<const mmep::assets::ModAdapterRegistry> adapters_snap = mod_adapters;
+    const std::shared_ptr<const mmep::mod_codecs::ModCodecRegistry> codecs_snap = mod_codecs_registry;
     m_opts.adapters = adapters_snap.get();
+    m_opts.mod_codecs = codecs_snap.get();
     mmep::render::DynamicTextureAtlas* atlas_ptr = streaming_atlas_.get();
 
     last_stream_center_chunk = center_chunk;
@@ -1484,6 +1486,7 @@ void AppState::start_streaming_3d_chunks(
                                   is_nether,
                                   vfs_snap,
                                   adapters_snap,
+                                  codecs_snap,
                                   atlas_ptr,
                                   targets = std::move(sorted_targets),
                                   evict = std::move(evict_chunks),
@@ -1508,6 +1511,7 @@ void AppState::start_streaming_3d_chunks(
                                   use_ram_cache,
                                   ram_cache_limit_bytes]() mutable {
         (void)adapters_snap;
+        (void)codecs_snap;
         try {
         const auto t0 = std::chrono::steady_clock::now();
         mmep::assets::TextureRegistry textures(*vfs_snap);
