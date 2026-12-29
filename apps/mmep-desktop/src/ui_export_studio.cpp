@@ -738,19 +738,21 @@ void draw_export_studio_workspace(
                     }
 
                     ImGui::SetNextItemWidth(-1.0f);
-                    ImGui::DragFloat("##ExpScale", &sc, 0.02f, 0.001f, 100.0f, "1 блок = %.3f м");
-                    if (ImGui::SmallButton("1.0 м (Blender)")) sc = 1.0f;
+                    if (ImGui::DragFloat("##ExpScale", &sc, 0.02f, 0.001f, 100.0f, "1 блок = %.3f м", ImGuiSliderFlags_AlwaysClamp)) {
+                        state.mark_session_modified();
+                    }
+                    if (ImGui::SmallButton("1.0 м (Blender)")) { sc = 1.0f; state.mark_session_modified(); }
                     ImGui::SameLine(0.0f, 4.0f);
-                    if (ImGui::SmallButton("0.1 м")) sc = 0.1f;
+                    if (ImGui::SmallButton("0.1 м")) { sc = 0.1f; state.mark_session_modified(); }
                     ImGui::SameLine(0.0f, 4.0f);
-                    if (ImGui::SmallButton("1/16 м")) sc = 0.0625f;
+                    if (ImGui::SmallButton("1/16 м")) { sc = 0.0625f; state.mark_session_modified(); }
 
                     ImGui::Spacing();
                     ImGui::TextDisabled("Ось вверх:");
                     ImGui::SameLine(0.0f, 6.0f);
-                    if (ImGui::RadioButton("Y-Up (по умолч.)", !z_up)) z_up = false;
+                    if (ImGui::RadioButton("Y-Up (по умолч.)", !z_up)) { z_up = false; state.mark_session_modified(); }
                     ImGui::SameLine(0.0f, 8.0f);
-                    if (ImGui::RadioButton("Z-Up (CAD)", z_up)) z_up = true;
+                    if (ImGui::RadioButton("Z-Up (CAD)", z_up)) { z_up = true; state.mark_session_modified(); }
 
                     ImGui::TextDisabled("Поворот Y:");
                     static constexpr const char* kRotLbls[4] = {"0°", "90°", "180°", "270°"};
@@ -758,7 +760,7 @@ void draw_export_studio_workspace(
                         ImGui::SameLine(0.0f, 4.0f);
                         const bool act = (rot_y == t);
                         if (act) ImGui::PushStyleColor(ImGuiCol_Button, colors.accent_subtle);
-                        if (ImGui::SmallButton(kRotLbls[t])) rot_y = t;
+                        if (ImGui::SmallButton(kRotLbls[t])) { rot_y = t; state.mark_session_modified(); }
                         if (act) ImGui::PopStyleColor();
                     }
                     ImGui::Checkbox("Центрировать XZ в (0, 0, 0)", &state.mesh_options.center_xz_origin);

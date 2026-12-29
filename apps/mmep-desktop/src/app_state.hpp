@@ -854,6 +854,7 @@ public:
 
     // Асинхронные диалоги (shared_ptr предотвращает UAF, если OS-диалог вернётся после закрытия окна) и журнал
     std::shared_ptr<DialogQueue> dialog_queue = std::make_shared<DialogQueue>();
+    std::optional<std::map<std::string, std::size_t>> pending_adapter_template_missing;
     std::deque<StatusEntry> status_log;
     static constexpr std::size_t kMaxLogEntries = 128;
 

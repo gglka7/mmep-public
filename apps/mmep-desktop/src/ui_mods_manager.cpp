@@ -1330,6 +1330,16 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
                 --mid;
             }
             if (mid == lo) {
+                // Step forward across a multi-byte UTF-8 codepoint (3-4 bytes) when binary search rounds down to lo
+                std::size_t next_cp = lo + 1;
+                while (next_cp < hi && (static_cast<unsigned char>(text[next_cp]) & 0xC0) == 0x80) {
+                    ++next_cp;
+                }
+                if (next_cp <= hi &&
+                    ImGui::CalcTextSize(text.data(), text.data() + next_cp).x <= budget) {
+                    lo = next_cp;
+                    continue;
+                }
                 break;
             }
             const ImVec2 sz = ImGui::CalcTextSize(text.data(), text.data() + mid);
@@ -1399,7 +1409,7 @@ void draw_modrinth_tab_prism(SDL_Window* window, AppState& state, const UiColors
                     ImGui::ColorConvertFloat4ToU32(colors.accent));
                 ImGui::Dummy(ImVec2(28.0f, 28.0f));
             }
-            ImGui::SameLine(0.0f, 8.0f);
+            ImGui::SetCursorPos(ImVec2(row_start.x + 38.0f, row_start.y + 4.0f));
             const float col0_text_w = std::max(48.0f, ImGui::GetContentRegionAvail().x - 4.0f);
             ImGui::BeginGroup();
             const std::string fitted_title = fit_utf8_ellipsis(clean_title, col0_text_w);
@@ -2086,10 +2096,12 @@ void draw_mod_adapters_tab_prism(
     std::size_t missing_instances = 0;
     {
         std::lock_guard lock(state.job.mutex);
-        missing_counts = state.job.last_mesh_stats.missing_block_counts;
-        for (const auto& [bid, cnt] : missing_counts) {
-            (void)bid;
-            missing_instances += cnt;
+        if (state.job.has_mesh_stats) {
+            missing_counts = state.job.last_mesh_stats.missing_block_counts;
+            for (const auto& [bid, cnt] : missing_counts) {
+                (void)bid;
+                missing_instances += cnt;
+            }
         }
     }
 

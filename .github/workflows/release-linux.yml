@@ -48,9 +48,13 @@ jobs:
     steps:
       - id: set
         shell: bash
+        env:
+          INPUT_ARCH: ${{ inputs.target_arch }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          ARCH="${{ inputs.target_arch }}"
-          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ -z "$ARCH" ] || [ "$ARCH" = "all" ]; then
+          set -euo pipefail
+          ARCH="${INPUT_ARCH:-}"
+          if [ "${EVENT_NAME}" != "workflow_dispatch" ] || [ -z "$ARCH" ] || [ "$ARCH" = "all" ]; then
             echo 'matrix={"include":[{"arch":"x64","runner":"ubuntu-22.04","preset_release":"linux-release","preset_debug":"linux-debug"},{"arch":"arm64","runner":"ubuntu-24.04-arm","preset_release":"linux-arm64-release","preset_debug":"linux-arm64-debug"}]}' >> "$GITHUB_OUTPUT"
           elif [ "$ARCH" = "x64" ]; then
             echo 'matrix={"include":[{"arch":"x64","runner":"ubuntu-22.04","preset_release":"linux-release","preset_debug":"linux-debug"}]}' >> "$GITHUB_OUTPUT"
@@ -77,25 +81,33 @@ jobs:
 
       - name: Resolve build preset and archive label
         id: meta
+        env:
+          INPUT_CFG: ${{ inputs.build_config }}
+          INPUT_LABEL: ${{ inputs.version_label }}
+          PRESET_DEBUG: ${{ matrix.preset_debug }}
+          PRESET_RELEASE: ${{ matrix.preset_release }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          GH_REF: ${{ github.ref }}
+          GH_REF_NAME: ${{ github.ref_name }}
         run: |
-          CFG="${{ inputs.build_config }}"
-          if [ "$CFG" = "debug" ]; then
-            PRESET="${{ matrix.preset_debug }}"
+          set -euo pipefail
+          if [ "${INPUT_CFG:-}" = "debug" ]; then
+            PRESET="${PRESET_DEBUG}"
           else
-            PRESET="${{ matrix.preset_release }}"
+            PRESET="${PRESET_RELEASE}"
           fi
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            LABEL="${{ github.ref_name }}"
+          if [[ "${GH_REF}" == refs/tags/* ]]; then
+            LABEL="${GH_REF_NAME}"
           else
-            LABEL="${{ inputs.version_label }}"
+            LABEL="${INPUT_LABEL:-}"
             if [ -z "$LABEL" ]; then
               LABEL="dev"
             fi
           fi
-          SAFE_LABEL="$(echo "$LABEL" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          SAFE_LABEL="$(printf '%s' "$LABEL" | sed 's/[^A-Za-z0-9._-]/-/g')"
           echo "preset=${PRESET}" >> "$GITHUB_OUTPUT"
           echo "label=${SAFE_LABEL}" >> "$GITHUB_OUTPUT"
-          echo "Arch: ${{ matrix.arch }} | Preset: ${PRESET} | Label: ${SAFE_LABEL}"
+          echo "Arch: ${MATRIX_ARCH} | Preset: ${PRESET} | Label: ${SAFE_LABEL}"
 
       - name: Cache vcpkg binary archives
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
@@ -107,11 +119,13 @@ jobs:
             vcpkg-linux-${{ matrix.arch }}-
 
       - name: Prepare pinned vcpkg baseline
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
           echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
-          if [ "${{ matrix.arch }}" = "arm64" ]; then
+          if [ "${MATRIX_ARCH}" = "arm64" ]; then
             echo "VCPKG_FORCE_SYSTEM_BINARIES=1" >> "$GITHUB_ENV"
             export VCPKG_FORCE_SYSTEM_BINARIES=1
           fi
@@ -124,21 +138,28 @@ jobs:
           echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
 
       - name: Configure
-        run: cmake --preset "${{ steps.meta.outputs.preset }}"
+        env:
+          PRESET: ${{ steps.meta.outputs.preset }}
+        run: cmake --preset "${PRESET}"
 
       - name: Build
-        run: cmake --build --preset "${{ steps.meta.outputs.preset }}" -j
+        env:
+          PRESET: ${{ steps.meta.outputs.preset }}
+        run: cmake --build --preset "${PRESET}" -j
 
       - name: Run unit tests
-        run: ctest --preset "${{ steps.meta.outputs.preset }}" --output-on-failure
+        env:
+          PRESET: ${{ steps.meta.outputs.preset }}
+        run: ctest --preset "${PRESET}" --output-on-failure
 
       - name: Stage Linux portable tarball and smoke-test
         id: stage
+        env:
+          ARCH: ${{ matrix.arch }}
+          PRESET: ${{ steps.meta.outputs.preset }}
+          LABEL: ${{ steps.meta.outputs.label }}
         run: |
           set -euo pipefail
-          ARCH="${{ matrix.arch }}"
-          PRESET="${{ steps.meta.outputs.preset }}"
-          LABEL="${{ steps.meta.outputs.label }}"
           BUILD_DIR="${PWD}/build/${PRESET}"
           DIST_DIR="${PWD}/dist"
           BUNDLE_NAME="mmep-${LABEL}-linux-${ARCH}-portable"
@@ -212,33 +233,39 @@ jobs:
 
           echo "Dynamic dependencies of mmep-desktop & mmep-cli:"
           for bin in "${STAGE_DIR}/mmep-desktop" "${STAGE_DIR}/mmep-cli"; do
-            ldd "${bin}"
-            if ldd "${bin}" | grep -iE 'libidn2|libgnutls|libpulse|libqt|libgtk|libdbus|libunistring|libgmp|libnettle'; then
+            LDD_OUT="$(ldd "${bin}")"
+            printf '%s\n' "${LDD_OUT}"
+            if printf '%s\n' "${LDD_OUT}" | grep -iE 'libidn2|libgnutls|libpulse|libqt|libgtk|libdbus|libunistring|libgmp|libnettle'; then
               echo "ERROR: unexpected LGPL/GPL shared library linked in ${bin}!" >&2
               exit 1
             fi
           done
           echo "Verifying portable ELF DT_NEEDED hygiene & dynamic libdecor dlopen support:"
-          if readelf -d "${STAGE_DIR}/mmep-desktop" | grep -E 'NEEDED.*(libdecor|libwayland|libvulkan)'; then
+          DESKTOP_DYN="$(readelf -d "${STAGE_DIR}/mmep-desktop")"
+          if printf '%s\n' "${DESKTOP_DYN}" | grep -E 'NEEDED.*(libdecor|libwayland|libvulkan)'; then
             echo "ERROR: hard DT_NEEDED dependency on Wayland/Vulkan/libdecor found!" >&2
             exit 1
           fi
-          if readelf -d "${STAGE_DIR}/mmep-cli" | grep -iE 'NEEDED.*(libSDL|libX11|libwayland|libvulkan|libEGL|libGL|libdecor)'; then
+          CLI_DYN="$(readelf -d "${STAGE_DIR}/mmep-cli")"
+          if printf '%s\n' "${CLI_DYN}" | grep -iE 'NEEDED.*(libSDL|libX11|libwayland|libvulkan|libEGL|libGL|libdecor)'; then
             echo "ERROR: mmep-cli must remain strictly CPU-only (found GUI/GPU DT_NEEDED)!" >&2
             exit 1
           fi
-          if ! strings "${STAGE_DIR}/mmep-desktop" | grep -q "libdecor-0.so"; then
+          if ! grep -a -F -q "libdecor-0.so" "${STAGE_DIR}/mmep-desktop"; then
             echo "ERROR: SDL3 dynamic libdecor support was NOT compiled in!" >&2
             exit 1
           fi
           echo "Max GLIBC symbols required by mmep-desktop:"
-          objdump -T "${STAGE_DIR}/mmep-desktop" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
+          OBJDUMP_T="$(objdump -T "${STAGE_DIR}/mmep-desktop")"
+          printf '%s\n' "${OBJDUMP_T}" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
 
           echo "Running portable CLI smoke tests:"
           "${STAGE_DIR}/mmep-cli" version
-          "${STAGE_DIR}/mmep-cli" --help | grep -q "check-mods"
-          "${STAGE_DIR}/mmep-cli" --help | grep -q "render-map"
-          "${STAGE_DIR}/mmep-cli" export --help | grep -q -- "--up-axis"
+          CLI_HELP="$("${STAGE_DIR}/mmep-cli" --help)"
+          printf '%s\n' "${CLI_HELP}" | grep -F -q "check-mods"
+          printf '%s\n' "${CLI_HELP}" | grep -F -q "render-map"
+          EXPORT_HELP="$("${STAGE_DIR}/mmep-cli" export --help)"
+          printf '%s\n' "${EXPORT_HELP}" | grep -F -q -- "--up-axis"
 
           tar -C "${DIST_DIR}" -czf "${TAR_PATH}" "${BUNDLE_NAME}"
           (cd "${DIST_DIR}" && sha256sum "${BUNDLE_NAME}.tar.gz" > "${SHA_PATH}")
@@ -262,11 +289,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          TAR_PATH: ${{ steps.stage.outputs.tar_path }}
+          SHA_PATH: ${{ steps.stage.outputs.sha_path }}
         run: |
           set -euo pipefail
-          TAG="${{ github.ref_name }}"
-          TAR_PATH="${{ steps.stage.outputs.tar_path }}"
-          SHA_PATH="${{ steps.stage.outputs.sha_path }}"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "MMEP $TAG" --generate-notes || true
           fi

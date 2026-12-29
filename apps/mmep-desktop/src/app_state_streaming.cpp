@@ -409,6 +409,11 @@ void AppState::remesh_chunks_incremental(
     mmep::mesher::MeshOptions v_opts = mesh_options;
     v_opts.world_min_y = session->min_valid_y();
     v_opts.animatable_split.enabled = false;
+    // Viewport packer consumes static batches only; never split missing cubes or display entities into separated_objects!
+    v_opts.separate_display_entities = false;
+    if (v_opts.missing_block_mode == mmep::mesher::MissingBlockMode::SeparateNode) {
+        v_opts.missing_block_mode = mmep::mesher::MissingBlockMode::Include;
+    }
     v_opts.surface_only = active_scene_surface_only;
     v_opts.surface_skip_nether_ceiling = (is_nether && v_opts.surface_only && !v_opts.custom_y_cut_enabled);
     if (is_nether && v_opts.surface_only) {
@@ -704,7 +709,9 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
             evict_lod_keys.erase(std::unique(evict_lod_keys.begin(), evict_lod_keys.end()), evict_lod_keys.end());
         }
         // При 4x4 батчинге дополняем targets сиблингами тех же супер-групп, чтобы обновление было целостным
+        // (исключая чанки, только что запланированные к выгрузке!)
         if (active_scene_batched_4x4 && !targets.empty()) {
+            std::set<mmep::world::ChunkPos> evict_det_set_for_targets(evict_detailed.begin(), evict_detailed.end());
             std::set<mmep::world::ChunkPos> merged_targets(targets.begin(), targets.end());
             std::set<mmep::world::ChunkPos> touched_supers;
             for (const auto& c : targets) {
@@ -713,7 +720,9 @@ void AppState::start_viewport_mesh_around_camera(bool incremental_follow) {
             for (const auto& sk : touched_supers) {
                 if (auto it = detailed_super_members_.find(sk); it != detailed_super_members_.end()) {
                     for (const auto& m : it->second) {
-                        merged_targets.insert(m);
+                        if (!evict_det_set_for_targets.contains(m)) {
+                            merged_targets.insert(m);
+                        }
                     }
                 }
             }
@@ -889,9 +898,10 @@ void AppState::maybe_upgrade_nearby_lod_chunks() {
     last_lod_upgrade_check_chunk = cur_c;
     has_lod_upgrade_check = true;
 
-    const int lod_r = std::clamp(settings.lod_distance_chunks, 8, 64);
-    const std::int64_t lod_r2 = static_cast<std::int64_t>(lod_r) * static_cast<std::int64_t>(lod_r);
+    const int raw_lod_r = std::clamp(settings.lod_distance_chunks, 8, 64);
     const int stream_r = std::clamp(stream_radius_chunks, 4, 128);
+    const int lod_r = active_scene_whole_world ? raw_lod_r : std::min(raw_lod_r, stream_r);
+    const std::int64_t lod_r2 = static_cast<std::int64_t>(lod_r) * static_cast<std::int64_t>(lod_r);
     const std::int64_t stream_r2 = static_cast<std::int64_t>(stream_r) * static_cast<std::int64_t>(stream_r);
     const std::size_t max_gpu_bytes =
         std::clamp<std::size_t>(stream_max_gpu_mb, 128, 131072) * 1024ULL * 1024ULL;
@@ -900,7 +910,9 @@ void AppState::maybe_upgrade_nearby_lod_chunks() {
     // Двунаправленное кольцо LOD: дальние детальные чанки за порогом (lod_r + 6, либо lod_r + 2 при >70% VRAM)
     // автоматически понижаются обратно в компактный 4x4 LOD, чтобы VRAM не росла бесконечно при полёте (фикс 9.4 ГБ)!
     const int raw_downgrade_r = vram_high ? (lod_r + 2) : (lod_r + 6);
-    const int downgrade_r = active_scene_whole_world ? raw_downgrade_r : std::min(raw_downgrade_r, stream_r);
+    const int downgrade_r = active_scene_whole_world
+        ? raw_downgrade_r
+        : std::max(lod_r, std::min(raw_downgrade_r, stream_r));
     const std::int64_t downgrade_r2 =
         static_cast<std::int64_t>(downgrade_r) * static_cast<std::int64_t>(downgrade_r);
 
@@ -1254,6 +1266,11 @@ void AppState::start_streaming_3d_chunks(
     mmep::mesher::MeshOptions m_opts = mesh_options;
     m_opts.world_min_y = session->min_valid_y();
     m_opts.animatable_split.enabled = false;
+    // Viewport packer renders static batches only; keep missing blocks and display entities inside static batches!
+    m_opts.separate_display_entities = false;
+    if (m_opts.missing_block_mode == mmep::mesher::MissingBlockMode::SeparateNode) {
+        m_opts.missing_block_mode = mmep::mesher::MissingBlockMode::Include;
+    }
     // При просмотре «Выдел.» (clip_xz_to_box) считаем блоки снаружи рамки воздухом, чтобы срез стен был сплошным (фикс полых стен)!
     m_opts.treat_outside_bounds_as_air = clip_xz_to_box;
     // Дальний LOD включаем ТОЛЬКО в динамическом режиме (Динамика / auto-follow) —
@@ -1405,6 +1422,8 @@ void AppState::start_streaming_3d_chunks(
 
     mmep::world::WorldSession* session_ptr = session.get();
     const std::shared_ptr<const mmep::assets::AssetVfs> vfs_snap = vfs;
+    const std::shared_ptr<const mmep::assets::ModAdapterRegistry> adapters_snap = mod_adapters;
+    m_opts.adapters = adapters_snap.get();
     mmep::render::DynamicTextureAtlas* atlas_ptr = streaming_atlas_.get();
 
     last_stream_center_chunk = center_chunk;
@@ -1464,6 +1483,7 @@ void AppState::start_streaming_3d_chunks(
                                   session_ptr,
                                   is_nether,
                                   vfs_snap,
+                                  adapters_snap,
                                   atlas_ptr,
                                   targets = std::move(sorted_targets),
                                   evict = std::move(evict_chunks),
@@ -1487,6 +1507,8 @@ void AppState::start_streaming_3d_chunks(
                                   soft_rss_budget,
                                   use_ram_cache,
                                   ram_cache_limit_bytes]() mutable {
+        (void)adapters_snap;
+        try {
         const auto t0 = std::chrono::steady_clock::now();
         mmep::assets::TextureRegistry textures(*vfs_snap);
 
@@ -1747,13 +1769,19 @@ void AppState::start_streaming_3d_chunks(
                     if (job.cancel_requested.load(std::memory_order_relaxed)) {
                         break;
                     }
-                    auto m_res = mmep::mesher::mesh_snapshot_box(
-                        snap, *worker_models[0], textures, *worker_biomes[0], task.c_lo, task.c_hi, m_opts);
-                    if (m_res) {
-                        task.mesh = std::move(m_res.value());
-                        task.ok = true;
-                    } else {
-                        task.err = m_res.error().message;
+                    try {
+                        auto m_res = mmep::mesher::mesh_snapshot_box(
+                            snap, *worker_models[0], textures, *worker_biomes[0], task.c_lo, task.c_hi, m_opts);
+                        if (m_res) {
+                            task.mesh = std::move(m_res.value());
+                            task.ok = true;
+                        } else {
+                            task.err = m_res.error().message;
+                        }
+                    } catch (const std::exception& ex) {
+                        task.err = std::string("Исключение мешинга: ") + ex.what();
+                    } catch (...) {
+                        task.err = "Неизвестное исключение мешинга";
                     }
                 }
             } else {
@@ -1770,13 +1798,19 @@ void AppState::start_streaming_3d_chunks(
                                 break;
                             }
                             auto& task = wave[idx];
-                            auto m_res = mmep::mesher::mesh_snapshot_box(
-                                snap, loc_models, textures, loc_biomes, task.c_lo, task.c_hi, m_opts);
-                            if (m_res) {
-                                task.mesh = std::move(m_res.value());
-                                task.ok = true;
-                            } else {
-                                task.err = m_res.error().message;
+                            try {
+                                auto m_res = mmep::mesher::mesh_snapshot_box(
+                                    snap, loc_models, textures, loc_biomes, task.c_lo, task.c_hi, m_opts);
+                                if (m_res) {
+                                    task.mesh = std::move(m_res.value());
+                                    task.ok = true;
+                                } else {
+                                    task.err = m_res.error().message;
+                                }
+                            } catch (const std::exception& ex) {
+                                task.err = std::string("Исключение мешинга: ") + ex.what();
+                            } catch (...) {
+                                task.err = "Неизвестное исключение мешинга";
                             }
                         }
                     });
@@ -2410,6 +2444,33 @@ void AppState::start_streaming_3d_chunks(
             }
         }
         wake_ui_loop();
+        } catch (const std::exception& ex) {
+            spdlog::error("Unhandled exception in 3D streaming worker: {}", ex.what());
+            {
+                std::lock_guard lock(job.mutex);
+                job.running = false;
+                job.worker_finished = true;
+                job.is_streaming_3d = false;
+                job.stage.clear();
+                job.completion_severity = StatusSeverity::Error;
+                job.completion_message = std::string("Сбой потока 3D-прогрузки: ") + ex.what();
+                job.has_completion_notice = true;
+            }
+            wake_ui_loop();
+        } catch (...) {
+            spdlog::error("Unknown unhandled exception in 3D streaming worker");
+            {
+                std::lock_guard lock(job.mutex);
+                job.running = false;
+                job.worker_finished = true;
+                job.is_streaming_3d = false;
+                job.stage.clear();
+                job.completion_severity = StatusSeverity::Error;
+                job.completion_message = "Неизвестный сбой потока 3D-прогрузки.";
+                job.has_completion_notice = true;
+            }
+            wake_ui_loop();
+        }
     });
 }
 

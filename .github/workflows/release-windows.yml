@@ -48,9 +48,13 @@ jobs:
     steps:
       - id: set
         shell: bash
+        env:
+          INPUT_ARCH: ${{ inputs.target_arch }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          ARCH="${{ inputs.target_arch }}"
-          if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ -z "$ARCH" ] || [ "$ARCH" = "all" ]; then
+          set -euo pipefail
+          ARCH="${INPUT_ARCH:-}"
+          if [ "${EVENT_NAME}" != "workflow_dispatch" ] || [ -z "$ARCH" ] || [ "$ARCH" = "all" ]; then
             echo 'matrix={"include":[{"arch":"x64","msvc_arch":"x64","vcpkg_triplet":"x64-windows","crt_arch":"x64","pe_machine":"0x8664","preset_release":"windows-release","preset_debug":"windows-debug","is_cross":false},{"arch":"arm64","msvc_arch":"x64_arm64","vcpkg_triplet":"arm64-windows","crt_arch":"arm64","pe_machine":"0xAA64","preset_release":"windows-arm64-release","preset_debug":"windows-arm64-debug","is_cross":true}]}' >> "$GITHUB_OUTPUT"
           elif [ "$ARCH" = "x64" ]; then
             echo 'matrix={"include":[{"arch":"x64","msvc_arch":"x64","vcpkg_triplet":"x64-windows","crt_arch":"x64","pe_machine":"0x8664","preset_release":"windows-release","preset_debug":"windows-debug","is_cross":false}]}' >> "$GITHUB_OUTPUT"
@@ -75,17 +79,25 @@ jobs:
       - name: Resolve build preset and archive label
         id: meta
         shell: pwsh
+        env:
+          INPUT_CFG: ${{ inputs.build_config }}
+          INPUT_LABEL: ${{ inputs.version_label }}
+          PRESET_DEBUG: ${{ matrix.preset_debug }}
+          PRESET_RELEASE: ${{ matrix.preset_release }}
+          MATRIX_ARCH: ${{ matrix.arch }}
+          GH_REF: ${{ github.ref }}
+          GH_REF_NAME: ${{ github.ref_name }}
         run: |
-          $cfg = "${{ inputs.build_config }}"
-          if ($cfg -eq "debug") {
-            $preset = "${{ matrix.preset_debug }}"
+          $ErrorActionPreference = "Stop"
+          if ($env:INPUT_CFG -eq "debug") {
+            $preset = $env:PRESET_DEBUG
           } else {
-            $preset = "${{ matrix.preset_release }}"
+            $preset = $env:PRESET_RELEASE
           }
-          if ("${{ github.ref }}".StartsWith("refs/tags/")) {
-            $label = "${{ github.ref_name }}"
+          if ($env:GH_REF.StartsWith("refs/tags/")) {
+            $label = $env:GH_REF_NAME
           } else {
-            $label = "${{ inputs.version_label }}"
+            $label = $env:INPUT_LABEL
             if ([string]::IsNullOrWhiteSpace($label)) {
               $label = "dev"
             }
@@ -93,7 +105,7 @@ jobs:
           $safeLabel = ($label -replace '[^A-Za-z0-9._-]', '-')
           Add-Content -Path $env:GITHUB_OUTPUT -Value "preset=$preset"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "label=$safeLabel"
-          Write-Host "Arch: ${{ matrix.arch }} | Preset: $preset | Label: $safeLabel"
+          Write-Host "Arch: $env:MATRIX_ARCH | Preset: $preset | Label: $safeLabel"
 
       - name: Cache vcpkg binary archives
         uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
@@ -156,29 +168,55 @@ jobs:
           }
           Write-Host "SPIR-V shader compiler (Vulkan): $($glslang.Source)"
           & $glslang.Source --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "glslang --version failed with exit code $LASTEXITCODE"
+          }
 
       - name: Configure
-        run: cmake --preset ${{ steps.meta.outputs.preset }}
+        shell: pwsh
+        env:
+          PRESET: ${{ steps.meta.outputs.preset }}
+        run: |
+          cmake --preset $env:PRESET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build
-        run: cmake --build --preset ${{ steps.meta.outputs.preset }}
+        shell: pwsh
+        env:
+          PRESET: ${{ steps.meta.outputs.preset }}
+        run: |
+          cmake --build --preset $env:PRESET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run unit tests (native host builds)
         if: ${{ !matrix.is_cross }}
-        run: ctest --preset ${{ steps.meta.outputs.preset }} --output-on-failure
+        shell: pwsh
+        env:
+          PRESET: ${{ steps.meta.outputs.preset }}
+        run: |
+          ctest --preset $env:PRESET --output-on-failure
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage portable bundle and verify DLL self-containment
         id: stage
         shell: pwsh
+        env:
+          MATRIX_ARCH: ${{ matrix.arch }}
+          MATRIX_TRIPLET: ${{ matrix.vcpkg_triplet }}
+          MATRIX_CRT_ARCH: ${{ matrix.crt_arch }}
+          MATRIX_PE_MACHINE: ${{ matrix.pe_machine }}
+          MATRIX_IS_CROSS: ${{ matrix.is_cross }}
+          META_PRESET: ${{ steps.meta.outputs.preset }}
+          META_LABEL: ${{ steps.meta.outputs.label }}
         run: |
           $ErrorActionPreference = "Stop"
-          $arch = "${{ matrix.arch }}"
-          $triplet = "${{ matrix.vcpkg_triplet }}"
-          $crtArch = "${{ matrix.crt_arch }}"
-          $expectedMachine = [Convert]::ToUInt16("${{ matrix.pe_machine }}", 16)
-          $isCross = "${{ matrix.is_cross }}" -eq "true"
-          $preset = "${{ steps.meta.outputs.preset }}"
-          $label = "${{ steps.meta.outputs.label }}"
+          $arch = $env:MATRIX_ARCH
+          $triplet = $env:MATRIX_TRIPLET
+          $crtArch = $env:MATRIX_CRT_ARCH
+          $expectedMachine = [Convert]::ToUInt16($env:MATRIX_PE_MACHINE, 16)
+          $isCross = $env:MATRIX_IS_CROSS -eq "true"
+          $preset = $env:META_PRESET
+          $label = $env:META_LABEL
           $buildDir = Join-Path $PWD "build\$preset"
           $distDir = Join-Path $PWD "dist"
           $bundleName = "mmep-$label-windows-$arch-portable"
@@ -291,6 +329,9 @@ jobs:
                 # VS 2022/2026 ships some official arm64\Microsoft.VC*.CRT DLLs (e.g. vcruntime140_1.dll)
                 # as ARM64X hybrid PE images (base COFF Machine=0x8664 + CHPE/ARM64X hybrid metadata).
                 $hdrOut = (& dumpbin /nologo /headers $binFile.FullName 2>&1) -join "`n"
+                if ($LASTEXITCODE -ne 0) {
+                  throw "dumpbin /headers failed ($LASTEXITCODE) on $($binFile.Name):`n$hdrOut"
+                }
                 if ($hdrOut -match "ARM64X|Hybrid|CHPE") {
                   $isValidArm64X = $true
                   Write-Host "Verified official ARM64X hybrid DLL: $($binFile.Name)"
@@ -356,6 +397,9 @@ jobs:
           "@ | Set-Content -Path (Join-Path $stageDir "PORTABLE_README.txt") -Encoding UTF8
 
           $cliDeps = (& dumpbin /nologo /dependents (Join-Path $stageDir "mmep-cli.exe") 2>&1) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($cliDeps)) {
+            throw "dumpbin /dependents failed ($LASTEXITCODE) for mmep-cli.exe:`n$cliDeps"
+          }
           if ($cliDeps -match '(?i)(SDL3|d3d12|dxgi|vulkan-1|opengl32)\.dll') {
             throw "mmep-cli.exe must remain strictly CPU-only (unexpected GUI/GPU DLL import):`n$cliDeps"
           }
@@ -424,12 +468,15 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TAG: ${{ github.ref_name }}
+          ZIP_PATH: ${{ steps.stage.outputs.zip_path }}
+          SHA_PATH: ${{ steps.stage.outputs.sha_path }}
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = "${{ github.ref_name }}"
-          $zipPath = "${{ steps.stage.outputs.zip_path }}"
-          $shaPath = "${{ steps.stage.outputs.sha_path }}"
+          $tag = $env:GH_TAG
+          $zipPath = $env:ZIP_PATH
+          $shaPath = $env:SHA_PATH
           gh release view "$tag" *> $null
           if ($LASTEXITCODE -ne 0) {
             gh release create "$tag" --title "MMEP $tag" --generate-notes *> $null

@@ -42,22 +42,27 @@ jobs:
 
       - name: Resolve build preset and archive label
         id: meta
+        env:
+          INPUT_CFG: ${{ inputs.build_config }}
+          INPUT_LABEL: ${{ inputs.version_label }}
+          GH_REF: ${{ github.ref }}
+          GH_REF_NAME: ${{ github.ref_name }}
         run: |
-          CFG="${{ inputs.build_config }}"
-          if [ "$CFG" = "debug" ]; then
+          set -euo pipefail
+          if [ "${INPUT_CFG:-}" = "debug" ]; then
             PRESET="macos-arm64-debug"
           else
             PRESET="macos-arm64-release"
           fi
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
-            LABEL="${{ github.ref_name }}"
+          if [[ "${GH_REF}" == refs/tags/* ]]; then
+            LABEL="${GH_REF_NAME}"
           else
-            LABEL="${{ inputs.version_label }}"
+            LABEL="${INPUT_LABEL:-}"
             if [ -z "$LABEL" ]; then
               LABEL="dev"
             fi
           fi
-          SAFE_LABEL="$(echo "$LABEL" | sed 's/[^A-Za-z0-9._-]/-/g')"
+          SAFE_LABEL="$(printf '%s' "$LABEL" | sed 's/[^A-Za-z0-9._-]/-/g')"
           echo "preset=${PRESET}" >> "$GITHUB_OUTPUT"
           echo "label=${SAFE_LABEL}" >> "$GITHUB_OUTPUT"
           echo "Preset: ${PRESET} | Label: ${SAFE_LABEL}"
@@ -73,6 +78,7 @@ jobs:
 
       - name: Prepare pinned vcpkg baseline
         run: |
+          set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
           echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}/vcpkg-archives" >> "$GITHUB_ENV"
           VCPKG_DIR="${RUNNER_TEMP}/vcpkg"
@@ -84,20 +90,27 @@ jobs:
           echo "VCPKG_ROOT=${VCPKG_DIR}" >> "$GITHUB_ENV"
 
       - name: Configure
-        run: cmake --preset "${{ steps.meta.outputs.preset }}"
+        env:
+          PRESET: ${{ steps.meta.outputs.preset }}
+        run: cmake --preset "${PRESET}"
 
       - name: Build
-        run: cmake --build --preset "${{ steps.meta.outputs.preset }}" -j
+        env:
+          PRESET: ${{ steps.meta.outputs.preset }}
+        run: cmake --build --preset "${PRESET}" -j
 
       - name: Run unit tests
-        run: ctest --preset "${{ steps.meta.outputs.preset }}" --output-on-failure
+        env:
+          PRESET: ${{ steps.meta.outputs.preset }}
+        run: ctest --preset "${PRESET}" --output-on-failure
 
       - name: Stage macOS ARM64 portable tarball and smoke-test
         id: stage
+        env:
+          PRESET: ${{ steps.meta.outputs.preset }}
+          LABEL: ${{ steps.meta.outputs.label }}
         run: |
           set -euo pipefail
-          PRESET="${{ steps.meta.outputs.preset }}"
-          LABEL="${{ steps.meta.outputs.label }}"
           BUILD_DIR="${PWD}/build/${PRESET}"
           DIST_DIR="${PWD}/dist"
           BUNDLE_NAME="mmep-${LABEL}-macos-arm64-portable"
@@ -133,7 +146,8 @@ jobs:
               exit 1
             fi
           done
-          if otool -L "${STAGE_DIR}/mmep-cli" | grep -iE '(Metal|QuartzCore|AppKit|Cocoa|SDL3|OpenGL|IOKit)'; then
+          CLI_OTOOL="$(otool -L "${STAGE_DIR}/mmep-cli")"
+          if printf '%s\n' "${CLI_OTOOL}" | grep -iE '(Metal|QuartzCore|AppKit|Cocoa|SDL3|OpenGL|IOKit)'; then
             echo "ERROR: mmep-cli must remain strictly CPU-only (found GUI/GPU framework link)!" >&2
             exit 1
           fi
@@ -181,9 +195,11 @@ jobs:
           EOF
 
           "${STAGE_DIR}/mmep-cli" version
-          "${STAGE_DIR}/mmep-cli" --help | grep -q "check-mods"
-          "${STAGE_DIR}/mmep-cli" --help | grep -q "render-map"
-          "${STAGE_DIR}/mmep-cli" export --help | grep -q -- "--up-axis"
+          CLI_HELP="$("${STAGE_DIR}/mmep-cli" --help)"
+          printf '%s\n' "${CLI_HELP}" | grep -F -q "check-mods"
+          printf '%s\n' "${CLI_HELP}" | grep -F -q "render-map"
+          EXPORT_HELP="$("${STAGE_DIR}/mmep-cli" export --help)"
+          printf '%s\n' "${EXPORT_HELP}" | grep -F -q -- "--up-axis"
 
           tar -C "${DIST_DIR}" -czf "${TAR_PATH}" "${BUNDLE_NAME}"
           (cd "${DIST_DIR}" && shasum -a 256 "${BUNDLE_NAME}.tar.gz" > "${SHA_PATH}")
@@ -207,11 +223,11 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          TAR_PATH: ${{ steps.stage.outputs.tar_path }}
+          SHA_PATH: ${{ steps.stage.outputs.sha_path }}
         run: |
           set -euo pipefail
-          TAG="${{ github.ref_name }}"
-          TAR_PATH="${{ steps.stage.outputs.tar_path }}"
-          SHA_PATH="${{ steps.stage.outputs.sha_path }}"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "MMEP $TAG" --generate-notes || true
           fi

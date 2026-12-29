@@ -4,6 +4,7 @@
 #include "app_bug_report.hpp"
 #include "app_logging.hpp"
 #include "app_state_internal.hpp"
+#include "ui_layout_internal.hpp"
 
 #include "mmep/assets/biome_colors.hpp"
 #include "mmep/assets/block_model.hpp"
@@ -1279,8 +1280,7 @@ void AppState::generate_bug_report_zip() {
                "Баг-репорт сохранён (без паролей и личных путей): " + mmep::io::path_to_utf8(res.value()));
     show_toast("Баг-репорт ZIP сохранён: " + mmep::io::path_to_utf8(res.value().filename()),
                res.value().parent_path());
-    const std::string url = "file://" + mmep::io::path_to_utf8(res.value().parent_path());
-    (void)SDL_OpenURL(url.c_str());
+    (void)open_path_in_os(res.value().parent_path(), this);
 }
 
 const StatusEntry* AppState::latest_status() const noexcept {
@@ -1309,6 +1309,8 @@ void AppState::clear_active_world_fields() {
     {
         std::lock_guard lock(job.mutex);
         job.has_mesh_stats = false;
+        job.last_mesh_stats = mmep::mesher::MeshStats{};
+        job.last_texture_count = 0;
         job.last_export_summary.clear();
         job.stream_batches.clear();
         job.progress_done = 0;
@@ -2262,6 +2264,8 @@ bool AppState::open_world(
     {
         std::lock_guard lock(job.mutex);
         job.has_mesh_stats = false;
+        job.last_mesh_stats = mmep::mesher::MeshStats{};
+        job.last_texture_count = 0;
         job.last_export_summary.clear();
         job.stream_batches.clear();
         job.progress_done = 0;
@@ -4139,7 +4143,7 @@ void AppState::apply_mmep_session_state(
         const auto& se = loaded.session_export;
         export_format = static_cast<ExportFormat>(std::clamp(se.export_format, 0, 2));
         export_preset = static_cast<ExportPreset>(std::clamp(se.export_preset, 0, 3));
-        glb_options.scale = se.glb_scale;
+        glb_options.scale = std::isfinite(se.glb_scale) ? std::clamp(se.glb_scale, 0.001f, 100.0f) : 1.0f;
         glb_options.atlas_gutter_px = std::clamp(se.glb_gutter_px, 0, 8);
         glb_options.embed_textures = se.glb_embed_textures;
         glb_options.double_sided_transparent = se.glb_double_sided;
@@ -4147,12 +4151,13 @@ void AppState::apply_mmep_session_state(
         glb_options.texture_mode = static_cast<mmep::exporter::TextureExportMode>(std::clamp(se.glb_texture_mode, 0, 2));
         glb_options.rotate_y_turns = ((se.glb_rotate_y_turns % 4) + 4) % 4;
         glb_options.up_axis_z = se.glb_up_axis_z;
-        obj_options.scale = se.obj_scale;
-        obj_options.export_textures = se.obj_export_textures;
+        obj_options.scale = std::isfinite(se.obj_scale) ? std::clamp(se.obj_scale, 0.001f, 100.0f) : 1.0f;
         obj_options.flip_v = se.obj_flip_v;
-        obj_options.split_groups_by_material = se.obj_split_groups;
         obj_options.split_mode = static_cast<mmep::exporter::GeometrySplitMode>(std::clamp(se.obj_split_mode, 0, 2));
         obj_options.texture_mode = static_cast<mmep::exporter::TextureExportMode>(std::clamp(se.obj_texture_mode, 0, 2));
+        obj_options.export_textures = (obj_options.texture_mode != mmep::exporter::TextureExportMode::SolidColors);
+        obj_options.split_groups_by_material =
+            (obj_options.split_mode == mmep::exporter::GeometrySplitMode::SplitByMaterial);
         obj_options.atlas_gutter_px = std::clamp(se.obj_atlas_gutter_px, 0, 8);
         obj_options.rotate_y_turns = ((se.obj_rotate_y_turns % 4) + 4) % 4;
         obj_options.up_axis_z = se.obj_up_axis_z;

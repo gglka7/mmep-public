@@ -911,6 +911,14 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
             break;
 
         case DialogAction::SaveAdapterTemplateJson: {
+            {
+                std::lock_guard lock(state.job.mutex);
+                if (state.job.has_mesh_stats) {
+                    state.pending_adapter_template_missing = state.job.last_mesh_stats.missing_block_counts;
+                } else {
+                    state.pending_adapter_template_missing = std::map<std::string, std::size_t>{};
+                }
+            }
             std::string p;
             const auto adir = state.user_adapters_dir();
             if (!adir.empty()) {
@@ -985,6 +993,8 @@ void process_pending_dialogs(AppState& state) {
                 state.exit_after_mmep_save = false;
                 state.pending_close_doc_idx = -1;
                 state.pending_close_doc_id = 0;
+            } else if (ev.action == DialogAction::SaveAdapterTemplateJson) {
+                state.pending_adapter_template_missing.reset();
             }
             continue;
         }

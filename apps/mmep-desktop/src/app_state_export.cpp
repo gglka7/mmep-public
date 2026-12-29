@@ -322,8 +322,12 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
         const auto active_split = (fmt == ExportFormat::Glb) ? glb_options.split_mode : obj_options.split_mode;
         m_opts.split_by_block_type = (active_split == mmep::exporter::GeometrySplitMode::SplitByBlockType);
     }
-    const mmep::exporter::GlbExportOptions g_opts = glb_options;
+    mmep::exporter::GlbExportOptions g_opts = glb_options;
+    g_opts.scale = (std::isfinite(g_opts.scale) && g_opts.scale > 0.0f)
+        ? std::clamp(g_opts.scale, 1e-4f, 1e4f) : 1.0f;
     mmep::exporter::ObjExportOptions o_opts = obj_options;
+    o_opts.scale = (std::isfinite(o_opts.scale) && o_opts.scale > 0.0f)
+        ? std::clamp(o_opts.scale, 1e-4f, 1e4f) : 1.0f;
     o_opts.export_textures = (o_opts.texture_mode != mmep::exporter::TextureExportMode::SolidColors);
     o_opts.split_groups_by_material = (o_opts.split_mode == mmep::exporter::GeometrySplitMode::SplitByMaterial);
     const mmep::exporter::SchemExportOptions s_opts = schem_options;
@@ -378,10 +382,19 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                 }
             } else if (do_tiles) {
                 // Разбиение большой сцены на тайлы K×K чанков (<stem>_x0_z0.glb / .obj)
-                const std::int32_t tile_blocks = tile_chunks * 16;
-                const std::int32_t tx_cnt = std::max<std::int32_t>(1, ((hi.x - lo.x) / tile_blocks) + 1);
-                const std::int32_t tz_cnt = std::max<std::int32_t>(1, ((hi.z - lo.z) / tile_blocks) + 1);
-                const std::size_t total_tiles = static_cast<std::size_t>(tx_cnt) * static_cast<std::size_t>(tz_cnt);
+                const std::int64_t tile_blocks = static_cast<std::int64_t>(tile_chunks) * 16LL;
+                const std::int64_t span_x = static_cast<std::int64_t>(hi.x) - static_cast<std::int64_t>(lo.x) + 1LL;
+                const std::int64_t span_z = static_cast<std::int64_t>(hi.z) - static_cast<std::int64_t>(lo.z) + 1LL;
+                const std::int64_t tx_cnt = std::max<std::int64_t>(1LL, (span_x + tile_blocks - 1LL) / tile_blocks);
+                const std::int64_t tz_cnt = std::max<std::int64_t>(1LL, (span_z + tile_blocks - 1LL) / tile_blocks);
+                constexpr std::int64_t kMaxDesktopExportTiles = 65536LL;
+                if (tx_cnt > kMaxDesktopExportTiles || tz_cnt > kMaxDesktopExportTiles ||
+                    tx_cnt * tz_cnt > kMaxDesktopExportTiles) {
+                    sev = StatusSeverity::Error;
+                    notice = "Слишком большая сетка тайлов экспорта (" + std::to_string(tx_cnt) + "×" +
+                             std::to_string(tz_cnt) + "); уменьшите область выделения или увеличьте размер тайла.";
+                } else {
+                const std::size_t total_tiles = static_cast<std::size_t>(tx_cnt * tz_cnt);
                 {
                     std::lock_guard lock(job.mutex);
                     job.progress_total = total_tiles;
@@ -402,22 +415,26 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                 bool failed = false;
                 bool cancelled = false;
 
-                for (std::int32_t tz = 0; tz < tz_cnt && !failed; ++tz) {
-                    for (std::int32_t tx = 0; tx < tx_cnt && !failed; ++tx) {
+                for (std::int64_t tz = 0; tz < tz_cnt && !failed; ++tz) {
+                    for (std::int64_t tx = 0; tx < tx_cnt && !failed; ++tx) {
                         if (job.cancel_requested.load(std::memory_order_relaxed)) {
                             cancelled = true;
                             break;
                         }
                         ++tile_idx;
+                        const std::int64_t tlx = static_cast<std::int64_t>(lo.x) + tx * tile_blocks;
+                        const std::int64_t tlz = static_cast<std::int64_t>(lo.z) + tz * tile_blocks;
+                        const std::int64_t thx = std::min<std::int64_t>(hi.x, tlx + tile_blocks - 1LL);
+                        const std::int64_t thz = std::min<std::int64_t>(hi.z, tlz + tile_blocks - 1LL);
                         const mmep::world::BlockPos t_lo{
-                            lo.x + tx * tile_blocks,
+                            static_cast<std::int32_t>(tlx),
                             lo.y,
-                            lo.z + tz * tile_blocks,
+                            static_cast<std::int32_t>(tlz),
                         };
                         const mmep::world::BlockPos t_hi{
-                            std::min(hi.x, t_lo.x + tile_blocks - 1),
+                            static_cast<std::int32_t>(thx),
                             hi.y,
-                            std::min(hi.z, t_lo.z + tile_blocks - 1),
+                            static_cast<std::int32_t>(thz),
                         };
                         {
                             std::lock_guard lock(job.mutex);
@@ -508,6 +525,7 @@ void AppState::start_export_job(const std::filesystem::path& output_path) {
                         summary = oss.str();
                         notice = "Тайловый экспорт завершён: " + stem + "_x*_z*" + ext + " | " + summary;
                     }
+                }
                 }
             } else {
                 mmep::assets::ModelResolver models(*vfs_ptr);

@@ -740,7 +740,10 @@ void AppState::clear_all_mods() {
 void AppState::move_mod(std::size_t idx, int delta) {
     if (is_streaming_3d_running()) {
         cancel_and_join_worker();
-    } else if (is_job_running() || idx >= asset_profile.mods.size()) {
+    } else if (is_job_running()) {
+        return;
+    }
+    if (idx >= asset_profile.mods.size()) {
         return;
     }
     const int target = static_cast<int>(idx) + delta;
@@ -999,9 +1002,13 @@ void AppState::remove_resource_pack(std::size_t idx) {
 }
 
 void AppState::rebuild_vfs() {
-    if (is_job_running()) {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед пересборкой VFS.");
         return;
     }
+    cancel_and_join_map_worker();
 
     // Объединяем Общие ресурсы (Ванила + глобальные моды/паки) и Локальные ресурсы текущей сессии мира.
     // При session_isolate_global_assets==true текущая сессия полностью изолирована от глобальных модов/паков!
@@ -1265,25 +1272,36 @@ std::filesystem::path AppState::user_adapters_dir() const {
 
 void AppState::save_missing_blocks_adapter_template(const std::filesystem::path& json_path) {
     if (json_path.empty()) {
+        pending_adapter_template_missing.reset();
         return;
     }
 
+    std::filesystem::path out_path = json_path;
+    if (!out_path.has_extension()) {
+        out_path += ".json";
+    }
+
     std::map<std::string, std::size_t> missing_counts;
-    {
+    if (pending_adapter_template_missing.has_value()) {
+        missing_counts = std::move(*pending_adapter_template_missing);
+        pending_adapter_template_missing.reset();
+    } else {
         std::lock_guard lock(job.mutex);
-        missing_counts = job.last_mesh_stats.missing_block_counts;
+        if (job.has_mesh_stats) {
+            missing_counts = job.last_mesh_stats.missing_block_counts;
+        }
     }
 
     const std::string payload = mmep::assets::generate_missing_blocks_adapter_template_v2(missing_counts);
 
     std::error_code ec;
-    if (json_path.has_parent_path()) {
-        std::filesystem::create_directories(json_path.parent_path(), ec);
+    if (out_path.has_parent_path()) {
+        std::filesystem::create_directories(out_path.parent_path(), ec);
     }
 
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(payload.data());
     auto wr = mmep::io::write_file_atomic_durable(
-        json_path,
+        out_path,
         std::span<const std::uint8_t>(bytes, payload.size()));
     if (!wr) {
         log_status(
@@ -1295,16 +1313,19 @@ void AppState::save_missing_blocks_adapter_template(const std::filesystem::path&
     const std::string msg =
         "Шаблон mmep_adapter.json (API v2) сохранён (" +
         std::to_string(missing_counts.size()) + " видов блоков): " +
-        mmep::io::path_to_utf8(json_path.filename());
+        mmep::io::path_to_utf8(out_path.filename());
     log_status(StatusSeverity::Success, msg);
-    show_toast(msg, json_path.parent_path());
+    show_toast(msg, out_path.parent_path());
 }
 
 void AppState::reload_mod_adapters() {
-    if (is_job_running() && !is_streaming_3d_running()) {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
         log_status(StatusSeverity::Warning, "Дождитесь завершения текущей фоновой задачи.");
         return;
     }
+    cancel_and_join_map_worker();
     reload_mod_adapters_from_vfs();
     ++vfs_generation;
     reset_editor_asset_caches();
@@ -1319,7 +1340,10 @@ void AppState::reload_mod_adapters() {
 }
 
 void AppState::load_asset_profile(const std::filesystem::path& json_path) {
-    if (is_job_running()) {
+    if (is_streaming_3d_running()) {
+        cancel_and_join_worker();
+    } else if (is_job_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения фоновой задачи перед загрузкой профиля ассетов.");
         return;
     }
 
