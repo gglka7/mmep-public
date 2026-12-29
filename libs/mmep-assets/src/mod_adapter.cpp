@@ -298,7 +298,7 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
         }
     }
 
-    // Schema v2: Declarative parametric 3D geometry templates (`box`, `cylinder`, `sloped_roof`)
+    // Schema v2: Declarative parametric 3D geometry templates (`box`, `cylinder`, `sloped_roof`, `sign_board`)
     if (j.contains("geometry_templates") && j["geometry_templates"].is_object()) {
         auto read_vec3 = [](const nlohmann::json& obj, const char* field, std::array<float, 3> fallback) {
             if (!obj.contains(field) || !obj[field].is_array() || obj[field].size() < 3) {
@@ -316,6 +316,41 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
             return out;
         };
 
+        // Parses `rotation_deg`: either a single scalar (Y-axis degrees) or `[rx, ry, rz]`.
+        auto read_rotation_deg = [](const nlohmann::json& obj) -> std::array<float, 3> {
+            std::array<float, 3> out = {0.0f, 0.0f, 0.0f};
+            if (!obj.contains("rotation_deg")) {
+                return out;
+            }
+            const auto& rj = obj["rotation_deg"];
+            if (rj.is_number()) {
+                const float v = rj.get<float>();
+                if (std::isfinite(v)) {
+                    out[1] = std::clamp(v, -360.0f, 360.0f);
+                }
+            } else if (rj.is_array() && rj.size() >= 3) {
+                for (std::size_t i = 0; i < 3; ++i) {
+                    if (rj[i].is_number()) {
+                        const float v = rj[i].get<float>();
+                        if (std::isfinite(v)) {
+                            out[i] = std::clamp(v, -360.0f, 360.0f);
+                        }
+                    }
+                }
+            }
+            return out;
+        };
+
+        auto parse_face_index = [](std::string_view key) noexcept -> int {
+            if (key == "down")  return 0;
+            if (key == "up")    return 1;
+            if (key == "north") return 2;
+            if (key == "south") return 3;
+            if (key == "west")  return 4;
+            if (key == "east")  return 5;
+            return -1;
+        };
+
         for (auto it = j["geometry_templates"].begin(); it != j["geometry_templates"].end(); ++it) {
             if (!it.value().is_object()) continue;
             const std::string key = normalize_id(it.key());
@@ -330,6 +365,7 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
             if (obj.contains("full_opaque") && obj["full_opaque"].is_boolean()) {
                 rule.full_opaque = obj["full_opaque"].get<bool>();
             }
+            rule.rotation_deg = read_rotation_deg(obj);
 
             constexpr std::size_t kMaxPrimsPerRule = 64;
             for (const auto& pj : obj["primitives"]) {
@@ -349,12 +385,57 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
                     prim.kind = ParametricPrimitiveKind::Cylinder;
                 } else if (ptype == "sloped_roof" || ptype == "slope" || ptype == "roof") {
                     prim.kind = ParametricPrimitiveKind::SlopedRoof;
+                } else if (ptype == "sign_board" || ptype == "signboard") {
+                    prim.kind = ParametricPrimitiveKind::SignBoard;
                 } else {
                     continue;
                 }
-                prim.from = read_vec3(pj, "from", {0.0f, 0.0f, 0.0f});
-                prim.to = read_vec3(pj, "to", {16.0f, 16.0f, 16.0f});
+
+                std::array<float, 3> default_from = {0.0f, 0.0f, 0.0f};
+                std::array<float, 3> default_to = {16.0f, 16.0f, 16.0f};
+                if (prim.kind == ParametricPrimitiveKind::SignBoard) {
+                    std::string mount;
+                    if (pj.contains("mount") && pj["mount"].is_string()) {
+                        mount = pj["mount"].get<std::string>();
+                        for (char& ch : mount) {
+                            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        }
+                    } else if (pj.contains("wall") && pj["wall"].is_boolean() && pj["wall"].get<bool>()) {
+                        mount = "wall";
+                    }
+                    const bool has_custom_bounds = pj.contains("from") || pj.contains("to");
+                    if (mount == "wall") {
+                        default_from = {0.0f, 4.5f, 14.67f};
+                        default_to = {16.0f, 12.5f, 16.0f};
+                        prim.sign_has_post = false;
+                    } else if (mount == "hanging") {
+                        default_from = {1.0f, 0.0f, 7.0f};
+                        default_to = {15.0f, 10.0f, 9.0f};
+                        prim.sign_has_post = false;
+                    } else {
+                        default_from = {0.0f, 9.0f, 7.33f};
+                        default_to = {16.0f, 17.0f, 8.67f};
+                        prim.sign_has_post = (mount == "standing") || !has_custom_bounds;
+                    }
+                    if (pj.contains("post") && pj["post"].is_boolean()) {
+                        prim.sign_has_post = pj["post"].get<bool>();
+                    }
+                    if (pj.contains("post_width") && pj["post_width"].is_number()) {
+                        const float pw = pj["post_width"].get<float>();
+                        if (std::isfinite(pw)) {
+                            prim.post_width = std::clamp(pw, 0.25f, 8.0f);
+                        }
+                    }
+                    if (pj.contains("post_texture") && pj["post_texture"].is_string()) {
+                        prim.post_texture = normalize_id(pj["post_texture"].get<std::string>());
+                    }
+                }
+
+                prim.from = read_vec3(pj, "from", default_from);
+                prim.to = read_vec3(pj, "to", default_to);
                 prim.center = read_vec3(pj, "center", {8.0f, 8.0f, 8.0f});
+                prim.origin = read_vec3(pj, "origin", {8.0f, 8.0f, 8.0f});
+                prim.rotation_deg = read_rotation_deg(pj);
                 if (pj.contains("radius") && pj["radius"].is_number()) {
                     const float r = pj["radius"].get<float>();
                     if (std::isfinite(r)) prim.radius = std::clamp(r, 0.05f, 32.0f);
@@ -375,6 +456,34 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
                 }
                 if (pj.contains("texture") && pj["texture"].is_string()) {
                     prim.texture = normalize_id(pj["texture"].get<std::string>());
+                }
+                if (pj.contains("faces") && pj["faces"].is_object()) {
+                    for (auto fit = pj["faces"].begin(); fit != pj["faces"].end(); ++fit) {
+                        std::string fkey = fit.key();
+                        for (char& ch : fkey) {
+                            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                        }
+                        std::string tex_val;
+                        if (fit.value().is_string()) {
+                            tex_val = normalize_id(fit.value().get<std::string>());
+                        } else if (fit.value().is_object() &&
+                                   fit.value().contains("texture") &&
+                                   fit.value()["texture"].is_string()) {
+                            tex_val = normalize_id(fit.value()["texture"].get<std::string>());
+                        }
+                        if (tex_val.empty()) continue;
+
+                        const int fi = parse_face_index(fkey);
+                        if (fi >= 0) {
+                            prim.face_textures[static_cast<std::size_t>(fi)] = std::move(tex_val);
+                        } else if (fkey == "front" && prim.face_textures[2].empty()) {
+                            prim.face_textures[2] = std::move(tex_val);
+                        } else if (fkey == "back" && prim.face_textures[3].empty()) {
+                            prim.face_textures[3] = std::move(tex_val);
+                        } else if (fkey == "all" && prim.texture.empty()) {
+                            prim.texture = std::move(tex_val);
+                        }
+                    }
                 }
                 if (pj.contains("tint")) {
                     prim.tint = parse_tint_spec(pj["tint"]);

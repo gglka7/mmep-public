@@ -44,26 +44,35 @@ enum class ParametricPrimitiveKind : std::uint8_t {
     Box        = 0, // Axis-aligned box [from..to] in 0..16 pixel coordinates
     Cylinder   = 1, // N-sided cylinder/pillar/pipe around center with radius & height (0..16 coords)
     SlopedRoof = 2, // Triangular-prism sloped roof [from..to] rising toward -Z (rotates with `facing`)
+    SignBoard  = 3, // Sign/plaque board [from..to] with full 0..1 front/back UVs & optional support post
 };
 
 struct ParametricPrimitive {
     ParametricPrimitiveKind kind = ParametricPrimitiveKind::Box;
-    std::array<float, 3> from = {0.0f, 0.0f, 0.0f};   // Box / SlopedRoof min (0..16)
-    std::array<float, 3> to = {16.0f, 16.0f, 16.0f};  // Box / SlopedRoof max (0..16)
+    std::array<float, 3> from = {0.0f, 0.0f, 0.0f};   // Box / SlopedRoof / SignBoard min (0..16)
+    std::array<float, 3> to = {16.0f, 16.0f, 16.0f};  // Box / SlopedRoof / SignBoard max (0..16)
     std::array<float, 3> center = {8.0f, 8.0f, 8.0f}; // Cylinder center (0..16)
+    std::array<float, 3> origin = {8.0f, 8.0f, 8.0f}; // Local rotation pivot (0..16, default block center)
+    std::array<float, 3> rotation_deg = {0.0f, 0.0f, 0.0f}; // Local Euler rotation [rx, ry, rz] in degrees
     float radius = 4.0f;                               // Cylinder radius (pixels)
     float height = 16.0f;                              // Cylinder height (pixels)
     char axis = 'y';                                   // Cylinder axis ('x', 'y', 'z')
     int segments = 12;                                 // Cylinder sides [4..24]
-    std::string texture;                               // Texture ID (e.g. "mymod:block/pipe")
+    bool sign_has_post = false;                        // SignBoard: emit vertical support post under board
+    float post_width = 1.34f;                          // SignBoard: post width in pixels [0.25..8.0]
+    std::string post_texture;                          // SignBoard: optional post texture override
+    std::string texture;                               // Default texture ID (e.g. "mymod:block/pipe")
+    // Per-face texture overrides indexed by Direction: [0]=down, [1]=up, [2]=north, [3]=south, [4]=west, [5]=east
+    std::array<std::string, 6> face_textures;
     std::optional<AdapterTintSpec> tint;
     std::optional<AlphaClass> alpha;
     std::uint8_t emissive = 0;                         // 0..15
 };
 
 struct ParametricGeometryRule {
-    bool facing_rotate = true; // Auto-rotate primitives by blockstate `facing` property
+    bool facing_rotate = true; // Auto-rotate primitives by blockstate `facing` or `rotation` property
     bool full_opaque = false;
+    std::array<float, 3> rotation_deg = {0.0f, 0.0f, 0.0f}; // Optional rule-wide base rotation around [8,8,8]
     std::vector<ParametricPrimitive> primitives;
 };
 
@@ -109,7 +118,6 @@ public:
     [[nodiscard]] std::size_t geometry_template_count() const noexcept { return geometry_templates_.size(); }
     [[nodiscard]] const std::vector<std::string>& loaded_sources() const noexcept { return loaded_sources_; }
 
-private:
     struct TransparentStringHash {
         using is_transparent = void;
         std::size_t operator()(std::string_view sv) const noexcept {
@@ -120,12 +128,27 @@ private:
         }
     };
 
-    std::unordered_map<std::string, BlockAliasRule, TransparentStringHash, std::equal_to<>> block_aliases_;
-    std::unordered_map<std::string, std::string, TransparentStringHash, std::equal_to<>> texture_aliases_;
-    std::unordered_map<std::string, AdapterTintSpec, TransparentStringHash, std::equal_to<>> block_tints_;
-    std::unordered_map<std::string, AlphaClass, TransparentStringHash, std::equal_to<>> alpha_overrides_;
-    std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> hidden_technical_blocks_;
-    std::unordered_map<std::string, ParametricGeometryRule, TransparentStringHash, std::equal_to<>> geometry_templates_;
+    using BlockAliasMap = std::unordered_map<std::string, BlockAliasRule, TransparentStringHash, std::equal_to<>>;
+    using TextureAliasMap = std::unordered_map<std::string, std::string, TransparentStringHash, std::equal_to<>>;
+    using BlockTintMap = std::unordered_map<std::string, AdapterTintSpec, TransparentStringHash, std::equal_to<>>;
+    using AlphaOverrideMap = std::unordered_map<std::string, AlphaClass, TransparentStringHash, std::equal_to<>>;
+    using HiddenBlockSet = std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>;
+    using GeometryTemplateMap = std::unordered_map<std::string, ParametricGeometryRule, TransparentStringHash, std::equal_to<>>;
+
+    [[nodiscard]] const BlockAliasMap& block_aliases() const noexcept { return block_aliases_; }
+    [[nodiscard]] const TextureAliasMap& texture_aliases() const noexcept { return texture_aliases_; }
+    [[nodiscard]] const BlockTintMap& block_tints() const noexcept { return block_tints_; }
+    [[nodiscard]] const AlphaOverrideMap& alpha_overrides() const noexcept { return alpha_overrides_; }
+    [[nodiscard]] const HiddenBlockSet& hidden_technical_blocks() const noexcept { return hidden_technical_blocks_; }
+    [[nodiscard]] const GeometryTemplateMap& geometry_templates() const noexcept { return geometry_templates_; }
+
+private:
+    BlockAliasMap block_aliases_;
+    TextureAliasMap texture_aliases_;
+    BlockTintMap block_tints_;
+    AlphaOverrideMap alpha_overrides_;
+    HiddenBlockSet hidden_technical_blocks_;
+    GeometryTemplateMap geometry_templates_;
     std::vector<std::string> loaded_sources_;
 };
 

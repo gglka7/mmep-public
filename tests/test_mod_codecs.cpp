@@ -1395,3 +1395,246 @@ TEST_CASE("ModCodecs Wave 3A: Domum Ornamentum, Supplementaries Mimic, OBJ .mtl,
     CHECK(tinted_hedge);
     CHECK(tinted_clover);
 }
+
+TEST_CASE("Modding API v2: sign_board primitive, rotation_deg & per-face textures emit outward CCW geometry",
+          "[mod_codecs][adapters][v2]") {
+    const auto front_png = make_solid_png(16, 16, {230, 50, 50, 255});
+    const auto back_png  = make_solid_png(16, 16, {60, 60, 70, 255});
+    const auto top_png   = make_solid_png(16, 16, {80, 180, 90, 255});
+    const auto bot_png   = make_solid_png(16, 16, {120, 90, 60, 255});
+    const auto east_png  = make_solid_png(16, 16, {90, 130, 220, 255});
+    const auto west_png  = make_solid_png(16, 16, {220, 190, 60, 255});
+    const auto post_png  = make_solid_png(16, 16, {150, 150, 155, 255});
+
+    auto z = io::create_zip_in_memory({
+        {"assets/mymod/textures/block/sign_front.png", front_png},
+        {"assets/mymod/textures/block/sign_back.png", back_png},
+        {"assets/mymod/textures/block/crate_top.png", top_png},
+        {"assets/mymod/textures/block/crate_bottom.png", bot_png},
+        {"assets/mymod/textures/block/crate_east.png", east_png},
+        {"assets/mymod/textures/block/crate_west.png", west_png},
+        {"assets/mymod/textures/block/metal_post.png", post_png},
+    });
+    REQUIRE(z.ok());
+
+    assets::AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"m", "V2Ext", assets::SourceLayer::Mod, {}, true, 0}, z.value()).ok());
+    assets::TextureRegistry textures(vfs);
+    assets::BiomeColorRegistry biomes(vfs);
+    assets::ModelResolver models(vfs);
+
+    assets::ModAdapterRegistry adapters;
+    const std::string v2_json = R"({
+        "schema_version": 2,
+        "texture_aliases": {
+            "mymod:block/virtual_front": "mymod:block/sign_front"
+        },
+        "geometry_templates": {
+            "mymod:standing_sign": {
+                "facing_rotate": true,
+                "primitives": [
+                    {
+                        "type": "sign_board",
+                        "mount": "standing",
+                        "post": true,
+                        "post_width": 1.6,
+                        "post_texture": "mymod:block/metal_post",
+                        "texture": "mymod:block/sign_back",
+                        "faces": {
+                            "north": "mymod:block/virtual_front",
+                            "south": "mymod:block/sign_back"
+                        }
+                    }
+                ]
+            },
+            "mymod:wall_plaque": {
+                "facing_rotate": true,
+                "primitives": [
+                    {
+                        "type": "sign_board",
+                        "mount": "wall",
+                        "texture": "mymod:block/sign_back",
+                        "faces": {
+                            "north": {"texture": "mymod:block/sign_front"}
+                        }
+                    }
+                ]
+            },
+            "mymod:rotated_crate": {
+                "facing_rotate": false,
+                "rotation_deg": 90,
+                "primitives": [
+                    {
+                        "type": "box",
+                        "from": [2, 0, 2],
+                        "to": [14, 12, 14],
+                        "rotation_deg": [0, 45, 15],
+                        "origin": [8, 6, 8],
+                        "faces": {
+                            "up": "mymod:block/crate_top",
+                            "down": "mymod:block/crate_bottom",
+                            "north": "mymod:block/sign_front",
+                            "south": "mymod:block/sign_back",
+                            "east": "mymod:block/crate_east",
+                            "west": "mymod:block/crate_west"
+                        }
+                    }
+                ]
+            },
+            "mymod:barrel_pipe": {
+                "facing_rotate": false,
+                "primitives": [
+                    {
+                        "type": "cylinder",
+                        "center": [8, 8, 8],
+                        "radius": 6,
+                        "height": 14,
+                        "axis": "y",
+                        "segments": 8,
+                        "rotation_deg": 30,
+                        "texture": "mymod:block/sign_back",
+                        "faces": {
+                            "up": "mymod:block/crate_top",
+                            "down": "mymod:block/crate_bottom"
+                        }
+                    }
+                ]
+            },
+            "mymod:gabled_roof": {
+                "facing_rotate": true,
+                "primitives": [
+                    {
+                        "type": "sloped_roof",
+                        "from": [0, 0, 0],
+                        "to": [16, 16, 16],
+                        "texture": "mymod:block/sign_back",
+                        "faces": {
+                            "up": "mymod:block/crate_top",
+                            "down": "mymod:block/crate_bottom",
+                            "north": "mymod:block/sign_front",
+                            "east": "mymod:block/crate_east",
+                            "west": "mymod:block/crate_west"
+                        }
+                    }
+                ]
+            }
+        }
+    })";
+    auto load_res = adapters.load_from_json(v2_json, "v2_ext.json");
+    REQUIRE(load_res.ok());
+    CHECK(adapters.geometry_template_count() == 5);
+    CHECK(adapters.geometry_templates().size() == 5);
+
+    const auto* standing_rule = adapters.find_geometry_template("mymod:standing_sign");
+    REQUIRE(standing_rule != nullptr);
+    REQUIRE(standing_rule->primitives.size() == 1);
+    CHECK(standing_rule->primitives[0].kind == assets::ParametricPrimitiveKind::SignBoard);
+    CHECK(standing_rule->primitives[0].sign_has_post);
+    CHECK(standing_rule->primitives[0].face_textures[2] == "mymod:block/virtual_front");
+
+    const auto* crate_rule = adapters.find_geometry_template("mymod:rotated_crate");
+    REQUIRE(crate_rule != nullptr);
+    CHECK(crate_rule->rotation_deg[1] == 90.0f);
+    CHECK(crate_rule->primitives[0].rotation_deg[1] == 45.0f);
+    CHECK(crate_rule->primitives[0].rotation_deg[2] == 15.0f);
+
+    world::BlockStateInterner binterner;
+    world::BiomeInterner bio_interner;
+    auto chunk = std::make_shared<world::ChunkData>();
+    chunk->pos = {0, 0};
+
+    // Standing sign with Minecraft 0..15 rotation=4 (West)
+    chunk->set_block(1, 64, 2, binterner.intern(world::BlockState{"mymod:standing_sign", {{"rotation", "4"}}, {}}));
+    // Wall plaque facing East
+    chunk->set_block(4, 64, 2, binterner.intern(world::BlockState{"mymod:wall_plaque", {{"facing", "east"}}, {}}));
+    // Multi-face rotated crate
+    chunk->set_block(7, 64, 2, binterner.intern(world::BlockState{"mymod:rotated_crate", {}, {}}));
+    // Barrel cylinder with per-face caps
+    chunk->set_block(10, 64, 2, binterner.intern(world::BlockState{"mymod:barrel_pipe", {}, {}}));
+    // Per-face sloped roof
+    chunk->set_block(13, 64, 2, binterner.intern(world::BlockState{"mymod:gabled_roof", {{"facing", "south"}}, {}}));
+
+    mesher::ChunkGridSnapshot snap;
+    snap.block_interner = &binterner;
+    snap.biome_interner = &bio_interner;
+    snap.chunks[{0, 0}] = chunk;
+
+    mesher::MeshOptions opts{};
+    opts.adapters = &adapters;
+    auto mesh = mesher::mesh_snapshot_box(snap, models, textures, biomes, {1, 64, 2}, {14, 65, 3}, opts);
+    REQUIRE(mesh.ok());
+    CHECK(mesh.value().stats.missing_model_blocks == 0);
+    check_all_triangles_outward_ccw(mesh.value());
+
+    // Verify ALL 7 distinct textures (including aliased virtual_front -> sign_front and post_texture) were emitted
+    auto has_tex = [&](std::string_view tid) {
+        return std::find(mesh.value().texture_ids.begin(), mesh.value().texture_ids.end(), tid) !=
+               mesh.value().texture_ids.end();
+    };
+    CHECK(has_tex("mymod:block/sign_front"));
+    CHECK(has_tex("mymod:block/sign_back"));
+    CHECK(has_tex("mymod:block/crate_top"));
+    CHECK(has_tex("mymod:block/crate_bottom"));
+    CHECK(has_tex("mymod:block/crate_east"));
+    CHECK(has_tex("mymod:block/crate_west"));
+    CHECK(has_tex("mymod:block/metal_post"));
+
+    // Verify standing sign rotation=4 (West) actually rotated its front face normal to (-1, 0, 0)
+    auto sign_only = mesher::mesh_snapshot_box(snap, models, textures, biomes, {1, 64, 2}, {1, 64, 2}, opts);
+    REQUIRE(sign_only.ok());
+    check_all_triangles_outward_ccw(sign_only.value());
+    // Board (6 faces = 12 tris) + Post with post_width=1.6 > board thickness 1.34 (6 faces = 12 tris) = 24 triangles!
+    CHECK(sign_only.value().stats.total_triangles == 24);
+    bool front_faces_west_full_uv = false;
+    for (const auto& b : sign_only.value().batches) {
+        if (sign_only.value().texture_ids[b.texture_index] == "mymod:block/sign_front") {
+            REQUIRE(b.vertices.size() >= 4);
+            // Normal should point West (-X)
+            if (b.vertices[0].normal[0] < -0.95f && std::fabs(b.vertices[0].normal[2]) < 0.05f) {
+                // Full 0..1 UVs on sign front face
+                float min_u = 1.0f, max_u = 0.0f, min_v = 1.0f, max_v = 0.0f;
+                for (const auto& v : b.vertices) {
+                    min_u = std::min(min_u, v.uv[0]);
+                    max_u = std::max(max_u, v.uv[0]);
+                    min_v = std::min(min_v, v.uv[1]);
+                    max_v = std::max(max_v, v.uv[1]);
+                }
+                if (min_u <= 0.01f && max_u >= 0.99f && min_v <= 0.01f && max_v >= 0.99f) {
+                    front_faces_west_full_uv = true;
+                }
+            }
+        }
+    }
+    CHECK(front_faces_west_full_uv);
+
+    // Verify wall_plaque facing=east sits flush against the West (-X) wall (min X == 0 in local mesh space)
+    auto wall_only = mesher::mesh_snapshot_box(snap, models, textures, biomes, {4, 64, 2}, {4, 64, 2}, opts);
+    REQUIRE(wall_only.ok());
+    CHECK(wall_only.value().stats.total_triangles == 12); // Board only, no post
+    float wall_min_x = 1e9f;
+    for (const auto& b : wall_only.value().batches) {
+        for (const auto& v : b.vertices) {
+            wall_min_x = std::min(wall_min_x, v.pos[0]);
+        }
+    }
+    // MeshResult coordinates are relative to min_pos={4,64,2}; facing=east puts +Z back at local x=0.0
+    CHECK(std::fabs(wall_min_x - 0.0f) < 1e-4f);
+
+    // Verify rotated_crate's rule rotation_deg (90 Y) + prim rotation_deg ([0, 45, 15]) tilted the Up face normal
+    auto crate_only = mesher::mesh_snapshot_box(snap, models, textures, biomes, {7, 64, 2}, {7, 64, 2}, opts);
+    REQUIRE(crate_only.ok());
+    check_all_triangles_outward_ccw(crate_only.value());
+    bool top_face_tilted = false;
+    for (const auto& b : crate_only.value().batches) {
+        if (crate_only.value().texture_ids[b.texture_index] == "mymod:block/crate_top") {
+            REQUIRE(b.vertices.size() >= 4);
+            // 15 deg Z tilt -> normal.y ~= cos(15 deg) ~= 0.966, horizontal length ~= sin(15 deg) ~= 0.259
+            const float ny = b.vertices[0].normal[1];
+            const float horiz = std::hypot(b.vertices[0].normal[0], b.vertices[0].normal[2]);
+            if (std::fabs(ny - 0.9659f) < 0.01f && std::fabs(horiz - 0.2588f) < 0.01f) {
+                top_face_tilted = true;
+            }
+        }
+    }
+    CHECK(top_face_tilted);
+}
