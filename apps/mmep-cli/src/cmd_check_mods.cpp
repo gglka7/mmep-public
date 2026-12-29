@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_check_mods.hpp"
+#include "cli_utils.hpp"
 
 #include "mmep/assets/asset_vfs.hpp"
 #include "mmep/assets/block_model.hpp"
@@ -32,22 +33,8 @@
 namespace mmep::cli {
 namespace {
 
-std::string to_lower_ascii(std::string s) {
-    for (char& ch : s) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return s;
-}
-
 bool parse_i32(const char* s, std::int32_t& out) {
-    try {
-        std::size_t idx = 0;
-        const std::string str(s);
-        out = std::stoi(str, &idx);
-        return idx == str.size();
-    } catch (...) {
-        return false;
-    }
+    return s != nullptr && parse_i32_exact(s, out);
 }
 
 std::string extract_namespace(std::string_view block_id) {
@@ -55,15 +42,15 @@ std::string extract_namespace(std::string_view block_id) {
     if (colon == std::string_view::npos || colon == 0) {
         return "minecraft";
     }
-    return to_lower_ascii(std::string(block_id.substr(0, colon)));
+    return to_lower_ascii(block_id.substr(0, colon));
 }
 
 std::string extract_path(std::string_view block_id) {
     const std::size_t colon = block_id.find(':');
     if (colon == std::string_view::npos) {
-        return to_lower_ascii(std::string(block_id));
+        return to_lower_ascii(block_id);
     }
-    return to_lower_ascii(std::string(block_id.substr(colon + 1)));
+    return to_lower_ascii(block_id.substr(colon + 1));
 }
 
 bool is_builtin_rendered_block(std::string_view block_id) noexcept {
@@ -143,15 +130,40 @@ int cmd_check_mods(int argc, char** argv) {
             print_check_mods_help();
             return 0;
         } else if (arg == "--mods-dir" && i + 1 < argc) {
-            mod_dirs.emplace_back(io::path_from_utf8(argv[++i]));
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--mods-dir path cannot be empty");
+                return 1;
+            }
+            mod_dirs.emplace_back(io::path_from_utf8(v));
         } else if (arg == "--mod" && i + 1 < argc) {
-            mod_jars.emplace_back(io::path_from_utf8(argv[++i]));
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--mod path cannot be empty");
+                return 1;
+            }
+            mod_jars.emplace_back(io::path_from_utf8(v));
         } else if (arg == "--jar" && i + 1 < argc) {
-            client_jar = io::path_from_utf8(argv[++i]);
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--jar path cannot be empty");
+                return 1;
+            }
+            client_jar = io::path_from_utf8(v);
         } else if (arg == "--rp" && i + 1 < argc) {
-            resource_packs.emplace_back(io::path_from_utf8(argv[++i]));
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--rp path cannot be empty");
+                return 1;
+            }
+            resource_packs.emplace_back(io::path_from_utf8(v));
         } else if (arg == "--dim" && i + 1 < argc) {
-            target_dim = argv[++i];
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--dim value cannot be empty");
+                return 1;
+            }
+            target_dim = std::string(v);
         } else if (arg == "--max-chunks" && i + 1 < argc) {
             if (!parse_i32(argv[++i], max_chunks) || max_chunks < 0) {
                 spdlog::error("Invalid --max-chunks value (must be >= 0)");
@@ -189,6 +201,20 @@ int cmd_check_mods(int argc, char** argv) {
         return 1;
     }
     has_box = has_min && has_max;
+    const std::int32_t box_x0 = has_box ? std::min(min_pos.x, max_pos.x) : 0;
+    const std::int32_t box_x1 = has_box ? std::max(min_pos.x, max_pos.x) : 0;
+    const std::int32_t box_y0 = has_box ? std::min(min_pos.y, max_pos.y) : 0;
+    const std::int32_t box_y1 = has_box ? std::max(min_pos.y, max_pos.y) : 0;
+    const std::int32_t box_z0 = has_box ? std::min(min_pos.z, max_pos.z) : 0;
+    const std::int32_t box_z1 = has_box ? std::max(min_pos.z, max_pos.z) : 0;
+    if (has_box &&
+        (box_x0 < -world::kMinecraftPackedPosLimit || box_x1 >= world::kMinecraftPackedPosLimit ||
+         box_z0 < -world::kMinecraftPackedPosLimit || box_z1 >= world::kMinecraftPackedPosLimit ||
+         box_y0 < -2048 || box_y1 > 2048)) {
+        spdlog::error("Box bounds out of safe Minecraft coordinate range (XZ in [{}, {}], Y in [-2048, 2048])",
+                      -world::kMinecraftPackedPosLimit, world::kMinecraftPackedPosLimit - 1);
+        return 1;
+    }
 
     std::error_code ec;
     if (!std::filesystem::is_directory(world_dir, ec) || ec) {
@@ -198,8 +224,18 @@ int cmd_check_mods(int argc, char** argv) {
 
     const auto t0 = std::chrono::steady_clock::now();
 
-    // 1. Mount Asset VFS (Vanilla -> Mods -> ResourcePacks)
+    // 1. Inspect world summary & dimensions first so we validate the world and configure pack_format.
+    const world::WorldSummary summary = world::inspect_world_summary(world_dir);
+    const auto all_dims = world::discover_dimensions(world_dir);
+    if (!summary.has_level_dat && all_dims.empty()) {
+        spdlog::error("Directory does not look like a Minecraft world (missing level.dat and region directories): {}",
+                      io::path_to_utf8(world_dir));
+        return 1;
+    }
+
+    // 2. Mount Asset VFS (Vanilla -> Mods -> ResourcePacks)
     assets::AssetVfs vfs;
+    vfs.set_target_pack_format(infer_pack_format_from_data_version(summary.data_version));
     bool vanilla_jar_mounted = false;
     if (!client_jar.empty()) {
         auto r = vfs.add_path_source({"vanilla", "Vanilla", assets::SourceLayer::VanillaBase, client_jar, true, 0});
@@ -279,19 +315,7 @@ int cmd_check_mods(int argc, char** argv) {
     (void)adapters.load_from_vfs(vfs);
     const auto& codecs = mod_codecs::default_mod_codec_registry();
 
-    // 2. Read world summary (declared mods) & legacy 1.12 FML block ID map (if any)
-    const world::WorldSummary summary = world::inspect_world_summary(world_dir);
-    std::unordered_map<std::uint16_t, std::string> legacy_fml_ids;
-    {
-        world::WorldSessionOptions wopt{};
-        wopt.read_only = true;
-        if (auto ws = world::WorldSession::open(world_dir, "minecraft:overworld", wopt)) {
-            legacy_fml_ids = ws.value()->legacy_fml_block_ids();
-        }
-    }
-
     // 3. Fast read-only scan of chunk palettes across selected dimension(s)
-    const auto all_dims = world::discover_dimensions(world_dir);
     std::vector<world::DimensionInfo> scan_dims;
     for (const auto& d : all_dims) {
         if (target_dim == "all" || d.id == target_dim) {
@@ -303,10 +327,21 @@ int cmd_check_mods(int argc, char** argv) {
         return 1;
     }
 
-    const std::int32_t box_cx0 = has_box ? world::block_to_chunk(std::min(min_pos.x, max_pos.x)) : 0;
-    const std::int32_t box_cx1 = has_box ? world::block_to_chunk(std::max(min_pos.x, max_pos.x)) : 0;
-    const std::int32_t box_cz0 = has_box ? world::block_to_chunk(std::min(min_pos.z, max_pos.z)) : 0;
-    const std::int32_t box_cz1 = has_box ? world::block_to_chunk(std::max(min_pos.z, max_pos.z)) : 0;
+    // Read legacy 1.12 FML block ID map using an actually present dimension
+    std::unordered_map<std::uint16_t, std::string> legacy_fml_ids;
+    if (!scan_dims.empty() || !all_dims.empty()) {
+        const std::string& fml_dim = !scan_dims.empty() ? scan_dims.front().id : all_dims.front().id;
+        world::WorldSessionOptions wopt{};
+        wopt.read_only = true;
+        if (auto ws = world::WorldSession::open(world_dir, fml_dim, wopt)) {
+            legacy_fml_ids = ws.value()->legacy_fml_block_ids();
+        }
+    }
+
+    const std::int64_t box_cx0 = has_box ? static_cast<std::int64_t>(world::block_to_chunk(box_x0)) : 0LL;
+    const std::int64_t box_cx1 = has_box ? static_cast<std::int64_t>(world::block_to_chunk(box_x1)) : 0LL;
+    const std::int64_t box_cz0 = has_box ? static_cast<std::int64_t>(world::block_to_chunk(box_z0)) : 0LL;
+    const std::int64_t box_cz1 = has_box ? static_cast<std::int64_t>(world::block_to_chunk(box_z1)) : 0LL;
 
     struct BlockSeenInfo {
         std::size_t chunks_seen = 0;
@@ -319,6 +354,7 @@ int cmd_check_mods(int argc, char** argv) {
     nbt::ParseOptions nbt_opts{};
     nbt_opts.max_decompressed_bytes = 16ULL * 1024ULL * 1024ULL;
     nbt_opts.max_total_alloc_bytes = 32ULL * 1024ULL * 1024ULL;
+    nbt_opts.chunk_geometry_only = true;
 
     std::size_t chunks_total = 0;
     std::size_t chunks_scanned = 0;
@@ -329,14 +365,12 @@ int cmd_check_mods(int argc, char** argv) {
         scanned_dims_json.push_back(dim.id);
         const auto region_files = world::list_region_files(dim.region_dir);
         for (const auto& rf : region_files) {
-            if (has_box) {
-                const std::int32_t r_cx0 = rf.pos.x * 32;
-                const std::int32_t r_cx1 = r_cx0 + 31;
-                const std::int32_t r_cz0 = rf.pos.z * 32;
-                const std::int32_t r_cz1 = r_cz0 + 31;
-                if (r_cx1 < box_cx0 || r_cx0 > box_cx1 || r_cz1 < box_cz0 || r_cz0 > box_cz1) {
-                    continue;
-                }
+            const std::int64_t r_cx0 = static_cast<std::int64_t>(rf.pos.x) * 32LL;
+            const std::int64_t r_cx1 = r_cx0 + 31LL;
+            const std::int64_t r_cz0 = static_cast<std::int64_t>(rf.pos.z) * 32LL;
+            const std::int64_t r_cz1 = r_cz0 + 31LL;
+            if (has_box && (r_cx1 < box_cx0 || r_cx0 > box_cx1 || r_cz1 < box_cz0 || r_cz0 > box_cz1)) {
+                continue;
             }
             auto keys_res = world::list_region_chunks(rf.path);
             if (!keys_res) continue;
@@ -344,13 +378,16 @@ int cmd_check_mods(int argc, char** argv) {
             std::vector<world::RegionChunkKey> matched_keys;
             for (const auto& k : keys_res.value()) {
                 if (has_box) {
-                    const std::int32_t cx = rf.pos.x * 32 + k.local_x;
-                    const std::int32_t cz = rf.pos.z * 32 + k.local_z;
+                    const std::int64_t cx = r_cx0 + k.local_x;
+                    const std::int64_t cz = r_cz0 + k.local_z;
                     if (cx < box_cx0 || cx > box_cx1 || cz < box_cz0 || cz > box_cz1) {
                         continue;
                     }
                 }
                 matched_keys.push_back(k);
+            }
+            if (matched_keys.empty()) {
+                continue;
             }
             chunks_total += matched_keys.size();
 
@@ -380,19 +417,51 @@ int cmd_check_mods(int argc, char** argv) {
                 if (!decoded) continue;
 
                 ++chunks_scanned;
+                const std::int64_t chunk_x = r_cx0 + k.local_x;
+                const std::int64_t chunk_z = r_cz0 + k.local_z;
+                const std::int64_t chunk_wx0 = chunk_x * 16LL;
+                const std::int64_t chunk_wz0 = chunk_z * 16LL;
+                const int lx_lo = has_box ? static_cast<int>(std::max<std::int64_t>(0LL, box_x0 - chunk_wx0)) : 0;
+                const int lx_hi = has_box ? static_cast<int>(std::min<std::int64_t>(15LL, box_x1 - chunk_wx0)) : 15;
+                const int lz_lo = has_box ? static_cast<int>(std::max<std::int64_t>(0LL, box_z0 - chunk_wz0)) : 0;
+                const int lz_hi = has_box ? static_cast<int>(std::min<std::int64_t>(15LL, box_z1 - chunk_wz0)) : 15;
+                if (lx_lo > lx_hi || lz_lo > lz_hi) continue;
+                const bool full_xz = (!has_box || (lx_lo == 0 && lx_hi == 15 && lz_lo == 0 && lz_hi == 15));
+
                 std::set<std::string> chunk_unique_ids;
+                auto record_state = [&](world::RuntimeStateId sid) {
+                    if (sid == world::kAirStateId) return;
+                    const auto& st = b_int.get(sid);
+                    if (st.is_air() || st.id.empty()) return;
+                    if (chunk_unique_ids.insert(st.id).second) {
+                        auto& info = seen_blocks[st.id];
+                        ++info.chunks_seen;
+                        if (info.sample_props.empty() && !st.properties.empty()) {
+                            info.sample_props = st.properties;
+                        }
+                    }
+                };
+
                 for (const auto& [sy, sec] : decoded.value().sections) {
-                    (void)sy;
                     if (!sec) continue;
-                    for (const auto sid : sec->block_palette()) {
-                        if (sid == world::kAirStateId) continue;
-                        const auto& st = b_int.get(sid);
-                        if (st.is_air() || st.id.empty()) continue;
-                        if (chunk_unique_ids.insert(st.id).second) {
-                            auto& info = seen_blocks[st.id];
-                            ++info.chunks_seen;
-                            if (info.sample_props.empty() && !st.properties.empty()) {
-                                info.sample_props = st.properties;
+                    const std::int64_t sec_y0 = static_cast<std::int64_t>(sy) * 16LL;
+                    const std::int64_t sec_y1 = sec_y0 + 15LL;
+                    if (has_box && (sec_y1 < box_y0 || sec_y0 > box_y1)) {
+                        continue;
+                    }
+                    const int ly_lo = has_box ? static_cast<int>(std::max<std::int64_t>(0LL, box_y0 - sec_y0)) : 0;
+                    const int ly_hi = has_box ? static_cast<int>(std::min<std::int64_t>(15LL, box_y1 - sec_y0)) : 15;
+                    const bool full_sec = full_xz && (!has_box || (ly_lo == 0 && ly_hi == 15));
+                    if (full_sec) {
+                        for (const auto sid : sec->block_palette()) {
+                            record_state(sid);
+                        }
+                    } else {
+                        for (int ly = ly_lo; ly <= ly_hi; ++ly) {
+                            for (int lz = lz_lo; lz <= lz_hi; ++lz) {
+                                for (int lx = lx_lo; lx <= lx_hi; ++lx) {
+                                    record_state(sec->get_block(lx, ly, lz));
+                                }
                             }
                         }
                     }
@@ -568,7 +637,7 @@ int cmd_check_mods(int argc, char** argv) {
         std::chrono::steady_clock::now() - t0).count();
 
     nlohmann::json report = {
-        {"world_dir", io::path_to_utf8(world_dir.filename())},
+        {"world_dir", summary.folder_name},
         {"level_name", summary.level_name},
         {"mc_version", summary.mc_version_label},
         {"vanilla_jar_mounted", vanilla_jar_mounted},
@@ -590,7 +659,7 @@ int cmd_check_mods(int argc, char** argv) {
         {"elapsed_ms", elapsed_ms}
     };
 
-    std::cout << report.dump(2) << '\n';
+    std::cout << dump_json_safe(report) << '\n';
     return 0;
 }
 

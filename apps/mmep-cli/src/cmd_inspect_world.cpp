@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_inspect_world.hpp"
+#include "cli_utils.hpp"
 
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/nbt/nbt_io.hpp"
@@ -90,19 +91,21 @@ int cmd_inspect_world(const std::filesystem::path& world_dir) {
     // 4. Players with offline/online/singleplayer deduplication (strictly read-only)
     const bool server_world = world::is_server_world(world_dir);
     std::size_t playerdata_files_count = 0;
-    for (const auto& pdir : {world_dir / "players" / "data", world_dir / "playerdata"}) {
+    for (const auto& pdir : {world_dir / "players" / "data", world_dir / "playerdata", world_dir / "players"}) {
         std::error_code pec;
         if (!std::filesystem::is_directory(pdir, pec) || pec) continue;
-        for (const auto& entry : std::filesystem::directory_iterator(pdir, pec)) {
-            if (pec) break;
+        for (auto it = std::filesystem::directory_iterator(
+                 pdir, std::filesystem::directory_options::skip_permission_denied, pec);
+             !pec && it != std::filesystem::directory_iterator();
+             it.increment(pec)) {
             std::error_code fec;
-            if (entry.is_regular_file(fec) && !fec && entry.path().extension() == ".dat") {
+            if (it->is_regular_file(fec) && !fec &&
+                to_lower_ascii(io::path_to_utf8(it->path().extension())) == ".dat") {
                 ++playerdata_files_count;
             }
         }
     }
     auto players = world::scan_world_players(world_dir);
-    world::deduplicate_world_players(players);
 
     nlohmann::json players_json = nlohmann::json::array();
     for (const auto& p : players) {
@@ -121,7 +124,7 @@ int cmd_inspect_world(const std::filesystem::path& world_dir) {
     }
 
     nlohmann::json out = {
-        {"world_dir", io::path_to_utf8(world_dir.filename())},
+        {"world_dir", summary.folder_name},
         {"session_locked", locked},
         {"layout", is_26_layout ? "java_26.1+_dimensions" : "classic_anvil"},
         {"is_server_world", server_world},
@@ -173,7 +176,7 @@ int cmd_inspect_world(const std::filesystem::path& world_dir) {
         }
     }
 
-    std::cout << out.dump(2) << '\n';
+    std::cout << dump_json_safe(out) << '\n';
     return 0;
 }
 

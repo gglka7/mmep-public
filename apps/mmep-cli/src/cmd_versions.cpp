@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_versions.hpp"
+#include "cli_utils.hpp"
 
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/net/mojang_versions.hpp"
@@ -79,7 +80,7 @@ int cmd_versions(int argc, char** argv) {
         {"shown", count},
         {"versions", std::move(arr)}
     };
-    std::cout << out.dump(2) << '\n';
+    std::cout << dump_json_safe(out) << '\n';
     return 0;
 }
 
@@ -99,12 +100,22 @@ int cmd_install_version(int argc, char** argv) {
     }
 
     const std::string target_id = argv[2];
+    if (target_id.empty() || target_id.starts_with('-')) {
+        spdlog::error("Missing or invalid <version_id>: '{}'", target_id);
+        print_help();
+        return 1;
+    }
     std::filesystem::path data_dir = "mc-data";
 
     for (int i = 3; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--data-dir" && i + 1 < argc) {
-            data_dir = io::path_from_utf8(argv[++i]);
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--data-dir cannot be empty");
+                return 1;
+            }
+            data_dir = io::path_from_utf8(v);
         } else {
             spdlog::error("Unknown option or missing value for install-version: '{}'", arg);
             return 1;
@@ -165,7 +176,7 @@ int cmd_install_version(int argc, char** argv) {
     if (inst.ru_lang_installed) {
         out["ru_lang_json"] = io::path_to_utf8(inst.ru_lang_json);
     }
-    std::cout << out.dump(2) << '\n';
+    std::cout << dump_json_safe(out) << '\n';
     return 0;
 }
 

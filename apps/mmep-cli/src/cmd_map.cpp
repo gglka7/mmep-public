@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_map.hpp"
+#include "cli_utils.hpp"
 
 #include "mmep/assets/asset_vfs.hpp"
 #include "mmep/assets/biome_colors.hpp"
@@ -29,14 +30,7 @@ namespace mmep::cli {
 namespace {
 
 bool parse_i32_map(const char* s, std::int32_t& out) {
-    try {
-        std::size_t idx = 0;
-        const std::string str(s);
-        out = std::stoi(str, &idx);
-        return idx == str.size();
-    } catch (...) {
-        return false;
-    }
+    return s != nullptr && parse_i32_exact(s, out);
 }
 
 void print_render_map_help() {
@@ -44,9 +38,9 @@ void print_render_map_help() {
         << "Usage:\n"
         << "  mmep-cli render-map <world_dir> --out <map.png>\n"
         << "    [--dim <minecraft:overworld>] [--jar <client.jar>]\n"
-        << "    [--mod <mod.jar> ...] [--mods-dir <dir>] [--rp <pack.zip|dir> ...]\n"
-        << "    [--max-dim <4096>] [--max-chunks <128>] [--no-adaptive]\n"
-        << "    [--focus-chunk <cx> <cz>] [--radius-chunks <R>]\n";
+        << "    [--mod <mod.jar> ...] [--mods-dir <dir> ...] [--rp <pack.zip|dir> ...]\n"
+        << "    [--max-dim <64..16384>] [--max-chunks <1..512>] [--no-adaptive]\n"
+        << "    [--focus-chunk <cx> <cz>] [--radius-chunks <1..512>]\n";
 }
 
 } // namespace
@@ -77,17 +71,47 @@ int cmd_render_map(int argc, char** argv) {
     for (int i = 3; i < argc; ++i) {
         const std::string_view arg = argv[i];
         if (arg == "--out" && i + 1 < argc) {
-            out_path = io::path_from_utf8(argv[++i]);
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--out path cannot be empty");
+                return 1;
+            }
+            out_path = io::path_from_utf8(v);
         } else if (arg == "--dim" && i + 1 < argc) {
-            dimension_id = argv[++i];
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--dim value cannot be empty");
+                return 1;
+            }
+            dimension_id = std::string(v);
         } else if (arg == "--jar" && i + 1 < argc) {
-            client_jar = io::path_from_utf8(argv[++i]);
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--jar path cannot be empty");
+                return 1;
+            }
+            client_jar = io::path_from_utf8(v);
         } else if (arg == "--mod" && i + 1 < argc) {
-            mod_jars.emplace_back(io::path_from_utf8(argv[++i]));
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--mod path cannot be empty");
+                return 1;
+            }
+            mod_jars.emplace_back(io::path_from_utf8(v));
         } else if (arg == "--mods-dir" && i + 1 < argc) {
-            mod_dirs.emplace_back(io::path_from_utf8(argv[++i]));
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--mods-dir path cannot be empty");
+                return 1;
+            }
+            mod_dirs.emplace_back(io::path_from_utf8(v));
         } else if (arg == "--rp" && i + 1 < argc) {
-            resource_packs.emplace_back(io::path_from_utf8(argv[++i]));
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--rp path cannot be empty");
+                return 1;
+            }
+            resource_packs.emplace_back(io::path_from_utf8(v));
         } else if (arg == "--max-dim" && i + 1 < argc) {
             std::int32_t v = 4096;
             if (!parse_i32_map(argv[++i], v) || v < 64 || v > 16384) {
@@ -97,8 +121,8 @@ int cmd_render_map(int argc, char** argv) {
             map_opts.max_texture_dim = v;
         } else if (arg == "--max-chunks" && i + 1 < argc) {
             std::int32_t v = 128;
-            if (!parse_i32_map(argv[++i], v) || v < 1 || v > 1024) {
-                spdlog::error("Invalid --max-chunks (expected 1..1024)");
+            if (!parse_i32_map(argv[++i], v) || v < 1 || v > 512) {
+                spdlog::error("Invalid --max-chunks (expected 1..512)");
                 return 1;
             }
             map_opts.max_chunks_per_axis = v;
@@ -107,8 +131,12 @@ int cmd_render_map(int argc, char** argv) {
         } else if (arg == "--focus-chunk" && i + 2 < argc) {
             std::int32_t cx = 0;
             std::int32_t cz = 0;
-            if (!parse_i32_map(argv[i + 1], cx) || !parse_i32_map(argv[i + 2], cz)) {
-                spdlog::error("Invalid --focus-chunk coordinates");
+            constexpr std::int32_t kMaxSafeChunkCoord = world::kMinecraftPackedPosLimit / 16;
+            if (!parse_i32_map(argv[i + 1], cx) || !parse_i32_map(argv[i + 2], cz) ||
+                cx < -kMaxSafeChunkCoord || cx >= kMaxSafeChunkCoord ||
+                cz < -kMaxSafeChunkCoord || cz >= kMaxSafeChunkCoord) {
+                spdlog::error("Invalid --focus-chunk coordinates (expected in [{}, {}])",
+                              -kMaxSafeChunkCoord, kMaxSafeChunkCoord - 1);
                 return 1;
             }
             map_opts.focus_chunk = world::ChunkPos{cx, cz};
@@ -135,6 +163,21 @@ int cmd_render_map(int argc, char** argv) {
         print_render_map_help();
         return 1;
     }
+    if (to_lower_ascii(io::path_to_utf8(out_path.extension())) != ".png") {
+        spdlog::error("render-map output file must have .png extension: {}", io::path_to_utf8(out_path));
+        return 1;
+    }
+    if (is_path_inside_dir(out_path, world_dir)) {
+        spdlog::error("Refusing to write map image inside source world directory: {}", io::path_to_utf8(out_path));
+        return 1;
+    }
+    {
+        std::error_code oec;
+        if (std::filesystem::is_directory(out_path, oec) && !oec) {
+            spdlog::error("render-map output path is an existing directory: {}", io::path_to_utf8(out_path));
+            return 1;
+        }
+    }
 
     const auto t0 = std::chrono::steady_clock::now();
 
@@ -155,9 +198,15 @@ int cmd_render_map(int argc, char** argv) {
         auto keys = world::list_region_chunks(rf.path);
         if (!keys) continue;
         for (const auto& k : keys.value()) {
+            const std::int64_t cx = static_cast<std::int64_t>(rf.pos.x) * 32LL + k.local_x;
+            const std::int64_t cz = static_cast<std::int64_t>(rf.pos.z) * 32LL + k.local_z;
+            if (cx < std::numeric_limits<std::int32_t>::min() || cx > std::numeric_limits<std::int32_t>::max() ||
+                cz < std::numeric_limits<std::int32_t>::min() || cz > std::numeric_limits<std::int32_t>::max()) {
+                continue;
+            }
             existing_chunks.push_back(world::ChunkPos{
-                rf.pos.x * 32 + k.local_x,
-                rf.pos.z * 32 + k.local_z,
+                static_cast<std::int32_t>(cx),
+                static_cast<std::int32_t>(cz),
             });
         }
     }
@@ -168,38 +217,59 @@ int cmd_render_map(int argc, char** argv) {
         return 1;
     }
 
-    // Mount optional vanilla client.jar, mods, and resource packs into AssetVfs
+    // Mount optional vanilla client.jar, mods-dir, explicit mods, and resource packs into AssetVfs
     assets::AssetVfs vfs;
+    vfs.set_target_pack_format(infer_pack_format_from_data_version(session.world_data_version()));
     int order = 0;
     if (!client_jar.empty()) {
         assets::SourceDescriptor desc{"vanilla", "Vanilla", assets::SourceLayer::VanillaBase, client_jar, true, order++};
         if (auto r = vfs.add_path_source(desc); !r) {
-            spdlog::warn("Failed mounting --jar: {}", r.error().message);
+            spdlog::error("Failed mounting --jar: {}", r.error().message);
+            return 1;
         }
     }
+    std::size_t mod_idx = 0;
     for (const auto& mdir : mod_dirs) {
         std::error_code ec;
-        if (!std::filesystem::is_directory(mdir, ec) || ec) continue;
+        if (!std::filesystem::is_directory(mdir, ec) || ec) {
+            spdlog::error("Mods directory not found: {}", io::path_to_utf8(mdir));
+            return 1;
+        }
         std::vector<std::filesystem::path> found;
-        for (const auto& entry : std::filesystem::directory_iterator(mdir, ec)) {
-            if (ec) break;
+        for (auto it = std::filesystem::directory_iterator(
+                 mdir, std::filesystem::directory_options::skip_permission_denied, ec);
+             !ec && it != std::filesystem::directory_iterator();
+             it.increment(ec)) {
             std::error_code fec;
-            if (entry.is_regular_file(fec) && !fec && entry.path().extension() == ".jar") {
-                found.push_back(entry.path());
+            if (it->is_regular_file(fec) && !fec &&
+                to_lower_ascii(io::path_to_utf8(it->path().filename())).ends_with(".jar")) {
+                found.push_back(it->path());
             }
         }
         std::sort(found.begin(), found.end());
-        mod_jars.insert(mod_jars.end(), found.begin(), found.end());
+        for (const auto& jar : found) {
+            assets::SourceDescriptor desc{
+                "mod_" + std::to_string(mod_idx++),
+                io::path_to_utf8(jar.filename()),
+                assets::SourceLayer::Mod,
+                jar,
+                true,
+                order++};
+            (void)vfs.add_path_source(desc);
+        }
     }
-    for (std::size_t i = 0; i < mod_jars.size(); ++i) {
+    for (const auto& jar : mod_jars) {
         assets::SourceDescriptor desc{
-            "mod_" + std::to_string(i),
-            io::path_to_utf8(mod_jars[i].filename()),
+            "mod_" + std::to_string(mod_idx++),
+            io::path_to_utf8(jar.filename()),
             assets::SourceLayer::Mod,
-            mod_jars[i],
+            jar,
             true,
             order++};
-        (void)vfs.add_path_source(desc);
+        if (auto r = vfs.add_path_source(desc); !r) {
+            spdlog::error("Failed mounting --mod: {}", r.error().message);
+            return 1;
+        }
     }
     for (std::size_t i = 0; i < resource_packs.size(); ++i) {
         assets::SourceDescriptor desc{
@@ -209,7 +279,10 @@ int cmd_render_map(int argc, char** argv) {
             resource_packs[i],
             true,
             order++};
-        (void)vfs.add_path_source(desc);
+        if (auto r = vfs.add_path_source(desc); !r) {
+            spdlog::error("Failed mounting --rp: {}", r.error().message);
+            return 1;
+        }
     }
 
     assets::ModelResolver models(vfs);
@@ -262,7 +335,7 @@ int cmd_render_map(int argc, char** argv) {
         {"max_surface_y", img.max_surface_y},
         {"elapsed_ms", elapsed_ms}
     };
-    std::cout << report.dump(2) << '\n';
+    std::cout << dump_json_safe(report) << '\n';
     return 0;
 }
 

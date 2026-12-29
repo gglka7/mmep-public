@@ -47,4 +47,6 @@ target_link_libraries(mmep-cli
 
 if(MSVC)
     target_sources(mmep-cli PRIVATE "${CMAKE_SOURCE_DIR}/cmake/mmep-win-utf8.manifest")
+elseif(WIN32)
+    target_sources(mmep-cli PRIVATE "${CMAKE_SOURCE_DIR}/cmake/mmep-win-utf8.rc")
 endif()

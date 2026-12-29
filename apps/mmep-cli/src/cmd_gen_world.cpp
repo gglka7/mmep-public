@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_gen_world.hpp"
+#include "cli_utils.hpp"
 
 #include "mmep/io/path_utf8.hpp"
 #include "mmep/world/world_generator.hpp"
@@ -23,10 +24,10 @@ int cmd_gen_bench_world(int argc, char** argv) {
         std::cout
             << "Usage: mmep-cli gen-bench-world <out_dir> [options]\n"
             << "Options:\n"
-            << "  --preset <standard|debug-grid|book-ban|legacy-1.16|legacy-1.12|megaworld>\n"
-            << "  --chunks <N>    Approximate chunk count for standard/legacy presets (default: 64)\n"
-            << "  --regions <R>   Grid side in .mca regions for megaworld preset (default: 5 -> 5x5 = 25 regions)\n"
-            << "  --seed <S>      Deterministic RNG seed (default: 202604)\n";
+            << "  --preset <standard|debug-grid|book-ban|legacy-1.16|legacy-1.12|megaworld|modern-26|april-fools>\n"
+            << "  --chunks <4..4096>  Approximate chunk count for standard/legacy presets (default: 64)\n"
+            << "  --regions <2..16>   Grid side in .mca regions for megaworld preset (default: 5 -> 5x5 = 25 regions)\n"
+            << "  --seed <S>          Deterministic unsigned RNG seed (default: 202604)\n";
     };
     if (argc < 3) {
         print_help();
@@ -39,8 +40,15 @@ int cmd_gen_bench_world(int argc, char** argv) {
         }
     }
 
+    const std::string_view out_arg(argv[2]);
+    if (out_arg.empty() || out_arg.starts_with('-')) {
+        spdlog::error("Missing or invalid positional <out_dir>: '{}'", out_arg);
+        print_help();
+        return 1;
+    }
+
     world::BenchWorldOptions opts{};
-    opts.output_dir = io::path_from_utf8(argv[2]);
+    opts.output_dir = io::path_from_utf8(out_arg);
 
     for (int i = 3; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -57,14 +65,26 @@ int cmd_gen_bench_world(int argc, char** argv) {
         if (auto v = take_val("--preset")) {
             opts.preset = std::string(*v);
         } else if (auto v = take_val("--chunks")) {
-            try { opts.chunks = std::clamp(std::stoi(std::string(*v)), 4, 4096); }
-            catch (...) { spdlog::error("Invalid --chunks"); return 1; }
+            std::int32_t c = 0;
+            if (!parse_i32_exact(*v, c) || c < 4 || c > 4096) {
+                spdlog::error("Invalid --chunks value '{}' (expected integer in 4..4096)", *v);
+                return 1;
+            }
+            opts.chunks = c;
         } else if (auto v = take_val("--regions")) {
-            try { opts.regions_side = std::clamp(std::stoi(std::string(*v)), 2, 16); }
-            catch (...) { spdlog::error("Invalid --regions"); return 1; }
+            std::int32_t r = 0;
+            if (!parse_i32_exact(*v, r) || r < 2 || r > 16) {
+                spdlog::error("Invalid --regions value '{}' (expected integer in 2..16)", *v);
+                return 1;
+            }
+            opts.regions_side = r;
         } else if (auto v = take_val("--seed")) {
-            try { opts.seed = std::stoull(std::string(*v)); }
-            catch (...) { spdlog::error("Invalid --seed"); return 1; }
+            std::uint64_t s = 0;
+            if (!parse_u64_exact(*v, s)) {
+                spdlog::error("Invalid --seed value '{}' (expected unsigned 64-bit integer)", *v);
+                return 1;
+            }
+            opts.seed = s;
         } else {
             spdlog::error("Unknown option or missing value for gen-bench-world: '{}'", arg);
             return 1;
@@ -72,7 +92,7 @@ int cmd_gen_bench_world(int argc, char** argv) {
     }
 
     if (!world::is_valid_bench_world_preset(opts.preset)) {
-        spdlog::error("Unknown preset '{}'. Expected: standard|debug-grid|book-ban|legacy-1.16|legacy-1.12|megaworld", opts.preset);
+        spdlog::error("Unknown preset '{}'. Expected: standard|debug-grid|book-ban|legacy-1.16|legacy-1.12|megaworld|modern-26|april-fools", opts.preset);
         return 1;
     }
 
@@ -93,7 +113,7 @@ int cmd_gen_bench_world(int argc, char** argv) {
         {"seed", r.seed},
         {"elapsed_ms", r.elapsed_ms}
     };
-    std::cout << report.dump(2) << '\n';
+    std::cout << dump_json_safe(report) << '\n';
     return 0;
 }
 

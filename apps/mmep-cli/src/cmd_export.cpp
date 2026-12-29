@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_export.hpp"
+#include "cli_utils.hpp"
 
 #include "mmep/assets/asset_vfs.hpp"
 #include "mmep/assets/biome_colors.hpp"
@@ -32,37 +33,16 @@
 namespace mmep::cli {
 namespace {
 
-std::string to_lower_ascii(std::string s) {
-    for (char& ch : s) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    }
-    return s;
-}
-
 bool parse_i32(const char* s, std::int32_t& out) {
-    try {
-        std::size_t idx = 0;
-        const std::string str(s);
-        out = std::stoi(str, &idx);
-        return idx == str.size();
-    } catch (...) {
-        return false;
-    }
+    return s != nullptr && parse_i32_exact(s, out);
 }
 
 bool parse_f32(const char* s, float& out) {
-    try {
-        std::size_t idx = 0;
-        const std::string str(s);
-        out = std::stof(str, &idx);
-        return idx == str.size() && std::isfinite(out);
-    } catch (...) {
-        return false;
-    }
+    return s != nullptr && parse_f32_exact(s, out);
 }
 
 std::optional<exporter::GeometrySplitMode> parse_split_mode(std::string_view raw) {
-    const std::string v = to_lower_ascii(std::string(raw));
+    const std::string v = to_lower_ascii(raw);
     if (v == "monolithic" || v == "mono" || v == "single") {
         return exporter::GeometrySplitMode::Monolithic;
     }
@@ -219,20 +199,50 @@ int cmd_export(int argc, char** argv) {
             print_export_help();
             return 0;
         } else if (arg == "--out" && i + 1 < argc) {
-            out_path = io::path_from_utf8(argv[++i]);
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--out path cannot be empty");
+                return 1;
+            }
+            out_path = io::path_from_utf8(v);
         } else if (arg == "--jar" && i + 1 < argc) {
-            client_jar = io::path_from_utf8(argv[++i]);
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--jar path cannot be empty");
+                return 1;
+            }
+            client_jar = io::path_from_utf8(v);
         } else if (arg == "--mod" && i + 1 < argc) {
-            mod_jars.emplace_back(io::path_from_utf8(argv[++i]));
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--mod path cannot be empty");
+                return 1;
+            }
+            mod_jars.emplace_back(io::path_from_utf8(v));
         } else if (arg == "--mods-dir" && i + 1 < argc) {
-            mod_dirs.emplace_back(io::path_from_utf8(argv[++i]));
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--mods-dir path cannot be empty");
+                return 1;
+            }
+            mod_dirs.emplace_back(io::path_from_utf8(v));
         } else if (arg == "--rp" && i + 1 < argc) {
-            resource_packs.emplace_back(io::path_from_utf8(argv[++i]));
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--rp path cannot be empty");
+                return 1;
+            }
+            resource_packs.emplace_back(io::path_from_utf8(v));
         } else if (arg == "--dim" && i + 1 < argc) {
-            dimension_id = argv[++i];
+            const std::string_view v(argv[++i]);
+            if (v.empty()) {
+                spdlog::error("--dim value cannot be empty");
+                return 1;
+            }
+            dimension_id = std::string(v);
         } else if (arg == "--scale" && i + 1 < argc) {
-            if (!parse_f32(argv[++i], scale) || !std::isfinite(scale) || scale <= 0.0f) {
-                spdlog::error("Invalid --scale value (must be finite and > 0)");
+            if (!parse_f32(argv[++i], scale) || !std::isfinite(scale) || scale < 1e-4f || scale > 1e4f) {
+                spdlog::error("Invalid --scale value (expected finite value in 1e-4..1e4)");
                 return 1;
             }
         } else if (arg == "--gutter" && i + 1 < argc) {
@@ -420,6 +430,18 @@ int cmd_export(int argc, char** argv) {
         return 1;
     }
 
+    if (is_path_inside_dir(out_path, world_dir)) {
+        spdlog::error("Refusing to write export inside source world directory: {}", io::path_to_utf8(out_path));
+        return 1;
+    }
+    {
+        std::error_code oec;
+        if (std::filesystem::is_directory(out_path, oec) && !oec) {
+            spdlog::error("Export output path is an existing directory: {}", io::path_to_utf8(out_path));
+            return 1;
+        }
+    }
+
     const world::BlockPos lo{
         std::min(min_pos.x, max_pos.x),
         std::min(min_pos.y, max_pos.y),
@@ -430,6 +452,14 @@ int cmd_export(int argc, char** argv) {
         std::max(min_pos.y, max_pos.y),
         std::max(min_pos.z, max_pos.z),
     };
+
+    if (lo.x < -world::kMinecraftPackedPosLimit || hi.x >= world::kMinecraftPackedPosLimit ||
+        lo.z < -world::kMinecraftPackedPosLimit || hi.z >= world::kMinecraftPackedPosLimit ||
+        lo.y < -2048 || hi.y > 2048) {
+        spdlog::error("Export bounds out of safe Minecraft coordinate range (XZ in [{}, {}], Y in [-2048, 2048])",
+                      -world::kMinecraftPackedPosLimit, world::kMinecraftPackedPosLimit - 1);
+        return 1;
+    }
 
     const std::string ext = to_lower_ascii(io::path_to_utf8(out_path.extension()));
     const auto t0 = std::chrono::steady_clock::now();
@@ -467,7 +497,7 @@ int cmd_export(int argc, char** argv) {
             {"file_bytes", st.file_bytes},
             {"elapsed_ms", ms}
         };
-        std::cout << j.dump(2) << '\n';
+        std::cout << dump_json_safe(j) << '\n';
         return 0;
     }
 
@@ -483,6 +513,7 @@ int cmd_export(int argc, char** argv) {
 
     // Mount Asset VFS (Vanilla -> Mods -> ResourcePacks)
     assets::AssetVfs vfs;
+    vfs.set_target_pack_format(infer_pack_format_from_data_version(ws.world_data_version()));
     std::size_t mounted_mods = 0;
 
     if (!client_jar.empty()) {
@@ -581,9 +612,17 @@ int cmd_export(int argc, char** argv) {
 
     // Optional seamless tiled export (--tile-chunks N)
     if (tile_chunks > 0) {
-        const std::int32_t tile_blocks = tile_chunks * 16;
-        const std::int32_t tx_cnt = std::max<std::int32_t>(1, ((hi.x - lo.x) / tile_blocks) + 1);
-        const std::int32_t tz_cnt = std::max<std::int32_t>(1, ((hi.z - lo.z) / tile_blocks) + 1);
+        const std::int64_t tile_blocks = static_cast<std::int64_t>(tile_chunks) * 16LL;
+        const std::int64_t span_x = static_cast<std::int64_t>(hi.x) - static_cast<std::int64_t>(lo.x) + 1LL;
+        const std::int64_t span_z = static_cast<std::int64_t>(hi.z) - static_cast<std::int64_t>(lo.z) + 1LL;
+        const std::int64_t tx_cnt = std::max<std::int64_t>(1LL, (span_x + tile_blocks - 1LL) / tile_blocks);
+        const std::int64_t tz_cnt = std::max<std::int64_t>(1LL, (span_z + tile_blocks - 1LL) / tile_blocks);
+        constexpr std::int64_t kMaxExportTiles = 65536LL;
+        if (tx_cnt > kMaxExportTiles || tz_cnt > kMaxExportTiles || tx_cnt * tz_cnt > kMaxExportTiles) {
+            spdlog::error("Tiled export grid ({}x{} tiles) exceeds safe limit ({})",
+                          tx_cnt, tz_cnt, kMaxExportTiles);
+            return 1;
+        }
         const auto parent_dir = out_path.has_parent_path() ? out_path.parent_path() : std::filesystem::path(".");
         const std::string stem = io::path_to_utf8(out_path.stem());
 
@@ -600,14 +639,14 @@ int cmd_export(int argc, char** argv) {
         std::size_t total_verts = 0;
         std::size_t total_objs = 0;
 
-        for (std::int32_t tz = 0; tz < tz_cnt; ++tz) {
-            for (std::int32_t tx = 0; tx < tx_cnt; ++tx) {
-                const world::BlockPos t_lo{lo.x + tx * tile_blocks, lo.y, lo.z + tz * tile_blocks};
-                const world::BlockPos t_hi{
-                    std::min(hi.x, t_lo.x + tile_blocks - 1),
-                    hi.y,
-                    std::min(hi.z, t_lo.z + tile_blocks - 1),
-                };
+        for (std::int64_t tz = 0; tz < tz_cnt; ++tz) {
+            for (std::int64_t tx = 0; tx < tx_cnt; ++tx) {
+                const std::int64_t tlx = static_cast<std::int64_t>(lo.x) + tx * tile_blocks;
+                const std::int64_t tlz = static_cast<std::int64_t>(lo.z) + tz * tile_blocks;
+                const std::int64_t thx = std::min<std::int64_t>(hi.x, tlx + tile_blocks - 1LL);
+                const std::int64_t thz = std::min<std::int64_t>(hi.z, tlz + tile_blocks - 1LL);
+                const world::BlockPos t_lo{static_cast<std::int32_t>(tlx), lo.y, static_cast<std::int32_t>(tlz)};
+                const world::BlockPos t_hi{static_cast<std::int32_t>(thx), hi.y, static_cast<std::int32_t>(thz)};
                 mesher::MeshOptions tile_mopt = mopt;
                 tile_mopt.center_xz_origin = false;
                 tile_mopt.has_cutaway_bounds = true;
@@ -674,7 +713,7 @@ int cmd_export(int argc, char** argv) {
             {"objects", total_objs},
             {"elapsed_ms", ms}
         };
-        std::cout << summary.dump(2) << '\n';
+        std::cout << dump_json_safe(summary) << '\n';
         return 0;
     }
 
@@ -746,7 +785,7 @@ int cmd_export(int argc, char** argv) {
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - t0).count();
     summary["elapsed_ms"] = ms;
-    std::cout << summary.dump(2) << '\n';
+    std::cout << dump_json_safe(summary) << '\n';
     return 0;
 }
 

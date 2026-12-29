@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_bench.hpp"
+#include "cli_utils.hpp"
 
 #include "mmep/assets/asset_vfs.hpp"
 #include "mmep/assets/biome_colors.hpp"
@@ -24,15 +25,34 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <iostream>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace mmep::cli {
 namespace {
+
+std::uint64_t bench_process_id() noexcept {
+#ifdef _WIN32
+    return static_cast<std::uint64_t>(GetCurrentProcessId());
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
+}
 
 struct ScopedBenchDir {
     std::filesystem::path dir;
@@ -43,16 +63,31 @@ struct ScopedBenchDir {
         if (ec || base.empty()) {
             return;
         }
-        const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-        dir = base / ("mmep_bench_" + std::to_string(ts));
-        std::filesystem::remove_all(dir, ec);
-        ec.clear();
-        std::filesystem::create_directories(dir, ec);
+        std::random_device rd;
+        std::mt19937_64 rng(
+            (static_cast<std::uint64_t>(rd()) << 32U) ^
+            static_cast<std::uint64_t>(rd()) ^
+            static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()));
+        const std::uint64_t pid = bench_process_id();
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "mmep_bench_%llu_%016llx",
+                          static_cast<unsigned long long>(pid),
+                          static_cast<unsigned long long>(rng()));
+            const auto candidate = base / buf;
+            ec.clear();
+            if (std::filesystem::create_directory(candidate, ec) && !ec) {
+                dir = candidate;
+                return;
+            }
+        }
     }
 
     ~ScopedBenchDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
+        if (!dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
     }
 };
 
@@ -373,7 +408,7 @@ int cmd_bench(int argc, char** argv) {
     check_bench("autosave_1", as1);
     check_bench("autosave_2", as2);
 
-    std::cout << report.dump(2) << '\n';
+    std::cout << dump_json_safe(report) << '\n';
     return bench_ok ? 0 : 1;
 }
 
