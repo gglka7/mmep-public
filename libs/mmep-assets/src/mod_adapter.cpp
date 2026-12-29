@@ -11,10 +11,52 @@
 #include <cctype>
 #include <cmath>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 namespace mmep::assets {
 namespace {
+
+std::string to_lower_ascii(std::string_view sv) {
+    std::string out;
+    out.reserve(sv.size());
+    for (unsigned char c : sv) {
+        if (c >= 'A' && c <= 'Z') {
+            out.push_back(static_cast<char>(c + ('a' - 'A')));
+        } else {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
+
+bool json_read_int64_safe(const nlohmann::json& v, std::int64_t& out) noexcept {
+    if (v.is_number_unsigned()) {
+        const auto u = v.get<std::uint64_t>();
+        if (u > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            return false;
+        }
+        out = static_cast<std::int64_t>(u);
+        return true;
+    }
+    if (v.is_number_integer()) {
+        out = v.get<std::int64_t>();
+        return true;
+    }
+    return false;
+}
+
+bool json_read_clamped_float(const nlohmann::json& v, double lo, double hi, float& out) noexcept {
+    if (!v.is_number()) {
+        return false;
+    }
+    const double d = v.get<double>();
+    if (!std::isfinite(d)) {
+        return false;
+    }
+    out = static_cast<float>(std::clamp(d, lo, hi));
+    return true;
+}
 
 bool is_already_normalized_id(std::string_view raw) noexcept {
     if (raw.empty()) {
@@ -33,11 +75,7 @@ bool is_already_normalized_id(std::string_view raw) noexcept {
 }
 
 std::string normalize_id(std::string_view raw) {
-    std::string out;
-    out.reserve(raw.size() + 10);
-    for (char c : raw) {
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    }
+    std::string out = to_lower_ascii(raw);
     if (!out.empty() && out.find(':') == std::string::npos) {
         out.insert(0, "minecraft:");
     }
@@ -199,15 +237,16 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
         return std::size_t{0};
     }
 
+    try {
     const auto j = nlohmann::json::parse(json_text, nullptr, false);
     if (j.is_discarded() || !j.is_object()) {
         return io::make_error("Invalid JSON in mmep_adapter: " + std::string(source_name));
     }
     if (j.contains("schema_version")) {
-        if (!j["schema_version"].is_number_integer()) {
+        std::int64_t sv = 0;
+        if (!json_read_int64_safe(j["schema_version"], sv)) {
             return io::make_error("Invalid schema_version type in mmep_adapter: " + std::string(source_name));
         }
-        const int sv = j["schema_version"].get<int>();
         if (sv < 1 || sv > 2) {
             return io::make_error(
                 "Unsupported mmep_adapter schema_version " + std::to_string(sv) +
@@ -235,6 +274,8 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
                             rule.property_overrides[pit.key()] = pit.value().get<std::string>();
                         } else if (pit.value().is_boolean()) {
                             rule.property_overrides[pit.key()] = pit.value().get<bool>() ? "true" : "false";
+                        } else if (pit.value().is_number_unsigned()) {
+                            rule.property_overrides[pit.key()] = std::to_string(pit.value().get<std::uint64_t>());
                         } else if (pit.value().is_number_integer()) {
                             rule.property_overrides[pit.key()] = std::to_string(pit.value().get<std::int64_t>());
                         }
@@ -246,8 +287,9 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
             }
             if (!rule.target_block_id.empty()) {
                 block_aliases_[key] = std::move(rule);
-                // Explicitly aliasing a block allows unhiding default-hidden technical blocks
+                // Explicitly aliasing a block supersedes prior hidden or geometry rules for this key
                 hidden_technical_blocks_.erase(key);
+                geometry_templates_.erase(key);
                 ++added;
             }
         }
@@ -293,6 +335,8 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
             const std::string k = normalize_id(item.get<std::string>());
             if (!k.empty()) {
                 hidden_technical_blocks_.insert(k);
+                block_aliases_.erase(k);
+                geometry_templates_.erase(k);
                 ++added;
             }
         }
@@ -306,11 +350,9 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
             }
             std::array<float, 3> out = fallback;
             for (std::size_t i = 0; i < 3; ++i) {
-                if (obj[field][i].is_number()) {
-                    const float v = obj[field][i].get<float>();
-                    if (std::isfinite(v)) {
-                        out[i] = std::clamp(v, -32.0f, 48.0f);
-                    }
+                float v = out[i];
+                if (json_read_clamped_float(obj[field][i], -32.0, 48.0, v)) {
+                    out[i] = v;
                 }
             }
             return out;
@@ -324,17 +366,15 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
             }
             const auto& rj = obj["rotation_deg"];
             if (rj.is_number()) {
-                const float v = rj.get<float>();
-                if (std::isfinite(v)) {
-                    out[1] = std::clamp(v, -360.0f, 360.0f);
+                float v = 0.0f;
+                if (json_read_clamped_float(rj, -360.0, 360.0, v)) {
+                    out[1] = v;
                 }
             } else if (rj.is_array() && rj.size() >= 3) {
                 for (std::size_t i = 0; i < 3; ++i) {
-                    if (rj[i].is_number()) {
-                        const float v = rj[i].get<float>();
-                        if (std::isfinite(v)) {
-                            out[i] = std::clamp(v, -360.0f, 360.0f);
-                        }
+                    float v = 0.0f;
+                    if (json_read_clamped_float(rj[i], -360.0, 360.0, v)) {
+                        out[i] = v;
                     }
                 }
             }
@@ -373,10 +413,7 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
                 if (!pj.is_object()) continue;
                 std::string ptype = "box";
                 if (pj.contains("type") && pj["type"].is_string()) {
-                    ptype = pj["type"].get<std::string>();
-                    for (char& ch : ptype) {
-                        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                    }
+                    ptype = to_lower_ascii(pj["type"].get<std::string>());
                 }
                 ParametricPrimitive prim{};
                 if (ptype == "box") {
@@ -396,10 +433,7 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
                 if (prim.kind == ParametricPrimitiveKind::SignBoard) {
                     std::string mount;
                     if (pj.contains("mount") && pj["mount"].is_string()) {
-                        mount = pj["mount"].get<std::string>();
-                        for (char& ch : mount) {
-                            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                        }
+                        mount = to_lower_ascii(pj["mount"].get<std::string>());
                     } else if (pj.contains("wall") && pj["wall"].is_boolean() && pj["wall"].get<bool>()) {
                         mount = "wall";
                     }
@@ -420,10 +454,10 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
                     if (pj.contains("post") && pj["post"].is_boolean()) {
                         prim.sign_has_post = pj["post"].get<bool>();
                     }
-                    if (pj.contains("post_width") && pj["post_width"].is_number()) {
-                        const float pw = pj["post_width"].get<float>();
-                        if (std::isfinite(pw)) {
-                            prim.post_width = std::clamp(pw, 0.25f, 8.0f);
+                    if (pj.contains("post_width")) {
+                        float pw = prim.post_width;
+                        if (json_read_clamped_float(pj["post_width"], 0.25, 8.0, pw)) {
+                            prim.post_width = pw;
                         }
                     }
                     if (pj.contains("post_texture") && pj["post_texture"].is_string()) {
@@ -433,16 +467,21 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
 
                 prim.from = read_vec3(pj, "from", default_from);
                 prim.to = read_vec3(pj, "to", default_to);
+                for (std::size_t ax = 0; ax < 3; ++ax) {
+                    if (prim.from[ax] > prim.to[ax]) {
+                        std::swap(prim.from[ax], prim.to[ax]);
+                    }
+                }
                 prim.center = read_vec3(pj, "center", {8.0f, 8.0f, 8.0f});
                 prim.origin = read_vec3(pj, "origin", {8.0f, 8.0f, 8.0f});
                 prim.rotation_deg = read_rotation_deg(pj);
-                if (pj.contains("radius") && pj["radius"].is_number()) {
-                    const float r = pj["radius"].get<float>();
-                    if (std::isfinite(r)) prim.radius = std::clamp(r, 0.05f, 32.0f);
+                if (pj.contains("radius")) {
+                    float r = prim.radius;
+                    if (json_read_clamped_float(pj["radius"], 0.05, 32.0, r)) prim.radius = r;
                 }
-                if (pj.contains("height") && pj["height"].is_number()) {
-                    const float h = pj["height"].get<float>();
-                    if (std::isfinite(h)) prim.height = std::clamp(h, 0.05f, 48.0f);
+                if (pj.contains("height")) {
+                    float h = prim.height;
+                    if (json_read_clamped_float(pj["height"], 0.05, 48.0, h)) prim.height = h;
                 }
                 if (pj.contains("axis") && pj["axis"].is_string()) {
                     const auto ax = pj["axis"].get<std::string>();
@@ -451,18 +490,20 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
                         if (c == 'x' || c == 'y' || c == 'z') prim.axis = c;
                     }
                 }
-                if (pj.contains("segments") && pj["segments"].is_number_integer()) {
-                    prim.segments = std::clamp(pj["segments"].get<int>(), 4, 24);
+                if (pj.contains("segments")) {
+                    std::int64_t seg = 0;
+                    if (json_read_int64_safe(pj["segments"], seg)) {
+                        prim.segments = static_cast<int>(std::clamp<std::int64_t>(seg, 4, 24));
+                    } else if (pj["segments"].is_number_unsigned()) {
+                        prim.segments = 24;
+                    }
                 }
                 if (pj.contains("texture") && pj["texture"].is_string()) {
                     prim.texture = normalize_id(pj["texture"].get<std::string>());
                 }
                 if (pj.contains("faces") && pj["faces"].is_object()) {
                     for (auto fit = pj["faces"].begin(); fit != pj["faces"].end(); ++fit) {
-                        std::string fkey = fit.key();
-                        for (char& ch : fkey) {
-                            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                        }
+                        const std::string fkey = to_lower_ascii(fit.key());
                         std::string tex_val;
                         if (fit.value().is_string()) {
                             tex_val = normalize_id(fit.value().get<std::string>());
@@ -491,14 +532,20 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
                 if (pj.contains("alpha")) {
                     prim.alpha = parse_alpha_class(pj["alpha"]);
                 }
-                if (pj.contains("emissive") && pj["emissive"].is_number_integer()) {
-                    prim.emissive = static_cast<std::uint8_t>(std::clamp(pj["emissive"].get<int>(), 0, 15));
+                if (pj.contains("emissive")) {
+                    std::int64_t em = 0;
+                    if (json_read_int64_safe(pj["emissive"], em)) {
+                        prim.emissive = static_cast<std::uint8_t>(std::clamp<std::int64_t>(em, 0, 15));
+                    } else if (pj["emissive"].is_number_unsigned()) {
+                        prim.emissive = 15;
+                    }
                 }
                 rule.primitives.push_back(std::move(prim));
             }
             if (!rule.primitives.empty()) {
                 geometry_templates_[key] = std::move(rule);
                 hidden_technical_blocks_.erase(key);
+                block_aliases_.erase(key);
                 ++added;
             }
         }
@@ -508,6 +555,11 @@ io::Result<std::size_t> ModAdapterRegistry::load_from_json(
         loaded_sources_.emplace_back(source_name);
     }
     return added;
+    } catch (const std::exception& e) {
+        return io::make_error("Failed parsing mmep_adapter " + std::string(source_name) + ": " + e.what());
+    } catch (...) {
+        return io::make_error("Unknown error parsing mmep_adapter: " + std::string(source_name));
+    }
 }
 
 std::size_t ModAdapterRegistry::load_from_vfs(const AssetVfs& vfs) {
@@ -535,23 +587,32 @@ std::size_t ModAdapterRegistry::load_from_directory(const std::filesystem::path&
     const auto end = std::filesystem::directory_iterator();
     for (; !it_ec && it != end; it.increment(it_ec)) {
         std::error_code fec;
-        if (it->is_regular_file(fec) && !fec && it->path().extension() == ".json") {
+        if (!it->is_symlink(fec) && !fec && it->is_regular_file(fec) && !fec &&
+            to_lower_ascii(io::path_to_utf8(it->path().extension())) == ".json") {
             json_files.push_back(it->path());
         }
     }
     std::sort(json_files.begin(), json_files.end());
 
+    constexpr std::size_t kMaxAdapterBytes = 4ULL * 1024ULL * 1024ULL;
     std::size_t total = 0;
     for (const auto& f : json_files) {
-        const std::uint64_t fsz = std::filesystem::file_size(f, ec);
-        if (ec || fsz == 0 || fsz > 4ULL * 1024ULL * 1024ULL) {
+        std::error_code sec;
+        const std::uint64_t fsz = std::filesystem::file_size(f, sec);
+        if (sec || fsz == 0 || fsz > kMaxAdapterBytes) {
             continue;
         }
         std::ifstream in(f, std::ios::binary);
         if (!in) continue;
-        std::ostringstream oss;
-        oss << in.rdbuf();
-        if (auto cnt = load_from_json(oss.str(), io::path_to_utf8(f))) {
+        std::string content;
+        content.resize(kMaxAdapterBytes + 1);
+        in.read(content.data(), static_cast<std::streamsize>(kMaxAdapterBytes + 1));
+        const std::streamsize nread = in.gcount();
+        if (nread <= 0 || static_cast<std::size_t>(nread) > kMaxAdapterBytes) {
+            continue;
+        }
+        content.resize(static_cast<std::size_t>(nread));
+        if (auto cnt = load_from_json(content, io::path_to_utf8(f))) {
             total += cnt.value();
         }
     }
@@ -778,7 +839,7 @@ std::string generate_missing_blocks_adapter_template_v2(
     }
 
     root["geometry_templates"] = std::move(templates);
-    return root.dump(2) + "\n";
+    return root.dump(2, ' ', false, nlohmann::json::error_handler_t::replace) + "\n";
 }
 
 } // namespace mmep::assets

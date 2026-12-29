@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstdlib>
 #include <fstream>
@@ -17,6 +18,18 @@
 
 namespace mmep::assets {
 namespace {
+
+bool is_safe_version_token(std::string_view v) noexcept {
+    if (v.empty() || v == "." || v == ".." || v.size() > 128) {
+        return false;
+    }
+    for (unsigned char c : v) {
+        if (c == '/' || c == '\\' || c == ':' || c == '\0' || c < 0x20U) {
+            return false;
+        }
+    }
+    return true;
+}
 
 std::optional<std::filesystem::path> get_env_path(const char* var_name) {
     const std::string val = io::get_env_utf8(var_name);
@@ -284,7 +297,7 @@ std::optional<std::filesystem::path> find_vanilla_jar_in_versions(
     if (!std::filesystem::is_directory(versions_dir, ec) || ec) {
         return std::nullopt;
     }
-    if (version_in_out.has_value() && !version_in_out->empty()) {
+    if (version_in_out.has_value() && is_safe_version_token(*version_in_out)) {
         const auto vdir = io::path_from_utf8(*version_in_out);
         const auto exact = versions_dir / vdir / io::path_from_utf8(*version_in_out + ".jar");
         if (std::filesystem::is_regular_file(exact, ec) && !ec) {
@@ -406,7 +419,7 @@ io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::pa
         }
 
         // Check Prism shared libraries cache for vanilla client jar
-        if (inst.minecraft_version) {
+        if (inst.minecraft_version && is_safe_version_token(*inst.minecraft_version)) {
             const auto ver_p = io::path_from_utf8(*inst.minecraft_version);
             const auto shared_dir = instance_dir.parent_path().parent_path() /
                 "libraries" / "com" / "mojang" / "minecraft" / ver_p;
@@ -422,7 +435,7 @@ io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::pa
         // Modrinth App profile layout
         inst.launcher = LauncherKind::ModrinthApp;
         parse_modrinth_profile_json(instance_dir / "profile.json", inst);
-        if (inst.minecraft_version) {
+        if (inst.minecraft_version && is_safe_version_token(*inst.minecraft_version)) {
             const auto ver_p = io::path_from_utf8(*inst.minecraft_version);
             const auto shared_jar = instance_dir.parent_path().parent_path() /
                 "meta" / "versions" / ver_p / io::path_from_utf8(*inst.minecraft_version + ".jar");
@@ -434,7 +447,7 @@ io::Result<DiscoveredInstance> scan_instance_directory(const std::filesystem::pa
         // CurseForge App instance layout
         inst.launcher = LauncherKind::CurseForge;
         parse_curseforge_instance_json(instance_dir / "minecraftinstance.json", inst);
-        if (inst.minecraft_version) {
+        if (inst.minecraft_version && is_safe_version_token(*inst.minecraft_version)) {
             const auto ver_p = io::path_from_utf8(*inst.minecraft_version);
             const auto shared_jar = instance_dir.parent_path().parent_path() /
                 "Install" / "versions" / ver_p / io::path_from_utf8(*inst.minecraft_version + ".jar");
@@ -747,15 +760,19 @@ io::Result<std::string> serialize_asset_profile(const AssetProfile& profile) {
         return arr;
     };
 
-    nlohmann::json j = {
-        {"schema_version", 1},
-        {"minecraft_version", profile.minecraft_version},
-        {"target_pack_format", profile.target_pack_format},
-        {"vanilla_client_jar", io::path_to_utf8(profile.vanilla_client_jar)},
-        {"mods", encode_list(profile.mods)},
-        {"resource_packs", encode_list(profile.resource_packs)}
-    };
-    return j.dump(2);
+    try {
+        nlohmann::json j = {
+            {"schema_version", 1},
+            {"minecraft_version", profile.minecraft_version},
+            {"target_pack_format", profile.target_pack_format},
+            {"vanilla_client_jar", io::path_to_utf8(profile.vanilla_client_jar)},
+            {"mods", encode_list(profile.mods)},
+            {"resource_packs", encode_list(profile.resource_packs)}
+        };
+        return j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+    } catch (const std::exception& e) {
+        return io::make_error(std::string("Failed serializing asset profile: ") + e.what());
+    }
 }
 
 io::Result<AssetProfile> parse_asset_profile(std::string_view json_text) {

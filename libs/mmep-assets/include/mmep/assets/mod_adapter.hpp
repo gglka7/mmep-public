@@ -89,7 +89,7 @@ public:
     // Loads built-in defaults for popular modding ecosystems (pure data rules, zero external deps).
     void load_builtin_defaults();
 
-    // Parses a single schema v1 JSON adapter document (never throws).
+    // Parses a single schema v1 & v2 JSON adapter document (never throws).
     // Returns the number of rules merged from this document.
     [[nodiscard]] io::Result<std::size_t> load_from_json(
         std::string_view json_text,

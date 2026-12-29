@@ -115,12 +115,14 @@ public:
 
     // Thread-safely registers (or returns existing) CPU-generated procedural texture
     // (e.g. composited banner layers). Key should use a unique namespace like "mmep:banner/...".
+    // If out_inserted is non-null, sets *out_inserted = true iff this call inserted a new cache entry.
     [[nodiscard]] std::shared_ptr<const DecodedTexture> register_procedural_texture(
         std::string_view texture_id,
         int width,
         int height,
         std::vector<std::uint8_t> rgba,
-        std::optional<AlphaClass> forced_alpha = std::nullopt);
+        std::optional<AlphaClass> forced_alpha = std::nullopt,
+        bool* out_inserted = nullptr);
 
     [[nodiscard]] std::size_t cached_count() const;
 
