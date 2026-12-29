@@ -31,6 +31,7 @@ add_executable(mmep-tests
     test_egm_audit_p1.cpp
     test_egm_audit_p2.cpp
     test_mod_codecs.cpp
+    test_cli_commands.cpp
 )
 
 target_include_directories(mmep-tests
@@ -49,6 +50,7 @@ target_link_libraries(mmep-tests
         mmep::export
         mmep::net
         mmep::render-math
+        mmep::cli-lib
         nlohmann_json::nlohmann_json
         Catch2::Catch2WithMain
 )

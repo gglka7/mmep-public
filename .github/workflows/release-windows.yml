@@ -337,24 +337,43 @@ jobs:
             - Логи и баг-репорты:
                 Сохраняются рядом с программой в .\logs\mmep-desktop.log (или %LOCALAPPDATA%\mmep\logs).
                 Собрать баг-репорт без личных путей: Справка -> «Собрать баг-репорт (.zip)».
-            - Адаптеры модов (mmep_adapter.json v1): положите *.json в .\adapters\ (см. docs\MODDING_API.md).
-            - Консольная утилита: mmep-cli.exe --help
+            - Адаптеры модов (mmep_adapter.json v1/v2): положите *.json в .\adapters\ (см. docs\MODDING_API.md).
+            - Консольная утилита (CPU-only CLI, без GPU/SDL):
+                mmep-cli.exe --help
+                mmep-cli.exe inspect-world "C:\path\to\world"
+                mmep-cli.exe check-mods "C:\path\to\world" --mods-dir "C:\path\to\mods" --jar "C:\path\to\client.jar"
+                mmep-cli.exe render-map "C:\path\to\world" --out map.png
+                mmep-cli.exe export "C:\path\to\world" --out scene.glb --min -16 60 -16 --max 16 96 16 --split block --up-axis z --rotate 90 --textures atlas
             - Аддон для Blender 3.6–5.x: установите папку blender\ (или blender\mmep_blender_import.py).
 
           === QUICK START (EN) ===
             - Double-click mmep-desktop.exe (auto Direct3D 12 with automatic Vulkan fallback).
             - Helper launchers: mmep-desktop-vulkan.exe, mmep-desktop-d3d12.exe, mmep-desktop-safe-mode.exe, mmep-desktop-gpu-debug.exe.
             - CLI flags: mmep-desktop.exe --world "C:\path\to\world" --read-only --backend=d3d12|vulkan|auto
-            - CLI utility: mmep-cli.exe version
+            - Headless CPU-only CLI: mmep-cli.exe --help (inspect-world, check-mods, render-map, export, schem-info, paste-schem)
             - Blender 3.6-5.x Add-on: install blender\ (see blender\README.md).
             - License: MPL-2.0 (see LICENSE, NOTICE, THIRD_PARTY_NOTICES.md).
           "@ | Set-Content -Path (Join-Path $stageDir "PORTABLE_README.txt") -Encoding UTF8
 
+          $cliDeps = (& dumpbin /nologo /dependents (Join-Path $stageDir "mmep-cli.exe") 2>&1) -join "`n"
+          if ($cliDeps -match '(?i)(SDL3|d3d12|dxgi|vulkan-1|opengl32)\.dll') {
+            throw "mmep-cli.exe must remain strictly CPU-only (unexpected GUI/GPU DLL import):`n$cliDeps"
+          }
+          Write-Host "Verified CPU-only DLL imports for mmep-cli.exe (zero SDL3/D3D12/Vulkan/OpenGL imports)."
+
           if (-not $isCross) {
-            Write-Host "Running portable smoke test: $stageDir\mmep-cli.exe version"
+            Write-Host "Running portable CLI smoke tests: $stageDir\mmep-cli.exe"
             & (Join-Path $stageDir "mmep-cli.exe") version
             if ($LASTEXITCODE -ne 0) {
-              throw "Portable smoke test failed with exit code $LASTEXITCODE"
+              throw "Portable CLI version smoke test failed with exit code $LASTEXITCODE"
+            }
+            $helpOut = (& (Join-Path $stageDir "mmep-cli.exe") --help) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $helpOut -notmatch "check-mods" -or $helpOut -notmatch "render-map") {
+              throw "Portable CLI --help smoke test failed or missing expected commands!"
+            }
+            $expHelpOut = (& (Join-Path $stageDir "mmep-cli.exe") export --help) -join "`n"
+            if ($LASTEXITCODE -ne 0 -or $expHelpOut -notmatch "--up-axis") {
+              throw "Portable CLI export --help smoke test failed!"
             }
           } else {
             Write-Host "Skipping execution smoke test for cross-compiled $arch binary on x64 runner."

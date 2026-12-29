@@ -186,14 +186,18 @@ jobs:
             - Логи и баг-репорты:
                 Пишутся в ./logs/mmep-desktop.log (запасной путь: ~/.local/state/mmep/logs).
                 Собрать очищенный от личных путей баг-репорт: Справка -> «Собрать баг-репорт (.zip)».
-            - Декларативные адаптеры модов (mmep_adapter.json v1):
+            - Декларативные адаптеры модов (mmep_adapter.json v1/v2):
                 Положите свои *.json в ./adapters/ (см. docs/MODDING_API.md).
             - Флаги запуска mmep-desktop:
                 ./mmep-desktop --world /path/to/world --read-only
                 ./mmep-desktop --dimension=minecraft:the_nether --whole-world
                 ./mmep-desktop --view=2d | --view=3d | --view=ortho | --view=indev
-            - Консольная утилита (CLI):
+            - Консольная утилита (CPU-only CLI, без GPU/SDL):
                 ./mmep-cli version
+                ./mmep-cli inspect-world /path/to/world
+                ./mmep-cli check-mods /path/to/world --mods-dir /path/to/mods --jar /path/to/client.jar
+                ./mmep-cli render-map /path/to/world --out map.png
+                ./mmep-cli export /path/to/world --out scene.glb --min -16 60 -16 --max 16 96 16 --split block --up-axis z --rotate 90 --textures atlas
                 ./mmep-cli schem-info house.schem
                 ./mmep-cli paste-schem /path/to/world house.schem --x 0 --y 64 --z 0 --rotate 90
             - Аддон для Blender 3.6–5.x:
@@ -201,7 +205,7 @@ jobs:
 
           === QUICK START (EN) ===
             - Launch editor: ./mmep-desktop  (optional: --safe-mode, --gpu-debug, --world /path/to/world)
-            - Headless CLI:  ./mmep-cli --help
+            - Headless CPU-only CLI: ./mmep-cli --help (inspect-world, check-mods, render-map, export, schem-info, paste-schem)
             - Blender 3.6-5.x add-on: install blender/ (see blender/README.md).
             - License: MPL-2.0 (see LICENSE, NOTICE, THIRD_PARTY_NOTICES.md).
           EOF
@@ -219,6 +223,10 @@ jobs:
             echo "ERROR: hard DT_NEEDED dependency on Wayland/Vulkan/libdecor found!" >&2
             exit 1
           fi
+          if readelf -d "${STAGE_DIR}/mmep-cli" | grep -iE 'NEEDED.*(libSDL|libX11|libwayland|libvulkan|libEGL|libGL|libdecor)'; then
+            echo "ERROR: mmep-cli must remain strictly CPU-only (found GUI/GPU DT_NEEDED)!" >&2
+            exit 1
+          fi
           if ! strings "${STAGE_DIR}/mmep-desktop" | grep -q "libdecor-0.so"; then
             echo "ERROR: SDL3 dynamic libdecor support was NOT compiled in!" >&2
             exit 1
@@ -226,8 +234,11 @@ jobs:
           echo "Max GLIBC symbols required by mmep-desktop:"
           objdump -T "${STAGE_DIR}/mmep-desktop" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 5
 
-          echo "Running portable CLI smoke test:"
+          echo "Running portable CLI smoke tests:"
           "${STAGE_DIR}/mmep-cli" version
+          "${STAGE_DIR}/mmep-cli" --help | grep -q "check-mods"
+          "${STAGE_DIR}/mmep-cli" --help | grep -q "render-map"
+          "${STAGE_DIR}/mmep-cli" export --help | grep -q -- "--up-axis"
 
           tar -C "${DIST_DIR}" -czf "${TAR_PATH}" "${BUNDLE_NAME}"
           (cd "${DIST_DIR}" && sha256sum "${BUNDLE_NAME}.tar.gz" > "${SHA_PATH}")

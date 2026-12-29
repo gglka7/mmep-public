@@ -24,6 +24,7 @@
 #include <cmath>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -60,15 +61,112 @@ bool parse_f32(const char* s, float& out) {
     }
 }
 
+std::optional<exporter::GeometrySplitMode> parse_split_mode(std::string_view raw) {
+    const std::string v = to_lower_ascii(std::string(raw));
+    if (v == "monolithic" || v == "mono" || v == "single") {
+        return exporter::GeometrySplitMode::Monolithic;
+    }
+    if (v == "material" || v == "materials" || v == "by-material" || v == "by_material") {
+        return exporter::GeometrySplitMode::SplitByMaterial;
+    }
+    if (v == "block" || v == "blocks" || v == "block-type" || v == "block_type" || v == "by-block" || v == "by_block") {
+        return exporter::GeometrySplitMode::SplitByBlockType;
+    }
+    return std::nullopt;
+}
+
+std::optional<exporter::TextureExportMode> parse_texture_mode(std::string_view raw) {
+    const std::string v = to_lower_ascii(std::string(raw));
+    if (v == "atlas") {
+        return exporter::TextureExportMode::Atlas;
+    }
+    if (v == "individual" || v == "individual-pngs" || v == "individual_pngs" || v == "png" || v == "pngs") {
+        return exporter::TextureExportMode::IndividualPngs;
+    }
+    if (v == "solid" || v == "solid-colors" || v == "solid_colors" || v == "none") {
+        return exporter::TextureExportMode::SolidColors;
+    }
+    return std::nullopt;
+}
+
+std::optional<int> parse_rotate_y_turns(std::string_view raw) {
+    std::int32_t deg = 0;
+    const std::string s(raw);
+    if (!parse_i32(s.c_str(), deg)) {
+        return std::nullopt;
+    }
+    if (deg == 0 || deg == 90 || deg == 180 || deg == 270) {
+        return deg / 90;
+    }
+    return std::nullopt;
+}
+
+bool parse_animatable_spec(std::string_view raw, mesher::AnimatableSplitOptions& sp) {
+    const std::string low = to_lower_ascii(std::string(raw));
+    if (low == "none" || low == "off" || low == "false") {
+        sp.enabled = false;
+        return true;
+    }
+    sp.enabled = true;
+    sp.doors = sp.trapdoors = sp.fence_gates = sp.chests = sp.pistons =
+        sp.levers = sp.buttons = sp.pressure_plates = sp.signs =
+        sp.banners = sp.heads = sp.bells = false;
+    if (low == "all" || low == "true") {
+        sp.doors = sp.trapdoors = sp.fence_gates = sp.chests = sp.pistons =
+            sp.levers = sp.buttons = sp.pressure_plates = sp.signs =
+            sp.banners = sp.heads = sp.bells = true;
+        return true;
+    }
+    std::size_t pos = 0;
+    while (pos < low.size()) {
+        std::size_t comma = low.find(',', pos);
+        if (comma == std::string::npos) comma = low.size();
+        const std::string_view tok = std::string_view(low).substr(pos, comma - pos);
+        if (tok == "door" || tok == "doors") sp.doors = true;
+        else if (tok == "trapdoor" || tok == "trapdoors") sp.trapdoors = true;
+        else if (tok == "fence_gate" || tok == "fence_gates" || tok == "fence-gate" || tok == "fence-gates") sp.fence_gates = true;
+        else if (tok == "chest" || tok == "chests") sp.chests = true;
+        else if (tok == "piston" || tok == "pistons") sp.pistons = true;
+        else if (tok == "lever" || tok == "levers") sp.levers = true;
+        else if (tok == "button" || tok == "buttons") sp.buttons = true;
+        else if (tok == "pressure_plate" || tok == "pressure_plates" || tok == "plates") sp.pressure_plates = true;
+        else if (tok == "sign" || tok == "signs") sp.signs = true;
+        else if (tok == "banner" || tok == "banners") sp.banners = true;
+        else if (tok == "head" || tok == "heads" || tok == "skull" || tok == "skulls") sp.heads = true;
+        else if (tok == "bell" || tok == "bells") sp.bells = true;
+        else if (!tok.empty()) return false;
+        pos = (comma < low.size()) ? (comma + 1) : low.size();
+    }
+    return true;
+}
+
 void print_export_help() {
     std::cout
         << "Usage:\n"
         << "  mmep-cli export <world_dir> --out <file.obj|file.glb|file.schem>\n"
         << "    --min <x> <y> <z> --max <x> <y> <z>\n"
-        << "    [--jar <client.jar>] [--mod <mod.jar> ...] [--mods-dir <dir>]\n"
-        << "    [--rp <pack.zip|dir> ...] [--dim <minecraft:overworld>]\n"
-        << "    [--scale <1.0>] [--blend <2>] [--center] [--no-cull]\n"
-        << "    [--no-textures] [--external-atlas] [--cull-caves] [--vanilla-only]\n";
+        << "    [--dim <minecraft:overworld>] [--jar <client.jar>]\n"
+        << "    [--mod <mod.jar> ...] [--mods-dir <dir> ...] [--rp <pack.zip|dir> ...]\n"
+        << "  Mineways-style 3D options (GLB & OBJ):\n"
+        << "    [--split monolithic|material|block]   Geometry splitting mode\n"
+        << "    [--up-axis y|z] [--z-up]              Up-axis orientation (default: y)\n"
+        << "    [--rotate 0|90|180|270]               Rotate export CW around Y (degrees)\n"
+        << "    [--textures atlas|individual|solid]   Texture mode (GLB default: atlas; OBJ default: individual)\n"
+        << "    [--external-atlas | --external-textures] Write external PNGs instead of embedding in GLB\n"
+        << "    [--gutter <0..8>] [--scale <1.0>] [--no-flip-v] [--no-double-sided]\n"
+        << "    [--tile-chunks <4..64>]               Split large export into seamless NxN-chunk tiles\n"
+        << "  Meshing, filtering & entity parity:\n"
+        << "    [--center] [--blend <0..7>] [--no-cull] [--cull-caves] [--cull-void-bottom]\n"
+        << "    [--cutaway | --no-cutaway] [--surface-only] [--surface-margin <N>]\n"
+        << "    [--surface-skip-nether-ceiling] [--y-cut <Y>] [--solid-leaves]\n"
+        << "    [--no-fluids] [--no-entities] [--no-display-entities] [--separate-display-entities]\n"
+        << "    [--no-barriers] [--hide-plants] [--hide-stone]\n"
+        << "    [--exclude-block <id> ...] [--only-block <substring>]\n"
+        << "    [--missing-blocks include|separate|exclude] [--highlight-missing] [--no-colorize-missing]\n"
+        << "    [--no-dedup-faces] [--no-textures]\n"
+        << "    [--animatable all|none|doors,chests,levers,...] [--animatable-id-filter <substr>] [--animatable-max <N>]\n"
+        << "  Sponge Schematic v2 (.schem):\n"
+        << "    [--vanilla-only] [--no-block-entities] [--schem-name <name>]\n";
 }
 
 } // namespace
@@ -97,17 +195,30 @@ int cmd_export(int argc, char** argv) {
     bool has_max = false;
 
     float scale = 1.0f;
-    int biome_blend = 2;
-    bool center_origin = false;
-    bool face_culling = true;
-    bool cull_caves = false;
-    bool export_textures = true;
+    int atlas_gutter_px = 4;
+    int rotate_y_turns = 0;
+    bool up_axis_z = false;
     bool embed_textures = true;
-    bool vanilla_only = false;
+    bool double_sided_transparent = true;
+    bool flip_v = true;
+    std::optional<exporter::GeometrySplitMode> split_mode_opt;
+    std::optional<exporter::TextureExportMode> texture_mode_opt;
+    int tile_chunks = 0; // 0 = single file
+
+    mesher::MeshOptions mopt{};
+    mopt.face_culling = true;
+    mopt.treat_outside_bounds_as_air = true;
+    mopt.biome_blend_radius = 2;
+    mopt.deduplicate_double_sided_faces = true;
+
+    exporter::SchemExportOptions sopt{};
 
     for (int i = 3; i < argc; ++i) {
         const std::string_view arg = argv[i];
-        if (arg == "--out" && i + 1 < argc) {
+        if (arg == "--help" || arg == "-h") {
+            print_export_help();
+            return 0;
+        } else if (arg == "--out" && i + 1 < argc) {
             out_path = io::path_from_utf8(argv[++i]);
         } else if (arg == "--jar" && i + 1 < argc) {
             client_jar = io::path_from_utf8(argv[++i]);
@@ -124,13 +235,68 @@ int cmd_export(int argc, char** argv) {
                 spdlog::error("Invalid --scale value (must be finite and > 0)");
                 return 1;
             }
+        } else if (arg == "--gutter" && i + 1 < argc) {
+            std::int32_t g = 4;
+            if (!parse_i32(argv[++i], g) || g < 0 || g > 8) {
+                spdlog::error("Invalid --gutter value (0..8)");
+                return 1;
+            }
+            atlas_gutter_px = g;
+        } else if (arg == "--split" && i + 1 < argc) {
+            auto parsed = parse_split_mode(argv[++i]);
+            if (!parsed) {
+                spdlog::error("Invalid --split mode (expected monolithic|material|block)");
+                return 1;
+            }
+            split_mode_opt = *parsed;
+        } else if (arg == "--up-axis" && i + 1 < argc) {
+            const std::string ax = to_lower_ascii(argv[++i]);
+            if (ax == "y" || ax == "y-up" || ax == "yup") {
+                up_axis_z = false;
+            } else if (ax == "z" || ax == "z-up" || ax == "zup") {
+                up_axis_z = true;
+            } else {
+                spdlog::error("Invalid --up-axis value (expected y or z)");
+                return 1;
+            }
+        } else if (arg == "--z-up") {
+            up_axis_z = true;
+        } else if ((arg == "--rotate" || arg == "--rotate-y") && i + 1 < argc) {
+            auto turns = parse_rotate_y_turns(argv[++i]);
+            if (!turns) {
+                spdlog::error("Invalid --rotate value (expected 0, 90, 180, or 270)");
+                return 1;
+            }
+            rotate_y_turns = *turns;
+        } else if (arg == "--textures" && i + 1 < argc) {
+            auto tm = parse_texture_mode(argv[++i]);
+            if (!tm) {
+                spdlog::error("Invalid --textures mode (expected atlas|individual|solid)");
+                return 1;
+            }
+            texture_mode_opt = *tm;
+        } else if (arg == "--no-textures") {
+            texture_mode_opt = exporter::TextureExportMode::SolidColors;
+        } else if (arg == "--external-atlas" || arg == "--external-textures") {
+            embed_textures = false;
+        } else if (arg == "--no-flip-v") {
+            flip_v = false;
+        } else if (arg == "--no-double-sided") {
+            double_sided_transparent = false;
+        } else if (arg == "--tile-chunks" && i + 1 < argc) {
+            std::int32_t tc = 0;
+            if (!parse_i32(argv[++i], tc) || tc < 4 || tc > 64) {
+                spdlog::error("Invalid --tile-chunks value (4..64)");
+                return 1;
+            }
+            tile_chunks = tc;
         } else if (arg == "--blend" && i + 1 < argc) {
             std::int32_t b = 2;
             if (!parse_i32(argv[++i], b) || b < 0 || b > 7) {
                 spdlog::error("Invalid --blend value (0..7)");
                 return 1;
             }
-            biome_blend = b;
+            mopt.biome_blend_radius = b;
         } else if (arg == "--min" && i + 3 < argc) {
             if (!parse_i32(argv[i + 1], min_pos.x) ||
                 !parse_i32(argv[i + 2], min_pos.y) ||
@@ -150,17 +316,97 @@ int cmd_export(int argc, char** argv) {
             i += 3;
             has_max = true;
         } else if (arg == "--center") {
-            center_origin = true;
+            mopt.center_xz_origin = true;
         } else if (arg == "--no-cull") {
-            face_culling = false;
+            mopt.face_culling = false;
         } else if (arg == "--cull-caves") {
-            cull_caves = true;
-        } else if (arg == "--no-textures") {
-            export_textures = false;
-        } else if (arg == "--external-atlas") {
-            embed_textures = false;
+            mopt.cull_caves = true;
+        } else if (arg == "--cull-void-bottom") {
+            mopt.cull_void_bottom = true;
+        } else if (arg == "--cutaway") {
+            mopt.treat_outside_bounds_as_air = true;
+        } else if (arg == "--no-cutaway") {
+            mopt.treat_outside_bounds_as_air = false;
+        } else if (arg == "--surface-only") {
+            mopt.surface_only = true;
+        } else if (arg == "--surface-margin" && i + 1 < argc) {
+            std::int32_t m = 8;
+            if (!parse_i32(argv[++i], m) || m < 1 || m > 384) {
+                spdlog::error("Invalid --surface-margin value (1..384)");
+                return 1;
+            }
+            mopt.surface_margin_below = m;
+        } else if (arg == "--surface-skip-nether-ceiling") {
+            mopt.surface_skip_nether_ceiling = true;
+        } else if (arg == "--y-cut" && i + 1 < argc) {
+            std::int32_t yc = 320;
+            if (!parse_i32(argv[++i], yc)) {
+                spdlog::error("Invalid --y-cut value");
+                return 1;
+            }
+            mopt.custom_y_cut_enabled = true;
+            mopt.custom_y_cut_max = yc;
+        } else if (arg == "--solid-leaves") {
+            mopt.solid_leaves = true;
+        } else if (arg == "--no-fluids") {
+            mopt.include_fluids = false;
+        } else if (arg == "--no-entities") {
+            mopt.include_entities = false;
+        } else if (arg == "--no-display-entities") {
+            mopt.include_display_entities = false;
+        } else if (arg == "--separate-display-entities") {
+            mopt.separate_display_entities = true;
+        } else if (arg == "--no-barriers") {
+            mopt.show_barrier_blocks = false;
+        } else if (arg == "--hide-plants") {
+            mopt.hide_plants = true;
+        } else if (arg == "--hide-stone") {
+            mopt.hide_stone_and_deepslate = true;
+        } else if (arg == "--exclude-block" && i + 1 < argc) {
+            mopt.excluded_block_ids.insert(argv[++i]);
+        } else if (arg == "--only-block" && i + 1 < argc) {
+            mopt.only_block_substring = argv[++i];
+        } else if (arg == "--missing-blocks" && i + 1 < argc) {
+            const std::string mv = to_lower_ascii(argv[++i]);
+            if (mv == "include") {
+                mopt.missing_block_mode = mesher::MissingBlockMode::Include;
+                mopt.emit_missing_cubes = true;
+            } else if (mv == "separate") {
+                mopt.missing_block_mode = mesher::MissingBlockMode::SeparateNode;
+                mopt.emit_missing_cubes = true;
+            } else if (mv == "exclude") {
+                mopt.missing_block_mode = mesher::MissingBlockMode::Exclude;
+                mopt.emit_missing_cubes = false;
+            } else {
+                spdlog::error("Invalid --missing-blocks mode (expected include|separate|exclude)");
+                return 1;
+            }
+        } else if (arg == "--highlight-missing") {
+            mopt.highlight_missing_blocks = true;
+        } else if (arg == "--no-colorize-missing") {
+            mopt.colorize_missing_blocks = false;
+        } else if (arg == "--no-dedup-faces") {
+            mopt.deduplicate_double_sided_faces = false;
+        } else if (arg == "--animatable" && i + 1 < argc) {
+            if (!parse_animatable_spec(argv[++i], mopt.animatable_split)) {
+                spdlog::error("Invalid --animatable category list");
+                return 1;
+            }
+        } else if (arg == "--animatable-id-filter" && i + 1 < argc) {
+            mopt.animatable_split.id_substring = argv[++i];
+        } else if (arg == "--animatable-max" && i + 1 < argc) {
+            std::int32_t mx = 4096;
+            if (!parse_i32(argv[++i], mx) || mx < 1 || mx > 65536) {
+                spdlog::error("Invalid --animatable-max value (1..65536)");
+                return 1;
+            }
+            mopt.animatable_split.max_separated_objects = static_cast<std::size_t>(mx);
         } else if (arg == "--vanilla-only") {
-            vanilla_only = true;
+            sopt.vanilla_only = true;
+        } else if (arg == "--no-block-entities") {
+            sopt.include_block_entities = false;
+        } else if (arg == "--schem-name" && i + 1 < argc) {
+            sopt.schematic_name = argv[++i];
         } else {
             spdlog::error("Unknown or incomplete option: {}", arg);
             print_export_help();
@@ -173,6 +419,17 @@ int cmd_export(int argc, char** argv) {
         print_export_help();
         return 1;
     }
+
+    const world::BlockPos lo{
+        std::min(min_pos.x, max_pos.x),
+        std::min(min_pos.y, max_pos.y),
+        std::min(min_pos.z, max_pos.z),
+    };
+    const world::BlockPos hi{
+        std::max(min_pos.x, max_pos.x),
+        std::max(min_pos.y, max_pos.y),
+        std::max(min_pos.z, max_pos.z),
+    };
 
     const std::string ext = to_lower_ascii(io::path_to_utf8(out_path.extension()));
     const auto t0 = std::chrono::steady_clock::now();
@@ -188,10 +445,10 @@ int cmd_export(int argc, char** argv) {
 
     // Voxel export (.schem v2) does not require textures/models
     if (ext == ".schem") {
-        exporter::SchemExportOptions sopt;
-        sopt.vanilla_only = vanilla_only;
-        sopt.schematic_name = io::path_to_utf8(out_path.stem());
-        auto res = exporter::export_world_box_to_schem_v2(ws, min_pos, max_pos, out_path, sopt);
+        if (sopt.schematic_name.empty() || sopt.schematic_name == "MMEP Export") {
+            sopt.schematic_name = io::path_to_utf8(out_path.stem());
+        }
+        auto res = exporter::export_world_box_to_schem_v2(ws, lo, hi, out_path, sopt);
         if (!res) {
             spdlog::error("Schem export failed: {}", res.error().message);
             return 1;
@@ -218,6 +475,11 @@ int cmd_export(int argc, char** argv) {
         spdlog::error("Unsupported output extension '{}'. Use .obj, .glb, or .schem", ext);
         return 1;
     }
+
+    const bool is_obj = (ext == ".obj");
+    const exporter::GeometrySplitMode split_mode = split_mode_opt.value_or(exporter::GeometrySplitMode::Monolithic);
+    const exporter::TextureExportMode tex_mode = texture_mode_opt.value_or(
+        is_obj ? exporter::TextureExportMode::IndividualPngs : exporter::TextureExportMode::Atlas);
 
     // Mount Asset VFS (Vanilla -> Mods -> ResourcePacks)
     assets::AssetVfs vfs;
@@ -289,17 +551,134 @@ int cmd_export(int argc, char** argv) {
     assets::TextureRegistry textures(vfs);
     assets::BiomeColorRegistry biomes(vfs);
     assets::ModAdapterRegistry adapters;
+    adapters.load_builtin_defaults();
     (void)adapters.load_from_vfs(vfs);
 
-    mesher::MeshOptions mopt;
-    mopt.face_culling = face_culling;
-    mopt.cull_caves = cull_caves;
-    mopt.center_xz_origin = center_origin;
-    mopt.biome_blend_radius = biome_blend;
-    mopt.deduplicate_double_sided_faces = true;
     mopt.adapters = &adapters;
+    mopt.world_min_y = ws.min_valid_y();
+    mopt.split_by_block_type = (split_mode == exporter::GeometrySplitMode::SplitByBlockType);
 
-    auto mesh_res = mesher::mesh_world_box(ws, models, textures, biomes, min_pos, max_pos, mopt);
+    exporter::GlbExportOptions gopt{};
+    gopt.scale = scale;
+    gopt.atlas_gutter_px = atlas_gutter_px;
+    gopt.embed_textures = embed_textures;
+    gopt.double_sided_transparent = double_sided_transparent;
+    gopt.rotate_y_turns = rotate_y_turns;
+    gopt.up_axis_z = up_axis_z;
+    gopt.split_mode = split_mode;
+    gopt.texture_mode = tex_mode;
+
+    exporter::ObjExportOptions oopt{};
+    oopt.scale = scale;
+    oopt.export_textures = (tex_mode != exporter::TextureExportMode::SolidColors);
+    oopt.flip_v = flip_v;
+    oopt.split_groups_by_material = (split_mode == exporter::GeometrySplitMode::SplitByMaterial);
+    oopt.rotate_y_turns = rotate_y_turns;
+    oopt.up_axis_z = up_axis_z;
+    oopt.split_mode = split_mode;
+    oopt.texture_mode = tex_mode;
+    oopt.atlas_gutter_px = atlas_gutter_px;
+
+    // Optional seamless tiled export (--tile-chunks N)
+    if (tile_chunks > 0) {
+        const std::int32_t tile_blocks = tile_chunks * 16;
+        const std::int32_t tx_cnt = std::max<std::int32_t>(1, ((hi.x - lo.x) / tile_blocks) + 1);
+        const std::int32_t tz_cnt = std::max<std::int32_t>(1, ((hi.z - lo.z) / tile_blocks) + 1);
+        const auto parent_dir = out_path.has_parent_path() ? out_path.parent_path() : std::filesystem::path(".");
+        const std::string stem = io::path_to_utf8(out_path.stem());
+
+        const double origin_x = mopt.center_xz_origin
+            ? (static_cast<double>(static_cast<std::int64_t>(lo.x) + static_cast<std::int64_t>(hi.x) + 1LL) * 0.5)
+            : static_cast<double>(lo.x);
+        const double origin_y = static_cast<double>(lo.y);
+        const double origin_z = mopt.center_xz_origin
+            ? (static_cast<double>(static_cast<std::int64_t>(lo.z) + static_cast<std::int64_t>(hi.z) + 1LL) * 0.5)
+            : static_cast<double>(lo.z);
+
+        nlohmann::json tiles_arr = nlohmann::json::array();
+        std::size_t total_tris = 0;
+        std::size_t total_verts = 0;
+        std::size_t total_objs = 0;
+
+        for (std::int32_t tz = 0; tz < tz_cnt; ++tz) {
+            for (std::int32_t tx = 0; tx < tx_cnt; ++tx) {
+                const world::BlockPos t_lo{lo.x + tx * tile_blocks, lo.y, lo.z + tz * tile_blocks};
+                const world::BlockPos t_hi{
+                    std::min(hi.x, t_lo.x + tile_blocks - 1),
+                    hi.y,
+                    std::min(hi.z, t_lo.z + tile_blocks - 1),
+                };
+                mesher::MeshOptions tile_mopt = mopt;
+                tile_mopt.center_xz_origin = false;
+                tile_mopt.has_cutaway_bounds = true;
+                tile_mopt.cutaway_min = lo;
+                tile_mopt.cutaway_max = hi;
+
+                auto mres = mesher::mesh_world_box(ws, models, textures, biomes, t_lo, t_hi, tile_mopt);
+                if (!mres) {
+                    spdlog::error("Tile meshing failed: {}", mres.error().message);
+                    return 1;
+                }
+                if (mres.value().stats.total_triangles == 0) {
+                    continue;
+                }
+                const auto tile_path = parent_dir / io::path_from_utf8(
+                    stem + "_x" + std::to_string(tx) + "_z" + std::to_string(tz) + ext);
+                const float dx = static_cast<float>(static_cast<double>(t_lo.x) - origin_x);
+                const float dy = static_cast<float>(static_cast<double>(t_lo.y) - origin_y);
+                const float dz = static_cast<float>(static_cast<double>(t_lo.z) - origin_z);
+
+                if (is_obj) {
+                    auto tile_oopt = oopt;
+                    tile_oopt.world_offset = {dx, dy, dz};
+                    auto r = exporter::export_mesh_to_obj(mres.value(), textures, tile_path, tile_oopt);
+                    if (!r) {
+                        spdlog::error("Tile OBJ export failed: {}", r.error().message);
+                        return 1;
+                    }
+                    total_tris += r.value().triangles_written;
+                    total_verts += r.value().vertices_written;
+                    total_objs += r.value().objects_written;
+                } else {
+                    auto tile_gopt = gopt;
+                    tile_gopt.root_translation = {dx, dy, dz};
+                    auto r = exporter::export_mesh_to_glb(mres.value(), textures, tile_path, tile_gopt);
+                    if (!r) {
+                        spdlog::error("Tile GLB export failed: {}", r.error().message);
+                        return 1;
+                    }
+                    total_tris += r.value().triangles_written;
+                    total_verts += r.value().vertices_written;
+                    total_objs += r.value().objects_written;
+                }
+                tiles_arr.push_back(io::path_to_utf8(tile_path));
+            }
+        }
+
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        nlohmann::json summary = {
+            {"format", is_obj ? "obj" : "glb"},
+            {"tiled", true},
+            {"tile_chunks", tile_chunks},
+            {"tiles_grid", {tx_cnt, tz_cnt}},
+            {"tiles", std::move(tiles_arr)},
+            {"split_mode", std::string(exporter::geometry_split_mode_name(split_mode))},
+            {"up_axis", up_axis_z ? "Z" : "Y"},
+            {"rotate_y_deg", rotate_y_turns * 90},
+            {"texture_mode", std::string(exporter::texture_export_mode_name(tex_mode))},
+            {"mounted_mods", mounted_mods},
+            {"mounted_resource_packs", rp_order},
+            {"vertices", total_verts},
+            {"triangles", total_tris},
+            {"objects", total_objs},
+            {"elapsed_ms", ms}
+        };
+        std::cout << summary.dump(2) << '\n';
+        return 0;
+    }
+
+    auto mesh_res = mesher::mesh_world_box(ws, models, textures, biomes, lo, hi, mopt);
     if (!mesh_res) {
         spdlog::error("Meshing failed: {}", mesh_res.error().message);
         return 1;
@@ -308,13 +687,18 @@ int cmd_export(int argc, char** argv) {
 
     nlohmann::json summary = {
         {"out", io::path_to_utf8(out_path)},
+        {"split_mode", std::string(exporter::geometry_split_mode_name(split_mode))},
+        {"up_axis", up_axis_z ? "Z" : "Y"},
+        {"rotate_y_deg", rotate_y_turns * 90},
+        {"texture_mode", std::string(exporter::texture_export_mode_name(tex_mode))},
         {"mounted_mods", mounted_mods},
         {"mounted_resource_packs", rp_order},
         {"blocks_visited", mesh.stats.blocks_visited},
         {"non_air_blocks", mesh.stats.non_air_blocks},
         {"missing_model_blocks", mesh.stats.missing_model_blocks},
         {"faces_emitted", mesh.stats.faces_emitted},
-        {"faces_culled", mesh.stats.faces_culled}
+        {"faces_culled", mesh.stats.faces_culled},
+        {"separated_objects", mesh.separated_objects.size()}
     };
     if (!mesh.stats.missing_block_counts.empty()) {
         std::vector<std::pair<std::string, std::size_t>> mlist(
@@ -327,10 +711,7 @@ int cmd_export(int argc, char** argv) {
         summary["top_missing_blocks"] = std::move(top);
     }
 
-    if (ext == ".obj") {
-        exporter::ObjExportOptions oopt;
-        oopt.scale = scale;
-        oopt.export_textures = export_textures;
+    if (is_obj) {
         auto res = exporter::export_mesh_to_obj(mesh, textures, out_path, oopt);
         if (!res) {
             spdlog::error("OBJ export failed: {}", res.error().message);
@@ -338,14 +719,15 @@ int cmd_export(int argc, char** argv) {
         }
         summary["format"] = "obj";
         summary["vertices"] = res.value().vertices_written;
+        summary["quads"] = res.value().quads_written;
         summary["triangles"] = res.value().triangles_written;
         summary["materials"] = res.value().materials_written;
+        summary["objects"] = res.value().objects_written;
         summary["textures_exported"] = res.value().textures_exported;
+        if (res.value().atlas_width > 0 && res.value().atlas_height > 0) {
+            summary["atlas_size"] = {res.value().atlas_width, res.value().atlas_height};
+        }
     } else {
-        exporter::GlbExportOptions gopt;
-        gopt.scale = scale;
-        gopt.embed_textures = embed_textures;
-        gopt.atlas_gutter_px = 4;
         auto res = exporter::export_mesh_to_glb(mesh, textures, out_path, gopt);
         if (!res) {
             spdlog::error("GLB export failed: {}", res.error().message);
@@ -355,6 +737,7 @@ int cmd_export(int argc, char** argv) {
         summary["vertices"] = res.value().vertices_written;
         summary["triangles"] = res.value().triangles_written;
         summary["materials"] = res.value().materials_written;
+        summary["objects"] = res.value().objects_written;
         summary["textures_packed"] = res.value().textures_packed;
         summary["atlas_size"] = {res.value().atlas_width, res.value().atlas_height};
         summary["glb_bytes"] = res.value().glb_bytes;

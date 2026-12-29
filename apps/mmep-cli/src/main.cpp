@@ -2,8 +2,10 @@
 // Copyright (c) 2026 MMEP Contributors
 
 #include "cmd_bench.hpp"
+#include "cmd_check_mods.hpp"
 #include "cmd_export.hpp"
 #include "cmd_gen_world.hpp"
+#include "cmd_inspect_world.hpp"
 #include "cmd_map.hpp"
 #include "cmd_modrinth.hpp"
 #include "cmd_schem.hpp"
@@ -15,7 +17,6 @@
 #include "mmep/nbt/nbt_io.hpp"
 #include "mmep/world/chunk.hpp"
 #include "mmep/world/region_file.hpp"
-#include "mmep/world/session_lock.hpp"
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -39,6 +40,7 @@ void print_usage() {
         << "  mmep-cli inspect-nbt <path-to-dat-schem-litematic> [max_depth]\n"
         << "  mmep-cli inspect-mca <path-to-region.mca> [local_cx local_cz]\n"
         << "  mmep-cli inspect-world <path-to-world-dir>\n"
+        << "  mmep-cli check-mods <world_dir> [--mods-dir <dir> ...] [--mod <mod.jar> ...] [--jar <client.jar>] [options]\n"
         << "  mmep-cli scan-instances [path-to-instance-dir]\n"
         << "  mmep-cli export <world_dir> --out <file.obj|glb|schem> --min X Y Z --max X Y Z [options]\n"
         << "  mmep-cli render-map <world_dir> --out <map.png> [--dim <id>] [--jar <client.jar>] [--max-dim N] [options]\n"
@@ -173,77 +175,6 @@ int cmd_inspect_mca(const std::filesystem::path& path, int target_cx, int target
     return 0;
 }
 
-int cmd_inspect_world(const std::filesystem::path& world_dir) {
-    std::error_code ec;
-    if (!std::filesystem::is_directory(world_dir, ec) || ec) {
-        spdlog::error("World directory not found: {}", mmep::io::path_to_utf8(world_dir));
-        return 1;
-    }
-
-    const bool locked = mmep::world::SessionLock::is_locked(world_dir);
-    const auto modern_26_region = world_dir / "dimensions" / "minecraft" / "overworld" / "region";
-    const auto classic_region = world_dir / "region";
-    const bool is_26_layout = std::filesystem::is_directory(modern_26_region, ec) && !ec;
-    ec.clear();
-    const auto active_region_dir = is_26_layout ? modern_26_region : classic_region;
-
-    std::size_t region_count = 0;
-    if (std::filesystem::is_directory(active_region_dir, ec) && !ec) {
-        for (auto it = std::filesystem::directory_iterator(
-                 active_region_dir, std::filesystem::directory_options::skip_permission_denied, ec);
-             !ec && it != std::filesystem::directory_iterator();
-             it.increment(ec)) {
-            std::error_code fe_ec;
-            if (it->is_regular_file(fe_ec) && !fe_ec &&
-                mmep::world::parse_region_filename(it->path()).has_value()) {
-                ++region_count;
-            }
-        }
-    }
-
-    nlohmann::json out = {
-        {"world_dir", mmep::io::path_to_utf8(world_dir.filename())},
-        {"session_locked", locked},
-        {"layout", is_26_layout ? "java_26.1+_dimensions" : "classic_anvil"},
-        {"overworld_region_files", region_count}
-    };
-
-    const auto level_dat = world_dir / "level.dat";
-    ec.clear();
-    if (std::filesystem::is_regular_file(level_dat, ec) && !ec) {
-        if (auto nbt = mmep::nbt::read_nbt_file(level_dat)) {
-            if (const auto* root = nbt.value().tag.as_compound()) {
-                if (const auto* data = root->get_compound("Data")) {
-                    if (const auto* name = data->get_string("LevelName")) {
-                        out["level_name"] = *name;
-                    }
-                    if (auto dv = data->get_int("DataVersion")) {
-                        out["DataVersion"] = *dv;
-                    }
-                    if (const auto* ver = data->get_compound("Version")) {
-                        if (const auto* vn = ver->get_string("Name")) {
-                            out["version_name"] = *vn;
-                        }
-                    }
-                    if (const auto* brands = data->get_list("ServerBrands")) {
-                        nlohmann::json arr = nlohmann::json::array();
-                        for (const auto& b : brands->items) {
-                            if (const auto* s = b.as_string()) {
-                                arr.push_back(*s);
-                            }
-                        }
-                        out["server_brands"] = std::move(arr);
-                    }
-                }
-            }
-        }
-    }
-
-    std::cout << out.dump(2) << '\n';
-    return 0;
-}
-
-
 nlohmann::json instance_to_json(const mmep::assets::DiscoveredInstance& inst) {
     nlohmann::json j = {
         {"launcher", mmep::assets::launcher_kind_name(inst.launcher)},
@@ -336,6 +267,9 @@ int main(int argc, char** argv) {
     if (cmd == "export") {
         return mmep::cli::cmd_export(argc, argv);
     }
+    if (cmd == "check-mods") {
+        return mmep::cli::cmd_check_mods(argc, argv);
+    }
     if (cmd == "render-map") {
         return mmep::cli::cmd_render_map(argc, argv);
     }
@@ -349,7 +283,7 @@ int main(int argc, char** argv) {
         return cmd_scan_instances(argc, argv);
     }
     if (cmd == "inspect-world" && argc >= 3) {
-        return cmd_inspect_world(mmep::io::path_from_utf8(argv[2]));
+        return mmep::cli::cmd_inspect_world(mmep::io::path_from_utf8(argv[2]));
     }
     if (cmd == "inspect-nbt" && argc >= 3) {
         std::uint32_t depth = 6;

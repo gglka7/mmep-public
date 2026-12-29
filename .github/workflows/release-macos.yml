@@ -133,6 +133,10 @@ jobs:
               exit 1
             fi
           done
+          if otool -L "${STAGE_DIR}/mmep-cli" | grep -iE '(Metal|QuartzCore|AppKit|Cocoa|SDL3|OpenGL|IOKit)'; then
+            echo "ERROR: mmep-cli must remain strictly CPU-only (found GUI/GPU framework link)!" >&2
+            exit 1
+          fi
 
           cp tools/blender/__init__.py "${STAGE_DIR}/blender/"
           cp tools/blender/mmep_blender_import.py "${STAGE_DIR}/blender/"
@@ -159,18 +163,27 @@ jobs:
                 ./mmep-desktop
               (Если macOS Gatekeeper блокирует неподписанный бинарник, снимите карантин:
                xattr -dr com.apple.quarantine ./mmep-desktop ./mmep-cli)
-            - Консольная утилита: ./mmep-cli --help
+            - Консольная утилита (CPU-only CLI, без GPU/SDL):
+                ./mmep-cli --help
+                ./mmep-cli inspect-world /path/to/world
+                ./mmep-cli check-mods /path/to/world --mods-dir /path/to/mods --jar /path/to/client.jar
+                ./mmep-cli render-map /path/to/world --out map.png
+                ./mmep-cli export /path/to/world --out scene.glb --min -16 60 -16 --max 16 96 16 --split block --up-axis z --rotate 90 --textures atlas
+            - Адаптеры модов (mmep_adapter.json v1/v2): положите *.json в ./adapters/ (см. docs/MODDING_API.md).
             - Логи: ./logs/mmep-desktop.log (или ~/Library/Logs/MMEP/mmep-desktop.log).
             - Аддон для Blender 3.6–5.x: папка blender/ (см. blender/README.md).
 
           === QUICK START (EN) ===
             - Launch editor: ./mmep-desktop  (optional: --safe-mode, --world /path/to/world)
             - Note on unsigned builds: xattr -dr com.apple.quarantine ./mmep-desktop ./mmep-cli
-            - Headless CLI:  ./mmep-cli version
+            - Headless CPU-only CLI: ./mmep-cli --help (inspect-world, check-mods, render-map, export, schem-info, paste-schem)
             - License: MPL-2.0 (see LICENSE, NOTICE, THIRD_PARTY_NOTICES.md).
           EOF
 
           "${STAGE_DIR}/mmep-cli" version
+          "${STAGE_DIR}/mmep-cli" --help | grep -q "check-mods"
+          "${STAGE_DIR}/mmep-cli" --help | grep -q "render-map"
+          "${STAGE_DIR}/mmep-cli" export --help | grep -q -- "--up-axis"
 
           tar -C "${DIST_DIR}" -czf "${TAR_PATH}" "${BUNDLE_NAME}"
           (cd "${DIST_DIR}" && shasum -a 256 "${BUNDLE_NAME}.tar.gz" > "${SHA_PATH}")
