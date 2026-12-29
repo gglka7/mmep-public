@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace mmep::exporter::detail {
@@ -60,22 +61,51 @@ std::string sanitize_identifier(std::string_view raw, std::string_view fallback)
     return out;
 }
 
+namespace {
+
+bool is_windows_reserved_stem(std::string_view stem) noexcept {
+    if (stem.empty() || stem.size() > 4) return false;
+    char u[5] = {};
+    for (std::size_t i = 0; i < stem.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(stem[i]);
+        u[i] = static_cast<char>((c >= 'a' && c <= 'z') ? (c - ('a' - 'A')) : c);
+    }
+    const std::string_view sv(u, stem.size());
+    if (sv == "CON" || sv == "PRN" || sv == "AUX" || sv == "NUL") return true;
+    if (sv.size() == 4 && (sv.starts_with("COM") || sv.starts_with("LPT")) &&
+        sv[3] >= '1' && sv[3] <= '9') {
+        return true;
+    }
+    return false;
+}
+
+} // namespace
+
 std::string sanitize_png_filename(std::string_view raw) {
     if (raw.empty()) {
         return "mmep_missing.png";
     }
-    std::string out;
-    out.reserve(raw.size() + 4);
+    std::string stem;
+    stem.reserve(std::min<std::size_t>(raw.size(), 96) + 16);
     for (char ch : raw) {
         const unsigned char uch = static_cast<unsigned char>(ch);
         if (std::isalnum(uch) || ch == '_' || ch == '-') {
-            out.push_back(ch);
+            stem.push_back(ch);
         } else {
-            out.push_back('_');
+            stem.push_back('_');
         }
     }
-    out.append(".png");
-    return out;
+    if (stem.size() > 96) {
+        char hbuf[16];
+        std::snprintf(hbuf, sizeof(hbuf), "_h%08x", fnv1a_32(raw));
+        stem.resize(84);
+        stem.append(hbuf);
+    }
+    if (is_windows_reserved_stem(stem)) {
+        stem.insert(0, "tex_");
+    }
+    stem.append(".png");
+    return stem;
 }
 
 std::string percent_encode_uri_component(std::string_view s) {
@@ -176,7 +206,9 @@ ResolvedTextureImage resolve_texture_image(
     if (!tex_id.empty() && tex_id != "mmep:missing") {
         if (auto loaded = textures.load_texture(tex_id)) {
             const auto& t = *loaded.value();
-            if (t.frame_width > 0 && t.frame_height > 0 && !t.rgba_first_frame.empty()) {
+            if (t.frame_width > 0 && t.frame_height > 0 &&
+                static_cast<std::uint64_t>(t.frame_width) * static_cast<std::uint64_t>(t.frame_height) <=
+                    t.rgba_first_frame.size() / 4ULL) {
                 out.width = t.frame_width;
                 out.height = t.frame_height;
                 out.rgba = t.rgba_first_frame;
@@ -208,9 +240,19 @@ io::Result<PackedAtlasResult> pack_rgba_atlas(
         return atlas;
     }
 
+    constexpr int kMaxAtlasDim = 16384;
     std::uint64_t total_area = 0;
     int max_tile_w = 16;
     for (const auto& tile : tiles) {
+        if (tile.width <= 0 || tile.height <= 0 ||
+            tile.width > kMaxAtlasDim || tile.height > kMaxAtlasDim) {
+            return io::make_error("Invalid texture tile dimensions for atlas packing");
+        }
+        const std::uint64_t req_bytes =
+            static_cast<std::uint64_t>(tile.width) * static_cast<std::uint64_t>(tile.height) * 4ULL;
+        if (tile.rgba.size() < req_bytes) {
+            return io::make_error("Texture tile RGBA buffer smaller than width*height*4");
+        }
         const int pw = tile.width + 2 * gutter_px;
         const int ph = tile.height + 2 * gutter_px;
         total_area += static_cast<std::uint64_t>(pw) * static_cast<std::uint64_t>(ph);
@@ -223,7 +265,6 @@ io::Result<PackedAtlasResult> pack_rgba_atlas(
         return a.key_id < b.key_id;
     });
 
-    constexpr int kMaxAtlasDim = 16384;
     if (max_tile_w > kMaxAtlasDim) {
         return io::make_error("Single texture tile exceeds 16384px texture atlas limit");
     }

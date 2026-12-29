@@ -69,6 +69,54 @@ void mark_reflink_unsupported(dev_t src_dev, dev_t dst_dev) {
 
 } // namespace
 
+std::filesystem::path make_unique_temp_sibling(const std::filesystem::path& target) {
+    return make_temp_sibling(target);
+}
+
+Result<bool> rename_file_atomic_durable(
+    const std::filesystem::path& tmp,
+    const std::filesystem::path& target) {
+    if (tmp.empty() || target.empty()) {
+        return make_error("Source or target path for atomic rename is empty");
+    }
+#ifdef _WIN32
+    DWORD move_err = 0;
+    bool moved = false;
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (MoveFileExW(tmp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            moved = true;
+            break;
+        }
+        move_err = GetLastError();
+        if (move_err != ERROR_SHARING_VIOLATION && move_err != ERROR_ACCESS_DENIED) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5 << attempt));
+    }
+    if (!moved) {
+        DeleteFileW(tmp.c_str());
+        return make_error("Atomic MoveFileExW failed (" + std::to_string(move_err) + ") for " + path_to_utf8(target));
+    }
+    return true;
+#else
+    std::error_code ec;
+    std::filesystem::rename(tmp, target, ec);
+    if (ec) {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp, rm_ec);
+        return make_error("Atomic rename failed for '" + path_to_utf8(target) + "': " + ec.message());
+    }
+    const auto parent = target.parent_path();
+    const auto sync_dir = parent.empty() ? std::filesystem::path(".") : parent;
+    const int dir_fd = ::open(sync_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd >= 0) {
+        (void)::fsync(dir_fd);
+        ::close(dir_fd);
+    }
+    return true;
+#endif
+}
+
 Result<bool> write_file_atomic_durable(
     const std::filesystem::path& target,
     std::span<const std::uint8_t> data) {

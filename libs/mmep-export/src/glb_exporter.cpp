@@ -11,7 +11,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -20,13 +19,37 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace mmep::exporter {
 namespace {
 
-std::atomic<std::uint64_t> g_glb_tmp_seq{1};
+std::string to_lower_ascii(std::string_view sv) {
+    std::string out(sv.size(), '\0');
+    for (std::size_t i = 0; i < sv.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(sv[i]);
+        out[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    }
+    return out;
+}
+
+float finite_or_zero(float v) noexcept {
+    return std::isfinite(v) ? v : 0.0f;
+}
+
+std::array<float, 3> normalize_or_up(std::array<float, 3> n) noexcept {
+    const float nx = finite_or_zero(n[0]);
+    const float ny = finite_or_zero(n[1]);
+    const float nz = finite_or_zero(n[2]);
+    const float len2 = nx * nx + ny * ny + nz * nz;
+    if (!std::isfinite(len2) || len2 < 1e-12f) {
+        return {0.0f, 1.0f, 0.0f};
+    }
+    const float inv_len = 1.0f / std::sqrt(len2);
+    return {nx * inv_len, ny * inv_len, nz * inv_len};
+}
 
 void write_le32(std::vector<std::uint8_t>& dst, std::uint32_t v) {
     dst.push_back(static_cast<std::uint8_t>(v & 0xFFU));
@@ -117,6 +140,15 @@ io::Result<GlbExportStats> export_mesh_to_glb(
     assets::TextureRegistry& textures,
     const std::filesystem::path& glb_path,
     const GlbExportOptions& options) {
+    if (!std::isfinite(options.scale) || options.scale <= 0.0f) {
+        return io::make_error("Invalid GLB export scale: must be finite and > 0");
+    }
+    if (!std::isfinite(options.root_translation[0]) ||
+        !std::isfinite(options.root_translation[1]) ||
+        !std::isfinite(options.root_translation[2])) {
+        return io::make_error("Invalid GLB export root_translation: must be finite");
+    }
+
     std::error_code ec;
     const auto out_dir = glb_path.has_parent_path() ? glb_path.parent_path() : std::filesystem::path(".");
     std::filesystem::create_directories(out_dir, ec);
@@ -235,12 +267,15 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             }
 
             std::string file_name = detail::sanitize_png_filename(tex_id);
-            if (auto it = png_owner_raw.find(file_name); it != png_owner_raw.end() && it->second != tex_id) {
+            std::string lower_key = to_lower_ascii(file_name);
+            if (auto it = png_owner_raw.find(lower_key); it != png_owner_raw.end() && it->second != tex_id) {
                 char hbuf[24];
                 std::snprintf(hbuf, sizeof(hbuf), "_h%08x.png", detail::fnv1a_32(tex_id));
                 file_name = file_name.substr(0, file_name.size() - 4) + hbuf;
+                lower_key = to_lower_ascii(file_name);
+                png_owner_raw.emplace(lower_key, tex_id);
             } else {
-                png_owner_raw.emplace(file_name, tex_id);
+                png_owner_raw.emplace(lower_key, tex_id);
             }
 
             const std::size_t img_idx = images.size();
@@ -281,8 +316,8 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             samplers.push_back({
                 {"magFilter", 9728}, // GL_NEAREST -> Closest in Blender!
                 {"minFilter", 9728},
-                {"wrapS", 33071},
-                {"wrapT", 33071}
+                {"wrapS", 10497},    // GL_REPEAT for individual textures (supports tiled mod/OBJ UVs)
+                {"wrapT", 10497}
             });
         }
     } else {
@@ -450,8 +485,17 @@ io::Result<GlbExportStats> export_mesh_to_glb(
                 : detail::PackedAtlasTile{};
 
         for (const auto& v : batch.vertices) {
-            const auto tp = transform_vec(v.pos[0] * sc, v.pos[1] * sc, v.pos[2] * sc);
-            const auto tn = transform_vec(v.normal[0], v.normal[1], v.normal[2]);
+            const float px = finite_or_zero(v.pos[0]) * sc;
+            const float py = finite_or_zero(v.pos[1]) * sc;
+            const float pz = finite_or_zero(v.pos[2]) * sc;
+            auto tp = transform_vec(px, py, pz);
+            tp[0] = finite_or_zero(tp[0]);
+            tp[1] = finite_or_zero(tp[1]);
+            tp[2] = finite_or_zero(tp[2]);
+            const auto tn = normalize_or_up(transform_vec(
+                finite_or_zero(v.normal[0]),
+                finite_or_zero(v.normal[1]),
+                finite_or_zero(v.normal[2])));
             dst.positions.push_back(tp[0]);
             dst.positions.push_back(tp[1]);
             dst.positions.push_back(tp[2]);
@@ -467,16 +511,28 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             dst.normals.push_back(tn[2]);
 
             if (emit_uvs) {
-                const float clamped_u = std::clamp(v.uv[0], 0.0f, 1.0f);
-                const float clamped_v = std::clamp(v.uv[1], 0.0f, 1.0f);
+                const float raw_u = finite_or_zero(v.uv[0]);
+                const float raw_v = finite_or_zero(v.uv[1]);
                 if (use_atlas) {
-                    const float au = (static_cast<float>(tile.atlas_x) + clamped_u * static_cast<float>(tile.width)) * inv_aw;
-                    const float av = (static_cast<float>(tile.atlas_y) + clamped_v * static_cast<float>(tile.height)) * inv_ah;
+                    float cu = std::clamp(raw_u, 0.0f, 1.0f);
+                    float cv = std::clamp(raw_v, 0.0f, 1.0f);
+                    if (options.atlas_gutter_px == 0) {
+                        if (tile.width > 0) {
+                            const float eps_u = std::min(1e-4f, 0.25f) / static_cast<float>(tile.width);
+                            cu = std::clamp(cu, eps_u, 1.0f - eps_u);
+                        }
+                        if (tile.height > 0) {
+                            const float eps_v = std::min(1e-4f, 0.25f) / static_cast<float>(tile.height);
+                            cv = std::clamp(cv, eps_v, 1.0f - eps_v);
+                        }
+                    }
+                    const float au = (static_cast<float>(tile.atlas_x) + cu * static_cast<float>(tile.width)) * inv_aw;
+                    const float av = (static_cast<float>(tile.atlas_y) + cv * static_cast<float>(tile.height)) * inv_ah;
                     dst.uvs.push_back(au);
                     dst.uvs.push_back(av);
                 } else {
-                    dst.uvs.push_back(clamped_u);
-                    dst.uvs.push_back(clamped_v);
+                    dst.uvs.push_back(raw_u);
+                    dst.uvs.push_back(raw_v);
                 }
             }
 
@@ -503,6 +559,12 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             const auto pos_bv = append_bin_view(bin, buffer_views, b.positions.data(), b.positions.size() * sizeof(float), 34962);
             const auto nrm_bv = append_bin_view(bin, buffer_views, b.normals.data(), b.normals.size() * sizeof(float), 34962);
 
+            for (int k = 0; k < 3; ++k) {
+                if (!std::isfinite(b.pos_min[k]) || !std::isfinite(b.pos_max[k]) || b.pos_min[k] > b.pos_max[k]) {
+                    b.pos_min[k] = 0.0f;
+                    b.pos_max[k] = 0.0f;
+                }
+            }
             const std::size_t pos_acc = accessors.size();
             accessors.push_back({
                 {"bufferView", pos_bv}, {"componentType", 5126}, {"count", vcount}, {"type", "VEC3"},
@@ -697,7 +759,10 @@ io::Result<GlbExportStats> export_mesh_to_glb(
 
             const std::size_t mesh_idx = meshes.size();
             meshes.push_back({{"name", sep.name}, {"primitives", std::move(primitives)}});
-            const auto piv = transform_vec(sep.pivot_local[0] * sc, sep.pivot_local[1] * sc, sep.pivot_local[2] * sc);
+            const auto piv = transform_vec(
+                finite_or_zero(sep.pivot_local[0]) * sc,
+                finite_or_zero(sep.pivot_local[1]) * sc,
+                finite_or_zero(sep.pivot_local[2]) * sc);
             const std::size_t node_idx = nodes.size();
             const bool is_missing_grp = (sep.category == "MissingBlocks");
             const bool is_display_grp = (sep.category == "DisplayEntities");
@@ -788,7 +853,12 @@ io::Result<GlbExportStats> export_mesh_to_glb(
         }
     }
 
-    const std::string json_str = gltf.dump();
+    std::string json_str;
+    try {
+        json_str = gltf.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+    } catch (const std::exception& ex) {
+        return io::make_error(std::string("Failed serializing GLB JSON chunk: ") + ex.what());
+    }
     std::vector<std::uint8_t> json_bytes(json_str.begin(), json_str.end());
     pad_buffer_4(json_bytes, 0x20U);
 
@@ -806,8 +876,7 @@ io::Result<GlbExportStats> export_mesh_to_glb(
     write_le32(hdr, static_cast<std::uint32_t>(json_bytes.size()));
     write_le32(hdr, 0x4E4F534AU);
 
-    std::filesystem::path tmp_path = glb_path;
-    tmp_path += "." + std::to_string(g_glb_tmp_seq.fetch_add(1, std::memory_order_relaxed)) + ".mmep.tmp";
+    const std::filesystem::path tmp_path = io::make_unique_temp_sibling(glb_path);
     {
         std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
         if (!out) {
@@ -831,12 +900,9 @@ io::Result<GlbExportStats> export_mesh_to_glb(
             return io::make_error("Failed writing GLB file: " + io::path_to_utf8(glb_path));
         }
     }
-    ec.clear();
-    std::filesystem::rename(tmp_path, glb_path, ec);
-    if (ec) {
-        std::error_code rm_ec;
-        std::filesystem::remove(tmp_path, rm_ec);
-        return io::make_error("Failed finalizing GLB file: " + ec.message());
+    auto ren = io::rename_file_atomic_durable(tmp_path, glb_path);
+    if (!ren) {
+        return ren.error();
     }
     io::add_session_bytes_written(total_size);
 

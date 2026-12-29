@@ -243,14 +243,23 @@ std::string bake_composited_banner_texture(
     const std::vector<BannerPatternLayer>& layers,
     const std::string& cloth_base_tex,
     assets::TextureRegistry& textures) {
-    std::string key = "mmep:banner/";
-    key.append(color_name);
+    std::string sig;
+    sig.reserve(64 + layers.size() * 24);
+    sig.append(color_name.substr(0, 64));
     for (const auto& l : layers) {
-        key.push_back('|');
-        key.append(l.pattern_name);
-        key.push_back(':');
-        key.append(l.color_name);
+        sig.push_back('|');
+        sig.append(std::string_view(l.pattern_name).substr(0, 64));
+        sig.push_back(':');
+        sig.append(std::string_view(l.color_name).substr(0, 32));
     }
+    std::uint64_t key_hash = 14695981039346656037ULL;
+    for (unsigned char c : sig) {
+        key_hash ^= static_cast<std::uint64_t>(c);
+        key_hash *= 1099511628211ULL;
+    }
+    char hex_buf[17];
+    std::snprintf(hex_buf, sizeof(hex_buf), "%016llx", static_cast<unsigned long long>(key_hash));
+    const std::string key = std::string("mmep:banner/") + hex_buf;
     if (textures.find_cached_texture(key) != nullptr) {
         return key;
     }
@@ -381,7 +390,9 @@ std::string bake_composited_banner_texture(
         if (!any) break;
     }
 
-    if (textures.register_procedural_texture(key, w, h, std::move(canvas), assets::AlphaClass::Opaque) != nullptr) {
+    bool inserted = false;
+    if (textures.register_procedural_texture(key, w, h, std::move(canvas), assets::AlphaClass::Opaque, &inserted) != nullptr &&
+        inserted) {
         textures.increment_procedural_banner_count();
     }
     return key;
@@ -503,7 +514,8 @@ Vec3 rotate_point_element(Vec3 p, const assets::ElementRotation& rot) noexcept {
     const float rad = rot.angle * (kPi / 180.0f);
     const float c = std::cos(rad);
     const float s = std::sin(rad);
-    const float scale = (rot.rescale && std::fabs(c) > 1e-4f) ? (1.0f / std::fabs(c)) : 1.0f;
+    const float max_cs = std::max(std::fabs(c), std::fabs(s));
+    const float scale = (rot.rescale && max_cs > 1e-4f) ? (1.0f / max_cs) : 1.0f;
 
     float rx = x;
     float ry = y;
@@ -959,6 +971,12 @@ bool compute_quad_boundary_mask(
         u_max = std::max(u_max, u);
         v_min = std::min(v_min, v);
         v_max = std::max(v_max, v);
+    }
+
+    if (!conservative_inward &&
+        (u_min < -1e-3f || u_max > 16.0f + 1e-3f || v_min < -1e-3f || v_max > 16.0f + 1e-3f)) {
+        // Oversized modded block faces overhanging outside [0..16] cannot be occluded by a single 1x1 neighbor
+        return false;
     }
 
     int iu0 = 0, iu1 = 0, iv0 = 0, iv1 = 0;
@@ -1602,10 +1620,6 @@ io::Result<MeshResult> mesh_snapshot_box(
             return it->second;
         }
         const auto& st = block_interner.get(sid);
-        if (auto codec_occ = active_mod_codecs.occluder_override(st.id, options.adapters); codec_occ.has_value()) {
-            full_opaque_cache.emplace(sid, *codec_occ);
-            return *codec_occ;
-        }
         if (st.is_air() ||
             detect_fluid_kind(st) != FluidKind::None ||
             is_block_hidden_by_filter(st, options) ||
@@ -1614,6 +1628,10 @@ io::Result<MeshResult> mesh_snapshot_box(
              options.animatable_split.is_category_enabled(classify_animatable_block(st.id)))) {
             full_opaque_cache.emplace(sid, false);
             return false;
+        }
+        if (auto codec_occ = active_mod_codecs.occluder_override(st.id, options.adapters); codec_occ.has_value()) {
+            full_opaque_cache.emplace(sid, *codec_occ);
+            return *codec_occ;
         }
         std::string resolve_id;
         std::map<std::string, std::string> eff_props;
@@ -1683,10 +1701,6 @@ io::Result<MeshResult> mesh_snapshot_box(
             return face_mask_cache.emplace(sid, masks).first->second;
         }
         const auto& st = block_interner.get(sid);
-        if (auto codec_occ = active_mod_codecs.occluder_override(st.id, options.adapters);
-            codec_occ.has_value() && !(*codec_occ)) {
-            return face_mask_cache.emplace(sid, masks).first->second;
-        }
         if (st.is_air() ||
             detect_fluid_kind(st) != FluidKind::None ||
             is_block_hidden_by_filter(st, options) ||
@@ -1694,6 +1708,10 @@ io::Result<MeshResult> mesh_snapshot_box(
             is_glass_pane_or_bars(st.id) ||
             (options.animatable_split.any_category_enabled() &&
              options.animatable_split.is_category_enabled(classify_animatable_block(st.id)))) {
+            return face_mask_cache.emplace(sid, masks).first->second;
+        }
+        if (auto codec_occ = active_mod_codecs.occluder_override(st.id, options.adapters);
+            codec_occ.has_value() && !(*codec_occ)) {
             return face_mask_cache.emplace(sid, masks).first->second;
         }
         std::string resolve_id;
@@ -1775,7 +1793,7 @@ io::Result<MeshResult> mesh_snapshot_box(
             kind = TintKind::Grass;
         }
 
-        const int r = std::max(0, options.biome_blend_radius);
+        const int r = std::clamp(options.biome_blend_radius, 0, 7);
         std::uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
         for (int dz = -r; dz <= r; ++dz) {
             for (int dx = -r; dx <= r; ++dx) {
@@ -1858,7 +1876,9 @@ io::Result<MeshResult> mesh_snapshot_box(
         static_cast<std::uint64_t>(surf_stride_z) <= (kMaxSurfaceOnlyCols / std::max<std::uint64_t>(1ULL, surf_stride_x));
 
     if (use_surface_only) {
-        const std::int32_t kNoBlock = y0 - 1;
+        const std::int32_t kNoBlock = (y0 > std::numeric_limits<std::int32_t>::min())
+            ? (y0 - 1)
+            : std::numeric_limits<std::int32_t>::min();
         const std::int32_t scan_y_hi = options.surface_skip_nether_ceiling
             ? std::min<std::int32_t>(y1, 126)
             : y1;
@@ -2712,7 +2732,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                             mod_be = mbit->second;
                         }
                     }
-                    if (const auto* codec = active_mod_codecs.find_codec(st.id, mod_be, &app, options.adapters)) {
+                    if (active_mod_codecs.find_codec(st.id, mod_be, &app, options.adapters) != nullptr) {
                         mod_codecs::ModCodecContext cctx{};
                         cctx.pos = {wx, wy, wz};
                         cctx.local_base = {bx, by, bz};
@@ -2744,7 +2764,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                                                        int ti) {
                             return (*static_cast<ModCodecHost*>(h)->sample_tint_ptr)(tx, ty, tz, tk, tst, ti);
                         };
-                        if (codec->emit_block(cctx, mod_quad_emitter)) {
+                        if (active_mod_codecs.try_emit_block(cctx, mod_quad_emitter)) {
                             continue;
                         }
                     }
@@ -2860,13 +2880,30 @@ io::Result<MeshResult> mesh_snapshot_box(
                         emitted_any_model_geo = true;
                         std::array<Vec3, 3> tp{};
                         std::array<Vec3, 3> tn{};
+                        bool tri_finite = true;
                         for (std::size_t k = 0; k < 3; ++k) {
                             Vec3 p = rotate_point_variant(tri.pos[k], part.rot_x, part.rot_y, part.rot_z);
                             tp[k] = {p[0] + bx, p[1] + by, p[2] + bz};
+                            if (!std::isfinite(tp[k][0]) || !std::isfinite(tp[k][1]) || !std::isfinite(tp[k][2])) {
+                                tri_finite = false;
+                                break;
+                            }
+                        }
+                        if (!tri_finite) continue;
+                        const Vec3 geo_n = compute_quad_normal(tp[0], tp[1], tp[2]);
+                        for (std::size_t k = 0; k < 3; ++k) {
                             Vec3 n = rotate_point_variant(
                                 {tri.normal[k][0] + 0.5f, tri.normal[k][1] + 0.5f, tri.normal[k][2] + 0.5f},
                                 part.rot_x, part.rot_y, part.rot_z);
-                            tn[k] = {n[0] - 0.5f, n[1] - 0.5f, n[2] - 0.5f};
+                            const float nx = n[0] - 0.5f;
+                            const float ny = n[1] - 0.5f;
+                            const float nz = n[2] - 0.5f;
+                            const float nlen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                            if (std::isfinite(nlen) && nlen > 1e-6f) {
+                                tn[k] = {nx / nlen, ny / nlen, nz / nlen};
+                            } else {
+                                tn[k] = geo_n;
+                            }
                         }
                         std::string tex_id;
                         if (tri.material.find(':') != std::string::npos && tri.material.find('/') != std::string::npos) {
@@ -2970,9 +3007,14 @@ io::Result<MeshResult> mesh_snapshot_box(
                             // on zero-thickness cross plants (dripstone/poppy/grass) and thin powder_snow shells.
                             if (options.deduplicate_double_sided_faces) {
                                 const auto opp_dir = opposite_direction(base_dir);
+                                const auto& opp_face = elem.faces[static_cast<std::size_t>(opp_dir)];
                                 if (is_zero_thick_plane &&
-                                    elem.faces[static_cast<std::size_t>(opp_dir)].has_value() &&
-                                    is_negative_axis_dir(base_dir)) {
+                                    opp_face.has_value() &&
+                                    is_negative_axis_dir(base_dir) &&
+                                    opp_face->texture == face.texture &&
+                                    opp_face->tintindex == face.tintindex &&
+                                    !opp_face->cullface.has_value() &&
+                                    !face.cullface.has_value()) {
                                     ++result.stats.faces_culled;
                                     continue;
                                 }
@@ -2995,8 +3037,13 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 }
                             }
 
-                            // Face culling against rotated neighbor direction (and optional void-bottom culling)
-                            if (options.face_culling && eff_cull_dir.has_value()) {
+                            // Face culling against rotated neighbor direction (and optional void-bottom culling).
+                            // Oversized modded elements overhanging outside [0..1] cannot be fully occluded by a single 1x1 neighbor.
+                            const bool elem_within_unit_cube =
+                                (lo[0] >= -1e-3f && hi[0] <= 1.0f + 1e-3f &&
+                                 lo[1] >= -1e-3f && hi[1] <= 1.0f + 1e-3f &&
+                                 lo[2] >= -1e-3f && hi[2] <= 1.0f + 1e-3f);
+                            if (options.face_culling && eff_cull_dir.has_value() && elem_within_unit_cube) {
                                 const auto world_cull_dir = rotate_direction(
                                     *eff_cull_dir, part.rot_x, part.rot_y, part.rot_z);
                                 if (options.cull_void_bottom &&
@@ -4092,6 +4139,7 @@ io::Result<MeshResult> mesh_snapshot_box(
                                 back_dx = 1; back_dz = 0;  // west -> +X wall
                             }
                             const bool back_is_opaque =
+                                options.face_culling && !self_is_separated_anim &&
                                 is_full_opaque_occluder(get_block_fast(wx + back_dx, wy, wz + back_dz));
                             const float wall_z1 = back_is_opaque ? 16.02f : 16.0f;
                             const unsigned wall_skip_mask = back_is_opaque
@@ -4415,15 +4463,19 @@ io::Result<MeshResult> mesh_snapshot_box(
                                  std::optional<assets::AlphaClass> alpha_ov = assets::AlphaClass::Opaque) {
             const float inv_tw = 1.0f / std::max(1.0f, tex_w);
             const float inv_th = 1.0f / std::max(1.0f, tex_h);
-            const float yaw_rad = ent_yaw_deg * (kPi / 180.0f);
+            const float safe_ent_yaw = std::isfinite(ent_yaw_deg) ? ent_yaw_deg : 0.0f;
+            const float safe_rx = std::isfinite(part_rot_deg[0]) ? part_rot_deg[0] : 0.0f;
+            const float safe_ry = std::isfinite(part_rot_deg[1]) ? part_rot_deg[1] : 0.0f;
+            const float safe_rz = std::isfinite(part_rot_deg[2]) ? part_rot_deg[2] : 0.0f;
+            const float yaw_rad = safe_ent_yaw * (kPi / 180.0f);
             const float cy = std::cos(yaw_rad);
             const float sy = std::sin(yaw_rad);
-            const float rx_rad = part_rot_deg[0] * (kPi / 180.0f);
-            const float ry_rad = part_rot_deg[1] * (kPi / 180.0f);
-            const float rz_rad = part_rot_deg[2] * (kPi / 180.0f);
-            const bool has_rx = std::fabs(part_rot_deg[0]) > 1e-4f;
-            const bool has_ry = std::fabs(part_rot_deg[1]) > 1e-4f;
-            const bool has_rz = std::fabs(part_rot_deg[2]) > 1e-4f;
+            const float rx_rad = safe_rx * (kPi / 180.0f);
+            const float ry_rad = safe_ry * (kPi / 180.0f);
+            const float rz_rad = safe_rz * (kPi / 180.0f);
+            const bool has_rx = std::fabs(safe_rx) > 1e-4f;
+            const bool has_ry = std::fabs(safe_ry) > 1e-4f;
+            const bool has_rz = std::fabs(safe_rz) > 1e-4f;
             const float crx = std::cos(rx_rad), srx = std::sin(rx_rad);
             const float cry = std::cos(ry_rad), sry = std::sin(ry_rad);
             const float crz = std::cos(rz_rad), srz = std::sin(rz_rad);
@@ -4566,10 +4618,11 @@ io::Result<MeshResult> mesh_snapshot_box(
                     if (ent.invisible && !is_item_frame_ent && !is_display_ent) {
                         continue;
                     }
-                    // Strict half-open [x0, x1+1) bounds prevent duplicate entities along tile seams
-                    if (ent.x < static_cast<double>(x0) || ent.x >= static_cast<double>(x1) + 1.0 ||
-                        ent.y < static_cast<double>(y0) || ent.y >= static_cast<double>(y1) + 1.0 ||
-                        ent.z < static_cast<double>(z0) || ent.z >= static_cast<double>(z1) + 1.0) {
+                    // Strict half-open [x0, x1+1) bounds + explicit isfinite guard (prevents NaN bypass & floor(NaN) UB)
+                    if (!std::isfinite(ent.x) || !std::isfinite(ent.y) || !std::isfinite(ent.z) ||
+                        !(ent.x >= static_cast<double>(x0) && ent.x < static_cast<double>(x1) + 1.0 &&
+                          ent.y >= static_cast<double>(y0) && ent.y < static_cast<double>(y1) + 1.0 &&
+                          ent.z >= static_cast<double>(z0) && ent.z < static_cast<double>(z1) + 1.0)) {
                         continue;
                     }
                     const Vec3 c_rel{
@@ -5215,14 +5268,18 @@ io::Result<MeshResult> mesh_snapshot_box(
                         // MC 1.19.4-26.4+ Display Entities (server datapack custom decorations/models!)
                         // Apply entity Rotation (yaw/pitch) * display_matrix (row-major 4x4), guarding degenerate/mirrored scales.
                         const auto& m = ent.display_matrix;
+                        const bool all_m_finite = std::all_of(
+                            m.begin(), m.begin() + 12, [](float v) noexcept { return std::isfinite(v); });
                         const float det3 =
                             m[0] * (m[5] * m[10] - m[6] * m[9]) -
                             m[1] * (m[4] * m[10] - m[6] * m[8]) +
                             m[2] * (m[4] * m[9]  - m[5] * m[8]);
-                        if (std::isfinite(det3) && std::fabs(det3) > 1e-7f) {
+                        if (all_m_finite && std::isfinite(det3) && std::fabs(det3) > 1e-7f) {
                             const bool flip_winding = (det3 < 0.0f);
-                            const float yr = -ent.yaw_deg * (kPi / 180.0f);
-                            const float pr = ent.pitch_deg * (kPi / 180.0f);
+                            const float safe_yaw = std::isfinite(ent.yaw_deg) ? ent.yaw_deg : 0.0f;
+                            const float safe_pitch = std::isfinite(ent.pitch_deg) ? ent.pitch_deg : 0.0f;
+                            const float yr = -safe_yaw * (kPi / 180.0f);
+                            const float pr = safe_pitch * (kPi / 180.0f);
                             const float cy = std::cos(yr), sy = std::sin(yr);
                             const float cp = std::cos(pr), sp = std::sin(pr);
                             const bool is_item_disp = (eid == "minecraft:item_display");
@@ -5270,6 +5327,9 @@ io::Result<MeshResult> mesh_snapshot_box(
                                         for (const auto& elem : part.model->elements) {
                                             const Vec3 elo{elem.from[0] * kInv16, elem.from[1] * kInv16, elem.from[2] * kInv16};
                                             const Vec3 ehi{elem.to[0] * kInv16, elem.to[1] * kInv16, elem.to[2] * kInv16};
+                                            const float esx = std::fabs(ehi[0] - elo[0]);
+                                            const float esy = std::fabs(ehi[1] - elo[1]);
+                                            const float esz = std::fabs(ehi[2] - elo[2]);
                                             const std::uint8_t disp_emissive = std::max<std::uint8_t>(
                                                 static_cast<std::uint8_t>(std::clamp(elem.light_emission, 0, 15)),
                                                 disp_block_emissive);
@@ -5277,14 +5337,24 @@ io::Result<MeshResult> mesh_snapshot_box(
                                                 const auto& fopt = elem.faces[static_cast<std::size_t>(di)];
                                                 if (!fopt.has_value() || fopt->texture.empty()) continue;
                                                 const auto base_dir = static_cast<assets::Direction>(di);
+                                                const bool degen =
+                                                    ((base_dir == assets::Direction::Down || base_dir == assets::Direction::Up) && (esx < 1e-4f || esz < 1e-4f)) ||
+                                                    ((base_dir == assets::Direction::North || base_dir == assets::Direction::South) && (esx < 1e-4f || esy < 1e-4f)) ||
+                                                    ((base_dir == assets::Direction::West || base_dir == assets::Direction::East) && (esy < 1e-4f || esz < 1e-4f));
+                                                if (degen) continue;
                                                 auto corners = build_face_corners(elo, ehi, base_dir);
+                                                bool finite_quad = true;
                                                 for (auto& p : corners) {
                                                     if (elem.rotation.has_value()) {
                                                         p = rotate_point_element(p, *elem.rotation);
                                                     }
                                                     p = rotate_point_variant(p, part.rot_x, part.rot_y, part.rot_z);
                                                     p = xform_display_pt(p);
+                                                    if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2])) {
+                                                        finite_quad = false;
+                                                    }
                                                 }
+                                                if (!finite_quad) continue;
                                                 auto uvs = build_face_uvs(fopt->uv, fopt->rotation);
                                                 if (part.uvlock && (part.rot_x != 0 || part.rot_y != 0 || part.rot_z != 0)) {
                                                     apply_uvlock_to_face_uvs(uvs, base_dir, part.rot_x, part.rot_y, part.rot_z);
@@ -5293,12 +5363,18 @@ io::Result<MeshResult> mesh_snapshot_box(
                                                     std::swap(corners[1], corners[3]);
                                                     std::swap(uvs[1], uvs[3]);
                                                 }
+                                                std::string disp_tex = fopt->texture;
+                                                if (options.adapters != nullptr) {
+                                                    if (auto alias_t = options.adapters->find_texture_alias(disp_tex)) {
+                                                        disp_tex = std::string(*alias_t);
+                                                    }
+                                                }
                                                 const auto col = (fopt->tintindex >= 0 && disp_tint != TintKind::None)
                                                     ? sample_blended_tint(disp_wx, disp_wy, disp_wz, disp_tint,
                                                                           &ent.display_block_state, fopt->tintindex)
                                                     : std::array<std::uint8_t, 4>{255, 255, 255, 255};
                                                 const Vec3 n = compute_quad_normal(corners[0], corners[1], corners[2]);
-                                                collector.emit_quad(fopt->texture, std::nullopt, corners, n, uvs, col, disp_emissive);
+                                                collector.emit_quad(disp_tex, std::nullopt, corners, n, uvs, col, disp_emissive);
                                                 emitted_disp = true;
                                             }
                                         }
@@ -5647,6 +5723,9 @@ io::Result<MeshResult> mesh_snapshot_chunk_lod(
                             else if (cinfo.tint_kind == TintKind::BirchFixed) tint = {0x80, 0xA7, 0x55, 255};
                             else if (cinfo.tint_kind == TintKind::LilyPadFixed) tint = {0x20, 0x80, 0x30, 255};
                             else if (cinfo.tint_kind == TintKind::DryFoliage) tint = {0xA3, 0x75, 0x46, 255};
+                            else if (cinfo.tint_kind == TintKind::RedstoneWire) tint = {0x88, 0x18, 0x14, 255};
+                            else if (cinfo.tint_kind == TintKind::Stem || cinfo.tint_kind == TintKind::AttachedStem) tint = {0x90, 0xC0, 0x20, 255};
+                            else if (cinfo.tint_kind == TintKind::FlowerbedStemOnly) tint = {255, 255, 255, 255};
                             else {
                                 const auto bc = biomes.get_colors(biome_interner.get(sbid));
                                 const assets::RgbColor c = (cinfo.tint_kind == TintKind::Foliage)
@@ -5782,11 +5861,15 @@ io::Result<MeshResult> mesh_world_box(
     const std::int32_t z0 = std::min(min_pos.z, max_pos.z);
     const std::int32_t z1 = std::max(min_pos.z, max_pos.z);
 
-    const int border = std::max(1, options.biome_blend_radius);
-    const std::int32_t cx_min = world::block_to_chunk(x0 - border);
-    const std::int32_t cx_max = world::block_to_chunk(x1 + border);
-    const std::int32_t cz_min = world::block_to_chunk(z0 - border);
-    const std::int32_t cz_max = world::block_to_chunk(z1 + border);
+    const std::int64_t border = static_cast<std::int64_t>(std::clamp(options.biome_blend_radius, 1, 7));
+    auto clamp_i32 = [](std::int64_t v) noexcept -> std::int32_t {
+        return static_cast<std::int32_t>(std::clamp<std::int64_t>(
+            v, std::numeric_limits<std::int32_t>::min(), std::numeric_limits<std::int32_t>::max()));
+    };
+    const std::int32_t cx_min = world::block_to_chunk(clamp_i32(static_cast<std::int64_t>(x0) - border));
+    const std::int32_t cx_max = world::block_to_chunk(clamp_i32(static_cast<std::int64_t>(x1) + border));
+    const std::int32_t cz_min = world::block_to_chunk(clamp_i32(static_cast<std::int64_t>(z0) - border));
+    const std::int32_t cz_max = world::block_to_chunk(clamp_i32(static_cast<std::int64_t>(z1) + border));
 
     ChunkGridSnapshot snapshot{};
     snapshot.block_interner = &session.block_interner();
