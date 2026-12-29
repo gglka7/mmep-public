@@ -287,21 +287,20 @@ TEST_CASE("Step X: Real patterned banners decode both modern 1.20.5+ and legacy 
         }
     }
     CHECK(seen_tex.contains("minecraft:entity/banner_base"));
-    // Patterns are CPU-composited into single cached opaque cloth textures (eliminating Z-fighting & order bugs)
-    bool saw_modern_baked = false;
-    bool saw_legacy_baked = false;
+    // Patterns are CPU-composited into bounded, hash-keyed opaque cloth textures (eliminating Z-fighting & MAX_PATH issues)
+    std::vector<std::string> baked_banner_keys;
     for (const auto& t : seen_tex) {
-        if (t.starts_with("mmep:banner/") && t.find("creeper:") != std::string::npos) {
-            saw_modern_baked = true;
-        }
-        if (t.starts_with("mmep:banner/") &&
-            t.find("border:") != std::string::npos &&
-            t.find("stripe_bottom:") != std::string::npos) {
-            saw_legacy_baked = true;
+        if (t.starts_with("mmep:banner/")) {
+            CHECK(t.size() <= 64);
+            baked_banner_keys.push_back(t);
         }
     }
-    CHECK(saw_modern_baked);
-    CHECK(saw_legacy_baked);
+    REQUIRE(baked_banner_keys.size() == 2);
+    auto bt0 = textures.load_texture(baked_banner_keys[0]);
+    auto bt1 = textures.load_texture(baked_banner_keys[1]);
+    REQUIRE(bt0.ok());
+    REQUIRE(bt1.ok());
+    CHECK(bt0.value()->rgba_first_frame != bt1.value()->rgba_first_frame);
     // No separate translucent overlay quads remain on banners
     for (const auto& b : m.batches) {
         if (!b.indices.empty() && m.texture_ids[b.texture_index].starts_with("mmep:banner/")) {

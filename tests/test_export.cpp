@@ -865,8 +865,8 @@ TEST_CASE("Mineways-style export options: Split modes, Texture modes, Y-up/Z-up,
         CHECK(obj.find("//") != std::string::npos);
         const std::string mtl = read_text_file(tmp.dir / "out" / "obj_block_solid.mtl");
         CHECK(mtl.find("map_Kd") == std::string::npos);
-        // Stone 128/255 = 0.5020 -> verify real average RGB color is written instead of 1.0000!
-        CHECK(mtl.find("Kd 0.5020 0.5020 0.5020") != std::string::npos);
+        // Stone 128/255 in linear RGB (~0.2159) -> verify real average linear color is written instead of 1.0000!
+        CHECK(mtl.find("Kd 0.2159 0.2159 0.2159") != std::string::npos);
     }
 
     {
