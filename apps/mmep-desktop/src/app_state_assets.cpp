@@ -1255,6 +1255,69 @@ void AppState::save_asset_profile(const std::filesystem::path& json_path) {
         "Профиль ассетов сохранён: " + mmep::io::path_to_utf8(json_path.filename()));
 }
 
+std::filesystem::path AppState::user_adapters_dir() const {
+    const auto cfg_dir = resolve_settings_file_path().parent_path();
+    if (cfg_dir.empty()) {
+        return {};
+    }
+    return cfg_dir / "adapters";
+}
+
+void AppState::save_missing_blocks_adapter_template(const std::filesystem::path& json_path) {
+    if (json_path.empty()) {
+        return;
+    }
+
+    std::map<std::string, std::size_t> missing_counts;
+    {
+        std::lock_guard lock(job.mutex);
+        missing_counts = job.last_mesh_stats.missing_block_counts;
+    }
+
+    const std::string payload = mmep::assets::generate_missing_blocks_adapter_template_v2(missing_counts);
+
+    std::error_code ec;
+    if (json_path.has_parent_path()) {
+        std::filesystem::create_directories(json_path.parent_path(), ec);
+    }
+
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(payload.data());
+    auto wr = mmep::io::write_file_atomic_durable(
+        json_path,
+        std::span<const std::uint8_t>(bytes, payload.size()));
+    if (!wr) {
+        log_status(
+            StatusSeverity::Error,
+            "Не удалось сохранить шаблон mmep_adapter.json: " + wr.error().message);
+        return;
+    }
+
+    const std::string msg =
+        "Шаблон mmep_adapter.json (API v2) сохранён (" +
+        std::to_string(missing_counts.size()) + " видов блоков): " +
+        mmep::io::path_to_utf8(json_path.filename());
+    log_status(StatusSeverity::Success, msg);
+    show_toast(msg, json_path.parent_path());
+}
+
+void AppState::reload_mod_adapters() {
+    if (is_job_running() && !is_streaming_3d_running()) {
+        log_status(StatusSeverity::Warning, "Дождитесь завершения текущей фоновой задачи.");
+        return;
+    }
+    reload_mod_adapters_from_vfs();
+    ++vfs_generation;
+    reset_editor_asset_caches();
+    refresh_views_after_vfs_change();
+
+    const std::size_t total = mod_adapters ? mod_adapters->total_rule_count() : 0;
+    const std::size_t geom = mod_adapters ? mod_adapters->geometry_template_count() : 0;
+    log_status(
+        StatusSeverity::Success,
+        "Адаптеры модов (API v2) перезагружены: правил " + std::to_string(total) +
+            " (шаблонов геометрии: " + std::to_string(geom) + ")");
+}
+
 void AppState::load_asset_profile(const std::filesystem::path& json_path) {
     if (is_job_running()) {
         return;

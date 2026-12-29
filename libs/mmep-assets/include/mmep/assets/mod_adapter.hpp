@@ -152,4 +152,9 @@ private:
     std::vector<std::string> loaded_sources_;
 };
 
+// Generates a valid Modding API v2 `mmep_adapter.json` starter template covering all
+// unknown/missing block IDs (infers sign_board / sloped_roof / cylinder / box templates).
+[[nodiscard]] std::string generate_missing_blocks_adapter_template_v2(
+    const std::map<std::string, std::size_t>& missing_block_counts);
+
 } // namespace mmep::assets

@@ -910,6 +910,20 @@ void open_native_dialog(SDL_Window* window, AppState& state, DialogAction action
             SDL_ShowOpenFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, nullptr, false);
             break;
 
+        case DialogAction::SaveAdapterTemplateJson: {
+            std::string p;
+            const auto adir = state.user_adapters_dir();
+            if (!adir.empty()) {
+                std::error_code ec;
+                std::filesystem::create_directories(adir, ec);
+                p = mmep::io::path_to_utf8(adir / "mmep_adapter.json");
+            } else {
+                p = resolve_default_save_path("mmep_adapter.json");
+            }
+            SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kJsonFilters, 2, p.c_str());
+            break;
+        }
+
         case DialogAction::SaveMmepProjectFile: {
             const std::string p = resolve_default_save_path("world.mmep");
             SDL_ShowSaveFileDialog(on_sdl_dialog_completed, ctx, window, kMmepFilters, 2, p.c_str());
@@ -1006,6 +1020,9 @@ void process_pending_dialogs(AppState& state) {
                 break;
             case DialogAction::SaveProfileJson:
                 state.save_asset_profile(ev.path);
+                break;
+            case DialogAction::SaveAdapterTemplateJson:
+                state.save_missing_blocks_adapter_template(ev.path);
                 break;
             case DialogAction::LoadProfileJson:
                 state.load_asset_profile(ev.path);

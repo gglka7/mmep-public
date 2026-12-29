@@ -162,6 +162,7 @@ enum class DialogAction {
     SelectSessionVanillaJar,
     ExportSettingsJson,
     ImportSettingsJson,
+    SaveAdapterTemplateJson,
 };
 
 enum class HdScreenshotCameraMode {
@@ -597,12 +598,14 @@ public:
     float hover_reload_last_mouse_x = -1e6f;
     float hover_reload_last_mouse_y = -1e6f;
     bool show_mods_manager_modal = false;
-    int mods_manager_tab = 0; // 0=Общие моды, 1=Локальные для мира, 2=Ресурспаки, 3=Клиент JAR, 4=Modrinth, 5=Сборки
+    int mods_manager_tab = 0; // 0=Общие моды, 1=Локальные для мира, 2=Ресурспаки, 3=Клиент JAR, 4=Modrinth, 5=Сборки, 6=Адаптеры (API v2)
     int selected_mod_idx = -1;
     int selected_local_mod_idx = -1;
     int selected_rp_idx = -1;
     std::string mod_list_filter;
     std::string rp_list_filter;
+    std::string adapter_rule_filter;
+    int adapter_rule_category = 0; // 0=Все, 1=Геометрия v2, 2=Алиасы, 3=Текстуры, 4=Оттенки, 5=Альфа, 6=Скрытые
     int mod_loader_filter = 0;   // 0=Все, 1=Fabric, 2=Forge, 3=NeoForge, 4=Quilt
     int mod_status_filter = 0;   // 0=Все, 1=Вкл, 2=Выкл, 3=С моделями/текстурами
     int left_res_subtab = 0;     // 0=Моды, 1=Паки, 2=Не хватает
@@ -991,6 +994,9 @@ public:
 
     void save_asset_profile(const std::filesystem::path& json_path);
     void load_asset_profile(const std::filesystem::path& json_path);
+    [[nodiscard]] std::filesystem::path user_adapters_dir() const;
+    void save_missing_blocks_adapter_template(const std::filesystem::path& json_path);
+    void reload_mod_adapters();
 
     // Редактирование, вьюпорт и выделение
     [[nodiscard]] std::pair<mmep::world::BlockPos, mmep::world::BlockPos> normalized_selection() const noexcept;

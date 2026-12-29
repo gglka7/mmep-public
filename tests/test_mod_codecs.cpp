@@ -1638,3 +1638,89 @@ TEST_CASE("Modding API v2: sign_board primitive, rotation_deg & per-face texture
     }
     CHECK(top_face_tilted);
 }
+
+TEST_CASE("Modding API v2: generate_missing_blocks_adapter_template_v2 round-trips cleanly & resolves missing blocks",
+          "[mod_codecs][adapters][v2]") {
+    // 1. Empty map still emits valid v2 JSON skeleton
+    const std::string empty_json = assets::generate_missing_blocks_adapter_template_v2({});
+    assets::ModAdapterRegistry empty_reg;
+    auto empty_res = empty_reg.load_from_json(empty_json, "empty_template.json");
+    REQUIRE(empty_res.ok());
+    CHECK(empty_res.value() == 0);
+
+    // 2. Diverse missing blocks get inferred primitives (sign_board, sloped_roof, cylinder, box)
+    const std::map<std::string, std::size_t> missing_counts{
+        {"custommod:neon_wall_sign", 4},
+        {"custommod:town_sign", 2},
+        {"custommod:clay_roof", 18},
+        {"custommod:steel_pipe", 7},
+        {"custommod:mystery_crate", 12},
+    };
+    const std::string gen_json = assets::generate_missing_blocks_adapter_template_v2(missing_counts);
+    CHECK(gen_json.find("\"schema_version\": 2") != std::string::npos);
+
+    assets::ModAdapterRegistry reg;
+    auto load_res = reg.load_from_json(gen_json, "generated_mmep_adapter.json");
+    REQUIRE(load_res.ok());
+    CHECK(reg.geometry_template_count() == missing_counts.size());
+
+    const auto* wall_sign_r = reg.find_geometry_template("custommod:neon_wall_sign");
+    REQUIRE(wall_sign_r != nullptr);
+    CHECK(wall_sign_r->primitives[0].kind == assets::ParametricPrimitiveKind::SignBoard);
+    CHECK_FALSE(wall_sign_r->primitives[0].sign_has_post);
+
+    const auto* stand_sign_r = reg.find_geometry_template("custommod:town_sign");
+    REQUIRE(stand_sign_r != nullptr);
+    CHECK(stand_sign_r->primitives[0].kind == assets::ParametricPrimitiveKind::SignBoard);
+    CHECK(stand_sign_r->primitives[0].sign_has_post);
+
+    const auto* roof_r = reg.find_geometry_template("custommod:clay_roof");
+    REQUIRE(roof_r != nullptr);
+    CHECK(roof_r->primitives[0].kind == assets::ParametricPrimitiveKind::SlopedRoof);
+
+    const auto* pipe_r = reg.find_geometry_template("custommod:steel_pipe");
+    REQUIRE(pipe_r != nullptr);
+    CHECK(pipe_r->primitives[0].kind == assets::ParametricPrimitiveKind::Cylinder);
+
+    const auto* crate_r = reg.find_geometry_template("custommod:mystery_crate");
+    REQUIRE(crate_r != nullptr);
+    CHECK(crate_r->primitives[0].kind == assets::ParametricPrimitiveKind::Box);
+    CHECK(crate_r->full_opaque);
+
+    // 3. Meshing all 5 blocks using the generated adapter leaves 0 missing blocks and valid CCW geometry!
+    const auto solid_png = make_solid_png(16, 16, {140, 140, 140, 255});
+    auto z = io::create_zip_in_memory({
+        {"assets/minecraft/textures/block/stone.png", solid_png},
+        {"assets/minecraft/textures/block/oak_planks.png", solid_png},
+        {"assets/minecraft/textures/block/deepslate_tiles.png", solid_png},
+    });
+    REQUIRE(z.ok());
+    assets::AssetVfs vfs;
+    REQUIRE(vfs.add_memory_zip_source({"v", "V", assets::SourceLayer::VanillaBase, {}, true, 0}, z.value()).ok());
+    assets::TextureRegistry textures(vfs);
+    assets::BiomeColorRegistry biomes(vfs);
+    assets::ModelResolver models(vfs);
+
+    world::BlockStateInterner binterner;
+    world::BiomeInterner bio_interner;
+    auto chunk = std::make_shared<world::ChunkData>();
+    chunk->pos = {0, 0};
+    chunk->set_block(1, 64, 2, binterner.intern(world::BlockState{"custommod:neon_wall_sign", {{"facing", "north"}}, {}}));
+    chunk->set_block(3, 64, 2, binterner.intern(world::BlockState{"custommod:town_sign", {{"rotation", "0"}}, {}}));
+    chunk->set_block(5, 64, 2, binterner.intern(world::BlockState{"custommod:clay_roof", {{"facing", "west"}}, {}}));
+    chunk->set_block(7, 64, 2, binterner.intern(world::BlockState{"custommod:steel_pipe", {}, {}}));
+    chunk->set_block(9, 64, 2, binterner.intern(world::BlockState{"custommod:mystery_crate", {}, {}}));
+
+    mesher::ChunkGridSnapshot snap;
+    snap.block_interner = &binterner;
+    snap.biome_interner = &bio_interner;
+    snap.chunks[{0, 0}] = chunk;
+
+    mesher::MeshOptions opts{};
+    opts.adapters = &reg;
+    auto mesh = mesher::mesh_snapshot_box(snap, models, textures, biomes, {1, 64, 2}, {9, 64, 2}, opts);
+    REQUIRE(mesh.ok());
+    CHECK(mesh.value().stats.missing_model_blocks == 0);
+    CHECK(mesh.value().stats.missing_block_counts.empty());
+    check_all_triangles_outward_ccw(mesh.value());
+}

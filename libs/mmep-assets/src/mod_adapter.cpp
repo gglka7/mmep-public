@@ -664,4 +664,121 @@ std::size_t ModAdapterRegistry::total_rule_count() const noexcept {
            geometry_templates_.size();
 }
 
+std::string generate_missing_blocks_adapter_template_v2(
+    const std::map<std::string, std::size_t>& missing_block_counts) {
+    nlohmann::json root = nlohmann::json::object();
+    root["schema_version"] = 2;
+    root["hidden_technical_blocks"] = nlohmann::json::array();
+    root["block_aliases"] = nlohmann::json::object();
+    root["texture_aliases"] = nlohmann::json::object();
+    root["block_tints"] = nlohmann::json::object();
+    root["alpha_overrides"] = nlohmann::json::object();
+
+    nlohmann::json templates = nlohmann::json::object();
+
+    for (const auto& [raw_id, count] : missing_block_counts) {
+        (void)count;
+        const std::string id = normalize_id(raw_id);
+        if (id.empty()) {
+            continue;
+        }
+        std::string_view path = id;
+        if (const auto colon = id.find(':'); colon != std::string_view::npos) {
+            path = std::string_view(id).substr(colon + 1);
+        }
+
+        nlohmann::json rule = nlohmann::json::object();
+        nlohmann::json prim = nlohmann::json::object();
+
+        const bool is_wall_sign =
+            (path.find("wall_sign") != std::string_view::npos) ||
+            (path.find("wall_plaque") != std::string_view::npos);
+        const bool is_hanging_sign =
+            (path.find("hanging_sign") != std::string_view::npos) ||
+            (path.find("hanging_canvas_sign") != std::string_view::npos);
+        const bool is_sign =
+            is_wall_sign || is_hanging_sign ||
+            path.ends_with("_sign") ||
+            (path.find("sign_board") != std::string_view::npos) ||
+            (path.find("signboard") != std::string_view::npos);
+        const bool is_roof =
+            (path.find("roof") != std::string_view::npos) ||
+            (path.find("slope") != std::string_view::npos);
+        const bool is_cyl =
+            (path.find("pipe") != std::string_view::npos) ||
+            (path.find("pillar") != std::string_view::npos) ||
+            (path.find("column") != std::string_view::npos) ||
+            (path.find("shaft") != std::string_view::npos) ||
+            path.ends_with("_post") ||
+            path.ends_with("_pole");
+
+        if (is_sign) {
+            rule["facing_rotate"] = true;
+            rule["full_opaque"] = false;
+            prim["type"] = "sign_board";
+            if (is_wall_sign) {
+                prim["mount"] = "wall";
+                prim["post"] = false;
+            } else if (is_hanging_sign) {
+                prim["mount"] = "hanging";
+                prim["post"] = false;
+            } else {
+                prim["mount"] = "standing";
+                prim["post"] = true;
+            }
+            prim["rotation_deg"] = nlohmann::json::array({0, 0, 0});
+            prim["texture"] = "minecraft:block/oak_planks";
+            prim["faces"] = nlohmann::json{
+                {"north", "minecraft:block/oak_planks"},
+                {"south", "minecraft:block/oak_planks"},
+            };
+        } else if (is_roof) {
+            rule["facing_rotate"] = true;
+            rule["full_opaque"] = false;
+            prim["type"] = "sloped_roof";
+            prim["from"] = nlohmann::json::array({0, 0, 0});
+            prim["to"] = nlohmann::json::array({16, 16, 16});
+            prim["rotation_deg"] = nlohmann::json::array({0, 0, 0});
+            prim["texture"] = "minecraft:block/deepslate_tiles";
+            prim["faces"] = nlohmann::json{
+                {"up", "minecraft:block/deepslate_tiles"},
+                {"down", "minecraft:block/oak_planks"},
+            };
+        } else if (is_cyl) {
+            rule["facing_rotate"] = false;
+            rule["full_opaque"] = false;
+            prim["type"] = "cylinder";
+            prim["center"] = nlohmann::json::array({8, 8, 8});
+            prim["radius"] = 4.0;
+            prim["height"] = 16.0;
+            prim["axis"] = "y";
+            prim["segments"] = 12;
+            prim["rotation_deg"] = nlohmann::json::array({0, 0, 0});
+            prim["texture"] = "minecraft:block/stone";
+        } else {
+            rule["facing_rotate"] = false;
+            rule["full_opaque"] = true;
+            prim["type"] = "box";
+            prim["from"] = nlohmann::json::array({0, 0, 0});
+            prim["to"] = nlohmann::json::array({16, 16, 16});
+            prim["rotation_deg"] = nlohmann::json::array({0, 0, 0});
+            prim["texture"] = "minecraft:block/stone";
+            prim["faces"] = nlohmann::json{
+                {"up", "minecraft:block/stone"},
+                {"down", "minecraft:block/stone"},
+                {"north", "minecraft:block/stone"},
+                {"south", "minecraft:block/stone"},
+                {"east", "minecraft:block/stone"},
+                {"west", "minecraft:block/stone"},
+            };
+        }
+
+        rule["primitives"] = nlohmann::json::array({std::move(prim)});
+        templates[id] = std::move(rule);
+    }
+
+    root["geometry_templates"] = std::move(templates);
+    return root.dump(2) + "\n";
+}
+
 } // namespace mmep::assets
