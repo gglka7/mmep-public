@@ -97,6 +97,16 @@ public:
                appearance != nullptr && !appearance->parts.empty();
     }
 
+    std::optional<bool> occluder_override(
+        std::string_view block_id,
+        const assets::ModAdapterRegistry* /*adapters*/) const noexcept override {
+        if (block_id.starts_with("framedblocks:") || is_supplementaries_mimic_frame(block_id)) {
+            // NBT camouflage may be glass/leaves/ice; never cache as unconditional opaque occluder.
+            return false;
+        }
+        return std::nullopt;
+    }
+
     bool emit_block(const ModCodecContext& ctx, ModQuadEmitter& out) const override {
         if (ctx.block_entity == nullptr || ctx.appearance == nullptr) {
             return false;
@@ -133,6 +143,7 @@ public:
                     if (!fopt.has_value()) continue;
                     const auto& face = *fopt;
                     const auto base_dir = static_cast<assets::Direction>(di);
+                    if (!detail::box_face_is_non_degenerate(lo, hi, base_dir)) continue;
 
                     auto corners = detail::build_box_face_corners(lo, hi, base_dir);
                     if (elem.rotation.has_value()) {
@@ -150,27 +161,19 @@ public:
                     }
                     for (auto& p : corners) {
                         p = detail::rotate_variant_point(p, part.rot_x, part.rot_y, part.rot_z);
-                        p[0] += bx;
-                        p[1] += by;
-                        p[2] += bz;
                     }
 
                     const auto normal = detail::compute_quad_normal(corners);
-                    // Determine dominant world face direction to pick matching top/bottom/side camo texture
-                    int world_di = di;
-                    const float ax = std::fabs(normal[0]);
-                    const float ay = std::fabs(normal[1]);
-                    const float az = std::fabs(normal[2]);
-                    if (ay >= ax && ay >= az) {
-                        world_di = (normal[1] >= 0.0f) ? static_cast<int>(assets::Direction::Up)
-                                                       : static_cast<int>(assets::Direction::Down);
-                    } else if (az >= ax) {
-                        world_di = (normal[2] >= 0.0f) ? static_cast<int>(assets::Direction::South)
-                                                       : static_cast<int>(assets::Direction::North);
-                    } else {
-                        world_di = (normal[0] >= 0.0f) ? static_cast<int>(assets::Direction::East)
-                                                       : static_cast<int>(assets::Direction::West);
+                    const int overlay_layer = detail::coplanar_overlay_layer_index(part.model->elements, elem_idx, di);
+                    const float push = static_cast<float>(overlay_layer) * 0.001f;
+                    for (auto& p : corners) {
+                        p[0] += bx + normal[0] * push;
+                        p[1] += by + normal[1] * push;
+                        p[2] += bz + normal[2] * push;
                     }
+
+                    // Determine dominant world face direction to pick matching top/bottom/side camo texture
+                    const int world_di = detail::dominant_world_direction(normal, di);
 
                     const bool is_frame_tex = is_supp_frame
                         ? (face.texture.empty() ||
@@ -179,16 +182,26 @@ public:
                            (part.model->elements.size() > 1 && elem_idx == 0) ||
                            (part.model->elements.size() == 1 && face.texture.starts_with("supplementaries:")))
                         : (face.texture.empty() || face.texture.starts_with("framedblocks:"));
-                    const std::string& tex_id = is_frame_tex
+                    std::string tex_id = is_frame_tex
                         ? camo_faces.face_textures[static_cast<std::size_t>(world_di)]
                         : face.texture;
+                    if (!is_frame_tex && ctx.adapters != nullptr && !tex_id.empty()) {
+                        if (auto alias_tex = ctx.adapters->find_texture_alias(tex_id)) {
+                            tex_id = std::string(*alias_tex);
+                        }
+                    }
+
+                    auto uvs = detail::build_model_face_uvs(face.uv, face.rotation);
+                    if (part.uvlock && (part.rot_x != 0 || part.rot_y != 0 || part.rot_z != 0)) {
+                        detail::apply_uvlock_to_face_uvs(uvs, base_dir, part.rot_x, part.rot_y, part.rot_z);
+                    }
 
                     ModQuad q{};
                     q.texture_id = tex_id;
                     q.alpha_override = is_frame_tex ? camo_faces.alpha_override : std::nullopt;
                     q.corners = corners;
                     q.normal = normal;
-                    q.uvs = detail::build_model_face_uvs(face.uv, face.rotation);
+                    q.uvs = uvs;
                     q.color = is_frame_tex
                         ? detail::resolve_face_color(
                               ctx,

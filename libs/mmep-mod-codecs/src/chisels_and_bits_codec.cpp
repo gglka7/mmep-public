@@ -63,51 +63,89 @@ bool is_air_state(const world::BlockState& bs) noexcept {
 }
 
 // Unpacks padded (1.16+) or unpadded long-array bit storage into a 4096-entry palette index grid.
+// Infers exact bit width from data.size() first (handling both 4-bit-minimum SimpleBitStorage
+// and >512 serialized palettes accurately).
 bool unpack_bit_storage(
     const nbt::LongArray& data,
-    std::size_t palette_size,
+    std::size_t orig_palette_size,
+    std::size_t clamped_palette_size,
     std::array<std::uint16_t, kTotalBits>& grid) noexcept {
-    if (palette_size <= 1) {
+    if (clamped_palette_size <= 1) {
         grid.fill(0);
         return true;
     }
-    int bits = 1;
-    while ((1ULL << bits) < palette_size && bits < 16) {
-        ++bits;
+    int min_bits = 1;
+    while ((1ULL << min_bits) < orig_palette_size && min_bits < 16) {
+        ++min_bits;
     }
-    const std::uint64_t mask = (1ULL << bits) - 1ULL;
-    const std::size_t vals_per_long = 64ULL / static_cast<std::size_t>(bits);
-    const std::size_t padded_longs = (kTotalBits + vals_per_long - 1ULL) / vals_per_long;
 
-    if (data.size() >= padded_longs) {
-        // Standard MC 1.16+ padded SimpleBitStorage
+    auto padded_longs_for = [](int b) noexcept -> std::size_t {
+        const std::size_t vals_per_long = 64ULL / static_cast<std::size_t>(b);
+        return (kTotalBits + vals_per_long - 1ULL) / vals_per_long;
+    };
+    auto spanning_longs_for = [](int b) noexcept -> std::size_t {
+        return (kTotalBits * static_cast<std::size_t>(b) + 63ULL) / 64ULL;
+    };
+
+    int chosen_bits = 0;
+    bool use_padded = true;
+
+    // 1. Prefer exact match against MC 1.16+ padded SimpleBitStorage length (e.g. 4-bit min -> 256 longs)
+    for (int b = min_bits; b <= 16; ++b) {
+        if (data.size() == padded_longs_for(b)) {
+            chosen_bits = b;
+            use_padded = true;
+            break;
+        }
+    }
+    // 2. Otherwise check exact match against 1.13-1.15 spanning length
+    if (chosen_bits == 0) {
+        for (int b = min_bits; b <= 16; ++b) {
+            if (data.size() == spanning_longs_for(b)) {
+                chosen_bits = b;
+                use_padded = false;
+                break;
+            }
+        }
+    }
+    // 3. Fallback: accept >= padded_longs(min_bits) or >= spanning_longs(min_bits)
+    if (chosen_bits == 0) {
+        if (data.size() >= padded_longs_for(min_bits)) {
+            chosen_bits = min_bits;
+            use_padded = true;
+        } else if (data.size() >= spanning_longs_for(min_bits)) {
+            chosen_bits = min_bits;
+            use_padded = false;
+        } else {
+            return false;
+        }
+    }
+
+    const std::uint64_t mask = (1ULL << chosen_bits) - 1ULL;
+    if (use_padded) {
+        const std::size_t vals_per_long = 64ULL / static_cast<std::size_t>(chosen_bits);
         for (std::size_t i = 0; i < kTotalBits; ++i) {
             const std::size_t li = i / vals_per_long;
-            const std::size_t bit_off = (i % vals_per_long) * static_cast<std::size_t>(bits);
+            const std::size_t bit_off = (i % vals_per_long) * static_cast<std::size_t>(chosen_bits);
             const std::uint64_t word = static_cast<std::uint64_t>(data[li]);
             const std::uint64_t idx = (word >> bit_off) & mask;
-            grid[i] = (idx < palette_size) ? static_cast<std::uint16_t>(idx) : 0U;
+            grid[i] = (idx < clamped_palette_size) ? static_cast<std::uint16_t>(idx) : 0U;
         }
         return true;
     }
 
-    // Fallback: spanning bit-packed LongArray (1.13-1.15 style)
-    const std::size_t spanning_longs = (kTotalBits * static_cast<std::size_t>(bits) + 63ULL) / 64ULL;
-    if (data.size() >= spanning_longs) {
-        for (std::size_t i = 0; i < kTotalBits; ++i) {
-            const std::size_t bit_pos = i * static_cast<std::size_t>(bits);
-            const std::size_t li = bit_pos / 64ULL;
-            const std::size_t bit_off = bit_pos % 64ULL;
-            std::uint64_t val = static_cast<std::uint64_t>(data[li]) >> bit_off;
-            if (bit_off + static_cast<std::size_t>(bits) > 64ULL && li + 1ULL < data.size()) {
-                val |= static_cast<std::uint64_t>(data[li + 1ULL]) << (64ULL - bit_off);
-            }
-            const std::uint64_t idx = val & mask;
-            grid[i] = (idx < palette_size) ? static_cast<std::uint16_t>(idx) : 0U;
+    for (std::size_t i = 0; i < kTotalBits; ++i) {
+        const std::size_t bit_pos = i * static_cast<std::size_t>(chosen_bits);
+        const std::size_t li = bit_pos / 64ULL;
+        const std::size_t bit_off = bit_pos % 64ULL;
+        std::uint64_t val = static_cast<std::uint64_t>(data[li]) >> bit_off;
+        if (bit_off + static_cast<std::size_t>(chosen_bits) > 64ULL && li + 1ULL < data.size()) {
+            val |= static_cast<std::uint64_t>(data[li + 1ULL]) << (64ULL - bit_off);
         }
-        return true;
+        const std::uint64_t idx = val & mask;
+        grid[i] = (idx < clamped_palette_size) ? static_cast<std::uint16_t>(idx) : 0U;
     }
-    return false;
+    return true;
 }
 
 bool decode_cb_nbt(
@@ -153,7 +191,7 @@ bool decode_cb_nbt(
     for (const char* k : {"data", "states", "bits", "compressed"}) {
         if (const auto* tag = container->get(k)) {
             if (const auto* la = tag->as_long_array()) {
-                return unpack_bit_storage(*la, out_palette.size(), out_grid);
+                return unpack_bit_storage(*la, pal_list->items.size(), out_palette.size(), out_grid);
             }
             if (const auto* ia = tag->as_int_array(); ia != nullptr && ia->size() >= kTotalBits) {
                 for (std::size_t i = 0; i < kTotalBits; ++i) {

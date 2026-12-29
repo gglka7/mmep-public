@@ -124,7 +124,23 @@ public:
                 std::clamp(pos_px[2] / 16.0f, -8.0f, 8.0f),
             };
 
-            const auto app = ctx.models->resolve(sub_state.id, sub_state.properties, 0);
+            std::string resolve_id = sub_state.id;
+            std::map<std::string, std::string> resolve_props = sub_state.properties;
+            std::optional<assets::AlphaClass> alpha_ov;
+            if (ctx.adapters != nullptr) {
+                if (const auto* alias = ctx.adapters->find_block_alias(sub_state.id)) {
+                    resolve_id = alias->target_block_id;
+                    for (const auto& [pk, pv] : alias->property_overrides) {
+                        resolve_props[pk] = pv;
+                    }
+                }
+                alpha_ov = ctx.adapters->find_alpha_override(sub_state.id);
+            }
+            if (!alpha_ov.has_value() && ctx.solid_leaves && assets::is_leaves_block_id(sub_state.id)) {
+                alpha_ov = assets::AlphaClass::Opaque;
+            }
+
+            const auto app = ctx.models->resolve(resolve_id, resolve_props, 0);
             if (app.is_missing_fallback || app.parts.empty()) continue;
 
             const auto tint_kind = assets::classify_block_tint(sub_state.id);
@@ -138,6 +154,7 @@ public:
                         if (!fopt.has_value() || fopt->texture.empty()) continue;
                         const auto& face = *fopt;
                         const auto base_dir = static_cast<assets::Direction>(di);
+                        if (!detail::box_face_is_non_degenerate(lo, hi, base_dir)) continue;
 
                         auto corners = detail::build_box_face_corners(lo, hi, base_dir);
                         if (elem.rotation.has_value()) {
@@ -168,13 +185,25 @@ public:
                             p[2] += bz + shift[2];
                         }
 
+                        std::string tex_id = face.texture;
+                        if (ctx.adapters != nullptr) {
+                            if (auto alias_tex = ctx.adapters->find_texture_alias(tex_id)) {
+                                tex_id = std::string(*alias_tex);
+                            }
+                        }
+                        auto uvs = detail::build_model_face_uvs(face.uv, face.rotation);
+                        if (part.uvlock && (part.rot_x != 0 || part.rot_y != 0 || part.rot_z != 0)) {
+                            detail::apply_uvlock_to_face_uvs(uvs, base_dir, part.rot_x, part.rot_y, part.rot_z);
+                        }
+
                         ModQuad q{};
-                        q.texture_id = face.texture;
+                        q.texture_id = tex_id;
+                        q.alpha_override = alpha_ov;
                         q.corners = corners;
                         q.normal = detail::compute_quad_normal(corners);
-                        q.uvs = detail::build_model_face_uvs(face.uv, face.rotation);
+                        q.uvs = uvs;
                         q.color = detail::resolve_face_color(
-                            ctx, sub_state, face.texture, tint_kind, face.tintindex);
+                            ctx, sub_state, tex_id, tint_kind, face.tintindex);
                         q.emissive = static_cast<std::uint8_t>(std::clamp(elem.light_emission, 0, 15));
                         out.emit_quad(q);
                     }

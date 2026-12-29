@@ -31,10 +31,10 @@ FaceAxes face_tangent_axes(assets::Direction dir) noexcept {
     return {{1, 0, 0}, {0, -1, 0}};
 }
 
-int positive_mod(std::int32_t v, int m) noexcept {
+int positive_mod(std::int64_t v, int m) noexcept {
     if (m <= 1) return 0;
-    const int r = v % m;
-    return (r < 0) ? (r + m) : r;
+    const std::int64_t r = v % static_cast<std::int64_t>(m);
+    return static_cast<int>((r < 0) ? (r + m) : r);
 }
 
 struct Neighbor8 {
@@ -131,15 +131,18 @@ std::pair<int, int> select_grid_tile(
 
     switch (sheet.kind) {
         case assets::SpriteSheetKind::CtmPattern: {
-            int u = 0;
-            int v = 0;
+            std::int64_t u = 0;
+            std::int64_t v = 0;
+            const std::int64_t x64 = static_cast<std::int64_t>(wx);
+            const std::int64_t y64 = static_cast<std::int64_t>(wy);
+            const std::int64_t z64 = static_cast<std::int64_t>(wz);
             switch (dir) {
-                case assets::Direction::North: u = -wx; v = -wy; break;
-                case assets::Direction::South: u =  wx; v = -wy; break;
-                case assets::Direction::West:  u =  wz; v = -wy; break;
-                case assets::Direction::East:  u = -wz; v = -wy; break;
-                case assets::Direction::Up:    u =  wx; v =  wz; break;
-                case assets::Direction::Down:  u =  wx; v = -wz; break;
+                case assets::Direction::North: u = -x64; v = -y64; break;
+                case assets::Direction::South: u =  x64; v = -y64; break;
+                case assets::Direction::West:  u =  z64; v = -y64; break;
+                case assets::Direction::East:  u = -z64; v = -y64; break;
+                case assets::Direction::Up:    u =  x64; v =  z64; break;
+                case assets::Direction::Down:  u =  x64; v = -z64; break;
             }
             return {positive_mod(u, cols), positive_mod(v, rows)};
         }
@@ -232,7 +235,7 @@ std::array<std::pair<int, int>, 4> select_quadrant_tiles(const Neighbor8& n, boo
     }};
 }
 
-bool is_pane_connectable_neighbor(const ModCodecContext& ctx, std::int32_t x, std::int32_t y, std::int32_t z) noexcept {
+bool is_pane_connectable_neighbor(const ModCodecContext& ctx, std::int32_t x, std::int32_t y, std::int32_t z) {
     const auto sid = ctx.get_block(x, y, z);
     if (sid == world::kAirStateId) {
         return false;
@@ -240,7 +243,7 @@ bool is_pane_connectable_neighbor(const ModCodecContext& ctx, std::int32_t x, st
     if (ctx.is_full_opaque_neighbor(sid)) {
         return true;
     }
-    if (ctx.block_interner != nullptr) {
+    if (ctx.block_interner != nullptr && sid < ctx.block_interner->size()) {
         const auto& nst = ctx.block_interner->get(sid);
         if (nst.id.find("pane") != std::string::npos ||
             nst.id.find("iron_bars") != std::string::npos ||
@@ -257,6 +260,7 @@ void emit_pane_box(
     const detail::Vec3& hi,
     const std::string& side_tex,
     const std::string& edge_tex,
+    std::optional<assets::AlphaClass> alpha_ov,
     const std::array<float, 3>& base,
     std::array<bool, 6> skip_face,
     ModQuadEmitter& out) {
@@ -272,6 +276,7 @@ void emit_pane_box(
         const auto off = detail::dir_offset(dir);
         ModQuad q{};
         q.texture_id = (dir == assets::Direction::Up || dir == assets::Direction::Down) ? edge_tex : side_tex;
+        q.alpha_override = alpha_ov;
         q.corners = corners;
         q.normal = {static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)};
         q.uvs = detail::build_box_face_uvs(lo, hi, dir);
@@ -343,6 +348,14 @@ public:
             return false;
         }
 
+        std::optional<assets::AlphaClass> block_alpha_ov;
+        if (ctx.adapters != nullptr) {
+            block_alpha_ov = ctx.adapters->find_alpha_override(ctx.state->id);
+        }
+        if (!block_alpha_ov.has_value() && ctx.solid_leaves && assets::is_leaves_block_id(ctx.state->id)) {
+            block_alpha_ov = assets::AlphaClass::Opaque;
+        }
+
         // 1. BuildersDelight connected glass panes (`buildersdelight:connectedpaneloader`)
         for (const auto& part : ctx.appearance->parts) {
             if (part.model && part.model->custom_loader == "buildersdelight:connectedpaneloader") {
@@ -358,6 +371,10 @@ public:
                 } else {
                     edge_tex = pane_tex;
                 }
+                if (ctx.adapters != nullptr) {
+                    if (auto at = ctx.adapters->find_texture_alias(pane_tex)) pane_tex = std::string(*at);
+                    if (auto at = ctx.adapters->find_texture_alias(edge_tex)) edge_tex = std::string(*at);
+                }
 
                 auto prop_true = [&](const char* k) -> bool {
                     auto it = ctx.state->properties.find(k);
@@ -370,22 +387,22 @@ public:
 
                 constexpr float p0 = 7.0f / 16.0f;
                 constexpr float p1 = 9.0f / 16.0f;
-                emit_pane_box({p0, 0.0f, p0}, {p1, 1.0f, p1}, pane_tex, edge_tex, ctx.local_base,
+                emit_pane_box({p0, 0.0f, p0}, {p1, 1.0f, p1}, pane_tex, edge_tex, block_alpha_ov, ctx.local_base,
                               {false, false, cn, cs, cw, ce}, out);
                 if (cn) {
-                    emit_pane_box({p0, 0.0f, 0.0f}, {p1, 1.0f, p0}, pane_tex, edge_tex, ctx.local_base,
+                    emit_pane_box({p0, 0.0f, 0.0f}, {p1, 1.0f, p0}, pane_tex, edge_tex, block_alpha_ov, ctx.local_base,
                                   {false, false, false, true, false, false}, out);
                 }
                 if (cs) {
-                    emit_pane_box({p0, 0.0f, p1}, {p1, 1.0f, 1.0f}, pane_tex, edge_tex, ctx.local_base,
+                    emit_pane_box({p0, 0.0f, p1}, {p1, 1.0f, 1.0f}, pane_tex, edge_tex, block_alpha_ov, ctx.local_base,
                                   {false, false, true, false, false, false}, out);
                 }
                 if (cw) {
-                    emit_pane_box({0.0f, 0.0f, p0}, {p0, 1.0f, p1}, pane_tex, edge_tex, ctx.local_base,
+                    emit_pane_box({0.0f, 0.0f, p0}, {p0, 1.0f, p1}, pane_tex, edge_tex, block_alpha_ov, ctx.local_base,
                                   {false, false, false, false, false, true}, out);
                 }
                 if (ce) {
-                    emit_pane_box({p1, 0.0f, p0}, {1.0f, 1.0f, p1}, pane_tex, edge_tex, ctx.local_base,
+                    emit_pane_box({p1, 0.0f, p0}, {1.0f, 1.0f, p1}, pane_tex, edge_tex, block_alpha_ov, ctx.local_base,
                                   {false, false, false, false, true, false}, out);
                 }
                 return true;
@@ -426,6 +443,11 @@ public:
                 const auto& fopt = elem.faces[static_cast<std::size_t>(di)];
                 if (!fopt.has_value() || fopt->texture.empty()) continue;
                 std::string cur_id = fopt->texture;
+                if (ctx.adapters != nullptr) {
+                    if (auto at = ctx.adapters->find_texture_alias(cur_id)) {
+                        cur_id = std::string(*at);
+                    }
+                }
                 std::shared_ptr<const assets::DecodedTexture> cur_dec;
                 // Follow up to 4 CTM proxy hops cleanly
                 for (int hop = 0; hop < 4; ++hop) {
@@ -494,7 +516,7 @@ public:
             const auto nsid = ctx.get_block(nx, ny, nz);
             if (nsid == world::kAirStateId) return false;
             if (nsid == self_sid) return true;
-            if (ctx.block_interner != nullptr) {
+            if (ctx.block_interner != nullptr && nsid < ctx.block_interner->size()) {
                 return ctx.block_interner->get(nsid).id == ctx.state->id;
             }
             return false;
@@ -603,16 +625,21 @@ public:
                 }
 
                 auto corners = detail::build_box_face_corners(lo, hi, dir);
+                const detail::Vec3 normal{
+                    static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)};
+                const int overlay_layer = detail::coplanar_overlay_layer_index(part.model->elements, ei, di);
+                const float push = static_cast<float>(overlay_layer) * 0.001f;
                 for (auto& p : corners) {
-                    p[0] += ctx.local_base[0];
-                    p[1] += ctx.local_base[1];
-                    p[2] += ctx.local_base[2];
+                    p[0] += ctx.local_base[0] + normal[0] * push;
+                    p[1] += ctx.local_base[1] + normal[1] * push;
+                    p[2] += ctx.local_base[2] + normal[2] * push;
                 }
 
                 ModQuad q{};
                 q.texture_id = std::move(chosen_tex);
+                q.alpha_override = block_alpha_ov;
                 q.corners = corners;
-                q.normal = {static_cast<float>(off.dx), static_cast<float>(off.dy), static_cast<float>(off.dz)};
+                q.normal = normal;
                 q.uvs = detail::build_model_face_uvs(face.uv, face.rotation);
                 q.color = detail::resolve_face_color(ctx, *ctx.state, finfo.active_tex_id, tint_kind, face.tintindex);
                 q.emissive = static_cast<std::uint8_t>(std::clamp(elem.light_emission, 0, 15));

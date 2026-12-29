@@ -21,12 +21,12 @@ constexpr float kPi = 3.14159265358979323846f;
 constexpr float kInv16 = 1.0f / 16.0f;
 constexpr detail::Vec3 kBlockCenter = {0.5f, 0.5f, 0.5f};
 
-std::string_view get_prop(const world::BlockState& st, std::string_view key, std::string_view fallback) noexcept {
+std::string_view get_prop(const world::BlockState& st, std::string_view key, std::string_view fallback) {
     auto it = st.properties.find(std::string(key));
     return (it != st.properties.end()) ? std::string_view(it->second) : fallback;
 }
 
-bool has_prop(const world::BlockState& st, std::string_view key) noexcept {
+bool has_prop(const world::BlockState& st, std::string_view key) {
     return st.properties.find(std::string(key)) != st.properties.end();
 }
 
@@ -88,18 +88,19 @@ std::array<std::string, 6> capped_y_faces(const std::string& side_tex, const std
     return {cap_tex, cap_tex, side_tex, side_tex, side_tex, side_tex};
 }
 
-void emit_rotated_box(
+void emit_rotated_box_per_face_color(
     const detail::Vec3& lo,
     const detail::Vec3& hi,
     float yaw_deg,
     float pitch_deg,
     const std::array<std::string, 6>& face_tex,
-    const std::array<std::uint8_t, 4>& color,
+    const std::array<std::array<std::uint8_t, 4>, 6>& face_colors,
     std::optional<assets::AlphaClass> alpha_ov,
     const std::array<float, 3>& base,
     ModQuadEmitter& out) {
     for (int di = 0; di < 6; ++di) {
         const auto dir = static_cast<assets::Direction>(di);
+        if (!detail::box_face_is_non_degenerate(lo, hi, dir)) continue;
         auto corners = detail::build_box_face_corners(lo, hi, dir);
         for (auto& p : corners) {
             if (std::fabs(pitch_deg) > 1e-4f) {
@@ -118,10 +119,24 @@ void emit_rotated_box(
         q.corners = corners;
         q.normal = detail::compute_quad_normal(corners);
         q.uvs = detail::build_box_face_uvs(lo, hi, dir);
-        q.color = color;
+        q.color = face_colors[static_cast<std::size_t>(di)];
         q.emissive = 0;
         out.emit_quad(q);
     }
+}
+
+void emit_rotated_box(
+    const detail::Vec3& lo,
+    const detail::Vec3& hi,
+    float yaw_deg,
+    float pitch_deg,
+    const std::array<std::string, 6>& face_tex,
+    const std::array<std::uint8_t, 4>& color,
+    std::optional<assets::AlphaClass> alpha_ov,
+    const std::array<float, 3>& base,
+    ModQuadEmitter& out) {
+    const std::array<std::array<std::uint8_t, 4>, 6> uniform_col{color, color, color, color, color, color};
+    emit_rotated_box_per_face_color(lo, hi, yaw_deg, pitch_deg, face_tex, uniform_col, alpha_ov, base, out);
 }
 
 // Emits a canonical Y-space box [from16..to16], spins it around Y by `spin_y_deg`,
@@ -322,12 +337,12 @@ bool is_fluid_pipe_connectable_neighbor(
     const ModCodecContext& ctx,
     std::int32_t x,
     std::int32_t y,
-    std::int32_t z) noexcept {
+    std::int32_t z) {
     if (ctx.block_interner == nullptr) {
         return false;
     }
     const auto sid = ctx.get_block(x, y, z);
-    if (sid == world::kAirStateId) {
+    if (sid == world::kAirStateId || sid >= ctx.block_interner->size()) {
         return false;
     }
     const std::string_view nid = ctx.block_interner->get(sid).id;
@@ -401,17 +416,24 @@ public:
 
     bool handles_block(
         std::string_view block_id,
-        const world::RawBlockEntity* /*block_entity*/,
-        const assets::ResolvedBlockAppearance* /*appearance*/,
+        const world::RawBlockEntity* block_entity,
+        const assets::ResolvedBlockAppearance* appearance,
         const assets::ModAdapterRegistry* /*adapters*/) const noexcept override {
-        return is_create_mechanical_part(block_id) ||
-               block_id.starts_with("copycats:");
+        if (is_create_mechanical_part(block_id)) {
+            return true;
+        }
+        if (block_id.starts_with("copycats:")) {
+            return block_entity != nullptr && !block_entity->raw_nbt.empty() &&
+                   appearance != nullptr && !appearance->parts.empty();
+        }
+        return false;
     }
 
     std::optional<bool> occluder_override(
         std::string_view block_id,
         const assets::ModAdapterRegistry* /*adapters*/) const noexcept override {
-        if (is_create_mechanical_part(block_id)) {
+        if (is_create_mechanical_part(block_id) || block_id.starts_with("copycats:")) {
+            // Mechanical parts are non-full; copycats:* may hold translucent/cutout NBT Material.
             return false;
         }
         return std::nullopt;
@@ -658,8 +680,9 @@ public:
             if (straight_x || straight_y || straight_z) {
                 const std::string_view ax = straight_x ? "x" : (straight_z ? "z" : "y");
                 auto orient = [ax](detail::Vec3 p) noexcept { return orient_from_y_axis(p, ax); };
+                // Trim inner pipe body cleanly between collars [2..14] to eliminate coplanar end-cap Z-fighting
                 emit_canonical_box(
-                    {4.0f, 0.0f, 4.0f}, {12.0f, 16.0f, 12.0f}, 0.0f, orient,
+                    {4.0f, 2.0f, 4.0f}, {12.0f, 14.0f, 12.0f}, 0.0f, orient,
                     pipe_faces, kWhite, std::nullopt, ctx.local_base, out);
                 emit_canonical_box(
                     {3.0f, 0.0f, 3.0f}, {13.0f, 2.0f, 13.0f}, 0.0f, orient,
@@ -675,7 +698,7 @@ public:
                 auto emit_arm = [&](std::string_view dir_facing) {
                     auto orient = [dir_facing](detail::Vec3 p) noexcept { return orient_from_up_facing(p, dir_facing); };
                     emit_canonical_box(
-                        {4.0f, 12.5f, 4.0f}, {12.0f, 16.0f, 12.0f}, 0.0f, orient,
+                        {4.0f, 12.5f, 4.0f}, {12.0f, 14.2f, 12.0f}, 0.0f, orient,
                         pipe_faces, kWhite, std::nullopt, ctx.local_base, out);
                     emit_canonical_box(
                         {3.0f, 14.2f, 3.0f}, {13.0f, 16.0f, 13.0f}, 0.0f, orient,
@@ -719,9 +742,9 @@ public:
             const std::string cog_tex = pick_existing_tex3(ctx, "create:block/cogwheel", "create:block/pump", "minecraft:block/spruce_planks");
             auto orient = [facing](detail::Vec3 p) noexcept { return orient_from_up_facing(p, facing); };
 
-            // Core pipe body + heavy intake/output flanges
+            // Core pipe body (trimmed cleanly between flanges [3..13]) + heavy intake/output flanges
             emit_canonical_box(
-                {4.0f, 0.0f, 4.0f}, {12.0f, 16.0f, 12.0f}, 0.0f, orient,
+                {4.0f, 3.0f, 4.0f}, {12.0f, 13.0f, 12.0f}, 0.0f, orient,
                 uniform_faces(pipe_tex), kWhite, std::nullopt, ctx.local_base, out);
             emit_canonical_box(
                 {2.5f, 0.0f, 2.5f}, {13.5f, 3.0f, 13.5f}, 0.0f, orient,
@@ -886,15 +909,18 @@ public:
         if (bid == "create:copycat_panel" || bid == "create:copycat_step") {
             const auto mat_opt = extract_copycat_material(ctx.block_entity);
             std::array<std::string, 6> faces{};
-            std::array<std::uint8_t, 4> color = kWhite;
+            std::array<std::array<std::uint8_t, 4>, 6> face_colors{kWhite, kWhite, kWhite, kWhite, kWhite, kWhite};
             std::optional<assets::AlphaClass> alpha_ov;
 
             if (mat_opt.has_value()) {
                 const auto resolved = detail::resolve_material_faces(ctx, *mat_opt);
                 faces = resolved.face_textures;
                 alpha_ov = resolved.alpha_override;
-                color = detail::resolve_face_color(
-                    ctx, *mat_opt, faces[1], resolved.tint_kind, resolved.face_tint_index[1]);
+                for (int di = 0; di < 6; ++di) {
+                    const auto u = static_cast<std::size_t>(di);
+                    face_colors[u] = detail::resolve_face_color(
+                        ctx, *mat_opt, faces[u], resolved.tint_kind, resolved.face_tint_index[u]);
+                }
             } else {
                 const std::string base = pick_existing_tex(ctx, "create:block/copycat_base", "minecraft:block/iron_block");
                 faces = uniform_faces(base);
@@ -911,7 +937,7 @@ public:
                 else if (facing == "east")  { lo = {0.0f, 0.0f, 0.0f};     hi = {t, 1.0f, 1.0f}; }
                 else if (facing == "up")    { lo = {0.0f, 0.0f, 0.0f};     hi = {1.0f, t, 1.0f}; }
                 else if (facing == "down")  { lo = {0.0f, 1.0f - t, 0.0f}; hi = {1.0f, 1.0f, 1.0f}; }
-                emit_rotated_box(lo, hi, 0.0f, 0.0f, faces, color, alpha_ov, ctx.local_base, out);
+                emit_rotated_box_per_face_color(lo, hi, 0.0f, 0.0f, faces, face_colors, alpha_ov, ctx.local_base, out);
                 return true;
             }
 
@@ -919,10 +945,10 @@ public:
             const float y0 = is_top ? 0.5f : 0.0f;
             const float y1 = is_top ? 1.0f : 0.5f;
             const float yaw = static_cast<float>(facing_yaw_cw_deg(facing));
-            emit_rotated_box(
+            emit_rotated_box_per_face_color(
                 {0.0f, y0, 0.0f},
                 {1.0f, y1, 0.5f},
-                yaw, 0.0f, faces, color, alpha_ov, ctx.local_base, out);
+                yaw, 0.0f, faces, face_colors, alpha_ov, ctx.local_base, out);
             return true;
         }
 
@@ -942,21 +968,44 @@ public:
                     for (int di = 0; di < 6; ++di) {
                         const auto& fopt = elem.faces[static_cast<std::size_t>(di)];
                         if (!fopt.has_value()) continue;
-                        auto corners = detail::build_box_face_corners(lo, hi, static_cast<assets::Direction>(di));
+                        const auto base_dir = static_cast<assets::Direction>(di);
+                        if (!detail::box_face_is_non_degenerate(lo, hi, base_dir)) continue;
+
+                        auto corners = detail::build_box_face_corners(lo, hi, base_dir);
+                        if (elem.rotation.has_value()) {
+                            const auto& erot = *elem.rotation;
+                            const detail::Vec3 orig{
+                                erot.origin[0] * kInv16, erot.origin[1] * kInv16, erot.origin[2] * kInv16};
+                            for (auto& p : corners) {
+                                if (erot.is_euler) {
+                                    p = detail::rotate_around_axis_deg(p, orig, 'x', erot.euler_deg[0], erot.rescale);
+                                    p = detail::rotate_around_axis_deg(p, orig, 'y', erot.euler_deg[1], erot.rescale);
+                                    p = detail::rotate_around_axis_deg(p, orig, 'z', erot.euler_deg[2], erot.rescale);
+                                } else {
+                                    p = detail::rotate_around_axis_deg(p, orig, erot.axis, erot.angle, erot.rescale);
+                                }
+                            }
+                        }
                         for (auto& p : corners) {
                             p = detail::rotate_variant_point(p, part.rot_x, part.rot_y, part.rot_z);
                             p[0] += ctx.local_base[0];
                             p[1] += ctx.local_base[1];
                             p[2] += ctx.local_base[2];
                         }
+                        const auto normal = detail::compute_quad_normal(corners);
+                        const int world_di = detail::dominant_world_direction(normal, di);
+                        auto uvs = detail::build_model_face_uvs(fopt->uv, fopt->rotation);
+                        if (part.uvlock && (part.rot_x != 0 || part.rot_y != 0 || part.rot_z != 0)) {
+                            detail::apply_uvlock_to_face_uvs(uvs, base_dir, part.rot_x, part.rot_y, part.rot_z);
+                        }
                         ModQuad q{};
-                        q.texture_id = resolved.face_textures[static_cast<std::size_t>(di)];
+                        q.texture_id = resolved.face_textures[static_cast<std::size_t>(world_di)];
                         q.alpha_override = resolved.alpha_override;
                         q.corners = corners;
-                        q.normal = detail::compute_quad_normal(corners);
-                        q.uvs = detail::build_model_face_uvs(fopt->uv, fopt->rotation);
+                        q.normal = normal;
+                        q.uvs = uvs;
                         q.color = detail::resolve_face_color(
-                            ctx, *mat_opt, q.texture_id, resolved.tint_kind, resolved.face_tint_index[static_cast<std::size_t>(di)]);
+                            ctx, *mat_opt, q.texture_id, resolved.tint_kind, resolved.face_tint_index[static_cast<std::size_t>(world_di)]);
                         q.emissive = static_cast<std::uint8_t>(std::clamp(elem.light_emission, 0, 15));
                         out.emit_quad(q);
                         emitted = true;

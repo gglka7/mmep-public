@@ -49,6 +49,22 @@ const IModBlockCodec* ModCodecRegistry::find_codec(
     return nullptr;
 }
 
+bool ModCodecRegistry::try_emit_block(
+    const ModCodecContext& ctx,
+    ModQuadEmitter& out) const {
+    if (ctx.state == nullptr) {
+        return false;
+    }
+    for (const auto& codec : codecs_) {
+        if (codec->handles_block(ctx.state->id, ctx.block_entity, ctx.appearance, ctx.adapters)) {
+            if (codec->emit_block(ctx, out)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 std::optional<bool> ModCodecRegistry::occluder_override(
     std::string_view block_id,
     const assets::ModAdapterRegistry* adapters) const noexcept {

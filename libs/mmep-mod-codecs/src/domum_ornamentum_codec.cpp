@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -66,9 +67,15 @@ std::optional<world::BlockState> parse_material_tag(const nbt::NbtTag& tag) {
     return std::nullopt;
 }
 
+struct TextureDataSlots {
+    std::map<std::string, world::BlockState> by_key;
+    std::size_t distinct_slot_count = 0;
+};
+
 // Extracts Domum Ornamentum's per-slot `textureData` map (placeholder texture/block ID -> real material BlockState).
-std::unordered_map<std::string, world::BlockState> extract_texture_data(const nbt::NbtCompound& root) {
-    std::unordered_map<std::string, world::BlockState> out;
+TextureDataSlots extract_texture_data(const nbt::NbtCompound& root) {
+    constexpr std::size_t kMaxTextureDataSlots = 64;
+    TextureDataSlots out{};
     const nbt::NbtCompound* td = root.get_compound("textureData");
     if (td == nullptr) td = root.get_compound("TextureData");
     if (td == nullptr) td = root.get_compound("materialData");
@@ -76,18 +83,23 @@ std::unordered_map<std::string, world::BlockState> extract_texture_data(const nb
         return out;
     }
     for (const auto& [slot_key, val_tag] : td->entries) {
+        if (out.distinct_slot_count >= kMaxTextureDataSlots) {
+            break;
+        }
         if (auto bs = parse_material_tag(val_tag)) {
             const std::string norm_key = normalize_res_id(slot_key);
-            out.try_emplace(norm_key, *bs);
+            if (out.by_key.try_emplace(norm_key, *bs).second) {
+                ++out.distinct_slot_count;
+            }
             // Also index `<ns>:block/<name>` <-> `<ns>:<name>` so both block-ID keys and texture-ID keys match cleanly
             const auto colon = norm_key.find(':');
             if (colon != std::string::npos) {
                 const std::string ns = norm_key.substr(0, colon);
                 const std::string rel = norm_key.substr(colon + 1);
                 if (rel.starts_with("block/")) {
-                    out.try_emplace(ns + ":" + rel.substr(6), *bs);
+                    out.by_key.try_emplace(ns + ":" + rel.substr(6), *bs);
                 } else if (rel.find('/') == std::string::npos) {
-                    out.try_emplace(ns + ":block/" + rel, *bs);
+                    out.by_key.try_emplace(ns + ":block/" + rel, *bs);
                 }
             }
         }
@@ -96,48 +108,29 @@ std::unordered_map<std::string, world::BlockState> extract_texture_data(const nb
 }
 
 const world::BlockState* match_slot_material(
-    const std::unordered_map<std::string, world::BlockState>& slots,
-    std::string_view face_tex) noexcept {
-    if (slots.empty() || face_tex.empty()) {
+    const TextureDataSlots& slots,
+    std::string_view face_tex) {
+    if (slots.by_key.empty() || face_tex.empty()) {
         return nullptr;
     }
     const std::string norm = normalize_res_id(face_tex);
-    if (auto it = slots.find(norm); it != slots.end()) {
+    if (auto it = slots.by_key.find(norm); it != slots.by_key.end()) {
         return &it->second;
     }
     // Match by texture basename (e.g. `oak_planks` placeholder inside `domum_ornamentum:block/...`)
     const std::string_view base = texture_basename(norm);
     if (!base.empty()) {
-        for (const auto& [k, bs] : slots) {
+        for (const auto& [k, bs] : slots.by_key) {
             if (texture_basename(k) == base) {
                 return &bs;
             }
         }
     }
-    // Single-material blocks (e.g. single-slot pillars/walls/slabs): apply when face uses a DO placeholder texture
-    if (slots.size() <= 2 && norm.starts_with("domum_ornamentum:")) {
-        return &slots.begin()->second;
+    // Single-material blocks (e.g. single-slot pillars/walls/slabs): apply deterministically when face uses a DO placeholder texture
+    if (slots.distinct_slot_count == 1 && norm.starts_with("domum_ornamentum:")) {
+        return &slots.by_key.begin()->second;
     }
     return nullptr;
-}
-
-int dominant_world_direction(const detail::Vec3& normal, int fallback_di) noexcept {
-    const float ax = std::fabs(normal[0]);
-    const float ay = std::fabs(normal[1]);
-    const float az = std::fabs(normal[2]);
-    if (ax < 1e-5f && ay < 1e-5f && az < 1e-5f) {
-        return fallback_di;
-    }
-    if (ay >= ax && ay >= az) {
-        return (normal[1] >= 0.0f) ? static_cast<int>(assets::Direction::Up)
-                                   : static_cast<int>(assets::Direction::Down);
-    }
-    if (az >= ax) {
-        return (normal[2] >= 0.0f) ? static_cast<int>(assets::Direction::South)
-                                   : static_cast<int>(assets::Direction::North);
-    }
-    return (normal[0] >= 0.0f) ? static_cast<int>(assets::Direction::East)
-                               : static_cast<int>(assets::Direction::West);
 }
 
 class DomumOrnamentumCodec final : public IModBlockCodec {
@@ -157,6 +150,16 @@ public:
                appearance != nullptr && !appearance->parts.empty();
     }
 
+    std::optional<bool> occluder_override(
+        std::string_view block_id,
+        const assets::ModAdapterRegistry* /*adapters*/) const noexcept override {
+        if (block_id.starts_with("domum_ornamentum:")) {
+            // Dynamic NBT textureData may assign glass/leaves/ice; never cache as unconditional opaque occluder.
+            return false;
+        }
+        return std::nullopt;
+    }
+
     bool emit_block(const ModCodecContext& ctx, ModQuadEmitter& out) const override {
         if (ctx.block_entity == nullptr || ctx.appearance == nullptr) {
             return false;
@@ -170,16 +173,17 @@ public:
             return false;
         }
         const auto slot_map = extract_texture_data(*root);
-        if (slot_map.empty()) {
+        if (slot_map.by_key.empty()) {
             return false;
         }
 
-        // Cache resolved face materials by BlockState ID to avoid repeated VFS resolution per face
+        // Cache resolved face materials by canonical BlockState key (includes properties like axis=x vs axis=y)
         std::unordered_map<std::string, detail::ResolvedFaceMaterial> resolved_cache;
         auto get_resolved = [&](const world::BlockState& bs) -> const detail::ResolvedFaceMaterial& {
-            auto it = resolved_cache.find(bs.id);
+            const std::string ckey = bs.canonical_key();
+            auto it = resolved_cache.find(ckey);
             if (it == resolved_cache.end()) {
-                it = resolved_cache.emplace(bs.id, detail::resolve_material_faces(ctx, bs)).first;
+                it = resolved_cache.emplace(ckey, detail::resolve_material_faces(ctx, bs)).first;
             }
             return it->second;
         };
@@ -199,6 +203,7 @@ public:
                     if (!fopt.has_value()) continue;
                     const auto& face = *fopt;
                     const auto base_dir = static_cast<assets::Direction>(di);
+                    if (!detail::box_face_is_non_degenerate(lo, hi, base_dir)) continue;
 
                     auto corners = detail::build_box_face_corners(lo, hi, base_dir);
                     if (elem.rotation.has_value()) {
@@ -222,13 +227,18 @@ public:
                     }
 
                     const auto normal = detail::compute_quad_normal(corners);
-                    const int world_di = dominant_world_direction(normal, di);
+                    const int world_di = detail::dominant_world_direction(normal, di);
                     const world::BlockState* matched_mat = match_slot_material(slot_map, face.texture);
+
+                    auto uvs = detail::build_model_face_uvs(face.uv, face.rotation);
+                    if (part.uvlock && (part.rot_x != 0 || part.rot_y != 0 || part.rot_z != 0)) {
+                        detail::apply_uvlock_to_face_uvs(uvs, base_dir, part.rot_x, part.rot_y, part.rot_z);
+                    }
 
                     ModQuad q{};
                     q.corners = corners;
                     q.normal = normal;
-                    q.uvs = detail::build_model_face_uvs(face.uv, face.rotation);
+                    q.uvs = uvs;
                     q.emissive = static_cast<std::uint8_t>(std::clamp(elem.light_emission, 0, 15));
 
                     if (matched_mat != nullptr) {
@@ -242,7 +252,13 @@ public:
                             res.tint_kind,
                             res.face_tint_index[static_cast<std::size_t>(world_di)]);
                     } else {
-                        q.texture_id = face.texture.empty() ? "mmep:solid_fallback" : face.texture;
+                        std::string ft = face.texture.empty() ? "mmep:solid_fallback" : face.texture;
+                        if (ctx.adapters != nullptr && ft != "mmep:solid_fallback") {
+                            if (auto alias_tex = ctx.adapters->find_texture_alias(ft)) {
+                                ft = std::string(*alias_tex);
+                            }
+                        }
+                        q.texture_id = std::move(ft);
                         q.color = {255, 255, 255, 255};
                     }
 

@@ -140,6 +140,13 @@ public:
         const assets::ResolvedBlockAppearance* appearance,
         const assets::ModAdapterRegistry* adapters = nullptr) const noexcept;
 
+    // Tries all matching codecs in priority order until one returns true from emit_block().
+    // Prevents higher-priority conditional codecs (e.g. uncamouflaged FramedBlocks/Copycats)
+    // from shadowing lower-priority codecs (e.g. ParametricAdapterCodec / ConnectedTexturesCodec).
+    [[nodiscard]] bool try_emit_block(
+        const ModCodecContext& ctx,
+        ModQuadEmitter& out) const;
+
     [[nodiscard]] std::optional<bool> occluder_override(
         std::string_view block_id,
         const assets::ModAdapterRegistry* adapters = nullptr) const noexcept;

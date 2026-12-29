@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <numeric>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -17,6 +19,9 @@ namespace mmep::mod_codecs {
 namespace {
 
 constexpr std::size_t kMaxBoxesPerLittleTilesBlock = 4096;
+constexpr std::size_t kMaxMaterialsPerLittleTilesBlock = 256;
+constexpr std::size_t kMaxChildNodesPerLittleTilesBlock = 256;
+constexpr std::size_t kMaxTileItemsPerLittleTilesBlock = 16384;
 constexpr int kMaxLittleTilesChildDepth = 8;
 
 struct LittleBox {
@@ -26,9 +31,28 @@ struct LittleBox {
     std::int32_t max_x = 0;
     std::int32_t max_y = 0;
     std::int32_t max_z = 0;
+    std::int32_t grid = 16;
     std::size_t material_idx = 0;
     std::array<std::uint8_t, 4> tint_rgba = {255, 255, 255, 255};
 };
+
+struct LittleWalkBudget {
+    std::size_t child_nodes_visited = 0;
+    std::size_t items_scanned = 0;
+};
+
+std::optional<std::int32_t> read_grid_opt(const nbt::NbtCompound& comp) noexcept {
+    if (auto g = comp.get_int("grid"); g.has_value() && *g >= 1 && *g <= 256) {
+        return *g;
+    }
+    if (auto gs = comp.get_short("grid"); gs.has_value() && *gs >= 1 && *gs <= 256) {
+        return static_cast<std::int32_t>(*gs);
+    }
+    if (auto gb = comp.get_byte("grid"); gb.has_value() && *gb >= 1) {
+        return static_cast<std::int32_t>(*gb);
+    }
+    return std::nullopt;
+}
 
 struct LittleMaterialEntry {
     world::BlockState state;
@@ -53,9 +77,11 @@ void collect_tiles_compound(
     const ModCodecContext& ctx,
     std::vector<LittleMaterialEntry>& materials,
     std::unordered_map<std::string, std::size_t>& material_index_map,
-    std::vector<LittleBox>& out_boxes) {
+    std::vector<LittleBox>& out_boxes,
+    LittleWalkBudget& budget) {
     for (const auto& [blockstate_key, tag] : tiles_compound.entries) {
-        if (out_boxes.size() >= kMaxBoxesPerLittleTilesBlock) {
+        if (out_boxes.size() >= kMaxBoxesPerLittleTilesBlock ||
+            budget.items_scanned >= kMaxTileItemsPerLittleTilesBlock) {
             break;
         }
         const auto* list = tag.as_list();
@@ -63,23 +89,19 @@ void collect_tiles_compound(
             continue;
         }
 
-        std::size_t mat_idx = 0;
+        // Resolve material lazily on the first valid box to prevent DoS via thousands of tint-only/empty keys.
+        std::optional<std::size_t> mat_idx_opt;
         if (auto it = material_index_map.find(blockstate_key); it != material_index_map.end()) {
-            mat_idx = it->second;
-        } else {
-            LittleMaterialEntry entry{};
-            entry.state = detail::parse_blockstate_string(blockstate_key);
-            entry.faces = detail::resolve_material_faces(ctx, entry.state);
-            mat_idx = materials.size();
-            materials.push_back(std::move(entry));
-            material_index_map.emplace(blockstate_key, mat_idx);
+            mat_idx_opt = it->second;
         }
 
         std::array<std::uint8_t, 4> active_tint = {255, 255, 255, 255};
         for (const auto& item : list->items) {
-            if (out_boxes.size() >= kMaxBoxesPerLittleTilesBlock) {
+            if (out_boxes.size() >= kMaxBoxesPerLittleTilesBlock ||
+                budget.items_scanned >= kMaxTileItemsPerLittleTilesBlock) {
                 break;
             }
+            ++budget.items_scanned;
             const auto* ia = item.as_int_array();
             if (ia == nullptr || ia->empty()) {
                 continue;
@@ -122,10 +144,24 @@ void collect_tiles_compound(
                 continue;
             }
 
+            if (!mat_idx_opt.has_value()) {
+                if (materials.size() >= kMaxMaterialsPerLittleTilesBlock) {
+                    break;
+                }
+                LittleMaterialEntry entry{};
+                entry.state = detail::parse_blockstate_string(blockstate_key);
+                entry.faces = detail::resolve_material_faces(ctx, entry.state);
+                const std::size_t idx = materials.size();
+                materials.push_back(std::move(entry));
+                material_index_map.emplace(blockstate_key, idx);
+                mat_idx_opt = idx;
+            }
+
             LittleBox box{};
             box.min_x = x0; box.min_y = y0; box.min_z = z0;
             box.max_x = x1; box.max_y = y1; box.max_z = z1;
-            box.material_idx = mat_idx;
+            box.grid = grid;
+            box.material_idx = *mat_idx_opt;
             box.tint_rgba = active_tint;
             out_boxes.push_back(box);
         }
@@ -139,29 +175,36 @@ void walk_little_content(
     std::vector<LittleMaterialEntry>& materials,
     std::unordered_map<std::string, std::size_t>& material_index_map,
     std::vector<LittleBox>& out_boxes,
+    LittleWalkBudget& budget,
     int depth) {
-    if (depth > kMaxLittleTilesChildDepth || out_boxes.size() >= kMaxBoxesPerLittleTilesBlock) {
+    if (depth > kMaxLittleTilesChildDepth ||
+        out_boxes.size() >= kMaxBoxesPerLittleTilesBlock ||
+        budget.child_nodes_visited >= kMaxChildNodesPerLittleTilesBlock ||
+        budget.items_scanned >= kMaxTileItemsPerLittleTilesBlock) {
         return;
     }
+    ++budget.child_nodes_visited;
+    if (auto content_grid = read_grid_opt(content)) {
+        grid = *content_grid;
+    }
     if (const auto* tiles = content.get_compound("tiles")) {
-        collect_tiles_compound(*tiles, grid, ctx, materials, material_index_map, out_boxes);
+        collect_tiles_compound(*tiles, grid, ctx, materials, material_index_map, out_boxes, budget);
     }
     if (const auto* children = content.get_list("children")) {
         for (const auto& child_tag : children->items) {
-            if (out_boxes.size() >= kMaxBoxesPerLittleTilesBlock) {
+            if (out_boxes.size() >= kMaxBoxesPerLittleTilesBlock ||
+                budget.child_nodes_visited >= kMaxChildNodesPerLittleTilesBlock ||
+                budget.items_scanned >= kMaxTileItemsPerLittleTilesBlock) {
                 break;
             }
             if (const auto* child_comp = child_tag.as_compound()) {
-                std::int32_t child_grid = grid;
-                if (auto g = child_comp->get_int("grid"); g.has_value() && *g >= 1 && *g <= 256) {
-                    child_grid = *g;
-                }
+                std::int32_t child_grid = read_grid_opt(*child_comp).value_or(grid);
                 if (const auto* sub_content = child_comp->get_compound("content")) {
                     walk_little_content(
-                        *sub_content, child_grid, ctx, materials, material_index_map, out_boxes, depth + 1);
+                        *sub_content, child_grid, ctx, materials, material_index_map, out_boxes, budget, depth + 1);
                 } else {
                     walk_little_content(
-                        *child_comp, child_grid, ctx, materials, material_index_map, out_boxes, depth + 1);
+                        *child_comp, child_grid, ctx, materials, material_index_map, out_boxes, budget, depth + 1);
                 }
             }
         }
@@ -208,24 +251,20 @@ public:
             return true;
         }
 
-        std::int32_t grid = 16;
-        if (auto g = root->get_int("grid"); g.has_value() && *g >= 1 && *g <= 256) {
-            grid = *g;
-        } else if (auto gb = root->get_byte("grid"); gb.has_value() && *gb >= 1) {
-            grid = static_cast<std::int32_t>(*gb);
-        }
+        const std::int32_t grid = read_grid_opt(*root).value_or(16);
 
         std::vector<LittleMaterialEntry> materials;
         std::unordered_map<std::string, std::size_t> material_index_map;
         std::vector<LittleBox> boxes;
+        LittleWalkBudget budget{};
 
         if (const auto* content = root->get_compound("content")) {
-            walk_little_content(*content, grid, ctx, materials, material_index_map, boxes, 0);
+            walk_little_content(*content, grid, ctx, materials, material_index_map, boxes, budget, 0);
         }
         if (boxes.empty()) {
             // Legacy LittleTiles layout with `tiles` directly at BlockEntity root
             if (const auto* root_tiles = root->get_compound("tiles")) {
-                collect_tiles_compound(*root_tiles, grid, ctx, materials, material_index_map, boxes);
+                collect_tiles_compound(*root_tiles, grid, ctx, materials, material_index_map, boxes, budget);
             }
         }
         if (boxes.empty()) {
@@ -250,18 +289,24 @@ public:
         }
 
         // Plane-bucketed O(N) internal sibling-box face culling for opaque sub-boxes.
-        // Key: (axis 0=X,1=Y,2=Z, side 0=min_plane,1=max_plane, plane_coord) -> list of box indices.
+        // Uses reduced rational fractions (num/den) so child sub-boxes with different grids compare accurately!
         struct PlaneKey {
             std::uint8_t axis = 0;
             std::uint8_t is_max = 0;
-            std::int32_t coord = 0;
+            std::int32_t num = 0;
+            std::int32_t den = 1;
             bool operator==(const PlaneKey&) const noexcept = default;
+        };
+        auto make_plane_key = [](std::uint8_t axis, std::uint8_t is_max, std::int32_t coord, std::int32_t bgrid) noexcept {
+            const std::int32_t g = std::gcd(coord, bgrid);
+            return PlaneKey{axis, is_max, coord / g, bgrid / g};
         };
         struct PlaneKeyHash {
             std::size_t operator()(const PlaneKey& k) const noexcept {
-                return (static_cast<std::size_t>(k.coord) << 3U) ^
-                       (static_cast<std::size_t>(k.axis) << 1U) ^
-                       static_cast<std::size_t>(k.is_max);
+                std::size_t h = static_cast<std::size_t>(k.num) * 2654435761ULL;
+                h ^= static_cast<std::size_t>(k.den) * 2246822519ULL;
+                h ^= (static_cast<std::size_t>(k.axis) << 1U) ^ static_cast<std::size_t>(k.is_max);
+                return h;
             }
         };
         std::unordered_map<PlaneKey, std::vector<std::size_t>, PlaneKeyHash> opaque_planes;
@@ -272,12 +317,12 @@ public:
                 if (!materials[b.material_idx].faces.is_opaque) {
                     continue;
                 }
-                opaque_planes[{0, 0, b.min_x}].push_back(i);
-                opaque_planes[{0, 1, b.max_x}].push_back(i);
-                opaque_planes[{1, 0, b.min_y}].push_back(i);
-                opaque_planes[{1, 1, b.max_y}].push_back(i);
-                opaque_planes[{2, 0, b.min_z}].push_back(i);
-                opaque_planes[{2, 1, b.max_z}].push_back(i);
+                opaque_planes[make_plane_key(0, 0, b.min_x, b.grid)].push_back(i);
+                opaque_planes[make_plane_key(0, 1, b.max_x, b.grid)].push_back(i);
+                opaque_planes[make_plane_key(1, 0, b.min_y, b.grid)].push_back(i);
+                opaque_planes[make_plane_key(1, 1, b.max_y, b.grid)].push_back(i);
+                opaque_planes[make_plane_key(2, 0, b.min_z, b.grid)].push_back(i);
+                opaque_planes[make_plane_key(2, 1, b.max_z, b.grid)].push_back(i);
             }
         }
 
@@ -288,42 +333,43 @@ public:
             const auto& b = boxes[idx];
             PlaneKey opp{};
             switch (dir) {
-                case assets::Direction::West:  opp = {0, 1, b.min_x}; break;
-                case assets::Direction::East:  opp = {0, 0, b.max_x}; break;
-                case assets::Direction::Down:  opp = {1, 1, b.min_y}; break;
-                case assets::Direction::Up:    opp = {1, 0, b.max_y}; break;
-                case assets::Direction::North: opp = {2, 1, b.min_z}; break;
-                case assets::Direction::South: opp = {2, 0, b.max_z}; break;
+                case assets::Direction::West:  opp = make_plane_key(0, 1, b.min_x, b.grid); break;
+                case assets::Direction::East:  opp = make_plane_key(0, 0, b.max_x, b.grid); break;
+                case assets::Direction::Down:  opp = make_plane_key(1, 1, b.min_y, b.grid); break;
+                case assets::Direction::Up:    opp = make_plane_key(1, 0, b.max_y, b.grid); break;
+                case assets::Direction::North: opp = make_plane_key(2, 1, b.min_z, b.grid); break;
+                case assets::Direction::South: opp = make_plane_key(2, 0, b.max_z, b.grid); break;
             }
             auto it = opaque_planes.find(opp);
             if (it == opaque_planes.end()) {
                 return false;
             }
+            const std::int64_t bg = b.grid;
             for (const std::size_t other_idx : it->second) {
                 if (other_idx == idx) continue;
                 const auto& o = boxes[other_idx];
+                const std::int64_t og = o.grid;
                 switch (dir) {
                     case assets::Direction::West:
                     case assets::Direction::East:
-                        if (o.min_y <= b.min_y && o.max_y >= b.max_y &&
-                            o.min_z <= b.min_z && o.max_z >= b.max_z) return true;
+                        if (o.min_y * bg <= b.min_y * og && o.max_y * bg >= b.max_y * og &&
+                            o.min_z * bg <= b.min_z * og && o.max_z * bg >= b.max_z * og) return true;
                         break;
                     case assets::Direction::Down:
                     case assets::Direction::Up:
-                        if (o.min_x <= b.min_x && o.max_x >= b.max_x &&
-                            o.min_z <= b.min_z && o.max_z >= b.max_z) return true;
+                        if (o.min_x * bg <= b.min_x * og && o.max_x * bg >= b.max_x * og &&
+                            o.min_z * bg <= b.min_z * og && o.max_z * bg >= b.max_z * og) return true;
                         break;
                     case assets::Direction::North:
                     case assets::Direction::South:
-                        if (o.min_x <= b.min_x && o.max_x >= b.max_x &&
-                            o.min_y <= b.min_y && o.max_y >= b.max_y) return true;
+                        if (o.min_x * bg <= b.min_x * og && o.max_x * bg >= b.max_x * og &&
+                            o.min_y * bg <= b.min_y * og && o.max_y * bg >= b.max_y * og) return true;
                         break;
                 }
             }
             return false;
         };
 
-        const float inv_grid = 1.0f / static_cast<float>(grid);
         const float bx = ctx.local_base[0];
         const float by = ctx.local_base[1];
         const float bz = ctx.local_base[2];
@@ -331,34 +377,31 @@ public:
         for (std::size_t bi = 0; bi < boxes.size(); ++bi) {
             const auto& b = boxes[bi];
             const auto& mat = materials[b.material_idx];
+            const float inv_bgrid = 1.0f / static_cast<float>(b.grid);
             const detail::Vec3 lo{
-                static_cast<float>(b.min_x) * inv_grid,
-                static_cast<float>(b.min_y) * inv_grid,
-                static_cast<float>(b.min_z) * inv_grid,
+                static_cast<float>(b.min_x) * inv_bgrid,
+                static_cast<float>(b.min_y) * inv_bgrid,
+                static_cast<float>(b.min_z) * inv_bgrid,
             };
             const detail::Vec3 hi{
-                static_cast<float>(b.max_x) * inv_grid,
-                static_cast<float>(b.max_y) * inv_grid,
-                static_cast<float>(b.max_z) * inv_grid,
+                static_cast<float>(b.max_x) * inv_bgrid,
+                static_cast<float>(b.max_y) * inv_bgrid,
+                static_cast<float>(b.max_z) * inv_bgrid,
             };
 
-            const bool is_leaf_mat = mat.state.id.ends_with("_leaves");
-            std::optional<assets::AlphaClass> alpha_ov = mat.faces.alpha_override;
-            if (!alpha_ov.has_value() && is_leaf_mat && ctx.solid_leaves) {
-                alpha_ov = assets::AlphaClass::Opaque;
-            }
+            const std::optional<assets::AlphaClass> alpha_ov = mat.faces.alpha_override;
 
             for (int di = 0; di < 6; ++di) {
                 const auto dir = static_cast<assets::Direction>(di);
-                // Cull flush outer faces against solid neighbor world blocks
+                // Cull flush outer faces against solid neighbor world blocks (using this box's own grid!)
                 if (opaque_neighbor[static_cast<std::size_t>(di)]) {
                     const bool on_outer =
                         (dir == assets::Direction::Down  && b.min_y == 0) ||
-                        (dir == assets::Direction::Up    && b.max_y == grid) ||
+                        (dir == assets::Direction::Up    && b.max_y == b.grid) ||
                         (dir == assets::Direction::North && b.min_z == 0) ||
-                        (dir == assets::Direction::South && b.max_z == grid) ||
+                        (dir == assets::Direction::South && b.max_z == b.grid) ||
                         (dir == assets::Direction::West  && b.min_x == 0) ||
-                        (dir == assets::Direction::East  && b.max_x == grid);
+                        (dir == assets::Direction::East  && b.max_x == b.grid);
                     if (on_outer) {
                         continue;
                     }
