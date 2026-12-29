@@ -17,6 +17,16 @@ on:
         options:
           - release
           - debug
+      runner:
+        description: "GitHub macOS ARM64 runner image"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-14
+          - macos-26
+          - macos-latest
   push:
     tags:
       - "v*"
@@ -33,7 +43,8 @@ env:
 
 jobs:
   package-macos-arm64-portable:
-    runs-on: macos-15
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.visibility == 'public'
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
